@@ -36264,3 +36264,3130 @@ fragment float4 fs_t3488_w74(FSIn in [[stage_in]], texture2d<float> t0 [[texture
     return float4(pow(saturate(c / (c + 1.0f)), float3(1.0f/2.2f)), 1.0f);
 }
 
+
+// ==================== WAVES 75..84 (+1,000 tests -> 4,500 TOTAL) ====================
+kernel void cs_t3489_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = (tid * 0x9e3779b9u) ^ (tid << 7); out[tid] = popcount(v) + (popcount(~v) << 8); }
+kernel void cs_t3490_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = (tid == 0u) ? 0u : (1u << (tid & 31u)) | (tid * 17u); out[tid] = clz(v); }
+kernel void cs_t3491_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = (tid == 0u) ? 0u : ((tid * 13u + 1u) << (tid & 15u)); out[tid] = ctz(v); }
+kernel void cs_t3492_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = tid * 0x12345679u + 0x55aa33ccu; out[tid] = reverse_bits(v); }
+kernel void cs_t3493_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = tid * 0x7f4a7c15u + 0xdeadbeefu; uint off = tid & 15u; uint cnt = (tid & 7u) + 1u; out[tid] = extract_bits(v, off, cnt); }
+kernel void cs_t3494_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { int v = int(tid * 0x7f4a7c15u) - 0x40000000; uint off = tid & 15u; uint cnt = (tid & 7u) + 2u; out[tid] = uint(extract_bits(v, off, cnt)); }
+kernel void cs_t3495_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint b = tid * 0x11223344u; uint ins = tid * 0x99887766u; out[tid] = insert_bits(b, ins, tid & 15u, (tid & 7u) + 1u); }
+kernel void cs_t3496_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = tid * 0xa5a55a5au + 0x13579bdfu; out[tid] = rotate(v, (tid * 5u) & 31u); }
+kernel void cs_t3497_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint a = tid * 0x9e3779b1u + 0x12345678u; uint b = tid * 0x85ebca6bu + 0x9abcdef0u; out[tid] = mulhi(a, b); }
+kernel void cs_t3498_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { int a = int(tid * 0x9e3779b1u) - 0x33333333; int b = int(tid * 0x85ebca6bu) - 0x55555555; out[tid] = uint(mulhi(a, b)); }
+kernel void cs_t3499_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint a = (tid * 131u) & 0x7fffffu; uint b = (tid * 257u + 7u) & 0x7fffffu; uint c = tid * 19u; out[tid] = mad24(a, b, c); }
+kernel void cs_t3500_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { int a = int((tid * 131u) & 0x3fffffu) - 0x1fffff; int b = int((tid * 257u) & 0x3fffffu) - 0x1fffff; out[tid] = uint(mad24(a, b, int(tid * 3u))); }
+kernel void cs_t3501_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint a = tid * 0x70000013u + 0x80000000u; uint b = tid * 0x50000029u + 0x90000000u; out[tid] = hadd(a, b); }
+kernel void cs_t3502_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint a = tid * 0x70000013u + 0x80000001u; uint b = tid * 0x50000029u + 0x90000000u; out[tid] = rhadd(a, b); }
+kernel void cs_t3503_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { int a = int(tid * 0x71234567u); int b = int(tid * 0x51234567u) - 0x40000000; out[tid] = uint(hadd(a, b)); }
+kernel void cs_t3504_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint a = 0xfffffff0u + (tid & 31u); uint b = (tid * 3u) & 63u; out[tid] = addsat(a, b); }
+kernel void cs_t3505_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint a = tid & 31u; uint b = (tid * 3u) & 63u; out[tid] = subsat(a, b); }
+kernel void cs_t3506_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { int a = 0x7ffffff0 + int(tid & 31u) - 16; int b = int(tid & 31u) - 8; out[tid] = uint(addsat(a, b)); }
+kernel void cs_t3507_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { int a = -0x7ffffff0 + int(tid & 31u); int b = int(tid & 31u) + 8; out[tid] = uint(subsat(a, b)); }
+kernel void cs_t3508_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { int a = (tid == 0u) ? (-2147483647 - 1) : (int(tid * 0x10203040u) - 0x40000000); out[tid] = absdiff(a, 0); }
+kernel void cs_t3509_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { float4 f = float4(float(tid)/64.0f, float(63u-tid)/64.0f, float((tid*3u)&63u)/64.0f, 1.0f); out[tid] = pack_float_to_unorm4x8(f); }
+kernel void cs_t3510_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint p = tid * 0x04030201u + 0x10203040u; float4 f = unpack_unorm4x8_to_float(p); out[tid] = pack_float_to_unorm4x8(f); }
+kernel void cs_t3511_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { float4 f = float4(float(int(tid)-32)/32.0f, float(32-int(tid))/32.0f, 0.5f, -0.5f); out[tid] = pack_float_to_snorm4x8(f); }
+kernel void cs_t3512_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { float2 f = float2(float(tid)/63.0f, float((tid*7u)&63u)/63.0f); out[tid] = pack_float_to_unorm2x16(f); }
+kernel void cs_t3513_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { float2 f = float2(float(int(tid)-32)/32.0f, float(31-int(tid))/32.0f); out[tid] = pack_float_to_snorm2x16(f); }
+kernel void cs_t3514_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 0u; ulong a = (ulong(tid) << 31) | 0xdeadbeefull; ulong b = (ulong(tid * 7u) << 30) | 0x76543210ull; ulong r = a + b; out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3515_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 17u; ulong a = (ulong(tid * 3u) << 32) | 0x10000000ull; ulong b = (ulong(tid) << 31) | 0xf0000000ull; ulong r = a - b; out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3516_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 34u; ulong a = ulong(tid * 0x9e3779b9u + 1u); ulong b = ulong(tid * 0x85ebca6bu + 3u); ulong r = a * b; out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3517_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 51u; ulong a = (ulong(tid * 0x13579bdfu) << 24) | ulong(tid * 0x2468ace0u); ulong r = (a << (tid & 31u)) ^ (a >> ((tid * 3u) & 31u)); out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3518_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 68u; long a = -long((ulong(tid + 1u) << 35) | 0x12345678ull); long r = a >> (tid & 31u); out[tid] = uint(ulong(r) ^ (ulong(r) >> 32)); out[tid] ^= _s; }
+kernel void cs_t3519_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 85u; ulong a = (ulong(tid + 1u) << 34) + ulong(tid * 997u + 13u); ulong b = ulong((tid & 31u) * 17u + 3u); ulong q = a / b; ulong m = a % b; out[tid] = uint(q ^ (q >> 32) ^ m); out[tid] ^= _s; }
+kernel void cs_t3520_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 102u; long a = ((tid & 1u) ? -1L : 1L) * long((ulong(tid + 5u) << 33) + 777ull); long b = ((tid & 2u) ? -1L : 1L) * long((tid & 15u) * 13u + 5u); long q = a / b; long m = a % b; out[tid] = uint(ulong(q) ^ ulong(m)); out[tid] ^= _s; }
+kernel void cs_t3521_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 119u; ulong a = (ulong(tid * 13u) << 32) | ulong(tid * 7u); ulong b = (ulong((63u - tid) * 13u) << 32) | 0x55555555ull; ulong r = (a < b) ? min(a, b) : max(a, b); out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3522_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 136u; long a = long(int(tid) - 32) * 0x100000001L; long b = long(32 - int(tid)) * 0x0f0f0f0f0L; long r = clamp(a, min(a, b), max(a, b)); out[tid] = uint(ulong(r) ^ (ulong(r) >> 32)); out[tid] ^= _s; }
+kernel void cs_t3523_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 153u; ulong a = ulong(tid) * 0x9e3779b97f4a7c15ull; ulong b = ulong(tid + 17u) * 0xbf58476d1ce4e5b9ull; ulong r = (a & b) ^ (~a | (b >> 7)); out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3524_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 16909230u; ulong a = (ulong(tid) << 31) | 0xdeadbeefull; ulong b = (ulong(tid * 7u) << 30) | 0x76543210ull; ulong r = a + b; out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3525_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 16909247u; ulong a = (ulong(tid * 3u) << 32) | 0x10000000ull; ulong b = (ulong(tid) << 31) | 0xf0000000ull; ulong r = a - b; out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3526_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 16909264u; ulong a = ulong(tid * 0x9e3779b9u + 1u); ulong b = ulong(tid * 0x85ebca6bu + 3u); ulong r = a * b; out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3527_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 16909281u; ulong a = (ulong(tid * 0x13579bdfu) << 24) | ulong(tid * 0x2468ace0u); ulong r = (a << (tid & 31u)) ^ (a >> ((tid * 3u) & 31u)); out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3528_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 16909298u; long a = -long((ulong(tid + 1u) << 35) | 0x12345678ull); long r = a >> (tid & 31u); out[tid] = uint(ulong(r) ^ (ulong(r) >> 32)); out[tid] ^= _s; }
+kernel void cs_t3529_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 16909315u; ulong a = (ulong(tid + 1u) << 34) + ulong(tid * 997u + 13u); ulong b = ulong((tid & 31u) * 17u + 3u); ulong q = a / b; ulong m = a % b; out[tid] = uint(q ^ (q >> 32) ^ m); out[tid] ^= _s; }
+kernel void cs_t3530_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 16909332u; long a = ((tid & 1u) ? -1L : 1L) * long((ulong(tid + 5u) << 33) + 777ull); long b = ((tid & 2u) ? -1L : 1L) * long((tid & 15u) * 13u + 5u); long q = a / b; long m = a % b; out[tid] = uint(ulong(q) ^ ulong(m)); out[tid] ^= _s; }
+kernel void cs_t3531_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 16909349u; ulong a = (ulong(tid * 13u) << 32) | ulong(tid * 7u); ulong b = (ulong((63u - tid) * 13u) << 32) | 0x55555555ull; ulong r = (a < b) ? min(a, b) : max(a, b); out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3532_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 16909366u; long a = long(int(tid) - 32) * 0x100000001L; long b = long(32 - int(tid)) * 0x0f0f0f0f0L; long r = clamp(a, min(a, b), max(a, b)); out[tid] = uint(ulong(r) ^ (ulong(r) >> 32)); out[tid] ^= _s; }
+kernel void cs_t3533_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 16909383u; ulong a = ulong(tid) * 0x9e3779b97f4a7c15ull; ulong b = ulong(tid + 17u) * 0xbf58476d1ce4e5b9ull; ulong r = (a & b) ^ (~a | (b >> 7)); out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3534_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 33818460u; ulong a = (ulong(tid) << 31) | 0xdeadbeefull; ulong b = (ulong(tid * 7u) << 30) | 0x76543210ull; ulong r = a + b; out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3535_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 33818477u; ulong a = (ulong(tid * 3u) << 32) | 0x10000000ull; ulong b = (ulong(tid) << 31) | 0xf0000000ull; ulong r = a - b; out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3536_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 33818494u; ulong a = ulong(tid * 0x9e3779b9u + 1u); ulong b = ulong(tid * 0x85ebca6bu + 3u); ulong r = a * b; out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3537_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 33818511u; ulong a = (ulong(tid * 0x13579bdfu) << 24) | ulong(tid * 0x2468ace0u); ulong r = (a << (tid & 31u)) ^ (a >> ((tid * 3u) & 31u)); out[tid] = uint(r ^ (r >> 32)); out[tid] ^= _s; }
+kernel void cs_t3538_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint _s = 33818528u; long a = -long((ulong(tid + 1u) << 35) | 0x12345678ull); long r = a >> (tid & 31u); out[tid] = uint(ulong(r) ^ (ulong(r) >> 32)); out[tid] ^= _s; }
+kernel void cs_t3539_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint h = tid * 0x12345678u + 0x9e3779b9u; h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16; out[tid] = h; out[tid] += 0u; }
+kernel void cs_t3540_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint h = 2166136261u; for (uint k = 0; k < 8u; ++k) { h ^= (tid + k * 37u) & 255u; h *= 16777619u; } out[tid] = h; out[tid] += 31u; }
+kernel void cs_t3541_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint x = tid * 747796405u + 2891336453u; for (uint k = 0; k < 4u; ++k) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; } out[tid] = x; out[tid] += 62u; }
+kernel void cs_t3542_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint state = tid * 747796405u + 2891336453u; uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u; out[tid] = (word >> 22u) ^ word; out[tid] += 93u; }
+kernel void cs_t3543_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v0 = tid * 0x11111111u, v1 = tid * 0x22222222u + 1u, sum = 0u; for (uint i = 0; i < 4u; ++i) { sum += 0x9e3779b9u; v0 += ((v1 << 4) + 0xa341316cu) ^ (v1 + sum) ^ ((v1 >> 5) + 0xc8013ea4u); v1 += ((v0 << 4) + 0xad90777du) ^ (v0 + sum) ^ ((v0 >> 5) + 0x7e95761eu); } out[tid] = v0 ^ v1; out[tid] += 124u; }
+kernel void cs_t3544_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint a = tid + 1u, b = tid * 3u + 5u, c = tid * 7u + 11u, d = tid * 13u + 17u; for (uint i = 0; i < 3u; ++i) { a += b; d ^= a; d = rotate(d, 16u); c += d; b ^= c; b = rotate(b, 12u); a += b; d ^= a; d = rotate(d, 8u); c += d; b ^= c; b = rotate(b, 7u); } out[tid] = a ^ b ^ c ^ d; out[tid] += 155u; }
+kernel void cs_t3545_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint crc = ~(tid * 0x01020304u); for (uint i = 0; i < 16u; ++i) { uint mask = -(crc & 1u); crc = (crc >> 1) ^ (0xedb88320u & mask); } out[tid] = ~crc; out[tid] += 186u; }
+kernel void cs_t3546_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint h = 0u; for (uint i = 0; i < 6u; ++i) { h += (tid * 19u + i * 7u) & 255u; h += h << 10; h ^= h >> 6; } h += h << 3; h ^= h >> 11; h += h << 15; out[tid] = h; out[tid] += 217u; }
+kernel void cs_t3547_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint s = (tid ^ 61u) ^ (tid >> 16); s *= 9u; s = s ^ (s >> 4); s *= 0x27d4eb2du; s = s ^ (s >> 15); out[tid] = s; out[tid] += 248u; }
+kernel void cs_t3548_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint x = tid & 31u, y = (tid * 3u) & 31u; x = (x | (x << 8)) & 0x00ff00ffu; x = (x | (x << 4)) & 0x0f0f0f0fu; x = (x | (x << 2)) & 0x33333333u; x = (x | (x << 1)) & 0x55555555u; y = (y | (y << 8)) & 0x00ff00ffu; y = (y | (y << 4)) & 0x0f0f0f0fu; y = (y | (y << 2)) & 0x33333333u; y = (y | (y << 1)) & 0x55555555u; out[tid] = x | (y << 1); out[tid] += 279u; }
+kernel void cs_t3549_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint h = tid * 0x12345678u + 0x9e3779b9u; h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16; out[tid] = h; out[tid] += 310u; }
+kernel void cs_t3550_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint h = 2166136261u; for (uint k = 0; k < 8u; ++k) { h ^= (tid + k * 37u) & 255u; h *= 16777619u; } out[tid] = h; out[tid] += 341u; }
+kernel void cs_t3551_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint x = tid * 747796405u + 2891336453u; for (uint k = 0; k < 4u; ++k) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; } out[tid] = x; out[tid] += 372u; }
+kernel void cs_t3552_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint state = tid * 747796405u + 2891336453u; uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u; out[tid] = (word >> 22u) ^ word; out[tid] += 403u; }
+kernel void cs_t3553_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v0 = tid * 0x11111111u, v1 = tid * 0x22222222u + 1u, sum = 0u; for (uint i = 0; i < 4u; ++i) { sum += 0x9e3779b9u; v0 += ((v1 << 4) + 0xa341316cu) ^ (v1 + sum) ^ ((v1 >> 5) + 0xc8013ea4u); v1 += ((v0 << 4) + 0xad90777du) ^ (v0 + sum) ^ ((v0 >> 5) + 0x7e95761eu); } out[tid] = v0 ^ v1; out[tid] += 434u; }
+kernel void cs_t3554_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint a = tid + 1u, b = tid * 3u + 5u, c = tid * 7u + 11u, d = tid * 13u + 17u; for (uint i = 0; i < 3u; ++i) { a += b; d ^= a; d = rotate(d, 16u); c += d; b ^= c; b = rotate(b, 12u); a += b; d ^= a; d = rotate(d, 8u); c += d; b ^= c; b = rotate(b, 7u); } out[tid] = a ^ b ^ c ^ d; out[tid] += 465u; }
+kernel void cs_t3555_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint crc = ~(tid * 0x01020304u); for (uint i = 0; i < 16u; ++i) { uint mask = -(crc & 1u); crc = (crc >> 1) ^ (0xedb88320u & mask); } out[tid] = ~crc; out[tid] += 496u; }
+kernel void cs_t3556_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint h = 0u; for (uint i = 0; i < 6u; ++i) { h += (tid * 19u + i * 7u) & 255u; h += h << 10; h ^= h >> 6; } h += h << 3; h ^= h >> 11; h += h << 15; out[tid] = h; out[tid] += 527u; }
+kernel void cs_t3557_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint s = (tid ^ 61u) ^ (tid >> 16); s *= 9u; s = s ^ (s >> 4); s *= 0x27d4eb2du; s = s ^ (s >> 15); out[tid] = s; out[tid] += 558u; }
+kernel void cs_t3558_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint x = tid & 31u, y = (tid * 3u) & 31u; x = (x | (x << 8)) & 0x00ff00ffu; x = (x | (x << 4)) & 0x0f0f0f0fu; x = (x | (x << 2)) & 0x33333333u; x = (x | (x << 1)) & 0x55555555u; y = (y | (y << 8)) & 0x00ff00ffu; y = (y | (y << 4)) & 0x0f0f0f0fu; y = (y | (y << 2)) & 0x33333333u; y = (y | (y << 1)) & 0x55555555u; out[tid] = x | (y << 1); out[tid] += 589u; }
+kernel void cs_t3559_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint h = tid * 0x12345678u + 0x9e3779b9u; h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16; out[tid] = h; out[tid] += 620u; }
+kernel void cs_t3560_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint h = 2166136261u; for (uint k = 0; k < 8u; ++k) { h ^= (tid + k * 37u) & 255u; h *= 16777619u; } out[tid] = h; out[tid] += 651u; }
+kernel void cs_t3561_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint x = tid * 747796405u + 2891336453u; for (uint k = 0; k < 4u; ++k) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; } out[tid] = x; out[tid] += 682u; }
+kernel void cs_t3562_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint state = tid * 747796405u + 2891336453u; uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u; out[tid] = (word >> 22u) ^ word; out[tid] += 713u; }
+kernel void cs_t3563_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v0 = tid * 0x11111111u, v1 = tid * 0x22222222u + 1u, sum = 0u; for (uint i = 0; i < 4u; ++i) { sum += 0x9e3779b9u; v0 += ((v1 << 4) + 0xa341316cu) ^ (v1 + sum) ^ ((v1 >> 5) + 0xc8013ea4u); v1 += ((v0 << 4) + 0xad90777du) ^ (v0 + sum) ^ ((v0 >> 5) + 0x7e95761eu); } out[tid] = v0 ^ v1; out[tid] += 744u; }
+kernel void cs_t3564_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { ushort4 a = ushort4(tid, tid*3u+1u, tid*5u+2u, tid*7u+3u); ushort4 b = ushort4(11u, 13u, 17u, 19u); ushort4 c = a * b + ushort4(100u); out[tid] = uint(c.x) | (uint(c.y) << 16) ^ (uint(c.z) + uint(c.w)); out[tid] ^= 0u; }
+kernel void cs_t3565_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { short4 a = short4(int(tid)-32, 16-int(tid), int(tid)*2-50, -int(tid)); short4 b = short4(3, -5, 7, -11); short4 c = clamp(a * b, short4(-500), short4(500)); out[tid] = uint(int(c.x) + int(c.y)*3 + int(c.z)*7 + int(c.w)*13); out[tid] ^= 13u; }
+kernel void cs_t3566_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uchar4 a = uchar4(tid*3u, tid*5u+1u, tid*7u+2u, 255u-tid); uchar4 b = uchar4(17u, 29u, 43u, 61u); uchar4 c = a ^ b; out[tid] = uint(c.x) | (uint(c.y)<<8) | (uint(c.z)<<16) | (uint(c.w)<<24); out[tid] ^= 26u; }
+kernel void cs_t3567_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { char4 a = char4(int(tid)-32, 31-int(tid), int(tid)-16, -int(tid&15u)); char4 c = abs(a); out[tid] = uint(c.x) + uint(c.y)*256u + uint(c.z)*65536u; out[tid] ^= 39u; }
+kernel void cs_t3568_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = (tid & 7u) + 1u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint off = 1u; off < 64u; off <<= 1u) { uint v = (tid >= off) ? sh[tid - off] : 0u; threadgroup_barrier(mem_flags::mem_threadgroup); sh[tid] += v; threadgroup_barrier(mem_flags::mem_threadgroup); } out[tid] = sh[tid]; out[tid] ^= 52u; }
+kernel void cs_t3569_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = tid * 0x1001u + 7u; threadgroup_barrier(mem_flags::mem_threadgroup); out[tid] = sh[63u - tid] ^ sh[(tid * 7u) & 63u]; out[tid] ^= 65u; }
+kernel void cs_t3570_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = ((tid * 37u + 13u) & 63u); threadgroup_barrier(mem_flags::mem_threadgroup); for (uint k = 2u; k <= 64u; k <<= 1u) { for (uint j = k >> 1u; j > 0u; j >>= 1u) { uint ixj = tid ^ j; if (ixj > tid) { bool asc = ((tid & k) == 0u); uint a = sh[tid], b = sh[ixj]; if ((a > b) == asc) { sh[tid] = b; sh[ixj] = a; } } threadgroup_barrier(mem_flags::mem_threadgroup); } } out[tid] = sh[tid]; out[tid] ^= 78u; }
+kernel void cs_t3571_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { int4 a = int4(int(tid)*17 - 300, int(tid)*29 - 500, int(tid)*41 - 700, int(tid)*53 - 900); int4 b = int4(7, -11, 13, -17); int4 q = a / b; int4 m = a % b; out[tid] = uint(q.x + q.y + q.z + q.w + m.x * 3 + m.y * 5); out[tid] ^= 91u; }
+kernel void cs_t3572_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint4 a = uint4(tid*0x111111u+1u, tid*0x222222u+2u, tid*0x333333u+3u, tid*0x444444u+4u); uint4 s = uint4(tid&7u, (tid+1u)&7u, (tid+2u)&7u, (tid+3u)&7u); uint4 r = (a << s) ^ (a >> (uint4(8u) - s)); out[tid] = r.x ^ r.y ^ r.z ^ r.w; out[tid] ^= 104u; }
+kernel void cs_t3573_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { int4 a = int4(int(tid), -int(tid), int(tid)*3, -int(tid)*5); int4 b = int4(10, -20, 30, -40); bool4 m = a > b; int4 r = select(b, a, m); out[tid] = uint(r.x + r.y + r.z + r.w); out[tid] ^= 117u; }
+kernel void cs_t3574_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { ushort4 a = ushort4(tid, tid*3u+1u, tid*5u+2u, tid*7u+3u); ushort4 b = ushort4(11u, 13u, 17u, 19u); ushort4 c = a * b + ushort4(100u); out[tid] = uint(c.x) | (uint(c.y) << 16) ^ (uint(c.z) + uint(c.w)); out[tid] ^= 130u; }
+kernel void cs_t3575_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { short4 a = short4(int(tid)-32, 16-int(tid), int(tid)*2-50, -int(tid)); short4 b = short4(3, -5, 7, -11); short4 c = clamp(a * b, short4(-500), short4(500)); out[tid] = uint(int(c.x) + int(c.y)*3 + int(c.z)*7 + int(c.w)*13); out[tid] ^= 143u; }
+kernel void cs_t3576_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uchar4 a = uchar4(tid*3u, tid*5u+1u, tid*7u+2u, 255u-tid); uchar4 b = uchar4(17u, 29u, 43u, 61u); uchar4 c = a ^ b; out[tid] = uint(c.x) | (uint(c.y)<<8) | (uint(c.z)<<16) | (uint(c.w)<<24); out[tid] ^= 156u; }
+kernel void cs_t3577_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { char4 a = char4(int(tid)-32, 31-int(tid), int(tid)-16, -int(tid&15u)); char4 c = abs(a); out[tid] = uint(c.x) + uint(c.y)*256u + uint(c.z)*65536u; out[tid] ^= 169u; }
+kernel void cs_t3578_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = (tid & 7u) + 1u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint off = 1u; off < 64u; off <<= 1u) { uint v = (tid >= off) ? sh[tid - off] : 0u; threadgroup_barrier(mem_flags::mem_threadgroup); sh[tid] += v; threadgroup_barrier(mem_flags::mem_threadgroup); } out[tid] = sh[tid]; out[tid] ^= 182u; }
+kernel void cs_t3579_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = tid * 0x1001u + 7u; threadgroup_barrier(mem_flags::mem_threadgroup); out[tid] = sh[63u - tid] ^ sh[(tid * 7u) & 63u]; out[tid] ^= 195u; }
+kernel void cs_t3580_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = ((tid * 37u + 13u) & 63u); threadgroup_barrier(mem_flags::mem_threadgroup); for (uint k = 2u; k <= 64u; k <<= 1u) { for (uint j = k >> 1u; j > 0u; j >>= 1u) { uint ixj = tid ^ j; if (ixj > tid) { bool asc = ((tid & k) == 0u); uint a = sh[tid], b = sh[ixj]; if ((a > b) == asc) { sh[tid] = b; sh[ixj] = a; } } threadgroup_barrier(mem_flags::mem_threadgroup); } } out[tid] = sh[tid]; out[tid] ^= 208u; }
+kernel void cs_t3581_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { int4 a = int4(int(tid)*17 - 300, int(tid)*29 - 500, int(tid)*41 - 700, int(tid)*53 - 900); int4 b = int4(7, -11, 13, -17); int4 q = a / b; int4 m = a % b; out[tid] = uint(q.x + q.y + q.z + q.w + m.x * 3 + m.y * 5); out[tid] ^= 221u; }
+kernel void cs_t3582_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint4 a = uint4(tid*0x111111u+1u, tid*0x222222u+2u, tid*0x333333u+3u, tid*0x444444u+4u); uint4 s = uint4(tid&7u, (tid+1u)&7u, (tid+2u)&7u, (tid+3u)&7u); uint4 r = (a << s) ^ (a >> (uint4(8u) - s)); out[tid] = r.x ^ r.y ^ r.z ^ r.w; out[tid] ^= 234u; }
+kernel void cs_t3583_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { int4 a = int4(int(tid), -int(tid), int(tid)*3, -int(tid)*5); int4 b = int4(10, -20, 30, -40); bool4 m = a > b; int4 r = select(b, a, m); out[tid] = uint(r.x + r.y + r.z + r.w); out[tid] ^= 247u; }
+kernel void cs_t3584_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { ushort4 a = ushort4(tid, tid*3u+1u, tid*5u+2u, tid*7u+3u); ushort4 b = ushort4(11u, 13u, 17u, 19u); ushort4 c = a * b + ushort4(100u); out[tid] = uint(c.x) | (uint(c.y) << 16) ^ (uint(c.z) + uint(c.w)); out[tid] ^= 260u; }
+kernel void cs_t3585_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { short4 a = short4(int(tid)-32, 16-int(tid), int(tid)*2-50, -int(tid)); short4 b = short4(3, -5, 7, -11); short4 c = clamp(a * b, short4(-500), short4(500)); out[tid] = uint(int(c.x) + int(c.y)*3 + int(c.z)*7 + int(c.w)*13); out[tid] ^= 273u; }
+kernel void cs_t3586_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uchar4 a = uchar4(tid*3u, tid*5u+1u, tid*7u+2u, 255u-tid); uchar4 b = uchar4(17u, 29u, 43u, 61u); uchar4 c = a ^ b; out[tid] = uint(c.x) | (uint(c.y)<<8) | (uint(c.z)<<16) | (uint(c.w)<<24); out[tid] ^= 286u; }
+kernel void cs_t3587_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { char4 a = char4(int(tid)-32, 31-int(tid), int(tid)-16, -int(tid&15u)); char4 c = abs(a); out[tid] = uint(c.x) + uint(c.y)*256u + uint(c.z)*65536u; out[tid] ^= 299u; }
+kernel void cs_t3588_w75(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = (tid & 7u) + 1u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint off = 1u; off < 64u; off <<= 1u) { uint v = (tid >= off) ? sh[tid - off] : 0u; threadgroup_barrier(mem_flags::mem_threadgroup); sh[tid] += v; threadgroup_barrier(mem_flags::mem_threadgroup); } out[tid] = sh[tid]; out[tid] ^= 312u; }
+kernel void cs_stimg_w2d_f_w76(texture2d<float, access::write> dst [[texture(0)]],
+                               constant uint4& p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    float u = float(gid.x) / float(max(dst.get_width(), 1u));
+    float v = float(gid.y) / float(max(dst.get_height(), 1u));
+    float k = float(p.x & 15u) * 0.05f;
+    dst.write(float4(saturate(u + k), saturate(v + k * 0.5f), saturate(0.25f + 0.5f * u * v), 1.0f), gid);
+}
+kernel void cs_stimg_w2d_u_w76(texture2d<uint, access::write> dst [[texture(0)]],
+                               constant uint4& p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    uint r = (gid.x * 7u + p.x * 13u) & 255u;
+    uint g = (gid.y * 11u + p.y * 5u) & 255u;
+    uint b = ((gid.x ^ gid.y) * 9u + p.z) & 255u;
+    dst.write(uint4(r, g, b, 255u), gid);
+}
+kernel void cs_stimg_w2d_s_w76(texture2d<int, access::write> dst [[texture(0)]],
+                               constant uint4& p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    int r = int((gid.x * 5u + p.x * 7u) & 127u) - 64;
+    int g = int((gid.y * 9u + p.y * 3u) & 127u) - 64;
+    int b = int(((gid.x + gid.y) * 3u) & 127u) - 64;
+    dst.write(int4(r, g, b, 63), gid);
+}
+kernel void cs_stimg_rmw2d_f_w76(texture2d<float, access::read> src [[texture(0)]],
+                                 texture2d<float, access::write> dst [[texture(1)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    float4 c = src.read(gid);
+    dst.write(float4(saturate(1.0f - c.x), saturate(c.y * 0.75f + 0.15f), saturate(c.z + 0.2f), 1.0f), gid);
+}
+kernel void cs_stimg_w2da_f_w76(texture2d_array<float, access::write> dst [[texture(0)]],
+                                constant uint4& p [[buffer(0)]], uint3 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height() || gid.z >= dst.get_array_size()) return;
+    float u = float(gid.x) / float(max(dst.get_width(), 1u));
+    float v = float(gid.y) / float(max(dst.get_height(), 1u));
+    float s = float(gid.z + (p.x & 3u)) / 6.0f;
+    dst.write(float4(u, v, saturate(s), 1.0f), gid.xy, gid.z);
+}
+kernel void cs_stimg_w2da_u_w76(texture2d_array<uint, access::write> dst [[texture(0)]],
+                                constant uint4& p [[buffer(0)]], uint3 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height() || gid.z >= dst.get_array_size()) return;
+    dst.write(uint4((gid.x * 9u + gid.z * 31u + p.x) & 255u, (gid.y * 13u + p.y) & 255u, (gid.z * 60u + 20u) & 255u, 255u), gid.xy, gid.z);
+}
+kernel void cs_stimg_w2da_s_w76(texture2d_array<int, access::write> dst [[texture(0)]],
+                                constant uint4& p [[buffer(0)]], uint3 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height() || gid.z >= dst.get_array_size()) return;
+    dst.write(int4(int(gid.x * 4u) - 32 + int(gid.z * 11u), int(gid.y * 4u) - 32, int(p.x & 31u) - 16, 60), gid.xy, gid.z);
+}
+kernel void cs_stimg_w3d_f_w76(texture3d<float, access::write> dst [[texture(0)]],
+                               constant uint4& p [[buffer(0)]], uint3 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height() || gid.z >= dst.get_depth()) return;
+    dst.write(float4(float(gid.x)/float(dst.get_width()), float(gid.y)/float(dst.get_height()), float(gid.z)/float(dst.get_depth()), 1.0f), gid);
+}
+kernel void cs_stimg_w3d_u_w76(texture3d<uint, access::write> dst [[texture(0)]],
+                               constant uint4& p [[buffer(0)]], uint3 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height() || gid.z >= dst.get_depth()) return;
+    dst.write(uint4((gid.x * 11u + gid.z * 23u + p.x) & 255u, (gid.y * 15u + p.y) & 255u, (gid.z * 37u) & 255u, 255u), gid);
+}
+kernel void cs_stimg_w3d_s_w76(texture3d<int, access::write> dst [[texture(0)]],
+                               constant uint4& p [[buffer(0)]], uint3 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height() || gid.z >= dst.get_depth()) return;
+    dst.write(int4(int(gid.x * 7u) - 40, int(gid.y * 7u) - 40, int(gid.z * 13u) - 30 + int(p.x & 15u), 50), gid);
+}
+kernel void cs_stimg_w1d_u_w76(texture1d<uint, access::write> dst [[texture(0)]],
+                               constant uint4& p [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= dst.get_width()) return;
+    dst.write(uint4((gid * 13u + p.x * 7u) & 255u, (gid * 5u + 19u) & 255u, (255u - gid * 3u) & 255u, 255u), gid);
+}
+fragment float4 fs_vis2d_f_w76(VOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    uint2 p = uint2(clamp(in.uv, 0.0f, 0.999f) * float2(t.get_width(), t.get_height()));
+    float4 c = t.read(p);
+    return float4(saturate(c.rgb), 1.0f);
+}
+fragment float4 fs_vis2d_u_w76(VOut in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint2 p = uint2(clamp(in.uv, 0.0f, 0.999f) * float2(t.get_width(), t.get_height()));
+    uint4 c = t.read(p);
+    return float4(saturate(float3(c.xyz) / 255.0f), 1.0f);
+}
+fragment float4 fs_vis2d_s_w76(VOut in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    uint2 p = uint2(clamp(in.uv, 0.0f, 0.999f) * float2(t.get_width(), t.get_height()));
+    int4 c = t.read(p);
+    return float4(saturate((float3(c.xyz) + 64.0f) / 128.0f), 1.0f);
+}
+fragment float4 fs_vis2da_f_w76(VOut in [[stage_in]], texture2d_array<float> t [[texture(0)]]) {
+    uint sl = min(uint(in.uv.x * float(t.get_array_size())), t.get_array_size() - 1u);
+    uint2 p = uint2(clamp(in.uv, 0.0f, 0.999f) * float2(t.get_width(), t.get_height()));
+    return float4(saturate(t.read(p, sl).rgb), 1.0f);
+}
+fragment float4 fs_vis2da_u_w76(VOut in [[stage_in]], texture2d_array<uint> t [[texture(0)]]) {
+    uint sl = min(uint(in.uv.x * float(t.get_array_size())), t.get_array_size() - 1u);
+    uint2 p = uint2(clamp(in.uv, 0.0f, 0.999f) * float2(t.get_width(), t.get_height()));
+    return float4(saturate(float3(t.read(p, sl).xyz) / 255.0f), 1.0f);
+}
+fragment float4 fs_vis2da_s_w76(VOut in [[stage_in]], texture2d_array<int> t [[texture(0)]]) {
+    uint sl = min(uint(in.uv.x * float(t.get_array_size())), t.get_array_size() - 1u);
+    uint2 p = uint2(clamp(in.uv, 0.0f, 0.999f) * float2(t.get_width(), t.get_height()));
+    return float4(saturate((float3(t.read(p, sl).xyz) + 64.0f) / 128.0f), 1.0f);
+}
+fragment float4 fs_vis3d_f_w76(VOut in [[stage_in]], texture3d<float> t [[texture(0)]]) {
+    uint3 p = uint3(clamp(in.uv.x, 0.0f, 0.999f) * float(t.get_width()),
+                    clamp(in.uv.y, 0.0f, 0.999f) * float(t.get_height()),
+                    min(uint((in.uv.x + in.uv.y) * 0.5f * float(t.get_depth())), t.get_depth() - 1u));
+    return float4(saturate(t.read(p).rgb), 1.0f);
+}
+fragment float4 fs_vis3d_u_w76(VOut in [[stage_in]], texture3d<uint> t [[texture(0)]]) {
+    uint3 p = uint3(clamp(in.uv.x, 0.0f, 0.999f) * float(t.get_width()),
+                    clamp(in.uv.y, 0.0f, 0.999f) * float(t.get_height()),
+                    min(uint((in.uv.x + in.uv.y) * 0.5f * float(t.get_depth())), t.get_depth() - 1u));
+    return float4(saturate(float3(t.read(p).xyz) / 255.0f), 1.0f);
+}
+fragment float4 fs_vis3d_s_w76(VOut in [[stage_in]], texture3d<int> t [[texture(0)]]) {
+    uint3 p = uint3(clamp(in.uv.x, 0.0f, 0.999f) * float(t.get_width()),
+                    clamp(in.uv.y, 0.0f, 0.999f) * float(t.get_height()),
+                    min(uint((in.uv.x + in.uv.y) * 0.5f * float(t.get_depth())), t.get_depth() - 1u));
+    return float4(saturate((float3(t.read(p).xyz) + 64.0f) / 128.0f), 1.0f);
+}
+fragment float4 fs_vis1d_u_w76(VOut in [[stage_in]], texture1d<uint> t [[texture(0)]]) {
+    uint x = min(uint(clamp(in.uv.x, 0.0f, 0.999f) * float(t.get_width())), t.get_width() - 1u);
+    return float4(saturate(float3(t.read(x).xyz) / 255.0f), 1.0f);
+}
+kernel void cs_t3689_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_add_explicit(&out[tid & 7u], (tid & 3u) + 1u, memory_order_relaxed); }
+kernel void cs_t3690_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_add_explicit(&out[tid & 7u], 100u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_sub_explicit(&out[tid & 7u], (tid & 3u) + 1u, memory_order_relaxed); }
+kernel void cs_t3691_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 7u], 0xffffu, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_min_explicit(&out[tid & 7u], (tid * 7u + 13u) & 255u, memory_order_relaxed); }
+kernel void cs_t3692_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_max_explicit(&out[tid & 7u], (tid * 11u + 5u) & 511u, memory_order_relaxed); }
+kernel void cs_t3693_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 3u], 1u << ((tid >> 2u) & 31u), memory_order_relaxed); }
+kernel void cs_t3694_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 3u], 0xffffffffu, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_and_explicit(&out[tid & 3u], ~(1u << (tid & 15u)), memory_order_relaxed); }
+kernel void cs_t3695_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_xor_explicit(&out[tid & 7u], (tid * 0x101u) + 3u, memory_order_relaxed); }
+kernel void cs_t3696_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint hist[8]; if (tid < 8u) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); atomic_fetch_add_explicit(&hist[(tid * 3u) & 7u], (tid & 3u) + 1u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); if (tid < 8u) atomic_store_explicit(&out[tid], atomic_load_explicit(&hist[tid], memory_order_relaxed), memory_order_relaxed); }
+kernel void cs_t3697_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint mn, mx; if (tid == 0u) { atomic_store_explicit(&mn, 9999u, memory_order_relaxed); atomic_store_explicit(&mx, 0u, memory_order_relaxed); } threadgroup_barrier(mem_flags::mem_threadgroup); uint v = ((tid * 19u + 7u) & 255u) + 10u; atomic_fetch_min_explicit(&mn, v, memory_order_relaxed); atomic_fetch_max_explicit(&mx, v, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); if (tid == 0u) { atomic_store_explicit(&out[0], atomic_load_explicit(&mn, memory_order_relaxed), memory_order_relaxed); atomic_store_explicit(&out[1], atomic_load_explicit(&mx, memory_order_relaxed), memory_order_relaxed); } }
+kernel void cs_t3698_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint acc; if (tid == 0u) atomic_store_explicit(&acc, 0u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); uint v = (tid * 23u + 11u) & 511u; uint cur = atomic_load_explicit(&acc, memory_order_relaxed); while (v > cur && !atomic_compare_exchange_weak_explicit(&acc, &cur, v, memory_order_relaxed, memory_order_relaxed)) {} threadgroup_barrier(mem_flags::mem_threadgroup); if (tid == 0u) atomic_store_explicit(&out[0], atomic_load_explicit(&acc, memory_order_relaxed), memory_order_relaxed); }
+kernel void cs_t3699_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 17u + 5u); uint r = simd_shuffle_xor(v, 1u) + simd_shuffle_xor(v, 2u) * 256u; atomic_store_explicit(&out[tid], r, memory_order_relaxed); }
+kernel void cs_t3700_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 7u + 13u); atomic_store_explicit(&out[tid], simd_min(v), memory_order_relaxed); }
+kernel void cs_t3701_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 7u + 13u); atomic_store_explicit(&out[tid], simd_max(v), memory_order_relaxed); }
+kernel void cs_t3702_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = 0xff00u | ((tid & 3u) ? 0x00ffu : 0x00f3u); atomic_store_explicit(&out[tid], simd_and(v), memory_order_relaxed); }
+kernel void cs_t3703_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = 1u << (tid & 3u); atomic_store_explicit(&out[tid], simd_or(v), memory_order_relaxed); }
+kernel void cs_t3704_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { bool p = (tid & 3u) != 0u; bool q = (tid & 3u) < 4u; atomic_store_explicit(&out[tid], (simd_any(p)?1u:0u) | (simd_all(p)?2u:0u) | (simd_all(q)?4u:0u), memory_order_relaxed); }
+kernel void cs_t3705_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = (tid * 3u + 1u) & 31u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] += sh[tid + s]; threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0] + tid, memory_order_relaxed); }
+kernel void cs_t3706_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = ((tid * 17u + 29u) & 63u) + 5u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] = min(sh[tid], sh[tid + s]); threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0], memory_order_relaxed); }
+kernel void cs_t3707_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = ((tid * 23u + 11u) & 127u) + 3u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] = max(sh[tid], sh[tid + s]); threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0], memory_order_relaxed); }
+kernel void cs_t3708_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = (tid & 7u) + 1u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint d = 1u; d < 64u; d <<= 1u) { uint i = (tid + 1u) * (d << 1u) - 1u; if (i < 64u) sh[i] += sh[i - d]; threadgroup_barrier(mem_flags::mem_threadgroup); } if (tid == 0u) sh[63] = 0u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint d = 32u; d > 0u; d >>= 1u) { uint i = (tid + 1u) * (d << 1u) - 1u; if (i < 64u) { uint t = sh[i - d]; sh[i - d] = sh[i]; sh[i] += t; } threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[tid], memory_order_relaxed); }
+kernel void cs_t3709_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_add_explicit(&out[tid & 7u], (tid & 3u) + 1u, memory_order_relaxed); }
+kernel void cs_t3710_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_add_explicit(&out[tid & 7u], 100u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_sub_explicit(&out[tid & 7u], (tid & 3u) + 1u, memory_order_relaxed); }
+kernel void cs_t3711_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 7u], 0xffffu, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_min_explicit(&out[tid & 7u], (tid * 7u + 13u) & 255u, memory_order_relaxed); }
+kernel void cs_t3712_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_max_explicit(&out[tid & 7u], (tid * 11u + 5u) & 511u, memory_order_relaxed); }
+kernel void cs_t3713_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 3u], 1u << ((tid >> 2u) & 31u), memory_order_relaxed); }
+kernel void cs_t3714_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 3u], 0xffffffffu, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_and_explicit(&out[tid & 3u], ~(1u << (tid & 15u)), memory_order_relaxed); }
+kernel void cs_t3715_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_xor_explicit(&out[tid & 7u], (tid * 0x101u) + 3u, memory_order_relaxed); }
+kernel void cs_t3716_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint hist[8]; if (tid < 8u) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); atomic_fetch_add_explicit(&hist[(tid * 3u) & 7u], (tid & 3u) + 1u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); if (tid < 8u) atomic_store_explicit(&out[tid], atomic_load_explicit(&hist[tid], memory_order_relaxed), memory_order_relaxed); }
+kernel void cs_t3717_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint mn, mx; if (tid == 0u) { atomic_store_explicit(&mn, 9999u, memory_order_relaxed); atomic_store_explicit(&mx, 0u, memory_order_relaxed); } threadgroup_barrier(mem_flags::mem_threadgroup); uint v = ((tid * 19u + 7u) & 255u) + 10u; atomic_fetch_min_explicit(&mn, v, memory_order_relaxed); atomic_fetch_max_explicit(&mx, v, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); if (tid == 0u) { atomic_store_explicit(&out[0], atomic_load_explicit(&mn, memory_order_relaxed), memory_order_relaxed); atomic_store_explicit(&out[1], atomic_load_explicit(&mx, memory_order_relaxed), memory_order_relaxed); } }
+kernel void cs_t3718_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint acc; if (tid == 0u) atomic_store_explicit(&acc, 0u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); uint v = (tid * 23u + 11u) & 511u; uint cur = atomic_load_explicit(&acc, memory_order_relaxed); while (v > cur && !atomic_compare_exchange_weak_explicit(&acc, &cur, v, memory_order_relaxed, memory_order_relaxed)) {} threadgroup_barrier(mem_flags::mem_threadgroup); if (tid == 0u) atomic_store_explicit(&out[0], atomic_load_explicit(&acc, memory_order_relaxed), memory_order_relaxed); }
+kernel void cs_t3719_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 17u + 5u); uint r = simd_shuffle_xor(v, 1u) + simd_shuffle_xor(v, 2u) * 256u; atomic_store_explicit(&out[tid], r, memory_order_relaxed); }
+kernel void cs_t3720_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 7u + 13u); atomic_store_explicit(&out[tid], simd_min(v), memory_order_relaxed); }
+kernel void cs_t3721_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 7u + 13u); atomic_store_explicit(&out[tid], simd_max(v), memory_order_relaxed); }
+kernel void cs_t3722_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = 0xff00u | ((tid & 3u) ? 0x00ffu : 0x00f3u); atomic_store_explicit(&out[tid], simd_and(v), memory_order_relaxed); }
+kernel void cs_t3723_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = 1u << (tid & 3u); atomic_store_explicit(&out[tid], simd_or(v), memory_order_relaxed); }
+kernel void cs_t3724_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { bool p = (tid & 3u) != 0u; bool q = (tid & 3u) < 4u; atomic_store_explicit(&out[tid], (simd_any(p)?1u:0u) | (simd_all(p)?2u:0u) | (simd_all(q)?4u:0u), memory_order_relaxed); }
+kernel void cs_t3725_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = (tid * 3u + 1u) & 31u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] += sh[tid + s]; threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0] + tid, memory_order_relaxed); }
+kernel void cs_t3726_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = ((tid * 17u + 29u) & 63u) + 5u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] = min(sh[tid], sh[tid + s]); threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0], memory_order_relaxed); }
+kernel void cs_t3727_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = ((tid * 23u + 11u) & 127u) + 3u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] = max(sh[tid], sh[tid + s]); threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0], memory_order_relaxed); }
+kernel void cs_t3728_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = (tid & 7u) + 1u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint d = 1u; d < 64u; d <<= 1u) { uint i = (tid + 1u) * (d << 1u) - 1u; if (i < 64u) sh[i] += sh[i - d]; threadgroup_barrier(mem_flags::mem_threadgroup); } if (tid == 0u) sh[63] = 0u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint d = 32u; d > 0u; d >>= 1u) { uint i = (tid + 1u) * (d << 1u) - 1u; if (i < 64u) { uint t = sh[i - d]; sh[i - d] = sh[i]; sh[i] += t; } threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[tid], memory_order_relaxed); }
+kernel void cs_t3729_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_add_explicit(&out[tid & 7u], (tid & 3u) + 1u, memory_order_relaxed); }
+kernel void cs_t3730_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_add_explicit(&out[tid & 7u], 100u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_sub_explicit(&out[tid & 7u], (tid & 3u) + 1u, memory_order_relaxed); }
+kernel void cs_t3731_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 7u], 0xffffu, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_min_explicit(&out[tid & 7u], (tid * 7u + 13u) & 255u, memory_order_relaxed); }
+kernel void cs_t3732_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_max_explicit(&out[tid & 7u], (tid * 11u + 5u) & 511u, memory_order_relaxed); }
+kernel void cs_t3733_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 3u], 1u << ((tid >> 2u) & 31u), memory_order_relaxed); }
+kernel void cs_t3734_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 3u], 0xffffffffu, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_and_explicit(&out[tid & 3u], ~(1u << (tid & 15u)), memory_order_relaxed); }
+kernel void cs_t3735_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_xor_explicit(&out[tid & 7u], (tid * 0x101u) + 3u, memory_order_relaxed); }
+kernel void cs_t3736_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint hist[8]; if (tid < 8u) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); atomic_fetch_add_explicit(&hist[(tid * 3u) & 7u], (tid & 3u) + 1u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); if (tid < 8u) atomic_store_explicit(&out[tid], atomic_load_explicit(&hist[tid], memory_order_relaxed), memory_order_relaxed); }
+kernel void cs_t3737_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint mn, mx; if (tid == 0u) { atomic_store_explicit(&mn, 9999u, memory_order_relaxed); atomic_store_explicit(&mx, 0u, memory_order_relaxed); } threadgroup_barrier(mem_flags::mem_threadgroup); uint v = ((tid * 19u + 7u) & 255u) + 10u; atomic_fetch_min_explicit(&mn, v, memory_order_relaxed); atomic_fetch_max_explicit(&mx, v, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); if (tid == 0u) { atomic_store_explicit(&out[0], atomic_load_explicit(&mn, memory_order_relaxed), memory_order_relaxed); atomic_store_explicit(&out[1], atomic_load_explicit(&mx, memory_order_relaxed), memory_order_relaxed); } }
+kernel void cs_t3738_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint acc; if (tid == 0u) atomic_store_explicit(&acc, 0u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); uint v = (tid * 23u + 11u) & 511u; uint cur = atomic_load_explicit(&acc, memory_order_relaxed); while (v > cur && !atomic_compare_exchange_weak_explicit(&acc, &cur, v, memory_order_relaxed, memory_order_relaxed)) {} threadgroup_barrier(mem_flags::mem_threadgroup); if (tid == 0u) atomic_store_explicit(&out[0], atomic_load_explicit(&acc, memory_order_relaxed), memory_order_relaxed); }
+kernel void cs_t3739_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 17u + 5u); uint r = simd_shuffle_xor(v, 1u) + simd_shuffle_xor(v, 2u) * 256u; atomic_store_explicit(&out[tid], r, memory_order_relaxed); }
+kernel void cs_t3740_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 7u + 13u); atomic_store_explicit(&out[tid], simd_min(v), memory_order_relaxed); }
+kernel void cs_t3741_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 7u + 13u); atomic_store_explicit(&out[tid], simd_max(v), memory_order_relaxed); }
+kernel void cs_t3742_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = 0xff00u | ((tid & 3u) ? 0x00ffu : 0x00f3u); atomic_store_explicit(&out[tid], simd_and(v), memory_order_relaxed); }
+kernel void cs_t3743_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = 1u << (tid & 3u); atomic_store_explicit(&out[tid], simd_or(v), memory_order_relaxed); }
+kernel void cs_t3744_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { bool p = (tid & 3u) != 0u; bool q = (tid & 3u) < 4u; atomic_store_explicit(&out[tid], (simd_any(p)?1u:0u) | (simd_all(p)?2u:0u) | (simd_all(q)?4u:0u), memory_order_relaxed); }
+kernel void cs_t3745_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = (tid * 3u + 1u) & 31u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] += sh[tid + s]; threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0] + tid, memory_order_relaxed); }
+kernel void cs_t3746_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = ((tid * 17u + 29u) & 63u) + 5u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] = min(sh[tid], sh[tid + s]); threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0], memory_order_relaxed); }
+kernel void cs_t3747_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = ((tid * 23u + 11u) & 127u) + 3u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] = max(sh[tid], sh[tid + s]); threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0], memory_order_relaxed); }
+kernel void cs_t3748_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = (tid & 7u) + 1u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint d = 1u; d < 64u; d <<= 1u) { uint i = (tid + 1u) * (d << 1u) - 1u; if (i < 64u) sh[i] += sh[i - d]; threadgroup_barrier(mem_flags::mem_threadgroup); } if (tid == 0u) sh[63] = 0u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint d = 32u; d > 0u; d >>= 1u) { uint i = (tid + 1u) * (d << 1u) - 1u; if (i < 64u) { uint t = sh[i - d]; sh[i - d] = sh[i]; sh[i] += t; } threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[tid], memory_order_relaxed); }
+kernel void cs_t3749_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_add_explicit(&out[tid & 7u], (tid & 3u) + 1u, memory_order_relaxed); }
+kernel void cs_t3750_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_add_explicit(&out[tid & 7u], 100u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_sub_explicit(&out[tid & 7u], (tid & 3u) + 1u, memory_order_relaxed); }
+kernel void cs_t3751_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 7u], 0xffffu, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_min_explicit(&out[tid & 7u], (tid * 7u + 13u) & 255u, memory_order_relaxed); }
+kernel void cs_t3752_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_max_explicit(&out[tid & 7u], (tid * 11u + 5u) & 511u, memory_order_relaxed); }
+kernel void cs_t3753_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 3u], 1u << ((tid >> 2u) & 31u), memory_order_relaxed); }
+kernel void cs_t3754_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 3u], 0xffffffffu, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_and_explicit(&out[tid & 3u], ~(1u << (tid & 15u)), memory_order_relaxed); }
+kernel void cs_t3755_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_xor_explicit(&out[tid & 7u], (tid * 0x101u) + 3u, memory_order_relaxed); }
+kernel void cs_t3756_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint hist[8]; if (tid < 8u) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); atomic_fetch_add_explicit(&hist[(tid * 3u) & 7u], (tid & 3u) + 1u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); if (tid < 8u) atomic_store_explicit(&out[tid], atomic_load_explicit(&hist[tid], memory_order_relaxed), memory_order_relaxed); }
+kernel void cs_t3757_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint mn, mx; if (tid == 0u) { atomic_store_explicit(&mn, 9999u, memory_order_relaxed); atomic_store_explicit(&mx, 0u, memory_order_relaxed); } threadgroup_barrier(mem_flags::mem_threadgroup); uint v = ((tid * 19u + 7u) & 255u) + 10u; atomic_fetch_min_explicit(&mn, v, memory_order_relaxed); atomic_fetch_max_explicit(&mx, v, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); if (tid == 0u) { atomic_store_explicit(&out[0], atomic_load_explicit(&mn, memory_order_relaxed), memory_order_relaxed); atomic_store_explicit(&out[1], atomic_load_explicit(&mx, memory_order_relaxed), memory_order_relaxed); } }
+kernel void cs_t3758_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint acc; if (tid == 0u) atomic_store_explicit(&acc, 0u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); uint v = (tid * 23u + 11u) & 511u; uint cur = atomic_load_explicit(&acc, memory_order_relaxed); while (v > cur && !atomic_compare_exchange_weak_explicit(&acc, &cur, v, memory_order_relaxed, memory_order_relaxed)) {} threadgroup_barrier(mem_flags::mem_threadgroup); if (tid == 0u) atomic_store_explicit(&out[0], atomic_load_explicit(&acc, memory_order_relaxed), memory_order_relaxed); }
+kernel void cs_t3759_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 17u + 5u); uint r = simd_shuffle_xor(v, 1u) + simd_shuffle_xor(v, 2u) * 256u; atomic_store_explicit(&out[tid], r, memory_order_relaxed); }
+kernel void cs_t3760_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 7u + 13u); atomic_store_explicit(&out[tid], simd_min(v), memory_order_relaxed); }
+kernel void cs_t3761_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 7u + 13u); atomic_store_explicit(&out[tid], simd_max(v), memory_order_relaxed); }
+kernel void cs_t3762_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = 0xff00u | ((tid & 3u) ? 0x00ffu : 0x00f3u); atomic_store_explicit(&out[tid], simd_and(v), memory_order_relaxed); }
+kernel void cs_t3763_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = 1u << (tid & 3u); atomic_store_explicit(&out[tid], simd_or(v), memory_order_relaxed); }
+kernel void cs_t3764_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { bool p = (tid & 3u) != 0u; bool q = (tid & 3u) < 4u; atomic_store_explicit(&out[tid], (simd_any(p)?1u:0u) | (simd_all(p)?2u:0u) | (simd_all(q)?4u:0u), memory_order_relaxed); }
+kernel void cs_t3765_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = (tid * 3u + 1u) & 31u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] += sh[tid + s]; threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0] + tid, memory_order_relaxed); }
+kernel void cs_t3766_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = ((tid * 17u + 29u) & 63u) + 5u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] = min(sh[tid], sh[tid + s]); threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0], memory_order_relaxed); }
+kernel void cs_t3767_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = ((tid * 23u + 11u) & 127u) + 3u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] = max(sh[tid], sh[tid + s]); threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0], memory_order_relaxed); }
+kernel void cs_t3768_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = (tid & 7u) + 1u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint d = 1u; d < 64u; d <<= 1u) { uint i = (tid + 1u) * (d << 1u) - 1u; if (i < 64u) sh[i] += sh[i - d]; threadgroup_barrier(mem_flags::mem_threadgroup); } if (tid == 0u) sh[63] = 0u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint d = 32u; d > 0u; d >>= 1u) { uint i = (tid + 1u) * (d << 1u) - 1u; if (i < 64u) { uint t = sh[i - d]; sh[i - d] = sh[i]; sh[i] += t; } threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[tid], memory_order_relaxed); }
+kernel void cs_t3769_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_add_explicit(&out[tid & 7u], (tid & 3u) + 1u, memory_order_relaxed); }
+kernel void cs_t3770_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_add_explicit(&out[tid & 7u], 100u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_sub_explicit(&out[tid & 7u], (tid & 3u) + 1u, memory_order_relaxed); }
+kernel void cs_t3771_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 7u], 0xffffu, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_min_explicit(&out[tid & 7u], (tid * 7u + 13u) & 255u, memory_order_relaxed); }
+kernel void cs_t3772_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_max_explicit(&out[tid & 7u], (tid * 11u + 5u) & 511u, memory_order_relaxed); }
+kernel void cs_t3773_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 3u], 1u << ((tid >> 2u) & 31u), memory_order_relaxed); }
+kernel void cs_t3774_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_or_explicit(&out[tid & 3u], 0xffffffffu, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_device); atomic_fetch_and_explicit(&out[tid & 3u], ~(1u << (tid & 15u)), memory_order_relaxed); }
+kernel void cs_t3775_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { atomic_fetch_xor_explicit(&out[tid & 7u], (tid * 0x101u) + 3u, memory_order_relaxed); }
+kernel void cs_t3776_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint hist[8]; if (tid < 8u) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); atomic_fetch_add_explicit(&hist[(tid * 3u) & 7u], (tid & 3u) + 1u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); if (tid < 8u) atomic_store_explicit(&out[tid], atomic_load_explicit(&hist[tid], memory_order_relaxed), memory_order_relaxed); }
+kernel void cs_t3777_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint mn, mx; if (tid == 0u) { atomic_store_explicit(&mn, 9999u, memory_order_relaxed); atomic_store_explicit(&mx, 0u, memory_order_relaxed); } threadgroup_barrier(mem_flags::mem_threadgroup); uint v = ((tid * 19u + 7u) & 255u) + 10u; atomic_fetch_min_explicit(&mn, v, memory_order_relaxed); atomic_fetch_max_explicit(&mx, v, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); if (tid == 0u) { atomic_store_explicit(&out[0], atomic_load_explicit(&mn, memory_order_relaxed), memory_order_relaxed); atomic_store_explicit(&out[1], atomic_load_explicit(&mx, memory_order_relaxed), memory_order_relaxed); } }
+kernel void cs_t3778_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup atomic_uint acc; if (tid == 0u) atomic_store_explicit(&acc, 0u, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); uint v = (tid * 23u + 11u) & 511u; uint cur = atomic_load_explicit(&acc, memory_order_relaxed); while (v > cur && !atomic_compare_exchange_weak_explicit(&acc, &cur, v, memory_order_relaxed, memory_order_relaxed)) {} threadgroup_barrier(mem_flags::mem_threadgroup); if (tid == 0u) atomic_store_explicit(&out[0], atomic_load_explicit(&acc, memory_order_relaxed), memory_order_relaxed); }
+kernel void cs_t3779_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 17u + 5u); uint r = simd_shuffle_xor(v, 1u) + simd_shuffle_xor(v, 2u) * 256u; atomic_store_explicit(&out[tid], r, memory_order_relaxed); }
+kernel void cs_t3780_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 7u + 13u); atomic_store_explicit(&out[tid], simd_min(v), memory_order_relaxed); }
+kernel void cs_t3781_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = ((tid & 3u) * 7u + 13u); atomic_store_explicit(&out[tid], simd_max(v), memory_order_relaxed); }
+kernel void cs_t3782_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = 0xff00u | ((tid & 3u) ? 0x00ffu : 0x00f3u); atomic_store_explicit(&out[tid], simd_and(v), memory_order_relaxed); }
+kernel void cs_t3783_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { uint v = 1u << (tid & 3u); atomic_store_explicit(&out[tid], simd_or(v), memory_order_relaxed); }
+kernel void cs_t3784_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { bool p = (tid & 3u) != 0u; bool q = (tid & 3u) < 4u; atomic_store_explicit(&out[tid], (simd_any(p)?1u:0u) | (simd_all(p)?2u:0u) | (simd_all(q)?4u:0u), memory_order_relaxed); }
+kernel void cs_t3785_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = (tid * 3u + 1u) & 31u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] += sh[tid + s]; threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0] + tid, memory_order_relaxed); }
+kernel void cs_t3786_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = ((tid * 17u + 29u) & 63u) + 5u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] = min(sh[tid], sh[tid + s]); threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0], memory_order_relaxed); }
+kernel void cs_t3787_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = ((tid * 23u + 11u) & 127u) + 3u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) sh[tid] = max(sh[tid], sh[tid + s]); threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[0], memory_order_relaxed); }
+kernel void cs_t3788_w77(device atomic_uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { threadgroup uint sh[64]; sh[tid] = (tid & 7u) + 1u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint d = 1u; d < 64u; d <<= 1u) { uint i = (tid + 1u) * (d << 1u) - 1u; if (i < 64u) sh[i] += sh[i - d]; threadgroup_barrier(mem_flags::mem_threadgroup); } if (tid == 0u) sh[63] = 0u; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint d = 32u; d > 0u; d >>= 1u) { uint i = (tid + 1u) * (d << 1u) - 1u; if (i < 64u) { uint t = sh[i - d]; sh[i - d] = sh[i]; sh[i] += t; } threadgroup_barrier(mem_flags::mem_threadgroup); } atomic_store_explicit(&out[tid], sh[tid], memory_order_relaxed); }
+fragment float4 fs_t3789_w78(VOut in [[stage_in]]) {
+    float a = in.uv.x * 6.283185f; float b = in.uv.y * 3.141592f; float3 c = float3(sin(a)*0.5f+0.5f, cos(b)*0.5f+0.5f, saturate(tan(in.uv.x*1.2f)*0.4f+0.5f));
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3790_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 1.8f - 0.9f; float y = in.uv.y * 1.8f - 0.9f; float3 c = float3(asin(x)/3.14159f+0.5f, acos(y)/3.14159f, atan(x*3.0f)/3.14159f+0.5f);
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3791_w78(VOut in [[stage_in]]) {
+    float2 p = in.uv * 2.0f - 1.0f; float ang = atan2(p.y, p.x) / 6.283185f + 0.5f; float rad = length(p); float3 c = float3(ang, saturate(rad), 0.5f);
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3792_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 2.0f - 1.0f; float y = in.uv.y * 2.0f - 1.0f; float3 c = float3(saturate(sinh(x)*0.4f+0.5f), saturate(cosh(y)*0.3f), tanh(x*2.0f)*0.5f+0.5f);
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3793_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 2.0f - 1.0f; float y = 1.05f + in.uv.y * 2.0f; float z = (in.uv.x - 0.5f) * 1.4f; float3 c = float3(asinh(x)*0.3f+0.5f, saturate(acosh(y)*0.5f), atanh(z)*0.3f+0.5f);
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3794_w78(VOut in [[stage_in]]) {
+    float3 c = float3(sinpi(in.uv.x*2.0f)*0.5f+0.5f, cospi(in.uv.y*2.0f)*0.5f+0.5f, sinpi(in.uv.x+in.uv.y)*0.5f+0.5f);
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3795_w78(VOut in [[stage_in]]) {
+    float co = 0.0f; float si = sincos(in.uv.x * 6.283185f, co); float3 c = float3(si*0.5f+0.5f, co*0.5f+0.5f, saturate(si*co+0.5f));
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3796_w78(VOut in [[stage_in]]) {
+    float3 c = float3(saturate(exp(in.uv.x*2.0f-1.5f)), saturate(exp2(in.uv.y*3.0f-2.5f)), saturate(exp10(in.uv.x*1.2f-1.0f)));
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3797_w78(VOut in [[stage_in]]) {
+    float x = 0.1f + in.uv.x * 9.0f; float y = 0.1f + in.uv.y * 9.0f; float3 c = float3(saturate(log(x)*0.4f), saturate(log2(y)*0.3f), saturate(log10(x+y)*0.6f));
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3798_w78(VOut in [[stage_in]]) {
+    float x = 0.05f + in.uv.x * 0.95f; float y = 0.5f + in.uv.y * 2.5f; float v3 = in.uv.x*2.0f-1.0f; float3 c = float3(pow(x, y), powr(x, 1.5f), saturate(sign(v3)*pow(abs(v3)+1e-5f, 0.333333f)*0.5f+0.5f));
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3799_w78(VOut in [[stage_in]]) {
+    float x = 0.1f + in.uv.x; float y = 0.1f + in.uv.y; float3 c = float3(saturate(sqrt(x)), saturate(rsqrt(y+0.5f)*0.5f), saturate(fma(in.uv.x, in.uv.y, 0.25f)));
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3800_w78(VOut in [[stage_in]]) {
+    float ip = 0.0f; float fp = modf(in.uv.x * 5.0f, ip); float3 c = float3(fract(in.uv.x*4.0f), fmod(in.uv.y*3.5f, 1.0f), saturate(fp*0.5f + ip*0.1f));
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3801_w78(VOut in [[stage_in]]) {
+    int ex = 0; float m = frexp(0.1f + in.uv.x * 16.0f, ex); float r = ldexp(m, ex - 2); float3 c = float3(saturate(m), saturate(float(ex+4)/10.0f), saturate(r*0.25f));
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3802_w78(VOut in [[stage_in]]) {
+    float s = in.uv.x - 0.5f; float3 c = float3(copysign(in.uv.y, s)*0.5f+0.5f, sign(s)*0.5f+0.5f, abs(s)*2.0f);
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3803_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 4.0f; float y = in.uv.y * 4.0f; float3 c = float3(round(x)/4.0f, rint(y)/4.0f, trunc(x+y)/8.0f);
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3804_w78(VOut in [[stage_in]]) {
+    float3 c = float3(floor(in.uv.x*5.0f)/5.0f, ceil(in.uv.y*5.0f)/5.0f, step(0.4f, in.uv.x)*step(in.uv.y, 0.7f));
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3805_w78(VOut in [[stage_in]]) {
+    float t = smoothstep(0.15f, 0.85f, in.uv.x); float3 c = mix(float3(0.1f, 0.8f, 0.2f), float3(0.9f, 0.2f, 0.7f), t * in.uv.y);
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3806_w78(VOut in [[stage_in]]) {
+    float v = sin(in.uv.x * 12.0f) * cos(in.uv.y * 12.0f); float3 c = float3(saturate(abs(dfdx(v))*15.0f), saturate(abs(dfdy(v))*15.0f), saturate(fwidth(v)*10.0f));
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3807_w78(VOut in [[stage_in]]) {
+    half4 a = half4(half(in.uv.x), half(in.uv.y), 0.5h, 1.0h); half4 b = half4(0.8h, 0.6h, 0.4h, 1.0h); half4 r = saturate(a * b + half4(0.1h, 0.2h, 0.3h, 0.0h)); float3 c = float3(r.rgb);
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3808_w78(VOut in [[stage_in]]) {
+    half3x3 m = half3x3(half3(0.8h, 0.2h, 0.1h), half3(0.1h, 0.7h, 0.2h), half3(0.2h, 0.1h, 0.8h)); half3 r = saturate(m * half3(half(in.uv.x), half(in.uv.y), 0.5h)); float3 c = float3(r);
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3809_w78(VOut in [[stage_in]]) {
+    float2x3 m = float2x3(float3(0.7f, 0.2f, 0.1f), float3(0.2f, 0.6f, 0.5f)); float3 c = saturate(m * in.uv);
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3810_w78(VOut in [[stage_in]]) {
+    float4x3 m = float4x3(float3(0.5f,0.1f,0.1f), float3(0.1f,0.6f,0.2f), float3(0.2f,0.1f,0.7f), float3(0.1f,0.1f,0.1f)); float3 c = saturate(m * float4(in.uv, 0.5f, 1.0f));
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3811_w78(VOut in [[stage_in]]) {
+    float4x4 m = float4x4(float4(0.6f,0.1f,0.2f,0), float4(0.2f,0.7f,0.1f,0), float4(0.1f,0.2f,0.8f,0), float4(0.05f,0.05f,0.05f,1)); float4 r = transpose(m) * float4(in.uv, 0.5f, 1.0f); float3 c = saturate(r.rgb);
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3812_w78(VOut in [[stage_in]]) {
+    float3 I = normalize(float3(in.uv * 2.0f - 1.0f, -1.0f)); float3 N = normalize(float3(0.2f, 0.3f, 1.0f)); float3 R = reflect(I, N); float3 T = refract(I, N, 0.75f); float3 c = saturate((R + T) * 0.5f + 0.5f);
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3813_w78(VOut in [[stage_in]]) {
+    float3 a = normalize(float3(in.uv, 0.5f)); float3 b = normalize(float3(0.3f, 0.7f, 0.6f)); float3 cr = cross(a, b); float3 c = float3(saturate(dot(a,b)), saturate(distance(a,b)*0.7f), saturate(cr.z*0.5f+0.5f));
+    return float4(saturate(c + float3(0.000f, 0.000f, 0.000f)), 1.0f);
+}
+fragment float4 fs_t3814_w78(VOut in [[stage_in]]) {
+    float a = in.uv.x * 6.283185f; float b = in.uv.y * 3.141592f; float3 c = float3(sin(a)*0.5f+0.5f, cos(b)*0.5f+0.5f, saturate(tan(in.uv.x*1.2f)*0.4f+0.5f));
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3815_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 1.8f - 0.9f; float y = in.uv.y * 1.8f - 0.9f; float3 c = float3(asin(x)/3.14159f+0.5f, acos(y)/3.14159f, atan(x*3.0f)/3.14159f+0.5f);
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3816_w78(VOut in [[stage_in]]) {
+    float2 p = in.uv * 2.0f - 1.0f; float ang = atan2(p.y, p.x) / 6.283185f + 0.5f; float rad = length(p); float3 c = float3(ang, saturate(rad), 0.5f);
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3817_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 2.0f - 1.0f; float y = in.uv.y * 2.0f - 1.0f; float3 c = float3(saturate(sinh(x)*0.4f+0.5f), saturate(cosh(y)*0.3f), tanh(x*2.0f)*0.5f+0.5f);
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3818_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 2.0f - 1.0f; float y = 1.05f + in.uv.y * 2.0f; float z = (in.uv.x - 0.5f) * 1.4f; float3 c = float3(asinh(x)*0.3f+0.5f, saturate(acosh(y)*0.5f), atanh(z)*0.3f+0.5f);
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3819_w78(VOut in [[stage_in]]) {
+    float3 c = float3(sinpi(in.uv.x*2.0f)*0.5f+0.5f, cospi(in.uv.y*2.0f)*0.5f+0.5f, sinpi(in.uv.x+in.uv.y)*0.5f+0.5f);
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3820_w78(VOut in [[stage_in]]) {
+    float co = 0.0f; float si = sincos(in.uv.x * 6.283185f, co); float3 c = float3(si*0.5f+0.5f, co*0.5f+0.5f, saturate(si*co+0.5f));
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3821_w78(VOut in [[stage_in]]) {
+    float3 c = float3(saturate(exp(in.uv.x*2.0f-1.5f)), saturate(exp2(in.uv.y*3.0f-2.5f)), saturate(exp10(in.uv.x*1.2f-1.0f)));
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3822_w78(VOut in [[stage_in]]) {
+    float x = 0.1f + in.uv.x * 9.0f; float y = 0.1f + in.uv.y * 9.0f; float3 c = float3(saturate(log(x)*0.4f), saturate(log2(y)*0.3f), saturate(log10(x+y)*0.6f));
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3823_w78(VOut in [[stage_in]]) {
+    float x = 0.05f + in.uv.x * 0.95f; float y = 0.5f + in.uv.y * 2.5f; float v3 = in.uv.x*2.0f-1.0f; float3 c = float3(pow(x, y), powr(x, 1.5f), saturate(sign(v3)*pow(abs(v3)+1e-5f, 0.333333f)*0.5f+0.5f));
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3824_w78(VOut in [[stage_in]]) {
+    float x = 0.1f + in.uv.x; float y = 0.1f + in.uv.y; float3 c = float3(saturate(sqrt(x)), saturate(rsqrt(y+0.5f)*0.5f), saturate(fma(in.uv.x, in.uv.y, 0.25f)));
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3825_w78(VOut in [[stage_in]]) {
+    float ip = 0.0f; float fp = modf(in.uv.x * 5.0f, ip); float3 c = float3(fract(in.uv.x*4.0f), fmod(in.uv.y*3.5f, 1.0f), saturate(fp*0.5f + ip*0.1f));
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3826_w78(VOut in [[stage_in]]) {
+    int ex = 0; float m = frexp(0.1f + in.uv.x * 16.0f, ex); float r = ldexp(m, ex - 2); float3 c = float3(saturate(m), saturate(float(ex+4)/10.0f), saturate(r*0.25f));
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3827_w78(VOut in [[stage_in]]) {
+    float s = in.uv.x - 0.5f; float3 c = float3(copysign(in.uv.y, s)*0.5f+0.5f, sign(s)*0.5f+0.5f, abs(s)*2.0f);
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3828_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 4.0f; float y = in.uv.y * 4.0f; float3 c = float3(round(x)/4.0f, rint(y)/4.0f, trunc(x+y)/8.0f);
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3829_w78(VOut in [[stage_in]]) {
+    float3 c = float3(floor(in.uv.x*5.0f)/5.0f, ceil(in.uv.y*5.0f)/5.0f, step(0.4f, in.uv.x)*step(in.uv.y, 0.7f));
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3830_w78(VOut in [[stage_in]]) {
+    float t = smoothstep(0.15f, 0.85f, in.uv.x); float3 c = mix(float3(0.1f, 0.8f, 0.2f), float3(0.9f, 0.2f, 0.7f), t * in.uv.y);
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3831_w78(VOut in [[stage_in]]) {
+    float v = sin(in.uv.x * 12.0f) * cos(in.uv.y * 12.0f); float3 c = float3(saturate(abs(dfdx(v))*15.0f), saturate(abs(dfdy(v))*15.0f), saturate(fwidth(v)*10.0f));
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3832_w78(VOut in [[stage_in]]) {
+    half4 a = half4(half(in.uv.x), half(in.uv.y), 0.5h, 1.0h); half4 b = half4(0.8h, 0.6h, 0.4h, 1.0h); half4 r = saturate(a * b + half4(0.1h, 0.2h, 0.3h, 0.0h)); float3 c = float3(r.rgb);
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3833_w78(VOut in [[stage_in]]) {
+    half3x3 m = half3x3(half3(0.8h, 0.2h, 0.1h), half3(0.1h, 0.7h, 0.2h), half3(0.2h, 0.1h, 0.8h)); half3 r = saturate(m * half3(half(in.uv.x), half(in.uv.y), 0.5h)); float3 c = float3(r);
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3834_w78(VOut in [[stage_in]]) {
+    float2x3 m = float2x3(float3(0.7f, 0.2f, 0.1f), float3(0.2f, 0.6f, 0.5f)); float3 c = saturate(m * in.uv);
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3835_w78(VOut in [[stage_in]]) {
+    float4x3 m = float4x3(float3(0.5f,0.1f,0.1f), float3(0.1f,0.6f,0.2f), float3(0.2f,0.1f,0.7f), float3(0.1f,0.1f,0.1f)); float3 c = saturate(m * float4(in.uv, 0.5f, 1.0f));
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3836_w78(VOut in [[stage_in]]) {
+    float4x4 m = float4x4(float4(0.6f,0.1f,0.2f,0), float4(0.2f,0.7f,0.1f,0), float4(0.1f,0.2f,0.8f,0), float4(0.05f,0.05f,0.05f,1)); float4 r = transpose(m) * float4(in.uv, 0.5f, 1.0f); float3 c = saturate(r.rgb);
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3837_w78(VOut in [[stage_in]]) {
+    float3 I = normalize(float3(in.uv * 2.0f - 1.0f, -1.0f)); float3 N = normalize(float3(0.2f, 0.3f, 1.0f)); float3 R = reflect(I, N); float3 T = refract(I, N, 0.75f); float3 c = saturate((R + T) * 0.5f + 0.5f);
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3838_w78(VOut in [[stage_in]]) {
+    float3 a = normalize(float3(in.uv, 0.5f)); float3 b = normalize(float3(0.3f, 0.7f, 0.6f)); float3 cr = cross(a, b); float3 c = float3(saturate(dot(a,b)), saturate(distance(a,b)*0.7f), saturate(cr.z*0.5f+0.5f));
+    return float4(saturate(c + float3(0.070f, 0.035f, 0.018f)), 1.0f);
+}
+fragment float4 fs_t3839_w78(VOut in [[stage_in]]) {
+    float a = in.uv.x * 6.283185f; float b = in.uv.y * 3.141592f; float3 c = float3(sin(a)*0.5f+0.5f, cos(b)*0.5f+0.5f, saturate(tan(in.uv.x*1.2f)*0.4f+0.5f));
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3840_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 1.8f - 0.9f; float y = in.uv.y * 1.8f - 0.9f; float3 c = float3(asin(x)/3.14159f+0.5f, acos(y)/3.14159f, atan(x*3.0f)/3.14159f+0.5f);
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3841_w78(VOut in [[stage_in]]) {
+    float2 p = in.uv * 2.0f - 1.0f; float ang = atan2(p.y, p.x) / 6.283185f + 0.5f; float rad = length(p); float3 c = float3(ang, saturate(rad), 0.5f);
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3842_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 2.0f - 1.0f; float y = in.uv.y * 2.0f - 1.0f; float3 c = float3(saturate(sinh(x)*0.4f+0.5f), saturate(cosh(y)*0.3f), tanh(x*2.0f)*0.5f+0.5f);
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3843_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 2.0f - 1.0f; float y = 1.05f + in.uv.y * 2.0f; float z = (in.uv.x - 0.5f) * 1.4f; float3 c = float3(asinh(x)*0.3f+0.5f, saturate(acosh(y)*0.5f), atanh(z)*0.3f+0.5f);
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3844_w78(VOut in [[stage_in]]) {
+    float3 c = float3(sinpi(in.uv.x*2.0f)*0.5f+0.5f, cospi(in.uv.y*2.0f)*0.5f+0.5f, sinpi(in.uv.x+in.uv.y)*0.5f+0.5f);
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3845_w78(VOut in [[stage_in]]) {
+    float co = 0.0f; float si = sincos(in.uv.x * 6.283185f, co); float3 c = float3(si*0.5f+0.5f, co*0.5f+0.5f, saturate(si*co+0.5f));
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3846_w78(VOut in [[stage_in]]) {
+    float3 c = float3(saturate(exp(in.uv.x*2.0f-1.5f)), saturate(exp2(in.uv.y*3.0f-2.5f)), saturate(exp10(in.uv.x*1.2f-1.0f)));
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3847_w78(VOut in [[stage_in]]) {
+    float x = 0.1f + in.uv.x * 9.0f; float y = 0.1f + in.uv.y * 9.0f; float3 c = float3(saturate(log(x)*0.4f), saturate(log2(y)*0.3f), saturate(log10(x+y)*0.6f));
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3848_w78(VOut in [[stage_in]]) {
+    float x = 0.05f + in.uv.x * 0.95f; float y = 0.5f + in.uv.y * 2.5f; float v3 = in.uv.x*2.0f-1.0f; float3 c = float3(pow(x, y), powr(x, 1.5f), saturate(sign(v3)*pow(abs(v3)+1e-5f, 0.333333f)*0.5f+0.5f));
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3849_w78(VOut in [[stage_in]]) {
+    float x = 0.1f + in.uv.x; float y = 0.1f + in.uv.y; float3 c = float3(saturate(sqrt(x)), saturate(rsqrt(y+0.5f)*0.5f), saturate(fma(in.uv.x, in.uv.y, 0.25f)));
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3850_w78(VOut in [[stage_in]]) {
+    float ip = 0.0f; float fp = modf(in.uv.x * 5.0f, ip); float3 c = float3(fract(in.uv.x*4.0f), fmod(in.uv.y*3.5f, 1.0f), saturate(fp*0.5f + ip*0.1f));
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3851_w78(VOut in [[stage_in]]) {
+    int ex = 0; float m = frexp(0.1f + in.uv.x * 16.0f, ex); float r = ldexp(m, ex - 2); float3 c = float3(saturate(m), saturate(float(ex+4)/10.0f), saturate(r*0.25f));
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3852_w78(VOut in [[stage_in]]) {
+    float s = in.uv.x - 0.5f; float3 c = float3(copysign(in.uv.y, s)*0.5f+0.5f, sign(s)*0.5f+0.5f, abs(s)*2.0f);
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3853_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 4.0f; float y = in.uv.y * 4.0f; float3 c = float3(round(x)/4.0f, rint(y)/4.0f, trunc(x+y)/8.0f);
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3854_w78(VOut in [[stage_in]]) {
+    float3 c = float3(floor(in.uv.x*5.0f)/5.0f, ceil(in.uv.y*5.0f)/5.0f, step(0.4f, in.uv.x)*step(in.uv.y, 0.7f));
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3855_w78(VOut in [[stage_in]]) {
+    float t = smoothstep(0.15f, 0.85f, in.uv.x); float3 c = mix(float3(0.1f, 0.8f, 0.2f), float3(0.9f, 0.2f, 0.7f), t * in.uv.y);
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3856_w78(VOut in [[stage_in]]) {
+    float v = sin(in.uv.x * 12.0f) * cos(in.uv.y * 12.0f); float3 c = float3(saturate(abs(dfdx(v))*15.0f), saturate(abs(dfdy(v))*15.0f), saturate(fwidth(v)*10.0f));
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3857_w78(VOut in [[stage_in]]) {
+    half4 a = half4(half(in.uv.x), half(in.uv.y), 0.5h, 1.0h); half4 b = half4(0.8h, 0.6h, 0.4h, 1.0h); half4 r = saturate(a * b + half4(0.1h, 0.2h, 0.3h, 0.0h)); float3 c = float3(r.rgb);
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3858_w78(VOut in [[stage_in]]) {
+    half3x3 m = half3x3(half3(0.8h, 0.2h, 0.1h), half3(0.1h, 0.7h, 0.2h), half3(0.2h, 0.1h, 0.8h)); half3 r = saturate(m * half3(half(in.uv.x), half(in.uv.y), 0.5h)); float3 c = float3(r);
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3859_w78(VOut in [[stage_in]]) {
+    float2x3 m = float2x3(float3(0.7f, 0.2f, 0.1f), float3(0.2f, 0.6f, 0.5f)); float3 c = saturate(m * in.uv);
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3860_w78(VOut in [[stage_in]]) {
+    float4x3 m = float4x3(float3(0.5f,0.1f,0.1f), float3(0.1f,0.6f,0.2f), float3(0.2f,0.1f,0.7f), float3(0.1f,0.1f,0.1f)); float3 c = saturate(m * float4(in.uv, 0.5f, 1.0f));
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3861_w78(VOut in [[stage_in]]) {
+    float4x4 m = float4x4(float4(0.6f,0.1f,0.2f,0), float4(0.2f,0.7f,0.1f,0), float4(0.1f,0.2f,0.8f,0), float4(0.05f,0.05f,0.05f,1)); float4 r = transpose(m) * float4(in.uv, 0.5f, 1.0f); float3 c = saturate(r.rgb);
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3862_w78(VOut in [[stage_in]]) {
+    float3 I = normalize(float3(in.uv * 2.0f - 1.0f, -1.0f)); float3 N = normalize(float3(0.2f, 0.3f, 1.0f)); float3 R = reflect(I, N); float3 T = refract(I, N, 0.75f); float3 c = saturate((R + T) * 0.5f + 0.5f);
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3863_w78(VOut in [[stage_in]]) {
+    float3 a = normalize(float3(in.uv, 0.5f)); float3 b = normalize(float3(0.3f, 0.7f, 0.6f)); float3 cr = cross(a, b); float3 c = float3(saturate(dot(a,b)), saturate(distance(a,b)*0.7f), saturate(cr.z*0.5f+0.5f));
+    return float4(saturate(c + float3(0.140f, 0.070f, 0.035f)), 1.0f);
+}
+fragment float4 fs_t3864_w78(VOut in [[stage_in]]) {
+    float a = in.uv.x * 6.283185f; float b = in.uv.y * 3.141592f; float3 c = float3(sin(a)*0.5f+0.5f, cos(b)*0.5f+0.5f, saturate(tan(in.uv.x*1.2f)*0.4f+0.5f));
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3865_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 1.8f - 0.9f; float y = in.uv.y * 1.8f - 0.9f; float3 c = float3(asin(x)/3.14159f+0.5f, acos(y)/3.14159f, atan(x*3.0f)/3.14159f+0.5f);
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3866_w78(VOut in [[stage_in]]) {
+    float2 p = in.uv * 2.0f - 1.0f; float ang = atan2(p.y, p.x) / 6.283185f + 0.5f; float rad = length(p); float3 c = float3(ang, saturate(rad), 0.5f);
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3867_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 2.0f - 1.0f; float y = in.uv.y * 2.0f - 1.0f; float3 c = float3(saturate(sinh(x)*0.4f+0.5f), saturate(cosh(y)*0.3f), tanh(x*2.0f)*0.5f+0.5f);
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3868_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 2.0f - 1.0f; float y = 1.05f + in.uv.y * 2.0f; float z = (in.uv.x - 0.5f) * 1.4f; float3 c = float3(asinh(x)*0.3f+0.5f, saturate(acosh(y)*0.5f), atanh(z)*0.3f+0.5f);
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3869_w78(VOut in [[stage_in]]) {
+    float3 c = float3(sinpi(in.uv.x*2.0f)*0.5f+0.5f, cospi(in.uv.y*2.0f)*0.5f+0.5f, sinpi(in.uv.x+in.uv.y)*0.5f+0.5f);
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3870_w78(VOut in [[stage_in]]) {
+    float co = 0.0f; float si = sincos(in.uv.x * 6.283185f, co); float3 c = float3(si*0.5f+0.5f, co*0.5f+0.5f, saturate(si*co+0.5f));
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3871_w78(VOut in [[stage_in]]) {
+    float3 c = float3(saturate(exp(in.uv.x*2.0f-1.5f)), saturate(exp2(in.uv.y*3.0f-2.5f)), saturate(exp10(in.uv.x*1.2f-1.0f)));
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3872_w78(VOut in [[stage_in]]) {
+    float x = 0.1f + in.uv.x * 9.0f; float y = 0.1f + in.uv.y * 9.0f; float3 c = float3(saturate(log(x)*0.4f), saturate(log2(y)*0.3f), saturate(log10(x+y)*0.6f));
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3873_w78(VOut in [[stage_in]]) {
+    float x = 0.05f + in.uv.x * 0.95f; float y = 0.5f + in.uv.y * 2.5f; float v3 = in.uv.x*2.0f-1.0f; float3 c = float3(pow(x, y), powr(x, 1.5f), saturate(sign(v3)*pow(abs(v3)+1e-5f, 0.333333f)*0.5f+0.5f));
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3874_w78(VOut in [[stage_in]]) {
+    float x = 0.1f + in.uv.x; float y = 0.1f + in.uv.y; float3 c = float3(saturate(sqrt(x)), saturate(rsqrt(y+0.5f)*0.5f), saturate(fma(in.uv.x, in.uv.y, 0.25f)));
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3875_w78(VOut in [[stage_in]]) {
+    float ip = 0.0f; float fp = modf(in.uv.x * 5.0f, ip); float3 c = float3(fract(in.uv.x*4.0f), fmod(in.uv.y*3.5f, 1.0f), saturate(fp*0.5f + ip*0.1f));
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3876_w78(VOut in [[stage_in]]) {
+    int ex = 0; float m = frexp(0.1f + in.uv.x * 16.0f, ex); float r = ldexp(m, ex - 2); float3 c = float3(saturate(m), saturate(float(ex+4)/10.0f), saturate(r*0.25f));
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3877_w78(VOut in [[stage_in]]) {
+    float s = in.uv.x - 0.5f; float3 c = float3(copysign(in.uv.y, s)*0.5f+0.5f, sign(s)*0.5f+0.5f, abs(s)*2.0f);
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3878_w78(VOut in [[stage_in]]) {
+    float x = in.uv.x * 4.0f; float y = in.uv.y * 4.0f; float3 c = float3(round(x)/4.0f, rint(y)/4.0f, trunc(x+y)/8.0f);
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3879_w78(VOut in [[stage_in]]) {
+    float3 c = float3(floor(in.uv.x*5.0f)/5.0f, ceil(in.uv.y*5.0f)/5.0f, step(0.4f, in.uv.x)*step(in.uv.y, 0.7f));
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3880_w78(VOut in [[stage_in]]) {
+    float t = smoothstep(0.15f, 0.85f, in.uv.x); float3 c = mix(float3(0.1f, 0.8f, 0.2f), float3(0.9f, 0.2f, 0.7f), t * in.uv.y);
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3881_w78(VOut in [[stage_in]]) {
+    float v = sin(in.uv.x * 12.0f) * cos(in.uv.y * 12.0f); float3 c = float3(saturate(abs(dfdx(v))*15.0f), saturate(abs(dfdy(v))*15.0f), saturate(fwidth(v)*10.0f));
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3882_w78(VOut in [[stage_in]]) {
+    half4 a = half4(half(in.uv.x), half(in.uv.y), 0.5h, 1.0h); half4 b = half4(0.8h, 0.6h, 0.4h, 1.0h); half4 r = saturate(a * b + half4(0.1h, 0.2h, 0.3h, 0.0h)); float3 c = float3(r.rgb);
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3883_w78(VOut in [[stage_in]]) {
+    half3x3 m = half3x3(half3(0.8h, 0.2h, 0.1h), half3(0.1h, 0.7h, 0.2h), half3(0.2h, 0.1h, 0.8h)); half3 r = saturate(m * half3(half(in.uv.x), half(in.uv.y), 0.5h)); float3 c = float3(r);
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3884_w78(VOut in [[stage_in]]) {
+    float2x3 m = float2x3(float3(0.7f, 0.2f, 0.1f), float3(0.2f, 0.6f, 0.5f)); float3 c = saturate(m * in.uv);
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3885_w78(VOut in [[stage_in]]) {
+    float4x3 m = float4x3(float3(0.5f,0.1f,0.1f), float3(0.1f,0.6f,0.2f), float3(0.2f,0.1f,0.7f), float3(0.1f,0.1f,0.1f)); float3 c = saturate(m * float4(in.uv, 0.5f, 1.0f));
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3886_w78(VOut in [[stage_in]]) {
+    float4x4 m = float4x4(float4(0.6f,0.1f,0.2f,0), float4(0.2f,0.7f,0.1f,0), float4(0.1f,0.2f,0.8f,0), float4(0.05f,0.05f,0.05f,1)); float4 r = transpose(m) * float4(in.uv, 0.5f, 1.0f); float3 c = saturate(r.rgb);
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3887_w78(VOut in [[stage_in]]) {
+    float3 I = normalize(float3(in.uv * 2.0f - 1.0f, -1.0f)); float3 N = normalize(float3(0.2f, 0.3f, 1.0f)); float3 R = reflect(I, N); float3 T = refract(I, N, 0.75f); float3 c = saturate((R + T) * 0.5f + 0.5f);
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+fragment float4 fs_t3888_w78(VOut in [[stage_in]]) {
+    float3 a = normalize(float3(in.uv, 0.5f)); float3 b = normalize(float3(0.3f, 0.7f, 0.6f)); float3 cr = cross(a, b); float3 c = float3(saturate(dot(a,b)), saturate(distance(a,b)*0.7f), saturate(cr.z*0.5f+0.5f));
+    return float4(saturate(c + float3(0.210f, 0.105f, 0.053f)), 1.0f);
+}
+struct W79Material { float3 albedo; float rough; float metal; };
+static __attribute__((noinline)) float3 w79_shade(thread W79Material& m, float3 n, float3 l) {
+    float ndl = max(dot(n, l), 0.0f);
+    m.rough = clamp(m.rough * 0.9f + 0.05f, 0.05f, 1.0f);
+    return m.albedo * (0.15f + 0.85f * ndl) * (1.0f - 0.3f * m.metal);
+}
+static __attribute__((noinline)) float w79_sd_box(float3 p, float3 b) {
+    float3 q = abs(p) - b;
+    return length(max(q, 0.0f)) + min(max(q.x, max(q.y, q.z)), 0.0f);
+}
+static __attribute__((noinline)) float w79_smin(float a, float b, float k) {
+    float h = clamp(0.5f + 0.5f * (b - a) / k, 0.0f, 1.0f);
+    return mix(b, a, h) - k * h * (1.0f - h);
+}
+fragment float4 fs_t3889_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.000f, 0.000f));
+    
+    float acc = 0.0f;
+    int lim = 3 + int(in.uv.x * 5.0f);
+    for (int i = 0; i < 8; ++i) {
+        if (i >= lim) break;
+        for (int j = 0; j < 6; ++j) {
+            if ((j & 1) == 0 && i > 3) continue;
+            acc += 0.03f * float(i + j) * in.uv.y;
+        }
+    }
+    return float4(saturate(acc), saturate(in.uv.x), saturate(1.0f - acc), 1.0f);
+}
+fragment float4 fs_t3890_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.000f, 0.000f));
+    
+    int k = int(in.uv.x * 7.0f) - 2;
+    float r = 0.1f, g = 0.1f, b = 0.1f;
+    switch (k) {
+        case -2: r += 0.3f;
+        case -1: g += 0.4f; break;
+        case 0: b += 0.7f; break;
+        case 1: r += 0.5f; b += 0.3f; break;
+        case 2: g += 0.6f;
+        case 3: r += 0.4f; break;
+        default: r = 0.8f; g = 0.8f; b = 0.2f; break;
+    }
+    return float4(saturate(r), saturate(g), saturate(b + in.uv.y * 0.2f), 1.0f);
+}
+fragment float4 fs_t3891_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.000f, 0.000f));
+    
+    W79Material m;
+    m.albedo = float3(in.uv.x, in.uv.y, 0.6f);
+    m.rough = 0.4f; m.metal = in.uv.x * 0.5f;
+    float3 n = normalize(float3(in.uv * 2.0f - 1.0f, 1.0f));
+    float3 c = w79_shade(m, n, normalize(float3(0.5f, 0.7f, 0.5f)));
+    return float4(saturate(c), 1.0f);
+}
+fragment float4 fs_t3892_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.000f, 0.000f));
+    
+    float lut[8];
+    for (int i = 0; i < 8; ++i) lut[i] = sin(float(i) * 0.8f + in.uv.y * 3.0f) * 0.5f + 0.5f;
+    int i0 = clamp(int(in.uv.x * 8.0f), 0, 7);
+    int i1 = (i0 + 3) & 7;
+    return float4(lut[i0], lut[i1], saturate((lut[i0] + lut[i1]) * 0.5f), 1.0f);
+}
+fragment float4 fs_t3893_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.000f, 0.000f));
+    
+    int cx = int(in.uv.x * 8.0f), cy = int(in.uv.y * 8.0f);
+    if (((cx + cy) & 1) == 0 && in.uv.x > 0.2f && in.uv.x < 0.8f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.75f, 1.0f);
+}
+fragment float4 fs_t3894_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.000f, 0.000f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 ro = float3(0.0f, 0.0f, 2.2f);
+    float3 rd = normalize(float3(p, -1.6f));
+    float t = 0.0f;
+    for (int i = 0; i < 20; ++i) {
+        float3 q = ro + rd * t;
+        float d1 = length(q - float3(-0.35f, 0.0f, 0.0f)) - 0.55f;
+        float d2 = w79_sd_box(q - float3(0.35f, 0.0f, 0.0f), float3(0.4f));
+        float d = w79_smin(d1, d2, 0.25f);
+        if (d < 0.005f || t > 5.0f) break;
+        t += d;
+    }
+    float v = saturate(1.0f - t * 0.25f);
+    return float4(v, v * 0.7f, 0.2f + 0.6f * v, 1.0f);
+}
+fragment float4 fs_t3895_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.000f, 0.000f));
+    
+    float2 c = float2(in.uv.x * 2.6f - 2.0f, in.uv.y * 2.4f - 1.2f);
+    float2 z = float2(0.0f);
+    int it = 0;
+    for (; it < 24; ++it) {
+        if (dot(z, z) > 4.0f) break;
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+    }
+    float t = float(it) / 24.0f;
+    return float4(t, t * t, sqrt(t), 1.0f);
+}
+fragment float4 fs_t3896_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.000f, 0.000f));
+    
+    float2 z = in.uv * 2.8f - 1.4f;
+    float2 c = float2(-0.7f, 0.27015f);
+    int it = 0;
+    while (it < 20 && dot(z, z) < 4.0f) {
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+        it++;
+    }
+    float t = float(it) / 20.0f;
+    return float4(saturate(t*1.5f), saturate(t*0.8f), saturate(1.0f - t), 1.0f);
+}
+fragment float4 fs_t3897_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.000f, 0.000f));
+    
+    float2 p = in.uv * 4.0f;
+    float2 ip = floor(p), fp = fract(p);
+    float md = 8.0f;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float2 nb = float2(float(x), float(y));
+            uint hx = uint(int(ip.x + nb.x) + 64) * 374761393u + uint(int(ip.y + nb.y) + 64) * 668265263u; hx = (hx ^ (hx >> 13)) * 1274126177u; uint hy = hx * 2654435761u; float2 h = float2(float(hx & 1023u), float(hy & 1023u)) / 1024.0f;
+            float d = length(nb + h - fp);
+            md = min(md, d);
+        }
+    }
+    return float4(saturate(md), saturate(1.0f - md), 0.4f, 1.0f);
+}
+fragment float4 fs_t3898_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.000f, 0.000f));
+    
+    float v = 0.0f, amp = 0.5f;
+    float2 p = in.uv * 4.0f;
+    for (int o = 0; o < 4; ++o) {
+        float2 i = floor(p), f = fract(p);
+        f = f * f * (3.0f - 2.0f * f);
+        auto ih = [](int2 q) -> float { uint h = uint(q.x + 128) * 374761393u + uint(q.y + 128) * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return float(h & 1023u) / 1024.0f; };
+        float a = ih(int2(i)), b = ih(int2(i) + int2(1,0)), c = ih(int2(i) + int2(0,1)), d = ih(int2(i) + int2(1,1));
+        v += amp * mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        p *= 2.0f; amp *= 0.5f;
+    }
+    return float4(saturate(v), saturate(v*0.8f+0.1f), saturate(1.0f-v), 1.0f);
+}
+fragment float4 fs_t3899_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.030f, 0.020f));
+    
+    float acc = 0.0f;
+    int lim = 3 + int(in.uv.x * 5.0f);
+    for (int i = 0; i < 8; ++i) {
+        if (i >= lim) break;
+        for (int j = 0; j < 6; ++j) {
+            if ((j & 1) == 0 && i > 3) continue;
+            acc += 0.03f * float(i + j) * in.uv.y;
+        }
+    }
+    return float4(saturate(acc), saturate(in.uv.x), saturate(1.0f - acc), 1.0f);
+}
+fragment float4 fs_t3900_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.030f, 0.020f));
+    
+    int k = int(in.uv.x * 7.0f) - 2;
+    float r = 0.1f, g = 0.1f, b = 0.1f;
+    switch (k) {
+        case -2: r += 0.3f;
+        case -1: g += 0.4f; break;
+        case 0: b += 0.7f; break;
+        case 1: r += 0.5f; b += 0.3f; break;
+        case 2: g += 0.6f;
+        case 3: r += 0.4f; break;
+        default: r = 0.8f; g = 0.8f; b = 0.2f; break;
+    }
+    return float4(saturate(r), saturate(g), saturate(b + in.uv.y * 0.2f), 1.0f);
+}
+fragment float4 fs_t3901_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.030f, 0.020f));
+    
+    W79Material m;
+    m.albedo = float3(in.uv.x, in.uv.y, 0.6f);
+    m.rough = 0.4f; m.metal = in.uv.x * 0.5f;
+    float3 n = normalize(float3(in.uv * 2.0f - 1.0f, 1.0f));
+    float3 c = w79_shade(m, n, normalize(float3(0.5f, 0.7f, 0.5f)));
+    return float4(saturate(c), 1.0f);
+}
+fragment float4 fs_t3902_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.030f, 0.020f));
+    
+    float lut[8];
+    for (int i = 0; i < 8; ++i) lut[i] = sin(float(i) * 0.8f + in.uv.y * 3.0f) * 0.5f + 0.5f;
+    int i0 = clamp(int(in.uv.x * 8.0f), 0, 7);
+    int i1 = (i0 + 3) & 7;
+    return float4(lut[i0], lut[i1], saturate((lut[i0] + lut[i1]) * 0.5f), 1.0f);
+}
+fragment float4 fs_t3903_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.030f, 0.020f));
+    
+    int cx = int(in.uv.x * 8.0f), cy = int(in.uv.y * 8.0f);
+    if (((cx + cy) & 1) == 0 && in.uv.x > 0.2f && in.uv.x < 0.8f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.75f, 1.0f);
+}
+fragment float4 fs_t3904_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.030f, 0.020f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 ro = float3(0.0f, 0.0f, 2.2f);
+    float3 rd = normalize(float3(p, -1.6f));
+    float t = 0.0f;
+    for (int i = 0; i < 20; ++i) {
+        float3 q = ro + rd * t;
+        float d1 = length(q - float3(-0.35f, 0.0f, 0.0f)) - 0.55f;
+        float d2 = w79_sd_box(q - float3(0.35f, 0.0f, 0.0f), float3(0.4f));
+        float d = w79_smin(d1, d2, 0.25f);
+        if (d < 0.005f || t > 5.0f) break;
+        t += d;
+    }
+    float v = saturate(1.0f - t * 0.25f);
+    return float4(v, v * 0.7f, 0.2f + 0.6f * v, 1.0f);
+}
+fragment float4 fs_t3905_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.030f, 0.020f));
+    
+    float2 c = float2(in.uv.x * 2.6f - 2.0f, in.uv.y * 2.4f - 1.2f);
+    float2 z = float2(0.0f);
+    int it = 0;
+    for (; it < 24; ++it) {
+        if (dot(z, z) > 4.0f) break;
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+    }
+    float t = float(it) / 24.0f;
+    return float4(t, t * t, sqrt(t), 1.0f);
+}
+fragment float4 fs_t3906_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.030f, 0.020f));
+    
+    float2 z = in.uv * 2.8f - 1.4f;
+    float2 c = float2(-0.7f, 0.27015f);
+    int it = 0;
+    while (it < 20 && dot(z, z) < 4.0f) {
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+        it++;
+    }
+    float t = float(it) / 20.0f;
+    return float4(saturate(t*1.5f), saturate(t*0.8f), saturate(1.0f - t), 1.0f);
+}
+fragment float4 fs_t3907_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.030f, 0.020f));
+    
+    float2 p = in.uv * 4.0f;
+    float2 ip = floor(p), fp = fract(p);
+    float md = 8.0f;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float2 nb = float2(float(x), float(y));
+            uint hx = uint(int(ip.x + nb.x) + 64) * 374761393u + uint(int(ip.y + nb.y) + 64) * 668265263u; hx = (hx ^ (hx >> 13)) * 1274126177u; uint hy = hx * 2654435761u; float2 h = float2(float(hx & 1023u), float(hy & 1023u)) / 1024.0f;
+            float d = length(nb + h - fp);
+            md = min(md, d);
+        }
+    }
+    return float4(saturate(md), saturate(1.0f - md), 0.4f, 1.0f);
+}
+fragment float4 fs_t3908_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.030f, 0.020f));
+    
+    float v = 0.0f, amp = 0.5f;
+    float2 p = in.uv * 4.0f;
+    for (int o = 0; o < 4; ++o) {
+        float2 i = floor(p), f = fract(p);
+        f = f * f * (3.0f - 2.0f * f);
+        auto ih = [](int2 q) -> float { uint h = uint(q.x + 128) * 374761393u + uint(q.y + 128) * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return float(h & 1023u) / 1024.0f; };
+        float a = ih(int2(i)), b = ih(int2(i) + int2(1,0)), c = ih(int2(i) + int2(0,1)), d = ih(int2(i) + int2(1,1));
+        v += amp * mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        p *= 2.0f; amp *= 0.5f;
+    }
+    return float4(saturate(v), saturate(v*0.8f+0.1f), saturate(1.0f-v), 1.0f);
+}
+fragment float4 fs_t3909_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.060f, 0.040f));
+    
+    float acc = 0.0f;
+    int lim = 3 + int(in.uv.x * 5.0f);
+    for (int i = 0; i < 8; ++i) {
+        if (i >= lim) break;
+        for (int j = 0; j < 6; ++j) {
+            if ((j & 1) == 0 && i > 3) continue;
+            acc += 0.03f * float(i + j) * in.uv.y;
+        }
+    }
+    return float4(saturate(acc), saturate(in.uv.x), saturate(1.0f - acc), 1.0f);
+}
+fragment float4 fs_t3910_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.060f, 0.040f));
+    
+    int k = int(in.uv.x * 7.0f) - 2;
+    float r = 0.1f, g = 0.1f, b = 0.1f;
+    switch (k) {
+        case -2: r += 0.3f;
+        case -1: g += 0.4f; break;
+        case 0: b += 0.7f; break;
+        case 1: r += 0.5f; b += 0.3f; break;
+        case 2: g += 0.6f;
+        case 3: r += 0.4f; break;
+        default: r = 0.8f; g = 0.8f; b = 0.2f; break;
+    }
+    return float4(saturate(r), saturate(g), saturate(b + in.uv.y * 0.2f), 1.0f);
+}
+fragment float4 fs_t3911_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.060f, 0.040f));
+    
+    W79Material m;
+    m.albedo = float3(in.uv.x, in.uv.y, 0.6f);
+    m.rough = 0.4f; m.metal = in.uv.x * 0.5f;
+    float3 n = normalize(float3(in.uv * 2.0f - 1.0f, 1.0f));
+    float3 c = w79_shade(m, n, normalize(float3(0.5f, 0.7f, 0.5f)));
+    return float4(saturate(c), 1.0f);
+}
+fragment float4 fs_t3912_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.060f, 0.040f));
+    
+    float lut[8];
+    for (int i = 0; i < 8; ++i) lut[i] = sin(float(i) * 0.8f + in.uv.y * 3.0f) * 0.5f + 0.5f;
+    int i0 = clamp(int(in.uv.x * 8.0f), 0, 7);
+    int i1 = (i0 + 3) & 7;
+    return float4(lut[i0], lut[i1], saturate((lut[i0] + lut[i1]) * 0.5f), 1.0f);
+}
+fragment float4 fs_t3913_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.060f, 0.040f));
+    
+    int cx = int(in.uv.x * 8.0f), cy = int(in.uv.y * 8.0f);
+    if (((cx + cy) & 1) == 0 && in.uv.x > 0.2f && in.uv.x < 0.8f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.75f, 1.0f);
+}
+fragment float4 fs_t3914_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.060f, 0.040f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 ro = float3(0.0f, 0.0f, 2.2f);
+    float3 rd = normalize(float3(p, -1.6f));
+    float t = 0.0f;
+    for (int i = 0; i < 20; ++i) {
+        float3 q = ro + rd * t;
+        float d1 = length(q - float3(-0.35f, 0.0f, 0.0f)) - 0.55f;
+        float d2 = w79_sd_box(q - float3(0.35f, 0.0f, 0.0f), float3(0.4f));
+        float d = w79_smin(d1, d2, 0.25f);
+        if (d < 0.005f || t > 5.0f) break;
+        t += d;
+    }
+    float v = saturate(1.0f - t * 0.25f);
+    return float4(v, v * 0.7f, 0.2f + 0.6f * v, 1.0f);
+}
+fragment float4 fs_t3915_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.060f, 0.040f));
+    
+    float2 c = float2(in.uv.x * 2.6f - 2.0f, in.uv.y * 2.4f - 1.2f);
+    float2 z = float2(0.0f);
+    int it = 0;
+    for (; it < 24; ++it) {
+        if (dot(z, z) > 4.0f) break;
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+    }
+    float t = float(it) / 24.0f;
+    return float4(t, t * t, sqrt(t), 1.0f);
+}
+fragment float4 fs_t3916_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.060f, 0.040f));
+    
+    float2 z = in.uv * 2.8f - 1.4f;
+    float2 c = float2(-0.7f, 0.27015f);
+    int it = 0;
+    while (it < 20 && dot(z, z) < 4.0f) {
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+        it++;
+    }
+    float t = float(it) / 20.0f;
+    return float4(saturate(t*1.5f), saturate(t*0.8f), saturate(1.0f - t), 1.0f);
+}
+fragment float4 fs_t3917_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.060f, 0.040f));
+    
+    float2 p = in.uv * 4.0f;
+    float2 ip = floor(p), fp = fract(p);
+    float md = 8.0f;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float2 nb = float2(float(x), float(y));
+            uint hx = uint(int(ip.x + nb.x) + 64) * 374761393u + uint(int(ip.y + nb.y) + 64) * 668265263u; hx = (hx ^ (hx >> 13)) * 1274126177u; uint hy = hx * 2654435761u; float2 h = float2(float(hx & 1023u), float(hy & 1023u)) / 1024.0f;
+            float d = length(nb + h - fp);
+            md = min(md, d);
+        }
+    }
+    return float4(saturate(md), saturate(1.0f - md), 0.4f, 1.0f);
+}
+fragment float4 fs_t3918_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.060f, 0.040f));
+    
+    float v = 0.0f, amp = 0.5f;
+    float2 p = in.uv * 4.0f;
+    for (int o = 0; o < 4; ++o) {
+        float2 i = floor(p), f = fract(p);
+        f = f * f * (3.0f - 2.0f * f);
+        auto ih = [](int2 q) -> float { uint h = uint(q.x + 128) * 374761393u + uint(q.y + 128) * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return float(h & 1023u) / 1024.0f; };
+        float a = ih(int2(i)), b = ih(int2(i) + int2(1,0)), c = ih(int2(i) + int2(0,1)), d = ih(int2(i) + int2(1,1));
+        v += amp * mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        p *= 2.0f; amp *= 0.5f;
+    }
+    return float4(saturate(v), saturate(v*0.8f+0.1f), saturate(1.0f-v), 1.0f);
+}
+fragment float4 fs_t3919_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.090f, 0.060f));
+    
+    float acc = 0.0f;
+    int lim = 3 + int(in.uv.x * 5.0f);
+    for (int i = 0; i < 8; ++i) {
+        if (i >= lim) break;
+        for (int j = 0; j < 6; ++j) {
+            if ((j & 1) == 0 && i > 3) continue;
+            acc += 0.03f * float(i + j) * in.uv.y;
+        }
+    }
+    return float4(saturate(acc), saturate(in.uv.x), saturate(1.0f - acc), 1.0f);
+}
+fragment float4 fs_t3920_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.090f, 0.060f));
+    
+    int k = int(in.uv.x * 7.0f) - 2;
+    float r = 0.1f, g = 0.1f, b = 0.1f;
+    switch (k) {
+        case -2: r += 0.3f;
+        case -1: g += 0.4f; break;
+        case 0: b += 0.7f; break;
+        case 1: r += 0.5f; b += 0.3f; break;
+        case 2: g += 0.6f;
+        case 3: r += 0.4f; break;
+        default: r = 0.8f; g = 0.8f; b = 0.2f; break;
+    }
+    return float4(saturate(r), saturate(g), saturate(b + in.uv.y * 0.2f), 1.0f);
+}
+fragment float4 fs_t3921_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.090f, 0.060f));
+    
+    W79Material m;
+    m.albedo = float3(in.uv.x, in.uv.y, 0.6f);
+    m.rough = 0.4f; m.metal = in.uv.x * 0.5f;
+    float3 n = normalize(float3(in.uv * 2.0f - 1.0f, 1.0f));
+    float3 c = w79_shade(m, n, normalize(float3(0.5f, 0.7f, 0.5f)));
+    return float4(saturate(c), 1.0f);
+}
+fragment float4 fs_t3922_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.090f, 0.060f));
+    
+    float lut[8];
+    for (int i = 0; i < 8; ++i) lut[i] = sin(float(i) * 0.8f + in.uv.y * 3.0f) * 0.5f + 0.5f;
+    int i0 = clamp(int(in.uv.x * 8.0f), 0, 7);
+    int i1 = (i0 + 3) & 7;
+    return float4(lut[i0], lut[i1], saturate((lut[i0] + lut[i1]) * 0.5f), 1.0f);
+}
+fragment float4 fs_t3923_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.090f, 0.060f));
+    
+    int cx = int(in.uv.x * 8.0f), cy = int(in.uv.y * 8.0f);
+    if (((cx + cy) & 1) == 0 && in.uv.x > 0.2f && in.uv.x < 0.8f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.75f, 1.0f);
+}
+fragment float4 fs_t3924_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.090f, 0.060f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 ro = float3(0.0f, 0.0f, 2.2f);
+    float3 rd = normalize(float3(p, -1.6f));
+    float t = 0.0f;
+    for (int i = 0; i < 20; ++i) {
+        float3 q = ro + rd * t;
+        float d1 = length(q - float3(-0.35f, 0.0f, 0.0f)) - 0.55f;
+        float d2 = w79_sd_box(q - float3(0.35f, 0.0f, 0.0f), float3(0.4f));
+        float d = w79_smin(d1, d2, 0.25f);
+        if (d < 0.005f || t > 5.0f) break;
+        t += d;
+    }
+    float v = saturate(1.0f - t * 0.25f);
+    return float4(v, v * 0.7f, 0.2f + 0.6f * v, 1.0f);
+}
+fragment float4 fs_t3925_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.090f, 0.060f));
+    
+    float2 c = float2(in.uv.x * 2.6f - 2.0f, in.uv.y * 2.4f - 1.2f);
+    float2 z = float2(0.0f);
+    int it = 0;
+    for (; it < 24; ++it) {
+        if (dot(z, z) > 4.0f) break;
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+    }
+    float t = float(it) / 24.0f;
+    return float4(t, t * t, sqrt(t), 1.0f);
+}
+fragment float4 fs_t3926_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.090f, 0.060f));
+    
+    float2 z = in.uv * 2.8f - 1.4f;
+    float2 c = float2(-0.7f, 0.27015f);
+    int it = 0;
+    while (it < 20 && dot(z, z) < 4.0f) {
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+        it++;
+    }
+    float t = float(it) / 20.0f;
+    return float4(saturate(t*1.5f), saturate(t*0.8f), saturate(1.0f - t), 1.0f);
+}
+fragment float4 fs_t3927_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.090f, 0.060f));
+    
+    float2 p = in.uv * 4.0f;
+    float2 ip = floor(p), fp = fract(p);
+    float md = 8.0f;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float2 nb = float2(float(x), float(y));
+            uint hx = uint(int(ip.x + nb.x) + 64) * 374761393u + uint(int(ip.y + nb.y) + 64) * 668265263u; hx = (hx ^ (hx >> 13)) * 1274126177u; uint hy = hx * 2654435761u; float2 h = float2(float(hx & 1023u), float(hy & 1023u)) / 1024.0f;
+            float d = length(nb + h - fp);
+            md = min(md, d);
+        }
+    }
+    return float4(saturate(md), saturate(1.0f - md), 0.4f, 1.0f);
+}
+fragment float4 fs_t3928_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.090f, 0.060f));
+    
+    float v = 0.0f, amp = 0.5f;
+    float2 p = in.uv * 4.0f;
+    for (int o = 0; o < 4; ++o) {
+        float2 i = floor(p), f = fract(p);
+        f = f * f * (3.0f - 2.0f * f);
+        auto ih = [](int2 q) -> float { uint h = uint(q.x + 128) * 374761393u + uint(q.y + 128) * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return float(h & 1023u) / 1024.0f; };
+        float a = ih(int2(i)), b = ih(int2(i) + int2(1,0)), c = ih(int2(i) + int2(0,1)), d = ih(int2(i) + int2(1,1));
+        v += amp * mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        p *= 2.0f; amp *= 0.5f;
+    }
+    return float4(saturate(v), saturate(v*0.8f+0.1f), saturate(1.0f-v), 1.0f);
+}
+fragment float4 fs_t3929_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.120f, 0.080f));
+    
+    float acc = 0.0f;
+    int lim = 3 + int(in.uv.x * 5.0f);
+    for (int i = 0; i < 8; ++i) {
+        if (i >= lim) break;
+        for (int j = 0; j < 6; ++j) {
+            if ((j & 1) == 0 && i > 3) continue;
+            acc += 0.03f * float(i + j) * in.uv.y;
+        }
+    }
+    return float4(saturate(acc), saturate(in.uv.x), saturate(1.0f - acc), 1.0f);
+}
+fragment float4 fs_t3930_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.120f, 0.080f));
+    
+    int k = int(in.uv.x * 7.0f) - 2;
+    float r = 0.1f, g = 0.1f, b = 0.1f;
+    switch (k) {
+        case -2: r += 0.3f;
+        case -1: g += 0.4f; break;
+        case 0: b += 0.7f; break;
+        case 1: r += 0.5f; b += 0.3f; break;
+        case 2: g += 0.6f;
+        case 3: r += 0.4f; break;
+        default: r = 0.8f; g = 0.8f; b = 0.2f; break;
+    }
+    return float4(saturate(r), saturate(g), saturate(b + in.uv.y * 0.2f), 1.0f);
+}
+fragment float4 fs_t3931_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.120f, 0.080f));
+    
+    W79Material m;
+    m.albedo = float3(in.uv.x, in.uv.y, 0.6f);
+    m.rough = 0.4f; m.metal = in.uv.x * 0.5f;
+    float3 n = normalize(float3(in.uv * 2.0f - 1.0f, 1.0f));
+    float3 c = w79_shade(m, n, normalize(float3(0.5f, 0.7f, 0.5f)));
+    return float4(saturate(c), 1.0f);
+}
+fragment float4 fs_t3932_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.120f, 0.080f));
+    
+    float lut[8];
+    for (int i = 0; i < 8; ++i) lut[i] = sin(float(i) * 0.8f + in.uv.y * 3.0f) * 0.5f + 0.5f;
+    int i0 = clamp(int(in.uv.x * 8.0f), 0, 7);
+    int i1 = (i0 + 3) & 7;
+    return float4(lut[i0], lut[i1], saturate((lut[i0] + lut[i1]) * 0.5f), 1.0f);
+}
+fragment float4 fs_t3933_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.120f, 0.080f));
+    
+    int cx = int(in.uv.x * 8.0f), cy = int(in.uv.y * 8.0f);
+    if (((cx + cy) & 1) == 0 && in.uv.x > 0.2f && in.uv.x < 0.8f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.75f, 1.0f);
+}
+fragment float4 fs_t3934_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.120f, 0.080f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 ro = float3(0.0f, 0.0f, 2.2f);
+    float3 rd = normalize(float3(p, -1.6f));
+    float t = 0.0f;
+    for (int i = 0; i < 20; ++i) {
+        float3 q = ro + rd * t;
+        float d1 = length(q - float3(-0.35f, 0.0f, 0.0f)) - 0.55f;
+        float d2 = w79_sd_box(q - float3(0.35f, 0.0f, 0.0f), float3(0.4f));
+        float d = w79_smin(d1, d2, 0.25f);
+        if (d < 0.005f || t > 5.0f) break;
+        t += d;
+    }
+    float v = saturate(1.0f - t * 0.25f);
+    return float4(v, v * 0.7f, 0.2f + 0.6f * v, 1.0f);
+}
+fragment float4 fs_t3935_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.120f, 0.080f));
+    
+    float2 c = float2(in.uv.x * 2.6f - 2.0f, in.uv.y * 2.4f - 1.2f);
+    float2 z = float2(0.0f);
+    int it = 0;
+    for (; it < 24; ++it) {
+        if (dot(z, z) > 4.0f) break;
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+    }
+    float t = float(it) / 24.0f;
+    return float4(t, t * t, sqrt(t), 1.0f);
+}
+fragment float4 fs_t3936_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.120f, 0.080f));
+    
+    float2 z = in.uv * 2.8f - 1.4f;
+    float2 c = float2(-0.7f, 0.27015f);
+    int it = 0;
+    while (it < 20 && dot(z, z) < 4.0f) {
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+        it++;
+    }
+    float t = float(it) / 20.0f;
+    return float4(saturate(t*1.5f), saturate(t*0.8f), saturate(1.0f - t), 1.0f);
+}
+fragment float4 fs_t3937_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.120f, 0.080f));
+    
+    float2 p = in.uv * 4.0f;
+    float2 ip = floor(p), fp = fract(p);
+    float md = 8.0f;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float2 nb = float2(float(x), float(y));
+            uint hx = uint(int(ip.x + nb.x) + 64) * 374761393u + uint(int(ip.y + nb.y) + 64) * 668265263u; hx = (hx ^ (hx >> 13)) * 1274126177u; uint hy = hx * 2654435761u; float2 h = float2(float(hx & 1023u), float(hy & 1023u)) / 1024.0f;
+            float d = length(nb + h - fp);
+            md = min(md, d);
+        }
+    }
+    return float4(saturate(md), saturate(1.0f - md), 0.4f, 1.0f);
+}
+fragment float4 fs_t3938_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.120f, 0.080f));
+    
+    float v = 0.0f, amp = 0.5f;
+    float2 p = in.uv * 4.0f;
+    for (int o = 0; o < 4; ++o) {
+        float2 i = floor(p), f = fract(p);
+        f = f * f * (3.0f - 2.0f * f);
+        auto ih = [](int2 q) -> float { uint h = uint(q.x + 128) * 374761393u + uint(q.y + 128) * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return float(h & 1023u) / 1024.0f; };
+        float a = ih(int2(i)), b = ih(int2(i) + int2(1,0)), c = ih(int2(i) + int2(0,1)), d = ih(int2(i) + int2(1,1));
+        v += amp * mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        p *= 2.0f; amp *= 0.5f;
+    }
+    return float4(saturate(v), saturate(v*0.8f+0.1f), saturate(1.0f-v), 1.0f);
+}
+fragment float4 fs_t3939_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.150f, 0.100f));
+    
+    float acc = 0.0f;
+    int lim = 3 + int(in.uv.x * 5.0f);
+    for (int i = 0; i < 8; ++i) {
+        if (i >= lim) break;
+        for (int j = 0; j < 6; ++j) {
+            if ((j & 1) == 0 && i > 3) continue;
+            acc += 0.03f * float(i + j) * in.uv.y;
+        }
+    }
+    return float4(saturate(acc), saturate(in.uv.x), saturate(1.0f - acc), 1.0f);
+}
+fragment float4 fs_t3940_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.150f, 0.100f));
+    
+    int k = int(in.uv.x * 7.0f) - 2;
+    float r = 0.1f, g = 0.1f, b = 0.1f;
+    switch (k) {
+        case -2: r += 0.3f;
+        case -1: g += 0.4f; break;
+        case 0: b += 0.7f; break;
+        case 1: r += 0.5f; b += 0.3f; break;
+        case 2: g += 0.6f;
+        case 3: r += 0.4f; break;
+        default: r = 0.8f; g = 0.8f; b = 0.2f; break;
+    }
+    return float4(saturate(r), saturate(g), saturate(b + in.uv.y * 0.2f), 1.0f);
+}
+fragment float4 fs_t3941_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.150f, 0.100f));
+    
+    W79Material m;
+    m.albedo = float3(in.uv.x, in.uv.y, 0.6f);
+    m.rough = 0.4f; m.metal = in.uv.x * 0.5f;
+    float3 n = normalize(float3(in.uv * 2.0f - 1.0f, 1.0f));
+    float3 c = w79_shade(m, n, normalize(float3(0.5f, 0.7f, 0.5f)));
+    return float4(saturate(c), 1.0f);
+}
+fragment float4 fs_t3942_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.150f, 0.100f));
+    
+    float lut[8];
+    for (int i = 0; i < 8; ++i) lut[i] = sin(float(i) * 0.8f + in.uv.y * 3.0f) * 0.5f + 0.5f;
+    int i0 = clamp(int(in.uv.x * 8.0f), 0, 7);
+    int i1 = (i0 + 3) & 7;
+    return float4(lut[i0], lut[i1], saturate((lut[i0] + lut[i1]) * 0.5f), 1.0f);
+}
+fragment float4 fs_t3943_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.150f, 0.100f));
+    
+    int cx = int(in.uv.x * 8.0f), cy = int(in.uv.y * 8.0f);
+    if (((cx + cy) & 1) == 0 && in.uv.x > 0.2f && in.uv.x < 0.8f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.75f, 1.0f);
+}
+fragment float4 fs_t3944_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.150f, 0.100f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 ro = float3(0.0f, 0.0f, 2.2f);
+    float3 rd = normalize(float3(p, -1.6f));
+    float t = 0.0f;
+    for (int i = 0; i < 20; ++i) {
+        float3 q = ro + rd * t;
+        float d1 = length(q - float3(-0.35f, 0.0f, 0.0f)) - 0.55f;
+        float d2 = w79_sd_box(q - float3(0.35f, 0.0f, 0.0f), float3(0.4f));
+        float d = w79_smin(d1, d2, 0.25f);
+        if (d < 0.005f || t > 5.0f) break;
+        t += d;
+    }
+    float v = saturate(1.0f - t * 0.25f);
+    return float4(v, v * 0.7f, 0.2f + 0.6f * v, 1.0f);
+}
+fragment float4 fs_t3945_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.150f, 0.100f));
+    
+    float2 c = float2(in.uv.x * 2.6f - 2.0f, in.uv.y * 2.4f - 1.2f);
+    float2 z = float2(0.0f);
+    int it = 0;
+    for (; it < 24; ++it) {
+        if (dot(z, z) > 4.0f) break;
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+    }
+    float t = float(it) / 24.0f;
+    return float4(t, t * t, sqrt(t), 1.0f);
+}
+fragment float4 fs_t3946_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.150f, 0.100f));
+    
+    float2 z = in.uv * 2.8f - 1.4f;
+    float2 c = float2(-0.7f, 0.27015f);
+    int it = 0;
+    while (it < 20 && dot(z, z) < 4.0f) {
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+        it++;
+    }
+    float t = float(it) / 20.0f;
+    return float4(saturate(t*1.5f), saturate(t*0.8f), saturate(1.0f - t), 1.0f);
+}
+fragment float4 fs_t3947_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.150f, 0.100f));
+    
+    float2 p = in.uv * 4.0f;
+    float2 ip = floor(p), fp = fract(p);
+    float md = 8.0f;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float2 nb = float2(float(x), float(y));
+            uint hx = uint(int(ip.x + nb.x) + 64) * 374761393u + uint(int(ip.y + nb.y) + 64) * 668265263u; hx = (hx ^ (hx >> 13)) * 1274126177u; uint hy = hx * 2654435761u; float2 h = float2(float(hx & 1023u), float(hy & 1023u)) / 1024.0f;
+            float d = length(nb + h - fp);
+            md = min(md, d);
+        }
+    }
+    return float4(saturate(md), saturate(1.0f - md), 0.4f, 1.0f);
+}
+fragment float4 fs_t3948_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.150f, 0.100f));
+    
+    float v = 0.0f, amp = 0.5f;
+    float2 p = in.uv * 4.0f;
+    for (int o = 0; o < 4; ++o) {
+        float2 i = floor(p), f = fract(p);
+        f = f * f * (3.0f - 2.0f * f);
+        auto ih = [](int2 q) -> float { uint h = uint(q.x + 128) * 374761393u + uint(q.y + 128) * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return float(h & 1023u) / 1024.0f; };
+        float a = ih(int2(i)), b = ih(int2(i) + int2(1,0)), c = ih(int2(i) + int2(0,1)), d = ih(int2(i) + int2(1,1));
+        v += amp * mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        p *= 2.0f; amp *= 0.5f;
+    }
+    return float4(saturate(v), saturate(v*0.8f+0.1f), saturate(1.0f-v), 1.0f);
+}
+fragment float4 fs_t3949_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.180f, 0.120f));
+    
+    float acc = 0.0f;
+    int lim = 3 + int(in.uv.x * 5.0f);
+    for (int i = 0; i < 8; ++i) {
+        if (i >= lim) break;
+        for (int j = 0; j < 6; ++j) {
+            if ((j & 1) == 0 && i > 3) continue;
+            acc += 0.03f * float(i + j) * in.uv.y;
+        }
+    }
+    return float4(saturate(acc), saturate(in.uv.x), saturate(1.0f - acc), 1.0f);
+}
+fragment float4 fs_t3950_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.180f, 0.120f));
+    
+    int k = int(in.uv.x * 7.0f) - 2;
+    float r = 0.1f, g = 0.1f, b = 0.1f;
+    switch (k) {
+        case -2: r += 0.3f;
+        case -1: g += 0.4f; break;
+        case 0: b += 0.7f; break;
+        case 1: r += 0.5f; b += 0.3f; break;
+        case 2: g += 0.6f;
+        case 3: r += 0.4f; break;
+        default: r = 0.8f; g = 0.8f; b = 0.2f; break;
+    }
+    return float4(saturate(r), saturate(g), saturate(b + in.uv.y * 0.2f), 1.0f);
+}
+fragment float4 fs_t3951_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.180f, 0.120f));
+    
+    W79Material m;
+    m.albedo = float3(in.uv.x, in.uv.y, 0.6f);
+    m.rough = 0.4f; m.metal = in.uv.x * 0.5f;
+    float3 n = normalize(float3(in.uv * 2.0f - 1.0f, 1.0f));
+    float3 c = w79_shade(m, n, normalize(float3(0.5f, 0.7f, 0.5f)));
+    return float4(saturate(c), 1.0f);
+}
+fragment float4 fs_t3952_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.180f, 0.120f));
+    
+    float lut[8];
+    for (int i = 0; i < 8; ++i) lut[i] = sin(float(i) * 0.8f + in.uv.y * 3.0f) * 0.5f + 0.5f;
+    int i0 = clamp(int(in.uv.x * 8.0f), 0, 7);
+    int i1 = (i0 + 3) & 7;
+    return float4(lut[i0], lut[i1], saturate((lut[i0] + lut[i1]) * 0.5f), 1.0f);
+}
+fragment float4 fs_t3953_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.180f, 0.120f));
+    
+    int cx = int(in.uv.x * 8.0f), cy = int(in.uv.y * 8.0f);
+    if (((cx + cy) & 1) == 0 && in.uv.x > 0.2f && in.uv.x < 0.8f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.75f, 1.0f);
+}
+fragment float4 fs_t3954_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.180f, 0.120f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 ro = float3(0.0f, 0.0f, 2.2f);
+    float3 rd = normalize(float3(p, -1.6f));
+    float t = 0.0f;
+    for (int i = 0; i < 20; ++i) {
+        float3 q = ro + rd * t;
+        float d1 = length(q - float3(-0.35f, 0.0f, 0.0f)) - 0.55f;
+        float d2 = w79_sd_box(q - float3(0.35f, 0.0f, 0.0f), float3(0.4f));
+        float d = w79_smin(d1, d2, 0.25f);
+        if (d < 0.005f || t > 5.0f) break;
+        t += d;
+    }
+    float v = saturate(1.0f - t * 0.25f);
+    return float4(v, v * 0.7f, 0.2f + 0.6f * v, 1.0f);
+}
+fragment float4 fs_t3955_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.180f, 0.120f));
+    
+    float2 c = float2(in.uv.x * 2.6f - 2.0f, in.uv.y * 2.4f - 1.2f);
+    float2 z = float2(0.0f);
+    int it = 0;
+    for (; it < 24; ++it) {
+        if (dot(z, z) > 4.0f) break;
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+    }
+    float t = float(it) / 24.0f;
+    return float4(t, t * t, sqrt(t), 1.0f);
+}
+fragment float4 fs_t3956_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.180f, 0.120f));
+    
+    float2 z = in.uv * 2.8f - 1.4f;
+    float2 c = float2(-0.7f, 0.27015f);
+    int it = 0;
+    while (it < 20 && dot(z, z) < 4.0f) {
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+        it++;
+    }
+    float t = float(it) / 20.0f;
+    return float4(saturate(t*1.5f), saturate(t*0.8f), saturate(1.0f - t), 1.0f);
+}
+fragment float4 fs_t3957_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.180f, 0.120f));
+    
+    float2 p = in.uv * 4.0f;
+    float2 ip = floor(p), fp = fract(p);
+    float md = 8.0f;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float2 nb = float2(float(x), float(y));
+            uint hx = uint(int(ip.x + nb.x) + 64) * 374761393u + uint(int(ip.y + nb.y) + 64) * 668265263u; hx = (hx ^ (hx >> 13)) * 1274126177u; uint hy = hx * 2654435761u; float2 h = float2(float(hx & 1023u), float(hy & 1023u)) / 1024.0f;
+            float d = length(nb + h - fp);
+            md = min(md, d);
+        }
+    }
+    return float4(saturate(md), saturate(1.0f - md), 0.4f, 1.0f);
+}
+fragment float4 fs_t3958_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.180f, 0.120f));
+    
+    float v = 0.0f, amp = 0.5f;
+    float2 p = in.uv * 4.0f;
+    for (int o = 0; o < 4; ++o) {
+        float2 i = floor(p), f = fract(p);
+        f = f * f * (3.0f - 2.0f * f);
+        auto ih = [](int2 q) -> float { uint h = uint(q.x + 128) * 374761393u + uint(q.y + 128) * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return float(h & 1023u) / 1024.0f; };
+        float a = ih(int2(i)), b = ih(int2(i) + int2(1,0)), c = ih(int2(i) + int2(0,1)), d = ih(int2(i) + int2(1,1));
+        v += amp * mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        p *= 2.0f; amp *= 0.5f;
+    }
+    return float4(saturate(v), saturate(v*0.8f+0.1f), saturate(1.0f-v), 1.0f);
+}
+fragment float4 fs_t3959_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.210f, 0.140f));
+    
+    float acc = 0.0f;
+    int lim = 3 + int(in.uv.x * 5.0f);
+    for (int i = 0; i < 8; ++i) {
+        if (i >= lim) break;
+        for (int j = 0; j < 6; ++j) {
+            if ((j & 1) == 0 && i > 3) continue;
+            acc += 0.03f * float(i + j) * in.uv.y;
+        }
+    }
+    return float4(saturate(acc), saturate(in.uv.x), saturate(1.0f - acc), 1.0f);
+}
+fragment float4 fs_t3960_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.210f, 0.140f));
+    
+    int k = int(in.uv.x * 7.0f) - 2;
+    float r = 0.1f, g = 0.1f, b = 0.1f;
+    switch (k) {
+        case -2: r += 0.3f;
+        case -1: g += 0.4f; break;
+        case 0: b += 0.7f; break;
+        case 1: r += 0.5f; b += 0.3f; break;
+        case 2: g += 0.6f;
+        case 3: r += 0.4f; break;
+        default: r = 0.8f; g = 0.8f; b = 0.2f; break;
+    }
+    return float4(saturate(r), saturate(g), saturate(b + in.uv.y * 0.2f), 1.0f);
+}
+fragment float4 fs_t3961_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.210f, 0.140f));
+    
+    W79Material m;
+    m.albedo = float3(in.uv.x, in.uv.y, 0.6f);
+    m.rough = 0.4f; m.metal = in.uv.x * 0.5f;
+    float3 n = normalize(float3(in.uv * 2.0f - 1.0f, 1.0f));
+    float3 c = w79_shade(m, n, normalize(float3(0.5f, 0.7f, 0.5f)));
+    return float4(saturate(c), 1.0f);
+}
+fragment float4 fs_t3962_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.210f, 0.140f));
+    
+    float lut[8];
+    for (int i = 0; i < 8; ++i) lut[i] = sin(float(i) * 0.8f + in.uv.y * 3.0f) * 0.5f + 0.5f;
+    int i0 = clamp(int(in.uv.x * 8.0f), 0, 7);
+    int i1 = (i0 + 3) & 7;
+    return float4(lut[i0], lut[i1], saturate((lut[i0] + lut[i1]) * 0.5f), 1.0f);
+}
+fragment float4 fs_t3963_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.210f, 0.140f));
+    
+    int cx = int(in.uv.x * 8.0f), cy = int(in.uv.y * 8.0f);
+    if (((cx + cy) & 1) == 0 && in.uv.x > 0.2f && in.uv.x < 0.8f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.75f, 1.0f);
+}
+fragment float4 fs_t3964_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.210f, 0.140f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 ro = float3(0.0f, 0.0f, 2.2f);
+    float3 rd = normalize(float3(p, -1.6f));
+    float t = 0.0f;
+    for (int i = 0; i < 20; ++i) {
+        float3 q = ro + rd * t;
+        float d1 = length(q - float3(-0.35f, 0.0f, 0.0f)) - 0.55f;
+        float d2 = w79_sd_box(q - float3(0.35f, 0.0f, 0.0f), float3(0.4f));
+        float d = w79_smin(d1, d2, 0.25f);
+        if (d < 0.005f || t > 5.0f) break;
+        t += d;
+    }
+    float v = saturate(1.0f - t * 0.25f);
+    return float4(v, v * 0.7f, 0.2f + 0.6f * v, 1.0f);
+}
+fragment float4 fs_t3965_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.210f, 0.140f));
+    
+    float2 c = float2(in.uv.x * 2.6f - 2.0f, in.uv.y * 2.4f - 1.2f);
+    float2 z = float2(0.0f);
+    int it = 0;
+    for (; it < 24; ++it) {
+        if (dot(z, z) > 4.0f) break;
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+    }
+    float t = float(it) / 24.0f;
+    return float4(t, t * t, sqrt(t), 1.0f);
+}
+fragment float4 fs_t3966_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.210f, 0.140f));
+    
+    float2 z = in.uv * 2.8f - 1.4f;
+    float2 c = float2(-0.7f, 0.27015f);
+    int it = 0;
+    while (it < 20 && dot(z, z) < 4.0f) {
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+        it++;
+    }
+    float t = float(it) / 20.0f;
+    return float4(saturate(t*1.5f), saturate(t*0.8f), saturate(1.0f - t), 1.0f);
+}
+fragment float4 fs_t3967_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.210f, 0.140f));
+    
+    float2 p = in.uv * 4.0f;
+    float2 ip = floor(p), fp = fract(p);
+    float md = 8.0f;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float2 nb = float2(float(x), float(y));
+            uint hx = uint(int(ip.x + nb.x) + 64) * 374761393u + uint(int(ip.y + nb.y) + 64) * 668265263u; hx = (hx ^ (hx >> 13)) * 1274126177u; uint hy = hx * 2654435761u; float2 h = float2(float(hx & 1023u), float(hy & 1023u)) / 1024.0f;
+            float d = length(nb + h - fp);
+            md = min(md, d);
+        }
+    }
+    return float4(saturate(md), saturate(1.0f - md), 0.4f, 1.0f);
+}
+fragment float4 fs_t3968_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.210f, 0.140f));
+    
+    float v = 0.0f, amp = 0.5f;
+    float2 p = in.uv * 4.0f;
+    for (int o = 0; o < 4; ++o) {
+        float2 i = floor(p), f = fract(p);
+        f = f * f * (3.0f - 2.0f * f);
+        auto ih = [](int2 q) -> float { uint h = uint(q.x + 128) * 374761393u + uint(q.y + 128) * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return float(h & 1023u) / 1024.0f; };
+        float a = ih(int2(i)), b = ih(int2(i) + int2(1,0)), c = ih(int2(i) + int2(0,1)), d = ih(int2(i) + int2(1,1));
+        v += amp * mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        p *= 2.0f; amp *= 0.5f;
+    }
+    return float4(saturate(v), saturate(v*0.8f+0.1f), saturate(1.0f-v), 1.0f);
+}
+fragment float4 fs_t3969_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.240f, 0.160f));
+    
+    float acc = 0.0f;
+    int lim = 3 + int(in.uv.x * 5.0f);
+    for (int i = 0; i < 8; ++i) {
+        if (i >= lim) break;
+        for (int j = 0; j < 6; ++j) {
+            if ((j & 1) == 0 && i > 3) continue;
+            acc += 0.03f * float(i + j) * in.uv.y;
+        }
+    }
+    return float4(saturate(acc), saturate(in.uv.x), saturate(1.0f - acc), 1.0f);
+}
+fragment float4 fs_t3970_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.240f, 0.160f));
+    
+    int k = int(in.uv.x * 7.0f) - 2;
+    float r = 0.1f, g = 0.1f, b = 0.1f;
+    switch (k) {
+        case -2: r += 0.3f;
+        case -1: g += 0.4f; break;
+        case 0: b += 0.7f; break;
+        case 1: r += 0.5f; b += 0.3f; break;
+        case 2: g += 0.6f;
+        case 3: r += 0.4f; break;
+        default: r = 0.8f; g = 0.8f; b = 0.2f; break;
+    }
+    return float4(saturate(r), saturate(g), saturate(b + in.uv.y * 0.2f), 1.0f);
+}
+fragment float4 fs_t3971_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.240f, 0.160f));
+    
+    W79Material m;
+    m.albedo = float3(in.uv.x, in.uv.y, 0.6f);
+    m.rough = 0.4f; m.metal = in.uv.x * 0.5f;
+    float3 n = normalize(float3(in.uv * 2.0f - 1.0f, 1.0f));
+    float3 c = w79_shade(m, n, normalize(float3(0.5f, 0.7f, 0.5f)));
+    return float4(saturate(c), 1.0f);
+}
+fragment float4 fs_t3972_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.240f, 0.160f));
+    
+    float lut[8];
+    for (int i = 0; i < 8; ++i) lut[i] = sin(float(i) * 0.8f + in.uv.y * 3.0f) * 0.5f + 0.5f;
+    int i0 = clamp(int(in.uv.x * 8.0f), 0, 7);
+    int i1 = (i0 + 3) & 7;
+    return float4(lut[i0], lut[i1], saturate((lut[i0] + lut[i1]) * 0.5f), 1.0f);
+}
+fragment float4 fs_t3973_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.240f, 0.160f));
+    
+    int cx = int(in.uv.x * 8.0f), cy = int(in.uv.y * 8.0f);
+    if (((cx + cy) & 1) == 0 && in.uv.x > 0.2f && in.uv.x < 0.8f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.75f, 1.0f);
+}
+fragment float4 fs_t3974_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.240f, 0.160f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 ro = float3(0.0f, 0.0f, 2.2f);
+    float3 rd = normalize(float3(p, -1.6f));
+    float t = 0.0f;
+    for (int i = 0; i < 20; ++i) {
+        float3 q = ro + rd * t;
+        float d1 = length(q - float3(-0.35f, 0.0f, 0.0f)) - 0.55f;
+        float d2 = w79_sd_box(q - float3(0.35f, 0.0f, 0.0f), float3(0.4f));
+        float d = w79_smin(d1, d2, 0.25f);
+        if (d < 0.005f || t > 5.0f) break;
+        t += d;
+    }
+    float v = saturate(1.0f - t * 0.25f);
+    return float4(v, v * 0.7f, 0.2f + 0.6f * v, 1.0f);
+}
+fragment float4 fs_t3975_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.240f, 0.160f));
+    
+    float2 c = float2(in.uv.x * 2.6f - 2.0f, in.uv.y * 2.4f - 1.2f);
+    float2 z = float2(0.0f);
+    int it = 0;
+    for (; it < 24; ++it) {
+        if (dot(z, z) > 4.0f) break;
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+    }
+    float t = float(it) / 24.0f;
+    return float4(t, t * t, sqrt(t), 1.0f);
+}
+fragment float4 fs_t3976_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.240f, 0.160f));
+    
+    float2 z = in.uv * 2.8f - 1.4f;
+    float2 c = float2(-0.7f, 0.27015f);
+    int it = 0;
+    while (it < 20 && dot(z, z) < 4.0f) {
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+        it++;
+    }
+    float t = float(it) / 20.0f;
+    return float4(saturate(t*1.5f), saturate(t*0.8f), saturate(1.0f - t), 1.0f);
+}
+fragment float4 fs_t3977_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.240f, 0.160f));
+    
+    float2 p = in.uv * 4.0f;
+    float2 ip = floor(p), fp = fract(p);
+    float md = 8.0f;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float2 nb = float2(float(x), float(y));
+            uint hx = uint(int(ip.x + nb.x) + 64) * 374761393u + uint(int(ip.y + nb.y) + 64) * 668265263u; hx = (hx ^ (hx >> 13)) * 1274126177u; uint hy = hx * 2654435761u; float2 h = float2(float(hx & 1023u), float(hy & 1023u)) / 1024.0f;
+            float d = length(nb + h - fp);
+            md = min(md, d);
+        }
+    }
+    return float4(saturate(md), saturate(1.0f - md), 0.4f, 1.0f);
+}
+fragment float4 fs_t3978_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.240f, 0.160f));
+    
+    float v = 0.0f, amp = 0.5f;
+    float2 p = in.uv * 4.0f;
+    for (int o = 0; o < 4; ++o) {
+        float2 i = floor(p), f = fract(p);
+        f = f * f * (3.0f - 2.0f * f);
+        auto ih = [](int2 q) -> float { uint h = uint(q.x + 128) * 374761393u + uint(q.y + 128) * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return float(h & 1023u) / 1024.0f; };
+        float a = ih(int2(i)), b = ih(int2(i) + int2(1,0)), c = ih(int2(i) + int2(0,1)), d = ih(int2(i) + int2(1,1));
+        v += amp * mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        p *= 2.0f; amp *= 0.5f;
+    }
+    return float4(saturate(v), saturate(v*0.8f+0.1f), saturate(1.0f-v), 1.0f);
+}
+fragment float4 fs_t3979_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.270f, 0.180f));
+    
+    float acc = 0.0f;
+    int lim = 3 + int(in.uv.x * 5.0f);
+    for (int i = 0; i < 8; ++i) {
+        if (i >= lim) break;
+        for (int j = 0; j < 6; ++j) {
+            if ((j & 1) == 0 && i > 3) continue;
+            acc += 0.03f * float(i + j) * in.uv.y;
+        }
+    }
+    return float4(saturate(acc), saturate(in.uv.x), saturate(1.0f - acc), 1.0f);
+}
+fragment float4 fs_t3980_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.270f, 0.180f));
+    
+    int k = int(in.uv.x * 7.0f) - 2;
+    float r = 0.1f, g = 0.1f, b = 0.1f;
+    switch (k) {
+        case -2: r += 0.3f;
+        case -1: g += 0.4f; break;
+        case 0: b += 0.7f; break;
+        case 1: r += 0.5f; b += 0.3f; break;
+        case 2: g += 0.6f;
+        case 3: r += 0.4f; break;
+        default: r = 0.8f; g = 0.8f; b = 0.2f; break;
+    }
+    return float4(saturate(r), saturate(g), saturate(b + in.uv.y * 0.2f), 1.0f);
+}
+fragment float4 fs_t3981_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.270f, 0.180f));
+    
+    W79Material m;
+    m.albedo = float3(in.uv.x, in.uv.y, 0.6f);
+    m.rough = 0.4f; m.metal = in.uv.x * 0.5f;
+    float3 n = normalize(float3(in.uv * 2.0f - 1.0f, 1.0f));
+    float3 c = w79_shade(m, n, normalize(float3(0.5f, 0.7f, 0.5f)));
+    return float4(saturate(c), 1.0f);
+}
+fragment float4 fs_t3982_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.270f, 0.180f));
+    
+    float lut[8];
+    for (int i = 0; i < 8; ++i) lut[i] = sin(float(i) * 0.8f + in.uv.y * 3.0f) * 0.5f + 0.5f;
+    int i0 = clamp(int(in.uv.x * 8.0f), 0, 7);
+    int i1 = (i0 + 3) & 7;
+    return float4(lut[i0], lut[i1], saturate((lut[i0] + lut[i1]) * 0.5f), 1.0f);
+}
+fragment float4 fs_t3983_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.270f, 0.180f));
+    
+    int cx = int(in.uv.x * 8.0f), cy = int(in.uv.y * 8.0f);
+    if (((cx + cy) & 1) == 0 && in.uv.x > 0.2f && in.uv.x < 0.8f) discard_fragment();
+    return float4(in.uv.x, in.uv.y, 0.75f, 1.0f);
+}
+fragment float4 fs_t3984_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.270f, 0.180f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 ro = float3(0.0f, 0.0f, 2.2f);
+    float3 rd = normalize(float3(p, -1.6f));
+    float t = 0.0f;
+    for (int i = 0; i < 20; ++i) {
+        float3 q = ro + rd * t;
+        float d1 = length(q - float3(-0.35f, 0.0f, 0.0f)) - 0.55f;
+        float d2 = w79_sd_box(q - float3(0.35f, 0.0f, 0.0f), float3(0.4f));
+        float d = w79_smin(d1, d2, 0.25f);
+        if (d < 0.005f || t > 5.0f) break;
+        t += d;
+    }
+    float v = saturate(1.0f - t * 0.25f);
+    return float4(v, v * 0.7f, 0.2f + 0.6f * v, 1.0f);
+}
+fragment float4 fs_t3985_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.270f, 0.180f));
+    
+    float2 c = float2(in.uv.x * 2.6f - 2.0f, in.uv.y * 2.4f - 1.2f);
+    float2 z = float2(0.0f);
+    int it = 0;
+    for (; it < 24; ++it) {
+        if (dot(z, z) > 4.0f) break;
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+    }
+    float t = float(it) / 24.0f;
+    return float4(t, t * t, sqrt(t), 1.0f);
+}
+fragment float4 fs_t3986_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.270f, 0.180f));
+    
+    float2 z = in.uv * 2.8f - 1.4f;
+    float2 c = float2(-0.7f, 0.27015f);
+    int it = 0;
+    while (it < 20 && dot(z, z) < 4.0f) {
+        z = float2(z.x*z.x - z.y*z.y, 2.0f*z.x*z.y) + c;
+        it++;
+    }
+    float t = float(it) / 20.0f;
+    return float4(saturate(t*1.5f), saturate(t*0.8f), saturate(1.0f - t), 1.0f);
+}
+fragment float4 fs_t3987_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.270f, 0.180f));
+    
+    float2 p = in.uv * 4.0f;
+    float2 ip = floor(p), fp = fract(p);
+    float md = 8.0f;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float2 nb = float2(float(x), float(y));
+            uint hx = uint(int(ip.x + nb.x) + 64) * 374761393u + uint(int(ip.y + nb.y) + 64) * 668265263u; hx = (hx ^ (hx >> 13)) * 1274126177u; uint hy = hx * 2654435761u; float2 h = float2(float(hx & 1023u), float(hy & 1023u)) / 1024.0f;
+            float d = length(nb + h - fp);
+            md = min(md, d);
+        }
+    }
+    return float4(saturate(md), saturate(1.0f - md), 0.4f, 1.0f);
+}
+fragment float4 fs_t3988_w79(VOut in [[stage_in]]) {
+    in.uv = fract(in.uv + float2(0.270f, 0.180f));
+    
+    float v = 0.0f, amp = 0.5f;
+    float2 p = in.uv * 4.0f;
+    for (int o = 0; o < 4; ++o) {
+        float2 i = floor(p), f = fract(p);
+        f = f * f * (3.0f - 2.0f * f);
+        auto ih = [](int2 q) -> float { uint h = uint(q.x + 128) * 374761393u + uint(q.y + 128) * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return float(h & 1023u) / 1024.0f; };
+        float a = ih(int2(i)), b = ih(int2(i) + int2(1,0)), c = ih(int2(i) + int2(0,1)), d = ih(int2(i) + int2(1,1));
+        v += amp * mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        p *= 2.0f; amp *= 0.5f;
+    }
+    return float4(saturate(v), saturate(v*0.8f+0.1f), saturate(1.0f-v), 1.0f);
+}
+fragment float4 fs_smp_lod_w80(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4& p [[buffer(0)]]) {
+    return float4(t.sample(s, in.uv * p.y + p.zw, level(p.x)).rgb, 1.0f);
+}
+fragment float4 fs_smp_bias_w80(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4& p [[buffer(0)]]) {
+    return float4(t.sample(s, in.uv * p.y, bias(p.x)).rgb, 1.0f);
+}
+fragment float4 fs_smp_grad_w80(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4& p [[buffer(0)]]) {
+    return float4(t.sample(s, in.uv, gradient2d(float2(p.x, 0.0f), float2(0.0f, p.y))).rgb, 1.0f);
+}
+fragment float4 fs_smp_off_w80(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 a = t.sample(s, in.uv, int2(1, -1));
+    float4 b = t.sample(s, in.uv, int2(-1, 1));
+    return float4((a.rgb + b.rgb) * 0.5f, 1.0f);
+}
+fragment float4 fs_gather_f_w80(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float4 gx = t.gather(s, in.uv, int2(0), component::x);
+    float4 gy = t.gather(s, in.uv, int2(0), component::y);
+    return float4(dot(gx, float4(0.25f)), dot(gy, float4(0.25f)), 0.3f, 1.0f);
+}
+fragment float4 fs_gather_u_w80(VOut in [[stage_in]], texture2d<uint> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    uint4 g = t.gather(s, in.uv, int2(0), component::x);
+    float r = saturate(float(g.x + g.y + g.z + g.w) / 1020.0f);
+    return float4(r, 1.0f - r, 0.4f, 1.0f);
+}
+fragment float4 fs_gather_s_w80(VOut in [[stage_in]], texture2d<int> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    int4 g = t.gather(s, in.uv, int2(0), component::x);
+    float r = saturate(float(g.x + g.y + g.z + g.w + 256) / 512.0f);
+    return float4(r, 0.5f, 1.0f - r, 1.0f);
+}
+fragment float4 fs_dcmp_2d_w80(VOut in [[stage_in]], depth2d<float> d [[texture(0)]], sampler s [[sampler(0)]], constant float4& p [[buffer(0)]]) {
+    float v = d.sample_compare(s, in.uv, p.x);
+    return float4(v, v * 0.6f, 1.0f - v, 1.0f);
+}
+fragment float4 fs_smp_2da_w80(VOut in [[stage_in]], texture2d_array<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4& p [[buffer(0)]]) {
+    uint sl = uint(p.x) % max(t.get_array_size(), 1u);
+    return float4(t.sample(s, in.uv, sl, level(p.y)).rgb, 1.0f);
+}
+fragment float4 fs_smp_3d_w80(VOut in [[stage_in]], texture3d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4& p [[buffer(0)]]) {
+    return float4(t.sample(s, float3(in.uv, p.x)).rgb, 1.0f);
+}
+fragment float4 fs_smp_cube_w80(VOut in [[stage_in]], texturecube<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 q = in.uv * 2.0f - 1.0f;
+    return float4(t.sample(s, normalize(float3(q.x, q.y, 0.7f))).rgb, 1.0f);
+}
+struct W81VIn {
+    float2 pos [[attribute(0)]];
+    float4 col [[attribute(1)]];
+};
+struct W81VOut {
+    float4 pos [[position]];
+    float4 col;
+};
+struct W81VOutFlat {
+    float4 pos [[position]];
+    float4 col [[flat]];
+};
+vertex W81VOut vs_vfmt_w81(W81VIn in [[stage_in]], uint iid [[instance_id]], uint vid [[vertex_id]]) {
+    W81VOut o;
+    float ox = float(iid & 1u) * 0.4f - 0.2f;
+    float oy = float((iid >> 1u) & 1u) * 0.4f - 0.2f;
+    o.pos = float4(in.pos * 0.531f + float2(ox + 0.017f, oy + 0.013f), 0.0f, 1.0f);
+    o.col = float4(saturate(in.col.rgb + float3(float(iid)*0.12f, 0.0f, float(vid&3u)*0.05f)), 1.0f);
+    return o;
+}
+vertex W81VOutFlat vs_vflat_w81(W81VIn in [[stage_in]]) {
+    W81VOutFlat o;
+    o.pos = float4(in.pos, 0.0f, 1.0f);
+    o.col = in.col;
+    return o;
+}
+fragment float4 fs_vcol_w81(W81VOut in [[stage_in]]) { return in.col; }
+fragment float4 fs_vflat_w81(W81VOutFlat in [[stage_in]]) { return in.col; }
+vertex W81VOut vs_vtx_tex_w81(uint vid [[vertex_id]], texture2d<float> t [[texture(0)]]) {
+    float2 pts[3] = { float2(-0.8f, -0.8f), float2(0.8f, -0.8f), float2(0.0f, 0.8f) };
+    W81VOut o;
+    o.pos = float4(pts[vid % 3u], 0.0f, 1.0f);
+    o.col = float4(t.read(uint2(vid * 3u, vid * 2u)).rgb, 1.0f);
+    return o;
+}
+struct W82Mrt3 { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; float4 c2 [[color(2)]]; };
+fragment float4 fs_const_col_w82(VOut in [[stage_in]], constant float4& col [[buffer(0)]]) {
+    return float4(saturate(col.rgb * (0.5f + 0.5f * in.uv.x)), col.a);
+}
+fragment W82Mrt3 fs_mrt3_w82(VOut in [[stage_in]]) {
+    W82Mrt3 o;
+    o.c0 = float4(in.uv.x, in.uv.y, 0.2f, 1.0f);
+    o.c1 = float4(1.0f - in.uv.x, 0.5f, in.uv.y, 1.0f);
+    o.c2 = float4(0.3f, in.uv.x * in.uv.y, 0.9f, 1.0f);
+    return o;
+}
+fragment float4 fs_combine3_w82(VOut in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], texture2d<float> t2 [[texture(2)]], sampler s [[sampler(0)]]) {
+    return float4((t0.sample(s, in.uv).rgb + t1.sample(s, in.uv).rgb + t2.sample(s, in.uv).rgb) / 3.0f, 1.0f);
+}
+fragment float4 fs_prog_blend_w82(VOut in [[stage_in]], float4 dst [[color(0)]], constant float4& src [[buffer(0)]]) {
+    return float4(saturate(dst.rgb * 0.5f + src.rgb * 0.5f), 1.0f);
+}
+vertex VOut vs_zquad_w82(uint vid [[vertex_id]], constant float4& zrect [[buffer(0)]]) {
+    float2 q[6] = { float2(-1,-1), float2(1,-1), float2(1,1), float2(-1,-1), float2(1,1), float2(-1,1) };
+    float2 p = q[vid % 6u] * zrect.zw + zrect.xy;
+    VOut o;
+    o.pos = float4(p, zrect.x * 0.25f + 0.5f, 1.0f);
+    o.uv = q[vid % 6u] * 0.5f + 0.5f;
+    return o;
+}
+fragment float4 fs_t4389_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 1.000f + float2(0.000f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float r2 = dot(p, p);
+    if (r2 > 0.85f) return float4(0.05f, 0.06f, 0.1f, 1.0f);
+    float3 N = normalize(float3(p, sqrt(max(0.85f - r2, 0.001f))));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+    float3 L = normalize(float3(0.6f, 0.7f, 0.5f));
+    float3 H = normalize(V + L);
+    float rough = clamp(0.15f + in.uv.x * 0.7f, 0.1f, 0.95f);
+    float metal = step(0.5f, in.uv.y);
+    float3 albedo = float3(0.85f, 0.35f, 0.2f);
+    float3 F0 = mix(float3(0.04f), albedo, metal);
+    float a = rough * rough; float a2 = a * a;
+    float ndh = max(dot(N, H), 0.0f);
+    float denom = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    float D = a2 / (3.1415926f * denom * denom + 1e-5f);
+    float3 F = F0 + (1.0f - F0) * pow(1.0f - max(dot(H, V), 0.0f), 5.0f);
+    float k = (rough + 1.0f) * (rough + 1.0f) / 8.0f;
+    float ndv = max(dot(N, V), 0.001f), ndl = max(dot(N, L), 0.001f);
+    float G = (ndv / (ndv * (1.0f - k) + k)) * (ndl / (ndl * (1.0f - k) + k));
+    float3 spec = (D * F * G) / (4.0f * ndv * ndl + 1e-4f);
+    float3 kD = (1.0f - F) * (1.0f - metal);
+    float3 col = (kD * albedo / 3.1415926f + spec) * ndl * 2.5f + 0.05f * albedo;
+    col = col / (col + 1.0f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4390_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 1.000f + float2(0.000f));
+    
+    float3 x = float3(in.uv.x * 3.0f, in.uv.y * 2.5f, (in.uv.x + in.uv.y) * 1.5f);
+    float3 col = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4391_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 1.000f + float2(0.000f));
+    
+    float3 x = float3(in.uv.x * 4.0f, in.uv.y * 3.0f, 0.5f + in.uv.x);
+    float A = 0.15f, B = 0.50f, C = 0.10f, D = 0.20f, E = 0.02f, F = 0.30f;
+    float3 curr = ((x*(A*x+C*B)+D*E)/(x*(A*x+B)+D*F)) - E/F;
+    return float4(saturate(curr * 1.3f), 1.0f);
+}
+fragment float4 fs_t4392_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 1.000f + float2(0.000f));
+    
+    float2 eps = float2(1.0f / 64.0f, 1.0f / 64.0f);
+    auto fn = [](float2 u) { return sin(u.x * 14.0f) * cos(u.y * 14.0f) + step(0.5f, length(u - 0.5f)); };
+    float tl = fn(in.uv + float2(-eps.x, -eps.y)), t = fn(in.uv + float2(0, -eps.y)), tr = fn(in.uv + float2(eps.x, -eps.y));
+    float l  = fn(in.uv + float2(-eps.x, 0)),                                        r  = fn(in.uv + float2(eps.x, 0));
+    float bl = fn(in.uv + float2(-eps.x, eps.y)),  b = fn(in.uv + float2(0, eps.y)), br = fn(in.uv + float2(eps.x, eps.y));
+    float gx = -tl - 2.0f*l - bl + tr + 2.0f*r + br;
+    float gy = -tl - 2.0f*t - tr + bl + 2.0f*b + br;
+    float e = saturate(sqrt(gx*gx + gy*gy) * 0.5f);
+    return float4(e, e * 0.7f, 0.2f + e * 0.8f, 1.0f);
+}
+fragment float4 fs_t4393_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 1.000f + float2(0.000f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 n = normalize(float3(p, sqrt(max(1.0f - dot(p, p), 0.01f))));
+    float3 w = pow(abs(n), 4.0f); w /= (w.x + w.y + w.z + 1e-5f);
+    float cx = sin(n.y * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cy = sin(n.x * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cz = sin(n.x * 18.0f) * sin(n.y * 18.0f) * 0.5f + 0.5f;
+    return float4(saturate(float3(cx*w.x, cy*w.y, cz*w.z) * 2.0f), 1.0f);
+}
+fragment float4 fs_t4394_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 1.000f + float2(0.000f));
+    
+    float3 T = float3(1,0,0), B = float3(0,1,0), N = float3(0,0,1);
+    float3 tsN = normalize(float3(sin(in.uv.x * 20.0f) * 0.4f, cos(in.uv.y * 20.0f) * 0.4f, 1.0f));
+    float3 wsN = normalize(T * tsN.x + B * tsN.y + N * tsN.z);
+    float3 L = normalize(float3(0.4f, 0.6f, 0.7f));
+    float diff = max(dot(wsN, L), 0.0f);
+    float spec = pow(max(dot(reflect(-L, wsN), float3(0,0,1)), 0.0f), 16.0f);
+    return float4(saturate(float3(0.2f, 0.5f, 0.8f) * diff + spec * 0.6f), 1.0f);
+}
+fragment float4 fs_t4395_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 1.000f + float2(0.000f));
+    
+    float2 d = in.uv - 0.5f;
+    float vig = saturate(1.0f - dot(d, d) * 1.8f);
+    float r = sin((in.uv.x + 0.01f) * 15.0f) * 0.5f + 0.5f;
+    float g = sin(in.uv.x * 15.0f) * 0.5f + 0.5f;
+    float b = sin((in.uv.x - 0.01f) * 15.0f) * 0.5f + 0.5f;
+    uint gh = uint(in.uv.x * 64.0f) * 374761393u + uint(in.uv.y * 64.0f) * 668265263u; gh = (gh ^ (gh >> 13)) * 1274126177u; float gr = (float(gh & 255u) / 256.0f) * 0.08f;
+    return float4(saturate(float3(r, g, b) * vig + gr), 1.0f);
+}
+fragment float4 fs_t4396_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 1.000f + float2(0.000f));
+    
+    float phi = (in.uv.x - 0.5f) * 6.283185f;
+    float theta = (in.uv.y - 0.5f) * 3.141592f;
+    float3 dir = float3(cos(theta)*cos(phi), sin(theta), cos(theta)*sin(phi));
+    float3 sun = normalize(float3(0.6f, 0.35f, 0.5f));
+    float3 sky = mix(float3(0.6f, 0.75f, 0.95f), float3(0.1f, 0.25f, 0.6f), saturate(dir.y * 0.5f + 0.5f));
+    float sd = pow(max(dot(dir, sun), 0.0f), 32.0f);
+    return float4(saturate(sky + float3(1.0f, 0.85f, 0.6f) * sd), 1.0f);
+}
+fragment float4 fs_t4397_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 1.000f + float2(0.000f));
+    
+    float3 acc = float3(0.0f);
+    float2 offs[4] = { float2(0.02f,0.02f), float2(-0.02f,0.02f), float2(0.02f,-0.02f), float2(-0.02f,-0.02f) };
+    for (int i = 0; i < 4; ++i) {
+        float2 q = in.uv + offs[i] - 0.5f;
+        float glow = exp(-dot(q, q) * 18.0f);
+        acc += float3(1.0f, 0.6f, 0.25f) * glow;
+    }
+    return float4(saturate(acc * 0.35f), 1.0f);
+}
+fragment float4 fs_t4398_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 1.000f + float2(0.000f));
+    
+    const float bayer[16] = { 0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5 };
+    int bx = int(in.uv.x * 64.0f) & 3, by = int(in.uv.y * 64.0f) & 3;
+    float th = (bayer[by * 4 + bx] + 0.5f) / 16.0f;
+    float v = in.uv.x > th ? 1.0f : 0.0f;
+    return float4(v, in.uv.y, 1.0f - v * 0.5f, 1.0f);
+}
+fragment float4 fs_t4399_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.975f + float2(0.013f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float r2 = dot(p, p);
+    if (r2 > 0.85f) return float4(0.05f, 0.06f, 0.1f, 1.0f);
+    float3 N = normalize(float3(p, sqrt(max(0.85f - r2, 0.001f))));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+    float3 L = normalize(float3(0.6f, 0.7f, 0.5f));
+    float3 H = normalize(V + L);
+    float rough = clamp(0.15f + in.uv.x * 0.7f, 0.1f, 0.95f);
+    float metal = step(0.5f, in.uv.y);
+    float3 albedo = float3(0.85f, 0.35f, 0.2f);
+    float3 F0 = mix(float3(0.04f), albedo, metal);
+    float a = rough * rough; float a2 = a * a;
+    float ndh = max(dot(N, H), 0.0f);
+    float denom = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    float D = a2 / (3.1415926f * denom * denom + 1e-5f);
+    float3 F = F0 + (1.0f - F0) * pow(1.0f - max(dot(H, V), 0.0f), 5.0f);
+    float k = (rough + 1.0f) * (rough + 1.0f) / 8.0f;
+    float ndv = max(dot(N, V), 0.001f), ndl = max(dot(N, L), 0.001f);
+    float G = (ndv / (ndv * (1.0f - k) + k)) * (ndl / (ndl * (1.0f - k) + k));
+    float3 spec = (D * F * G) / (4.0f * ndv * ndl + 1e-4f);
+    float3 kD = (1.0f - F) * (1.0f - metal);
+    float3 col = (kD * albedo / 3.1415926f + spec) * ndl * 2.5f + 0.05f * albedo;
+    col = col / (col + 1.0f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4400_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.975f + float2(0.013f));
+    
+    float3 x = float3(in.uv.x * 3.0f, in.uv.y * 2.5f, (in.uv.x + in.uv.y) * 1.5f);
+    float3 col = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4401_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.975f + float2(0.013f));
+    
+    float3 x = float3(in.uv.x * 4.0f, in.uv.y * 3.0f, 0.5f + in.uv.x);
+    float A = 0.15f, B = 0.50f, C = 0.10f, D = 0.20f, E = 0.02f, F = 0.30f;
+    float3 curr = ((x*(A*x+C*B)+D*E)/(x*(A*x+B)+D*F)) - E/F;
+    return float4(saturate(curr * 1.3f), 1.0f);
+}
+fragment float4 fs_t4402_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.975f + float2(0.013f));
+    
+    float2 eps = float2(1.0f / 64.0f, 1.0f / 64.0f);
+    auto fn = [](float2 u) { return sin(u.x * 14.0f) * cos(u.y * 14.0f) + step(0.5f, length(u - 0.5f)); };
+    float tl = fn(in.uv + float2(-eps.x, -eps.y)), t = fn(in.uv + float2(0, -eps.y)), tr = fn(in.uv + float2(eps.x, -eps.y));
+    float l  = fn(in.uv + float2(-eps.x, 0)),                                        r  = fn(in.uv + float2(eps.x, 0));
+    float bl = fn(in.uv + float2(-eps.x, eps.y)),  b = fn(in.uv + float2(0, eps.y)), br = fn(in.uv + float2(eps.x, eps.y));
+    float gx = -tl - 2.0f*l - bl + tr + 2.0f*r + br;
+    float gy = -tl - 2.0f*t - tr + bl + 2.0f*b + br;
+    float e = saturate(sqrt(gx*gx + gy*gy) * 0.5f);
+    return float4(e, e * 0.7f, 0.2f + e * 0.8f, 1.0f);
+}
+fragment float4 fs_t4403_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.975f + float2(0.013f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 n = normalize(float3(p, sqrt(max(1.0f - dot(p, p), 0.01f))));
+    float3 w = pow(abs(n), 4.0f); w /= (w.x + w.y + w.z + 1e-5f);
+    float cx = sin(n.y * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cy = sin(n.x * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cz = sin(n.x * 18.0f) * sin(n.y * 18.0f) * 0.5f + 0.5f;
+    return float4(saturate(float3(cx*w.x, cy*w.y, cz*w.z) * 2.0f), 1.0f);
+}
+fragment float4 fs_t4404_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.975f + float2(0.013f));
+    
+    float3 T = float3(1,0,0), B = float3(0,1,0), N = float3(0,0,1);
+    float3 tsN = normalize(float3(sin(in.uv.x * 20.0f) * 0.4f, cos(in.uv.y * 20.0f) * 0.4f, 1.0f));
+    float3 wsN = normalize(T * tsN.x + B * tsN.y + N * tsN.z);
+    float3 L = normalize(float3(0.4f, 0.6f, 0.7f));
+    float diff = max(dot(wsN, L), 0.0f);
+    float spec = pow(max(dot(reflect(-L, wsN), float3(0,0,1)), 0.0f), 16.0f);
+    return float4(saturate(float3(0.2f, 0.5f, 0.8f) * diff + spec * 0.6f), 1.0f);
+}
+fragment float4 fs_t4405_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.975f + float2(0.013f));
+    
+    float2 d = in.uv - 0.5f;
+    float vig = saturate(1.0f - dot(d, d) * 1.8f);
+    float r = sin((in.uv.x + 0.01f) * 15.0f) * 0.5f + 0.5f;
+    float g = sin(in.uv.x * 15.0f) * 0.5f + 0.5f;
+    float b = sin((in.uv.x - 0.01f) * 15.0f) * 0.5f + 0.5f;
+    uint gh = uint(in.uv.x * 64.0f) * 374761393u + uint(in.uv.y * 64.0f) * 668265263u; gh = (gh ^ (gh >> 13)) * 1274126177u; float gr = (float(gh & 255u) / 256.0f) * 0.08f;
+    return float4(saturate(float3(r, g, b) * vig + gr), 1.0f);
+}
+fragment float4 fs_t4406_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.975f + float2(0.013f));
+    
+    float phi = (in.uv.x - 0.5f) * 6.283185f;
+    float theta = (in.uv.y - 0.5f) * 3.141592f;
+    float3 dir = float3(cos(theta)*cos(phi), sin(theta), cos(theta)*sin(phi));
+    float3 sun = normalize(float3(0.6f, 0.35f, 0.5f));
+    float3 sky = mix(float3(0.6f, 0.75f, 0.95f), float3(0.1f, 0.25f, 0.6f), saturate(dir.y * 0.5f + 0.5f));
+    float sd = pow(max(dot(dir, sun), 0.0f), 32.0f);
+    return float4(saturate(sky + float3(1.0f, 0.85f, 0.6f) * sd), 1.0f);
+}
+fragment float4 fs_t4407_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.975f + float2(0.013f));
+    
+    float3 acc = float3(0.0f);
+    float2 offs[4] = { float2(0.02f,0.02f), float2(-0.02f,0.02f), float2(0.02f,-0.02f), float2(-0.02f,-0.02f) };
+    for (int i = 0; i < 4; ++i) {
+        float2 q = in.uv + offs[i] - 0.5f;
+        float glow = exp(-dot(q, q) * 18.0f);
+        acc += float3(1.0f, 0.6f, 0.25f) * glow;
+    }
+    return float4(saturate(acc * 0.35f), 1.0f);
+}
+fragment float4 fs_t4408_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.975f + float2(0.013f));
+    
+    const float bayer[16] = { 0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5 };
+    int bx = int(in.uv.x * 64.0f) & 3, by = int(in.uv.y * 64.0f) & 3;
+    float th = (bayer[by * 4 + bx] + 0.5f) / 16.0f;
+    float v = in.uv.x > th ? 1.0f : 0.0f;
+    return float4(v, in.uv.y, 1.0f - v * 0.5f, 1.0f);
+}
+fragment float4 fs_t4409_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.950f + float2(0.025f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float r2 = dot(p, p);
+    if (r2 > 0.85f) return float4(0.05f, 0.06f, 0.1f, 1.0f);
+    float3 N = normalize(float3(p, sqrt(max(0.85f - r2, 0.001f))));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+    float3 L = normalize(float3(0.6f, 0.7f, 0.5f));
+    float3 H = normalize(V + L);
+    float rough = clamp(0.15f + in.uv.x * 0.7f, 0.1f, 0.95f);
+    float metal = step(0.5f, in.uv.y);
+    float3 albedo = float3(0.85f, 0.35f, 0.2f);
+    float3 F0 = mix(float3(0.04f), albedo, metal);
+    float a = rough * rough; float a2 = a * a;
+    float ndh = max(dot(N, H), 0.0f);
+    float denom = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    float D = a2 / (3.1415926f * denom * denom + 1e-5f);
+    float3 F = F0 + (1.0f - F0) * pow(1.0f - max(dot(H, V), 0.0f), 5.0f);
+    float k = (rough + 1.0f) * (rough + 1.0f) / 8.0f;
+    float ndv = max(dot(N, V), 0.001f), ndl = max(dot(N, L), 0.001f);
+    float G = (ndv / (ndv * (1.0f - k) + k)) * (ndl / (ndl * (1.0f - k) + k));
+    float3 spec = (D * F * G) / (4.0f * ndv * ndl + 1e-4f);
+    float3 kD = (1.0f - F) * (1.0f - metal);
+    float3 col = (kD * albedo / 3.1415926f + spec) * ndl * 2.5f + 0.05f * albedo;
+    col = col / (col + 1.0f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4410_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.950f + float2(0.025f));
+    
+    float3 x = float3(in.uv.x * 3.0f, in.uv.y * 2.5f, (in.uv.x + in.uv.y) * 1.5f);
+    float3 col = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4411_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.950f + float2(0.025f));
+    
+    float3 x = float3(in.uv.x * 4.0f, in.uv.y * 3.0f, 0.5f + in.uv.x);
+    float A = 0.15f, B = 0.50f, C = 0.10f, D = 0.20f, E = 0.02f, F = 0.30f;
+    float3 curr = ((x*(A*x+C*B)+D*E)/(x*(A*x+B)+D*F)) - E/F;
+    return float4(saturate(curr * 1.3f), 1.0f);
+}
+fragment float4 fs_t4412_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.950f + float2(0.025f));
+    
+    float2 eps = float2(1.0f / 64.0f, 1.0f / 64.0f);
+    auto fn = [](float2 u) { return sin(u.x * 14.0f) * cos(u.y * 14.0f) + step(0.5f, length(u - 0.5f)); };
+    float tl = fn(in.uv + float2(-eps.x, -eps.y)), t = fn(in.uv + float2(0, -eps.y)), tr = fn(in.uv + float2(eps.x, -eps.y));
+    float l  = fn(in.uv + float2(-eps.x, 0)),                                        r  = fn(in.uv + float2(eps.x, 0));
+    float bl = fn(in.uv + float2(-eps.x, eps.y)),  b = fn(in.uv + float2(0, eps.y)), br = fn(in.uv + float2(eps.x, eps.y));
+    float gx = -tl - 2.0f*l - bl + tr + 2.0f*r + br;
+    float gy = -tl - 2.0f*t - tr + bl + 2.0f*b + br;
+    float e = saturate(sqrt(gx*gx + gy*gy) * 0.5f);
+    return float4(e, e * 0.7f, 0.2f + e * 0.8f, 1.0f);
+}
+fragment float4 fs_t4413_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.950f + float2(0.025f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 n = normalize(float3(p, sqrt(max(1.0f - dot(p, p), 0.01f))));
+    float3 w = pow(abs(n), 4.0f); w /= (w.x + w.y + w.z + 1e-5f);
+    float cx = sin(n.y * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cy = sin(n.x * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cz = sin(n.x * 18.0f) * sin(n.y * 18.0f) * 0.5f + 0.5f;
+    return float4(saturate(float3(cx*w.x, cy*w.y, cz*w.z) * 2.0f), 1.0f);
+}
+fragment float4 fs_t4414_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.950f + float2(0.025f));
+    
+    float3 T = float3(1,0,0), B = float3(0,1,0), N = float3(0,0,1);
+    float3 tsN = normalize(float3(sin(in.uv.x * 20.0f) * 0.4f, cos(in.uv.y * 20.0f) * 0.4f, 1.0f));
+    float3 wsN = normalize(T * tsN.x + B * tsN.y + N * tsN.z);
+    float3 L = normalize(float3(0.4f, 0.6f, 0.7f));
+    float diff = max(dot(wsN, L), 0.0f);
+    float spec = pow(max(dot(reflect(-L, wsN), float3(0,0,1)), 0.0f), 16.0f);
+    return float4(saturate(float3(0.2f, 0.5f, 0.8f) * diff + spec * 0.6f), 1.0f);
+}
+fragment float4 fs_t4415_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.950f + float2(0.025f));
+    
+    float2 d = in.uv - 0.5f;
+    float vig = saturate(1.0f - dot(d, d) * 1.8f);
+    float r = sin((in.uv.x + 0.01f) * 15.0f) * 0.5f + 0.5f;
+    float g = sin(in.uv.x * 15.0f) * 0.5f + 0.5f;
+    float b = sin((in.uv.x - 0.01f) * 15.0f) * 0.5f + 0.5f;
+    uint gh = uint(in.uv.x * 64.0f) * 374761393u + uint(in.uv.y * 64.0f) * 668265263u; gh = (gh ^ (gh >> 13)) * 1274126177u; float gr = (float(gh & 255u) / 256.0f) * 0.08f;
+    return float4(saturate(float3(r, g, b) * vig + gr), 1.0f);
+}
+fragment float4 fs_t4416_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.950f + float2(0.025f));
+    
+    float phi = (in.uv.x - 0.5f) * 6.283185f;
+    float theta = (in.uv.y - 0.5f) * 3.141592f;
+    float3 dir = float3(cos(theta)*cos(phi), sin(theta), cos(theta)*sin(phi));
+    float3 sun = normalize(float3(0.6f, 0.35f, 0.5f));
+    float3 sky = mix(float3(0.6f, 0.75f, 0.95f), float3(0.1f, 0.25f, 0.6f), saturate(dir.y * 0.5f + 0.5f));
+    float sd = pow(max(dot(dir, sun), 0.0f), 32.0f);
+    return float4(saturate(sky + float3(1.0f, 0.85f, 0.6f) * sd), 1.0f);
+}
+fragment float4 fs_t4417_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.950f + float2(0.025f));
+    
+    float3 acc = float3(0.0f);
+    float2 offs[4] = { float2(0.02f,0.02f), float2(-0.02f,0.02f), float2(0.02f,-0.02f), float2(-0.02f,-0.02f) };
+    for (int i = 0; i < 4; ++i) {
+        float2 q = in.uv + offs[i] - 0.5f;
+        float glow = exp(-dot(q, q) * 18.0f);
+        acc += float3(1.0f, 0.6f, 0.25f) * glow;
+    }
+    return float4(saturate(acc * 0.35f), 1.0f);
+}
+fragment float4 fs_t4418_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.950f + float2(0.025f));
+    
+    const float bayer[16] = { 0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5 };
+    int bx = int(in.uv.x * 64.0f) & 3, by = int(in.uv.y * 64.0f) & 3;
+    float th = (bayer[by * 4 + bx] + 0.5f) / 16.0f;
+    float v = in.uv.x > th ? 1.0f : 0.0f;
+    return float4(v, in.uv.y, 1.0f - v * 0.5f, 1.0f);
+}
+fragment float4 fs_t4419_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.925f + float2(0.038f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float r2 = dot(p, p);
+    if (r2 > 0.85f) return float4(0.05f, 0.06f, 0.1f, 1.0f);
+    float3 N = normalize(float3(p, sqrt(max(0.85f - r2, 0.001f))));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+    float3 L = normalize(float3(0.6f, 0.7f, 0.5f));
+    float3 H = normalize(V + L);
+    float rough = clamp(0.15f + in.uv.x * 0.7f, 0.1f, 0.95f);
+    float metal = step(0.5f, in.uv.y);
+    float3 albedo = float3(0.85f, 0.35f, 0.2f);
+    float3 F0 = mix(float3(0.04f), albedo, metal);
+    float a = rough * rough; float a2 = a * a;
+    float ndh = max(dot(N, H), 0.0f);
+    float denom = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    float D = a2 / (3.1415926f * denom * denom + 1e-5f);
+    float3 F = F0 + (1.0f - F0) * pow(1.0f - max(dot(H, V), 0.0f), 5.0f);
+    float k = (rough + 1.0f) * (rough + 1.0f) / 8.0f;
+    float ndv = max(dot(N, V), 0.001f), ndl = max(dot(N, L), 0.001f);
+    float G = (ndv / (ndv * (1.0f - k) + k)) * (ndl / (ndl * (1.0f - k) + k));
+    float3 spec = (D * F * G) / (4.0f * ndv * ndl + 1e-4f);
+    float3 kD = (1.0f - F) * (1.0f - metal);
+    float3 col = (kD * albedo / 3.1415926f + spec) * ndl * 2.5f + 0.05f * albedo;
+    col = col / (col + 1.0f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4420_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.925f + float2(0.038f));
+    
+    float3 x = float3(in.uv.x * 3.0f, in.uv.y * 2.5f, (in.uv.x + in.uv.y) * 1.5f);
+    float3 col = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4421_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.925f + float2(0.038f));
+    
+    float3 x = float3(in.uv.x * 4.0f, in.uv.y * 3.0f, 0.5f + in.uv.x);
+    float A = 0.15f, B = 0.50f, C = 0.10f, D = 0.20f, E = 0.02f, F = 0.30f;
+    float3 curr = ((x*(A*x+C*B)+D*E)/(x*(A*x+B)+D*F)) - E/F;
+    return float4(saturate(curr * 1.3f), 1.0f);
+}
+fragment float4 fs_t4422_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.925f + float2(0.038f));
+    
+    float2 eps = float2(1.0f / 64.0f, 1.0f / 64.0f);
+    auto fn = [](float2 u) { return sin(u.x * 14.0f) * cos(u.y * 14.0f) + step(0.5f, length(u - 0.5f)); };
+    float tl = fn(in.uv + float2(-eps.x, -eps.y)), t = fn(in.uv + float2(0, -eps.y)), tr = fn(in.uv + float2(eps.x, -eps.y));
+    float l  = fn(in.uv + float2(-eps.x, 0)),                                        r  = fn(in.uv + float2(eps.x, 0));
+    float bl = fn(in.uv + float2(-eps.x, eps.y)),  b = fn(in.uv + float2(0, eps.y)), br = fn(in.uv + float2(eps.x, eps.y));
+    float gx = -tl - 2.0f*l - bl + tr + 2.0f*r + br;
+    float gy = -tl - 2.0f*t - tr + bl + 2.0f*b + br;
+    float e = saturate(sqrt(gx*gx + gy*gy) * 0.5f);
+    return float4(e, e * 0.7f, 0.2f + e * 0.8f, 1.0f);
+}
+fragment float4 fs_t4423_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.925f + float2(0.038f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 n = normalize(float3(p, sqrt(max(1.0f - dot(p, p), 0.01f))));
+    float3 w = pow(abs(n), 4.0f); w /= (w.x + w.y + w.z + 1e-5f);
+    float cx = sin(n.y * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cy = sin(n.x * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cz = sin(n.x * 18.0f) * sin(n.y * 18.0f) * 0.5f + 0.5f;
+    return float4(saturate(float3(cx*w.x, cy*w.y, cz*w.z) * 2.0f), 1.0f);
+}
+fragment float4 fs_t4424_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.925f + float2(0.038f));
+    
+    float3 T = float3(1,0,0), B = float3(0,1,0), N = float3(0,0,1);
+    float3 tsN = normalize(float3(sin(in.uv.x * 20.0f) * 0.4f, cos(in.uv.y * 20.0f) * 0.4f, 1.0f));
+    float3 wsN = normalize(T * tsN.x + B * tsN.y + N * tsN.z);
+    float3 L = normalize(float3(0.4f, 0.6f, 0.7f));
+    float diff = max(dot(wsN, L), 0.0f);
+    float spec = pow(max(dot(reflect(-L, wsN), float3(0,0,1)), 0.0f), 16.0f);
+    return float4(saturate(float3(0.2f, 0.5f, 0.8f) * diff + spec * 0.6f), 1.0f);
+}
+fragment float4 fs_t4425_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.925f + float2(0.038f));
+    
+    float2 d = in.uv - 0.5f;
+    float vig = saturate(1.0f - dot(d, d) * 1.8f);
+    float r = sin((in.uv.x + 0.01f) * 15.0f) * 0.5f + 0.5f;
+    float g = sin(in.uv.x * 15.0f) * 0.5f + 0.5f;
+    float b = sin((in.uv.x - 0.01f) * 15.0f) * 0.5f + 0.5f;
+    uint gh = uint(in.uv.x * 64.0f) * 374761393u + uint(in.uv.y * 64.0f) * 668265263u; gh = (gh ^ (gh >> 13)) * 1274126177u; float gr = (float(gh & 255u) / 256.0f) * 0.08f;
+    return float4(saturate(float3(r, g, b) * vig + gr), 1.0f);
+}
+fragment float4 fs_t4426_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.925f + float2(0.038f));
+    
+    float phi = (in.uv.x - 0.5f) * 6.283185f;
+    float theta = (in.uv.y - 0.5f) * 3.141592f;
+    float3 dir = float3(cos(theta)*cos(phi), sin(theta), cos(theta)*sin(phi));
+    float3 sun = normalize(float3(0.6f, 0.35f, 0.5f));
+    float3 sky = mix(float3(0.6f, 0.75f, 0.95f), float3(0.1f, 0.25f, 0.6f), saturate(dir.y * 0.5f + 0.5f));
+    float sd = pow(max(dot(dir, sun), 0.0f), 32.0f);
+    return float4(saturate(sky + float3(1.0f, 0.85f, 0.6f) * sd), 1.0f);
+}
+fragment float4 fs_t4427_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.925f + float2(0.038f));
+    
+    float3 acc = float3(0.0f);
+    float2 offs[4] = { float2(0.02f,0.02f), float2(-0.02f,0.02f), float2(0.02f,-0.02f), float2(-0.02f,-0.02f) };
+    for (int i = 0; i < 4; ++i) {
+        float2 q = in.uv + offs[i] - 0.5f;
+        float glow = exp(-dot(q, q) * 18.0f);
+        acc += float3(1.0f, 0.6f, 0.25f) * glow;
+    }
+    return float4(saturate(acc * 0.35f), 1.0f);
+}
+fragment float4 fs_t4428_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.925f + float2(0.038f));
+    
+    const float bayer[16] = { 0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5 };
+    int bx = int(in.uv.x * 64.0f) & 3, by = int(in.uv.y * 64.0f) & 3;
+    float th = (bayer[by * 4 + bx] + 0.5f) / 16.0f;
+    float v = in.uv.x > th ? 1.0f : 0.0f;
+    return float4(v, in.uv.y, 1.0f - v * 0.5f, 1.0f);
+}
+fragment float4 fs_t4429_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.900f + float2(0.050f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float r2 = dot(p, p);
+    if (r2 > 0.85f) return float4(0.05f, 0.06f, 0.1f, 1.0f);
+    float3 N = normalize(float3(p, sqrt(max(0.85f - r2, 0.001f))));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+    float3 L = normalize(float3(0.6f, 0.7f, 0.5f));
+    float3 H = normalize(V + L);
+    float rough = clamp(0.15f + in.uv.x * 0.7f, 0.1f, 0.95f);
+    float metal = step(0.5f, in.uv.y);
+    float3 albedo = float3(0.85f, 0.35f, 0.2f);
+    float3 F0 = mix(float3(0.04f), albedo, metal);
+    float a = rough * rough; float a2 = a * a;
+    float ndh = max(dot(N, H), 0.0f);
+    float denom = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    float D = a2 / (3.1415926f * denom * denom + 1e-5f);
+    float3 F = F0 + (1.0f - F0) * pow(1.0f - max(dot(H, V), 0.0f), 5.0f);
+    float k = (rough + 1.0f) * (rough + 1.0f) / 8.0f;
+    float ndv = max(dot(N, V), 0.001f), ndl = max(dot(N, L), 0.001f);
+    float G = (ndv / (ndv * (1.0f - k) + k)) * (ndl / (ndl * (1.0f - k) + k));
+    float3 spec = (D * F * G) / (4.0f * ndv * ndl + 1e-4f);
+    float3 kD = (1.0f - F) * (1.0f - metal);
+    float3 col = (kD * albedo / 3.1415926f + spec) * ndl * 2.5f + 0.05f * albedo;
+    col = col / (col + 1.0f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4430_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.900f + float2(0.050f));
+    
+    float3 x = float3(in.uv.x * 3.0f, in.uv.y * 2.5f, (in.uv.x + in.uv.y) * 1.5f);
+    float3 col = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4431_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.900f + float2(0.050f));
+    
+    float3 x = float3(in.uv.x * 4.0f, in.uv.y * 3.0f, 0.5f + in.uv.x);
+    float A = 0.15f, B = 0.50f, C = 0.10f, D = 0.20f, E = 0.02f, F = 0.30f;
+    float3 curr = ((x*(A*x+C*B)+D*E)/(x*(A*x+B)+D*F)) - E/F;
+    return float4(saturate(curr * 1.3f), 1.0f);
+}
+fragment float4 fs_t4432_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.900f + float2(0.050f));
+    
+    float2 eps = float2(1.0f / 64.0f, 1.0f / 64.0f);
+    auto fn = [](float2 u) { return sin(u.x * 14.0f) * cos(u.y * 14.0f) + step(0.5f, length(u - 0.5f)); };
+    float tl = fn(in.uv + float2(-eps.x, -eps.y)), t = fn(in.uv + float2(0, -eps.y)), tr = fn(in.uv + float2(eps.x, -eps.y));
+    float l  = fn(in.uv + float2(-eps.x, 0)),                                        r  = fn(in.uv + float2(eps.x, 0));
+    float bl = fn(in.uv + float2(-eps.x, eps.y)),  b = fn(in.uv + float2(0, eps.y)), br = fn(in.uv + float2(eps.x, eps.y));
+    float gx = -tl - 2.0f*l - bl + tr + 2.0f*r + br;
+    float gy = -tl - 2.0f*t - tr + bl + 2.0f*b + br;
+    float e = saturate(sqrt(gx*gx + gy*gy) * 0.5f);
+    return float4(e, e * 0.7f, 0.2f + e * 0.8f, 1.0f);
+}
+fragment float4 fs_t4433_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.900f + float2(0.050f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 n = normalize(float3(p, sqrt(max(1.0f - dot(p, p), 0.01f))));
+    float3 w = pow(abs(n), 4.0f); w /= (w.x + w.y + w.z + 1e-5f);
+    float cx = sin(n.y * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cy = sin(n.x * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cz = sin(n.x * 18.0f) * sin(n.y * 18.0f) * 0.5f + 0.5f;
+    return float4(saturate(float3(cx*w.x, cy*w.y, cz*w.z) * 2.0f), 1.0f);
+}
+fragment float4 fs_t4434_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.900f + float2(0.050f));
+    
+    float3 T = float3(1,0,0), B = float3(0,1,0), N = float3(0,0,1);
+    float3 tsN = normalize(float3(sin(in.uv.x * 20.0f) * 0.4f, cos(in.uv.y * 20.0f) * 0.4f, 1.0f));
+    float3 wsN = normalize(T * tsN.x + B * tsN.y + N * tsN.z);
+    float3 L = normalize(float3(0.4f, 0.6f, 0.7f));
+    float diff = max(dot(wsN, L), 0.0f);
+    float spec = pow(max(dot(reflect(-L, wsN), float3(0,0,1)), 0.0f), 16.0f);
+    return float4(saturate(float3(0.2f, 0.5f, 0.8f) * diff + spec * 0.6f), 1.0f);
+}
+fragment float4 fs_t4435_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.900f + float2(0.050f));
+    
+    float2 d = in.uv - 0.5f;
+    float vig = saturate(1.0f - dot(d, d) * 1.8f);
+    float r = sin((in.uv.x + 0.01f) * 15.0f) * 0.5f + 0.5f;
+    float g = sin(in.uv.x * 15.0f) * 0.5f + 0.5f;
+    float b = sin((in.uv.x - 0.01f) * 15.0f) * 0.5f + 0.5f;
+    uint gh = uint(in.uv.x * 64.0f) * 374761393u + uint(in.uv.y * 64.0f) * 668265263u; gh = (gh ^ (gh >> 13)) * 1274126177u; float gr = (float(gh & 255u) / 256.0f) * 0.08f;
+    return float4(saturate(float3(r, g, b) * vig + gr), 1.0f);
+}
+fragment float4 fs_t4436_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.900f + float2(0.050f));
+    
+    float phi = (in.uv.x - 0.5f) * 6.283185f;
+    float theta = (in.uv.y - 0.5f) * 3.141592f;
+    float3 dir = float3(cos(theta)*cos(phi), sin(theta), cos(theta)*sin(phi));
+    float3 sun = normalize(float3(0.6f, 0.35f, 0.5f));
+    float3 sky = mix(float3(0.6f, 0.75f, 0.95f), float3(0.1f, 0.25f, 0.6f), saturate(dir.y * 0.5f + 0.5f));
+    float sd = pow(max(dot(dir, sun), 0.0f), 32.0f);
+    return float4(saturate(sky + float3(1.0f, 0.85f, 0.6f) * sd), 1.0f);
+}
+fragment float4 fs_t4437_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.900f + float2(0.050f));
+    
+    float3 acc = float3(0.0f);
+    float2 offs[4] = { float2(0.02f,0.02f), float2(-0.02f,0.02f), float2(0.02f,-0.02f), float2(-0.02f,-0.02f) };
+    for (int i = 0; i < 4; ++i) {
+        float2 q = in.uv + offs[i] - 0.5f;
+        float glow = exp(-dot(q, q) * 18.0f);
+        acc += float3(1.0f, 0.6f, 0.25f) * glow;
+    }
+    return float4(saturate(acc * 0.35f), 1.0f);
+}
+fragment float4 fs_t4438_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.900f + float2(0.050f));
+    
+    const float bayer[16] = { 0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5 };
+    int bx = int(in.uv.x * 64.0f) & 3, by = int(in.uv.y * 64.0f) & 3;
+    float th = (bayer[by * 4 + bx] + 0.5f) / 16.0f;
+    float v = in.uv.x > th ? 1.0f : 0.0f;
+    return float4(v, in.uv.y, 1.0f - v * 0.5f, 1.0f);
+}
+fragment float4 fs_t4439_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.875f + float2(0.062f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float r2 = dot(p, p);
+    if (r2 > 0.85f) return float4(0.05f, 0.06f, 0.1f, 1.0f);
+    float3 N = normalize(float3(p, sqrt(max(0.85f - r2, 0.001f))));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+    float3 L = normalize(float3(0.6f, 0.7f, 0.5f));
+    float3 H = normalize(V + L);
+    float rough = clamp(0.15f + in.uv.x * 0.7f, 0.1f, 0.95f);
+    float metal = step(0.5f, in.uv.y);
+    float3 albedo = float3(0.85f, 0.35f, 0.2f);
+    float3 F0 = mix(float3(0.04f), albedo, metal);
+    float a = rough * rough; float a2 = a * a;
+    float ndh = max(dot(N, H), 0.0f);
+    float denom = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    float D = a2 / (3.1415926f * denom * denom + 1e-5f);
+    float3 F = F0 + (1.0f - F0) * pow(1.0f - max(dot(H, V), 0.0f), 5.0f);
+    float k = (rough + 1.0f) * (rough + 1.0f) / 8.0f;
+    float ndv = max(dot(N, V), 0.001f), ndl = max(dot(N, L), 0.001f);
+    float G = (ndv / (ndv * (1.0f - k) + k)) * (ndl / (ndl * (1.0f - k) + k));
+    float3 spec = (D * F * G) / (4.0f * ndv * ndl + 1e-4f);
+    float3 kD = (1.0f - F) * (1.0f - metal);
+    float3 col = (kD * albedo / 3.1415926f + spec) * ndl * 2.5f + 0.05f * albedo;
+    col = col / (col + 1.0f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4440_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.875f + float2(0.062f));
+    
+    float3 x = float3(in.uv.x * 3.0f, in.uv.y * 2.5f, (in.uv.x + in.uv.y) * 1.5f);
+    float3 col = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4441_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.875f + float2(0.062f));
+    
+    float3 x = float3(in.uv.x * 4.0f, in.uv.y * 3.0f, 0.5f + in.uv.x);
+    float A = 0.15f, B = 0.50f, C = 0.10f, D = 0.20f, E = 0.02f, F = 0.30f;
+    float3 curr = ((x*(A*x+C*B)+D*E)/(x*(A*x+B)+D*F)) - E/F;
+    return float4(saturate(curr * 1.3f), 1.0f);
+}
+fragment float4 fs_t4442_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.875f + float2(0.062f));
+    
+    float2 eps = float2(1.0f / 64.0f, 1.0f / 64.0f);
+    auto fn = [](float2 u) { return sin(u.x * 14.0f) * cos(u.y * 14.0f) + step(0.5f, length(u - 0.5f)); };
+    float tl = fn(in.uv + float2(-eps.x, -eps.y)), t = fn(in.uv + float2(0, -eps.y)), tr = fn(in.uv + float2(eps.x, -eps.y));
+    float l  = fn(in.uv + float2(-eps.x, 0)),                                        r  = fn(in.uv + float2(eps.x, 0));
+    float bl = fn(in.uv + float2(-eps.x, eps.y)),  b = fn(in.uv + float2(0, eps.y)), br = fn(in.uv + float2(eps.x, eps.y));
+    float gx = -tl - 2.0f*l - bl + tr + 2.0f*r + br;
+    float gy = -tl - 2.0f*t - tr + bl + 2.0f*b + br;
+    float e = saturate(sqrt(gx*gx + gy*gy) * 0.5f);
+    return float4(e, e * 0.7f, 0.2f + e * 0.8f, 1.0f);
+}
+fragment float4 fs_t4443_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.875f + float2(0.062f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 n = normalize(float3(p, sqrt(max(1.0f - dot(p, p), 0.01f))));
+    float3 w = pow(abs(n), 4.0f); w /= (w.x + w.y + w.z + 1e-5f);
+    float cx = sin(n.y * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cy = sin(n.x * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cz = sin(n.x * 18.0f) * sin(n.y * 18.0f) * 0.5f + 0.5f;
+    return float4(saturate(float3(cx*w.x, cy*w.y, cz*w.z) * 2.0f), 1.0f);
+}
+fragment float4 fs_t4444_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.875f + float2(0.062f));
+    
+    float3 T = float3(1,0,0), B = float3(0,1,0), N = float3(0,0,1);
+    float3 tsN = normalize(float3(sin(in.uv.x * 20.0f) * 0.4f, cos(in.uv.y * 20.0f) * 0.4f, 1.0f));
+    float3 wsN = normalize(T * tsN.x + B * tsN.y + N * tsN.z);
+    float3 L = normalize(float3(0.4f, 0.6f, 0.7f));
+    float diff = max(dot(wsN, L), 0.0f);
+    float spec = pow(max(dot(reflect(-L, wsN), float3(0,0,1)), 0.0f), 16.0f);
+    return float4(saturate(float3(0.2f, 0.5f, 0.8f) * diff + spec * 0.6f), 1.0f);
+}
+fragment float4 fs_t4445_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.875f + float2(0.062f));
+    
+    float2 d = in.uv - 0.5f;
+    float vig = saturate(1.0f - dot(d, d) * 1.8f);
+    float r = sin((in.uv.x + 0.01f) * 15.0f) * 0.5f + 0.5f;
+    float g = sin(in.uv.x * 15.0f) * 0.5f + 0.5f;
+    float b = sin((in.uv.x - 0.01f) * 15.0f) * 0.5f + 0.5f;
+    uint gh = uint(in.uv.x * 64.0f) * 374761393u + uint(in.uv.y * 64.0f) * 668265263u; gh = (gh ^ (gh >> 13)) * 1274126177u; float gr = (float(gh & 255u) / 256.0f) * 0.08f;
+    return float4(saturate(float3(r, g, b) * vig + gr), 1.0f);
+}
+fragment float4 fs_t4446_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.875f + float2(0.062f));
+    
+    float phi = (in.uv.x - 0.5f) * 6.283185f;
+    float theta = (in.uv.y - 0.5f) * 3.141592f;
+    float3 dir = float3(cos(theta)*cos(phi), sin(theta), cos(theta)*sin(phi));
+    float3 sun = normalize(float3(0.6f, 0.35f, 0.5f));
+    float3 sky = mix(float3(0.6f, 0.75f, 0.95f), float3(0.1f, 0.25f, 0.6f), saturate(dir.y * 0.5f + 0.5f));
+    float sd = pow(max(dot(dir, sun), 0.0f), 32.0f);
+    return float4(saturate(sky + float3(1.0f, 0.85f, 0.6f) * sd), 1.0f);
+}
+fragment float4 fs_t4447_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.875f + float2(0.062f));
+    
+    float3 acc = float3(0.0f);
+    float2 offs[4] = { float2(0.02f,0.02f), float2(-0.02f,0.02f), float2(0.02f,-0.02f), float2(-0.02f,-0.02f) };
+    for (int i = 0; i < 4; ++i) {
+        float2 q = in.uv + offs[i] - 0.5f;
+        float glow = exp(-dot(q, q) * 18.0f);
+        acc += float3(1.0f, 0.6f, 0.25f) * glow;
+    }
+    return float4(saturate(acc * 0.35f), 1.0f);
+}
+fragment float4 fs_t4448_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.875f + float2(0.062f));
+    
+    const float bayer[16] = { 0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5 };
+    int bx = int(in.uv.x * 64.0f) & 3, by = int(in.uv.y * 64.0f) & 3;
+    float th = (bayer[by * 4 + bx] + 0.5f) / 16.0f;
+    float v = in.uv.x > th ? 1.0f : 0.0f;
+    return float4(v, in.uv.y, 1.0f - v * 0.5f, 1.0f);
+}
+fragment float4 fs_t4449_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.850f + float2(0.075f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float r2 = dot(p, p);
+    if (r2 > 0.85f) return float4(0.05f, 0.06f, 0.1f, 1.0f);
+    float3 N = normalize(float3(p, sqrt(max(0.85f - r2, 0.001f))));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+    float3 L = normalize(float3(0.6f, 0.7f, 0.5f));
+    float3 H = normalize(V + L);
+    float rough = clamp(0.15f + in.uv.x * 0.7f, 0.1f, 0.95f);
+    float metal = step(0.5f, in.uv.y);
+    float3 albedo = float3(0.85f, 0.35f, 0.2f);
+    float3 F0 = mix(float3(0.04f), albedo, metal);
+    float a = rough * rough; float a2 = a * a;
+    float ndh = max(dot(N, H), 0.0f);
+    float denom = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    float D = a2 / (3.1415926f * denom * denom + 1e-5f);
+    float3 F = F0 + (1.0f - F0) * pow(1.0f - max(dot(H, V), 0.0f), 5.0f);
+    float k = (rough + 1.0f) * (rough + 1.0f) / 8.0f;
+    float ndv = max(dot(N, V), 0.001f), ndl = max(dot(N, L), 0.001f);
+    float G = (ndv / (ndv * (1.0f - k) + k)) * (ndl / (ndl * (1.0f - k) + k));
+    float3 spec = (D * F * G) / (4.0f * ndv * ndl + 1e-4f);
+    float3 kD = (1.0f - F) * (1.0f - metal);
+    float3 col = (kD * albedo / 3.1415926f + spec) * ndl * 2.5f + 0.05f * albedo;
+    col = col / (col + 1.0f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4450_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.850f + float2(0.075f));
+    
+    float3 x = float3(in.uv.x * 3.0f, in.uv.y * 2.5f, (in.uv.x + in.uv.y) * 1.5f);
+    float3 col = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4451_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.850f + float2(0.075f));
+    
+    float3 x = float3(in.uv.x * 4.0f, in.uv.y * 3.0f, 0.5f + in.uv.x);
+    float A = 0.15f, B = 0.50f, C = 0.10f, D = 0.20f, E = 0.02f, F = 0.30f;
+    float3 curr = ((x*(A*x+C*B)+D*E)/(x*(A*x+B)+D*F)) - E/F;
+    return float4(saturate(curr * 1.3f), 1.0f);
+}
+fragment float4 fs_t4452_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.850f + float2(0.075f));
+    
+    float2 eps = float2(1.0f / 64.0f, 1.0f / 64.0f);
+    auto fn = [](float2 u) { return sin(u.x * 14.0f) * cos(u.y * 14.0f) + step(0.5f, length(u - 0.5f)); };
+    float tl = fn(in.uv + float2(-eps.x, -eps.y)), t = fn(in.uv + float2(0, -eps.y)), tr = fn(in.uv + float2(eps.x, -eps.y));
+    float l  = fn(in.uv + float2(-eps.x, 0)),                                        r  = fn(in.uv + float2(eps.x, 0));
+    float bl = fn(in.uv + float2(-eps.x, eps.y)),  b = fn(in.uv + float2(0, eps.y)), br = fn(in.uv + float2(eps.x, eps.y));
+    float gx = -tl - 2.0f*l - bl + tr + 2.0f*r + br;
+    float gy = -tl - 2.0f*t - tr + bl + 2.0f*b + br;
+    float e = saturate(sqrt(gx*gx + gy*gy) * 0.5f);
+    return float4(e, e * 0.7f, 0.2f + e * 0.8f, 1.0f);
+}
+fragment float4 fs_t4453_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.850f + float2(0.075f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 n = normalize(float3(p, sqrt(max(1.0f - dot(p, p), 0.01f))));
+    float3 w = pow(abs(n), 4.0f); w /= (w.x + w.y + w.z + 1e-5f);
+    float cx = sin(n.y * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cy = sin(n.x * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cz = sin(n.x * 18.0f) * sin(n.y * 18.0f) * 0.5f + 0.5f;
+    return float4(saturate(float3(cx*w.x, cy*w.y, cz*w.z) * 2.0f), 1.0f);
+}
+fragment float4 fs_t4454_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.850f + float2(0.075f));
+    
+    float3 T = float3(1,0,0), B = float3(0,1,0), N = float3(0,0,1);
+    float3 tsN = normalize(float3(sin(in.uv.x * 20.0f) * 0.4f, cos(in.uv.y * 20.0f) * 0.4f, 1.0f));
+    float3 wsN = normalize(T * tsN.x + B * tsN.y + N * tsN.z);
+    float3 L = normalize(float3(0.4f, 0.6f, 0.7f));
+    float diff = max(dot(wsN, L), 0.0f);
+    float spec = pow(max(dot(reflect(-L, wsN), float3(0,0,1)), 0.0f), 16.0f);
+    return float4(saturate(float3(0.2f, 0.5f, 0.8f) * diff + spec * 0.6f), 1.0f);
+}
+fragment float4 fs_t4455_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.850f + float2(0.075f));
+    
+    float2 d = in.uv - 0.5f;
+    float vig = saturate(1.0f - dot(d, d) * 1.8f);
+    float r = sin((in.uv.x + 0.01f) * 15.0f) * 0.5f + 0.5f;
+    float g = sin(in.uv.x * 15.0f) * 0.5f + 0.5f;
+    float b = sin((in.uv.x - 0.01f) * 15.0f) * 0.5f + 0.5f;
+    uint gh = uint(in.uv.x * 64.0f) * 374761393u + uint(in.uv.y * 64.0f) * 668265263u; gh = (gh ^ (gh >> 13)) * 1274126177u; float gr = (float(gh & 255u) / 256.0f) * 0.08f;
+    return float4(saturate(float3(r, g, b) * vig + gr), 1.0f);
+}
+fragment float4 fs_t4456_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.850f + float2(0.075f));
+    
+    float phi = (in.uv.x - 0.5f) * 6.283185f;
+    float theta = (in.uv.y - 0.5f) * 3.141592f;
+    float3 dir = float3(cos(theta)*cos(phi), sin(theta), cos(theta)*sin(phi));
+    float3 sun = normalize(float3(0.6f, 0.35f, 0.5f));
+    float3 sky = mix(float3(0.6f, 0.75f, 0.95f), float3(0.1f, 0.25f, 0.6f), saturate(dir.y * 0.5f + 0.5f));
+    float sd = pow(max(dot(dir, sun), 0.0f), 32.0f);
+    return float4(saturate(sky + float3(1.0f, 0.85f, 0.6f) * sd), 1.0f);
+}
+fragment float4 fs_t4457_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.850f + float2(0.075f));
+    
+    float3 acc = float3(0.0f);
+    float2 offs[4] = { float2(0.02f,0.02f), float2(-0.02f,0.02f), float2(0.02f,-0.02f), float2(-0.02f,-0.02f) };
+    for (int i = 0; i < 4; ++i) {
+        float2 q = in.uv + offs[i] - 0.5f;
+        float glow = exp(-dot(q, q) * 18.0f);
+        acc += float3(1.0f, 0.6f, 0.25f) * glow;
+    }
+    return float4(saturate(acc * 0.35f), 1.0f);
+}
+fragment float4 fs_t4458_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.850f + float2(0.075f));
+    
+    const float bayer[16] = { 0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5 };
+    int bx = int(in.uv.x * 64.0f) & 3, by = int(in.uv.y * 64.0f) & 3;
+    float th = (bayer[by * 4 + bx] + 0.5f) / 16.0f;
+    float v = in.uv.x > th ? 1.0f : 0.0f;
+    return float4(v, in.uv.y, 1.0f - v * 0.5f, 1.0f);
+}
+fragment float4 fs_t4459_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.825f + float2(0.088f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float r2 = dot(p, p);
+    if (r2 > 0.85f) return float4(0.05f, 0.06f, 0.1f, 1.0f);
+    float3 N = normalize(float3(p, sqrt(max(0.85f - r2, 0.001f))));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+    float3 L = normalize(float3(0.6f, 0.7f, 0.5f));
+    float3 H = normalize(V + L);
+    float rough = clamp(0.15f + in.uv.x * 0.7f, 0.1f, 0.95f);
+    float metal = step(0.5f, in.uv.y);
+    float3 albedo = float3(0.85f, 0.35f, 0.2f);
+    float3 F0 = mix(float3(0.04f), albedo, metal);
+    float a = rough * rough; float a2 = a * a;
+    float ndh = max(dot(N, H), 0.0f);
+    float denom = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    float D = a2 / (3.1415926f * denom * denom + 1e-5f);
+    float3 F = F0 + (1.0f - F0) * pow(1.0f - max(dot(H, V), 0.0f), 5.0f);
+    float k = (rough + 1.0f) * (rough + 1.0f) / 8.0f;
+    float ndv = max(dot(N, V), 0.001f), ndl = max(dot(N, L), 0.001f);
+    float G = (ndv / (ndv * (1.0f - k) + k)) * (ndl / (ndl * (1.0f - k) + k));
+    float3 spec = (D * F * G) / (4.0f * ndv * ndl + 1e-4f);
+    float3 kD = (1.0f - F) * (1.0f - metal);
+    float3 col = (kD * albedo / 3.1415926f + spec) * ndl * 2.5f + 0.05f * albedo;
+    col = col / (col + 1.0f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4460_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.825f + float2(0.088f));
+    
+    float3 x = float3(in.uv.x * 3.0f, in.uv.y * 2.5f, (in.uv.x + in.uv.y) * 1.5f);
+    float3 col = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
+    return float4(saturate(col), 1.0f);
+}
+fragment float4 fs_t4461_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.825f + float2(0.088f));
+    
+    float3 x = float3(in.uv.x * 4.0f, in.uv.y * 3.0f, 0.5f + in.uv.x);
+    float A = 0.15f, B = 0.50f, C = 0.10f, D = 0.20f, E = 0.02f, F = 0.30f;
+    float3 curr = ((x*(A*x+C*B)+D*E)/(x*(A*x+B)+D*F)) - E/F;
+    return float4(saturate(curr * 1.3f), 1.0f);
+}
+fragment float4 fs_t4462_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.825f + float2(0.088f));
+    
+    float2 eps = float2(1.0f / 64.0f, 1.0f / 64.0f);
+    auto fn = [](float2 u) { return sin(u.x * 14.0f) * cos(u.y * 14.0f) + step(0.5f, length(u - 0.5f)); };
+    float tl = fn(in.uv + float2(-eps.x, -eps.y)), t = fn(in.uv + float2(0, -eps.y)), tr = fn(in.uv + float2(eps.x, -eps.y));
+    float l  = fn(in.uv + float2(-eps.x, 0)),                                        r  = fn(in.uv + float2(eps.x, 0));
+    float bl = fn(in.uv + float2(-eps.x, eps.y)),  b = fn(in.uv + float2(0, eps.y)), br = fn(in.uv + float2(eps.x, eps.y));
+    float gx = -tl - 2.0f*l - bl + tr + 2.0f*r + br;
+    float gy = -tl - 2.0f*t - tr + bl + 2.0f*b + br;
+    float e = saturate(sqrt(gx*gx + gy*gy) * 0.5f);
+    return float4(e, e * 0.7f, 0.2f + e * 0.8f, 1.0f);
+}
+fragment float4 fs_t4463_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.825f + float2(0.088f));
+    
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 n = normalize(float3(p, sqrt(max(1.0f - dot(p, p), 0.01f))));
+    float3 w = pow(abs(n), 4.0f); w /= (w.x + w.y + w.z + 1e-5f);
+    float cx = sin(n.y * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cy = sin(n.x * 18.0f) * sin(n.z * 18.0f) * 0.5f + 0.5f;
+    float cz = sin(n.x * 18.0f) * sin(n.y * 18.0f) * 0.5f + 0.5f;
+    return float4(saturate(float3(cx*w.x, cy*w.y, cz*w.z) * 2.0f), 1.0f);
+}
+fragment float4 fs_t4464_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.825f + float2(0.088f));
+    
+    float3 T = float3(1,0,0), B = float3(0,1,0), N = float3(0,0,1);
+    float3 tsN = normalize(float3(sin(in.uv.x * 20.0f) * 0.4f, cos(in.uv.y * 20.0f) * 0.4f, 1.0f));
+    float3 wsN = normalize(T * tsN.x + B * tsN.y + N * tsN.z);
+    float3 L = normalize(float3(0.4f, 0.6f, 0.7f));
+    float diff = max(dot(wsN, L), 0.0f);
+    float spec = pow(max(dot(reflect(-L, wsN), float3(0,0,1)), 0.0f), 16.0f);
+    return float4(saturate(float3(0.2f, 0.5f, 0.8f) * diff + spec * 0.6f), 1.0f);
+}
+fragment float4 fs_t4465_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.825f + float2(0.088f));
+    
+    float2 d = in.uv - 0.5f;
+    float vig = saturate(1.0f - dot(d, d) * 1.8f);
+    float r = sin((in.uv.x + 0.01f) * 15.0f) * 0.5f + 0.5f;
+    float g = sin(in.uv.x * 15.0f) * 0.5f + 0.5f;
+    float b = sin((in.uv.x - 0.01f) * 15.0f) * 0.5f + 0.5f;
+    uint gh = uint(in.uv.x * 64.0f) * 374761393u + uint(in.uv.y * 64.0f) * 668265263u; gh = (gh ^ (gh >> 13)) * 1274126177u; float gr = (float(gh & 255u) / 256.0f) * 0.08f;
+    return float4(saturate(float3(r, g, b) * vig + gr), 1.0f);
+}
+fragment float4 fs_t4466_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.825f + float2(0.088f));
+    
+    float phi = (in.uv.x - 0.5f) * 6.283185f;
+    float theta = (in.uv.y - 0.5f) * 3.141592f;
+    float3 dir = float3(cos(theta)*cos(phi), sin(theta), cos(theta)*sin(phi));
+    float3 sun = normalize(float3(0.6f, 0.35f, 0.5f));
+    float3 sky = mix(float3(0.6f, 0.75f, 0.95f), float3(0.1f, 0.25f, 0.6f), saturate(dir.y * 0.5f + 0.5f));
+    float sd = pow(max(dot(dir, sun), 0.0f), 32.0f);
+    return float4(saturate(sky + float3(1.0f, 0.85f, 0.6f) * sd), 1.0f);
+}
+fragment float4 fs_t4467_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.825f + float2(0.088f));
+    
+    float3 acc = float3(0.0f);
+    float2 offs[4] = { float2(0.02f,0.02f), float2(-0.02f,0.02f), float2(0.02f,-0.02f), float2(-0.02f,-0.02f) };
+    for (int i = 0; i < 4; ++i) {
+        float2 q = in.uv + offs[i] - 0.5f;
+        float glow = exp(-dot(q, q) * 18.0f);
+        acc += float3(1.0f, 0.6f, 0.25f) * glow;
+    }
+    return float4(saturate(acc * 0.35f), 1.0f);
+}
+fragment float4 fs_t4468_w84(VOut in [[stage_in]]) {
+    in.uv = saturate(in.uv * 0.825f + float2(0.088f));
+    
+    const float bayer[16] = { 0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5 };
+    int bx = int(in.uv.x * 64.0f) & 3, by = int(in.uv.y * 64.0f) & 3;
+    float th = (bayer[by * 4 + bx] + 0.5f) / 16.0f;
+    float v = in.uv.x > th ? 1.0f : 0.0f;
+    return float4(v, in.uv.y, 1.0f - v * 0.5f, 1.0f);
+}
+fragment float4 fs_deferred_lit_w84(VOut in [[stage_in]], texture2d<float> alb [[texture(0)]], texture2d<float> nrm [[texture(1)]], sampler s [[sampler(0)]], constant float4& lp [[buffer(0)]]) {
+    float3 a = alb.sample(s, in.uv).rgb;
+    float3 n = normalize(nrm.sample(s, in.uv).rgb * 2.0f - 1.0f);
+    float3 l = normalize(lp.xyz);
+    float ndl = max(dot(n, l), 0.0f);
+    float3 col = a * (0.15f + 0.85f * ndl) + float3(0.25f) * pow(max(dot(reflect(-l, n), float3(0,0,1)), 0.0f), 12.0f);
+    return float4(saturate(col), 1.0f);
+}
