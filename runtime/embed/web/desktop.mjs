@@ -40,6 +40,7 @@ export class Desktop {
   #ratio = 1;
   #hover = 0; // the window the pointer is in
   #pointer = {x: 0, y: 0};
+  #keys = new Set(); // the keys held (evdev codes)
   #pressed = 0; // buttons held, and the window that has them
   #grab = 0;
   #drag = null; // {id, dx, dy}: a window the guest asked to move
@@ -385,11 +386,17 @@ export class Desktop {
     case 'key': {
       const code = evdevKey(message.code);
       if (code === undefined || !this.#focus) break;
+      if (message.pressed) this.#keys.add(code);
+      else this.#keys.delete(code);
       const modifiers = (message.shift ? MOD_SHIFT : 0) | (message.ctrl ? MOD_CTRL : 0) | (message.alt ? MOD_ALT : 0) |
                         (message.meta ? MOD_META : 0);
       this.#vmia.key(this.#focus, code, message.pressed, modifiers, message.capsLock ? MOD_LOCK : 0);
       break;
     }
+    case 'keys_up':
+      for (const code of this.#keys) if (this.#focus) this.#vmia.key(this.#focus, code, false, 0, 0);
+      this.#keys.clear();
+      break;
     case 'ime_preedit':
       if (this.#focus && typeof this.#vmia.imePreedit === 'function') {
         const text = String(message.text || '');

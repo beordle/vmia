@@ -404,6 +404,9 @@ struct WaylandCompositor {
     uint32_t next_serial;
     uint32_t next_server_id;
     int64_t keymap_fd; // WaylandIo's file of kUsQwertyKeymap, -1 for none
+    // The keys held down (evdev codes, a bit each). A host's keyboard repeats a held key's press (a
+    // browser's keydown, macOS's keyDown); a client repeats it itself (repeat_info) and is told once.
+    uint32_t keys_down[256 / 32];
     uint32_t keymap_size;
     int64_t dmabuf_table_fd; // WaylandIo's file of zwp_linux_dmabuf_feedback_v1 format_table
     uint32_t dmabuf_table_size;
@@ -2784,6 +2787,41 @@ static void send_pointer_frame(WlClient *c, uint32_t pid) {
     }
 }
 
+// Whether the press or release is news to the client: a held key's repeated press is not.
+static int key_changes(WaylandCompositor *comp, uint32_t key, int pressed) {
+    if (key >= 32 * sizeof comp->keys_down / sizeof comp->keys_down[0]) return 1;
+    uint32_t *word = &comp->keys_down[key / 32];
+    const uint32_t bit = 1u << (key % 32);
+    if (!pressed) {
+        *word &= ~bit;
+        return 1; // held since before a snapshot, perhaps, whose restore knows of no key
+    }
+    if (*word & bit) return 0;
+    *word |= bit;
+    return 1;
+}
+
+// Keyboard `kid` enters `s`: wl_keyboard.leave of where it was, then enter with the keys held.
+static void keyboard_enter(WlClient *c, uint32_t kid, const WlSurface *s) {
+    if (c->keyboard_focus_surface && obj_find(c, c->keyboard_focus_surface)) {
+        WlMsg lv;
+        msg_begin(&lv, kid, 2);
+        msg_u32(&lv, ++c->comp->next_serial);
+        msg_u32(&lv, c->keyboard_focus_surface);
+        client_send(c, &lv);
+    }
+    uint32_t held[32 * sizeof c->comp->keys_down / sizeof c->comp->keys_down[0]];
+    size_t count = 0;
+    for (uint32_t key = 0; key < sizeof held / sizeof held[0]; ++key)
+        if (c->comp->keys_down[key / 32] >> (key % 32) & 1) held[count++] = key;
+    WlMsg en;
+    msg_begin(&en, kid, 1);
+    msg_u32(&en, ++c->comp->next_serial);
+    msg_u32(&en, s->obj_id);
+    msg_array(&en, held, count * sizeof held[0]);
+    client_send(c, &en);
+}
+
 static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
     if (ev->kind == EV_CLIPBOARD_CHANGED) {
         for (size_t ci = 0; ci < WL_MAX_CLIENTS; ++ci) {
@@ -3085,26 +3123,14 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
     }
 
     case EV_FOCUS:
+        // The host tells of no key let go of while another program has its keyboard.
+        if (!ev->u1) memset(comp->keys_down, 0, sizeof comp->keys_down);
         if (!ev->u1 && c->popup_press.win_id == s->win_id) c->popup_press.surface_id = 0;
         if (!ev->u1 && c->resize_press_window == s->win_id) c->resize_press_window = 0;
         for (size_t i = 0; i < c->keyboard_count; ++i) {
             uint32_t kid = c->keyboard_ids[i];
             if (ev->u1) {
-                if (c->keyboard_focus_surface != s->obj_id) {
-                    if (c->keyboard_focus_surface && obj_find(c, c->keyboard_focus_surface)) {
-                        WlMsg lv;
-                        msg_begin(&lv, kid, 2); // wl_keyboard.leave old
-                        msg_u32(&lv, ++comp->next_serial);
-                        msg_u32(&lv, c->keyboard_focus_surface);
-                        client_send(c, &lv);
-                    }
-                    WlMsg en;
-                    msg_begin(&en, kid, 1); // wl_keyboard.enter
-                    msg_u32(&en, ++comp->next_serial);
-                    msg_u32(&en, s->obj_id);
-                    msg_array(&en, NULL, 0);
-                    client_send(c, &en);
-                }
+                if (c->keyboard_focus_surface != s->obj_id) keyboard_enter(c, kid, s);
             } else if (c->keyboard_focus_surface == s->obj_id) {
                 WlMsg lv;
                 msg_begin(&lv, kid, 2); // wl_keyboard.leave
@@ -3207,18 +3233,13 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
         }
         break;
 
-    case EV_KEY:
+    case EV_KEY: {
+        if (c->keyboard_focus_surface != s->obj_id) // before the key is counted as held
+            for (size_t i = 0; i < c->keyboard_count; ++i) keyboard_enter(c, c->keyboard_ids[i], s);
+        if (c->keyboard_count) c->keyboard_focus_surface = s->obj_id;
+        if (!key_changes(comp, ev->u1, ev->u2 != 0)) break;
         for (size_t i = 0; i < c->keyboard_count; ++i) {
             uint32_t kid = c->keyboard_ids[i];
-            if (c->keyboard_focus_surface != s->obj_id) {
-                WlMsg en;
-                msg_begin(&en, kid, 1);
-                msg_u32(&en, ++comp->next_serial);
-                msg_u32(&en, s->obj_id);
-                msg_array(&en, NULL, 0);
-                client_send(c, &en);
-                c->keyboard_focus_surface = s->obj_id;
-            }
             WlMsg md;
             msg_begin(&md, kid, 4); // modifiers
             msg_u32(&md, ++comp->next_serial);
@@ -3237,6 +3258,7 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
             client_send(c, &k);
         }
         break;
+    }
 
     case EV_MINIMIZED:
         if (s->xdg_toplevel_id && s->minimized != (int)ev->u1) {

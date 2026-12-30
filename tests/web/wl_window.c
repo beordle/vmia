@@ -1,7 +1,7 @@
 /* A Wayland client written against the wire protocol alone, with no libwayland, for the page's
  * desktop check (tests/web/page.mjs): one xdg toplevel of 240x160 in blue. A button pressed on
  * it turns it green; each pointer button and key it is given is printed on stdout
- * ("wl_window: button 272", "wl_window: key 30"); Escape ends it.
+ * ("wl_window: button 272", "wl_window: key 30", "wl_window: released 30"); Escape ends it.
  *
  * Built static by tests/web/run.sh: zig cc -target x86_64-linux-musl -static. */
 #define _GNU_SOURCE
@@ -199,6 +199,8 @@ static void on_event(uint32_t object, uint32_t opcode, const uint32_t *body, siz
         if (opcode == 3 && body[3] == 1) { /* key, pressed */
             say("wl_window: key %u\n", body[2]);
             if (body[2] == KEY_ESC) done = 1;
+        } else if (opcode == 3) {
+            say("wl_window: released %u\n", body[2]);
         }
         break;
     }

@@ -65,7 +65,10 @@ Worker 的 `OffscreenCanvas`，在同一个 Worker 里画：帧从模块内存�
   Wine 对不能改大小的窗口这样发）不会：拉大它，程序仍按原来的尺寸理解指针的坐标。指针按住时
   抓住那个窗口。页面的输入（`pointer`、`button`、`wheel`、`key`）从主线程发来，键按
   `KeyboardEvent.code` 查 `keys.mjs` 换成 evdev 码，修饰键按 xkb 的位（Shift 1、Lock 2、Control 4、
-  Mod1 8、Mod4 64）。
+  Mod1 8、Mod4 64）。按住一个键时浏览器和 macOS 会一再报告按下；Wayland 的客户端自己重复
+  （`wl_keyboard.repeat_info`），所以合成器记着哪些键按着（`keys_down`），重复的按下不转发，
+  `wl_keyboard.enter` 里报告按着的键。键盘离开桌面后松键不会再来，页面这时替它松开
+  （`keys_up`）。检查 H 验证这两件事。
 - 画用 `setTimeout` 节流到 16 毫秒一次，不用 `requestAnimationFrame`：Chromium 里 Worker 忙着跑 guest
   时，`requestAnimationFrame` 的回调只来了一次，之后再不来。
 - 无头 Chromium 的 WebGPU 要 `--enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan
