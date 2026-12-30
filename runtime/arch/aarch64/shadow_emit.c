@@ -2166,6 +2166,17 @@ void aarch64_page_take_offsets(AArch64ShadowPage *page, AArch64OffsetMap offsets
     page->offsets = offsets;
 }
 
+void aarch64_page_borrow_offsets(AArch64ShadowPage *page, AArch64OffsetMap offsets, uint64_t generation) {
+    page->generation = generation;
+    page->lookup_gen = FN_LOOKUP_GEN_NEVER;
+    if (offsets.compact) {
+        page->compact = *offsets.compact;
+        offsets.compact = &page->compact;
+        page->lookup_gen = generation;
+    }
+    page->offsets = offsets;
+}
+
 void aarch64_page_free_offsets(AArch64ShadowPage *page) {
     free(page->offsets.words16);
     free(page->offsets.words32);

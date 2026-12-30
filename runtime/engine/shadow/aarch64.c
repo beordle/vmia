@@ -135,6 +135,7 @@ struct AArch64ShadowSpace {
     // The engine runs the threaded tier, not translated code ("The threaded tier").
     int threaded;
     ShadowSlab patch_pool;
+    ShadowSlab page_pool;
 };
 
 static _Thread_local size_t host_scopes, blocked_scopes;
@@ -309,10 +310,12 @@ static void free_bank(AArch64ShadowSpace *engine, CodeBank *bank) {
     AArch64ShadowPage *page = atomic_load_explicit(&bank->pages, memory_order_relaxed);
     while (page) {
         AArch64ShadowPage *next = page->next_in_bank;
-        aarch64_page_free_offsets(page);
-        free(page->stub_pcs);
+        if (!page->borrowed_meta) {
+            aarch64_page_free_offsets(page);
+            free(page->stub_pcs);
+        }
         free(page->snapshot);
-        free(page);
+        shadow_slab_free(&engine->page_pool, page);
         page = next;
     }
     shadow_code_bank_remove(&engine->spaces, bank->slot);
@@ -1060,7 +1063,7 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
         if (made) return -1;
         return share_publish_locked(engine, space, unit, region, head, &res, digest, out);
     }
-    AArch64ShadowPage *page = made ? NULL : calloc(1, sizeof(*page));
+    AArch64ShadowPage *page = made ? NULL : shadow_slab_alloc(&engine->page_pool, sizeof(*page));
     if (!page) {
         if (!made) free_translation(&res);
         free(copy);
@@ -1846,6 +1849,7 @@ void aarch64_shadow_reset(AArch64ShadowSpace *engine) {
         retire_bank(engine, bank);
     collect_banks(engine);
     shadow_slab_destroy(&engine->patch_pool);
+    if (!atomic_load(&engine->banks)) shadow_slab_destroy(&engine->page_pool);
     share_reset_locked(engine);
     drop_return_stacks(engine);
 }
@@ -1900,6 +1904,7 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     shadow_translations_forked(&engine->translations);
     shadow_code_spaces_reset(&engine->spaces);
     shadow_slab_destroy(&engine->patch_pool);
+    shadow_slab_destroy(&engine->page_pool);
     memset(engine->own_spaces, 0, sizeof(engine->own_spaces));
     // The banks went, shared ones' records with them: the child does not share.
     memset(engine->shared_banks, 0, sizeof(engine->shared_banks));
@@ -2172,27 +2177,21 @@ static AArch64ShadowPage *share_keep_locked(AArch64ShadowSpace *engine, uint64_t
     const AArch64UnitMeta *meta = aarch64_unit_meta(code, hit->entry->code_bytes);
     const unsigned char *tables = (const unsigned char *)(meta + 1);
     size_t offset_bytes = aarch64_unit_offset_bytes(meta->offsets);
-    size_t stub_bytes = meta->stub_pc_count * sizeof(AArch64LowStubPC);
-    AArch64ShadowPage *page = calloc(1, sizeof(*page));
-    void *map = malloc(offset_bytes);
-    AArch64LowStubPC *stubs = stub_bytes ? malloc(stub_bytes) : NULL;
-    if (!page || !map || (stub_bytes && !stubs)) {
-        free(page);
-        free(map);
-        free(stubs);
-        return NULL;
-    }
-    memcpy(map, tables, offset_bytes);
-    if (stub_bytes) memcpy(stubs, tables + offset_bytes, stub_bytes);
+    AArch64LowStubPC *stubs = meta->stub_pc_count
+                                  ? (AArch64LowStubPC *)(uintptr_t)(tables + offset_bytes)
+                                  : NULL;
+    AArch64ShadowPage *page = shadow_slab_alloc(&engine->page_pool, sizeof(*page));
+    if (!page) return NULL;
     uint64_t gen = atomic_fetch_add_explicit(&engine->next_gen, 1, memory_order_acq_rel) + 1;
     *page = (AArch64ShadowPage){
         .guest_page = unit, .shadow_base = code, .shadow_bytes = meta->total_bytes,
         .main_code_bytes = meta->main_code_bytes, .stub_pcs = stubs, .stub_pc_count = meta->stub_pc_count,
         .immutable = 1, .bank = bank, .next_in_bank = atomic_load_explicit(&bank->pages, memory_order_relaxed),
         .share_region = hit->fixed ? 0 : region, // no link from shared code to the image ("Made ahead of time")
+        .borrowed_meta = 1,
     };
     memcpy(page->digest, meta->digest, sizeof(page->digest));
-    aarch64_page_take_offsets(page, aarch64_unit_offsets(meta->offsets, map), gen);
+    aarch64_page_borrow_offsets(page, aarch64_unit_offsets(meta->offsets, (void *)(uintptr_t)tables), gen);
     bank->live_bytes += page->shadow_bytes;
     atomic_store_explicit(&bank->pages, page, memory_order_release);
     AArch64ShadowPage **link = cached_unit(engine, unit);

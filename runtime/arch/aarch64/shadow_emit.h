@@ -71,6 +71,9 @@ typedef struct AArch64ShadowPage {
     // Direct branches and inline sites currently linked into this unit; undone in O(in-degree)
     // when evicted from the table (write-watch drop_code, IC IVAU verify_code, invalidate, retire).
     struct AArch64DirectPatch *in_patches;
+    // Non-zero when offsets (non-compact) and stub_pcs point directly into an immutable shared/AOT
+    // bank rather than heap copies owned by this page record.
+    uint8_t borrowed_meta;
 } AArch64ShadowPage;
 
 _Static_assert(offsetof(AArch64ShadowPage, compact) == FN_PAGE_COMPACT, "FN_PAGE_COMPACT");
@@ -413,6 +416,7 @@ int aarch64_build_bank_header(void *header_buf, size_t header_bytes);
 // the page must not change after): a compact map is copied into the page, where translated code's
 // inline lookups read it, and freed. aarch64_page_free_offsets frees what the page then holds.
 void aarch64_page_take_offsets(AArch64ShadowPage *page, AArch64OffsetMap offsets, uint64_t generation);
+void aarch64_page_borrow_offsets(AArch64ShadowPage *page, AArch64OffsetMap offsets, uint64_t generation);
 void aarch64_page_free_offsets(AArch64ShadowPage *page);
 // 0; 1 when the code does not fit in req->max_code_bytes, though it may in more room (at most
 // FN_MAX_TRANSLATION_WORDS words); -1 when the page cannot be translated.
