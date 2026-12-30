@@ -6,6 +6,7 @@
 
 #include "check.h"
 #include "linux_errno.h"
+#include "core/gpu/virgl_wire.h"
 #include "core/gpu/virtgpu.h"
 #include "core/host_memory.h"
 #include "core/instance/instance.h"
@@ -67,13 +68,14 @@ static struct {
     HostGpuResource made; // the last resource
     uint64_t made_size;
     uint32_t last_capset;
-    unsigned char *backing[8];
+    unsigned char *backing[16];
     unsigned char seen; // the first byte of the backing in the last transfer to the host
     char commands[64];
     uint64_t fence;
     uint32_t blob_context, blob_commands;
     uint64_t blob, blob_size;
     int refuses; // the next submission
+    int destroyed_then; // `destroyed` when the last submission came
     int no_context;
 } fake;
 
@@ -132,6 +134,7 @@ static int transfer(void *ctx, uint32_t context, uint32_t resource, int to_host,
 }
 static int submit(void *ctx, uint32_t context, const void *commands, uint32_t size, uint64_t fence) {
     (void)ctx, (void)context;
+    fake.destroyed_then = fake.destroyed;
     if (fake.refuses) return -LINUX_ENOMEM;
     memcpy(fake.commands, commands, size < sizeof(fake.commands) ? size : sizeof(fake.commands));
     fake.fence = fence;
@@ -467,6 +470,43 @@ static void test_host_blob(void) {
     CHECK_EQ(guest_fd_close(&table, fd), 0);
 }
 
+// A buffer that a virgl context draws from is there until the context lets go of it, also when the
+// guest closed its last handle, and until the host has the commands that let go.
+static void draw_from(int fd, uint32_t resource) {
+    uint32_t *commands = (void *)(arena + 0x400);
+    commands[0] = VIRGL_HEADER(VIRGL_SET_VERTEX_BUFFERS, 0, 3), commands[1] = 16, commands[2] = 0, commands[3] = resource;
+    struct drm_virtgpu_execbuffer *exec = (void *)(arena + 0x100);
+    *exec = (struct drm_virtgpu_execbuffer){.command = at(commands), .size = 16};
+    CHECK_EQ(ioctl_fd(fd, EXECBUFFER, exec), 0);
+}
+
+static void test_ledger(void) {
+    int fd = open_node(), other = open_node(), before = fake.destroyed;
+    uint32_t first, second, third, handles[2] = {create(fd, 16, &first), create(fd, 16, &second)};
+    struct drm_gem_close *close = (void *)(arena + 0x200);
+    draw_from(fd, first);
+    *close = (struct drm_gem_close){.handle = handles[0]};
+    CHECK_EQ(ioctl_fd(fd, GEM_CLOSE, close), 0);
+    CHECK_EQ(fake.destroyed, before);
+    create(fd, 16, &third);
+    CHECK(third != first); // the number still means the first
+    draw_from(fd, second);
+    CHECK_EQ(fake.destroyed_then, before);
+    CHECK_EQ(fake.destroyed, before + 1);
+    CHECK(fake.backing[first] == NULL && fake.backing[second] != NULL);
+    create(fd, 16, &third);
+    CHECK_EQ(third, first); // free again
+    // A context cannot name what its file has no handle of: it is in error, and holds nothing more.
+    draw_from(other, second);
+    CHECK_EQ(guest_fd_close(&table, other), 0);
+    CHECK_EQ(fake.destroyed, before + 1);
+    *close = (struct drm_gem_close){.handle = handles[1]};
+    CHECK_EQ(ioctl_fd(fd, GEM_CLOSE, close), 0);
+    CHECK(fake.backing[second] != NULL);
+    CHECK_EQ(guest_fd_close(&table, fd), 0);
+    CHECK_EQ(fake.destroyed, before + 4);
+}
+
 // What the file `fd` is in a snapshot, into `buf`: what its hook returned.
 static int save_file(int fd, SnapshotBuffer *buf) {
     SnapshotWriter writer;
@@ -713,6 +753,7 @@ int main(void) {
     test_prime(fd);
     test_context_init_and_blob();
     test_host_blob();
+    test_ledger();
     test_fence_buffer(fd);
     uint32_t left = create(fd, 16, NULL); // a handle the file still has when it closes
     CHECK(left != 0);

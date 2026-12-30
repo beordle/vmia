@@ -10,6 +10,8 @@
 
 #include "virtgpu.h"
 
+#include "virgl_ledger.h"
+
 #include "core/event/park.h"
 #include "core/event/waiter.h"
 #include "core/fd/fd_events.h"
@@ -53,6 +55,7 @@ enum {
     COMMANDS_MAX = 16 << 20, // what Linux's virtio_gpu_execbuffer_ioctl takes at most
     HANDLES_MAX = 1 << 16,
     RESOURCES_MAX = 1 << 20, // of an instance
+    LEDGERS_MAX = 64 << 20,  // bytes, of every context of an instance
 };
 
 // Where a buffer's backing is in the device file's mapping space: by resource, as Linux's fake
@@ -62,8 +65,11 @@ enum {
 // and below perf's rings (core/perf/perf.c).
 #define BACKING_IDENTITY(resource) ((UINT64_C(0xfffe) << 48) | (resource))
 
-typedef struct {
-    uint32_t id, refs; // handles of every file, and exported buffers
+typedef struct Resource {
+    uint32_t id, refs; // handles of every file, exported buffers, and what the contexts' ledgers name
+    uint32_t let_go;   // of `refs`: what ledgers no longer name (KernelGpu.let_go)
+    struct Resource *next_let_go;
+    uint32_t last_view[VIRGL_VIEW_WORDS]; // of a texture: the last sampler view set of it (virgl_ledger.h), or 0
     int on_host;       // the host has it: not yet, of one whose mapping a restore came to first
     uint32_t blob_mem; // of a blob: BLOB_MEM_*
     HostGpuResource info;
@@ -83,6 +89,8 @@ struct KernelGpu {
     uint32_t resource_count;
     uint32_t next_context;
     uint64_t next_fence;
+    VirglBudget ledgers;
+    Resource *let_go; // until the commands that let go of them are with the host
 };
 
 // An open file of the render node: a DRM file (or a retired handle with gpu == NULL after restore).
@@ -94,6 +102,9 @@ typedef struct {
     uint32_t capset;  // 0 for legacy implicit context, or VIRTGPU_CONTEXT_INIT capset id
     uint32_t *handles; // resource ids, by handle - 1; 0 is free
     uint32_t handle_count;
+    uint32_t *held; // how many handles it has of each resource, by id - 1
+    uint32_t held_count;
+    VirglLedger *ledger; // of a virgl context: what it is by now; NULL when there was no memory for one
     void *cmd_buf;     // reusable scratch buffer for EXECBUFFER (avoids per-submit malloc/free)
     size_t cmd_cap;
 } GpuFile;
@@ -153,6 +164,7 @@ KernelGpu *kernel_gpu_new(const HostGpu *host) {
     gpu->host = *host;
     gpu->generation = 1;
     atomic_init(&gpu->unplugged, 0);
+    gpu->ledgers.most = LEDGERS_MAX;
     kernel_mutex_init(&gpu->lock);
     kernel_wq_init(&gpu->fence_waiters);
     return gpu;
@@ -294,16 +306,32 @@ static Resource *handle_resource(GpuFile *file, uint32_t handle) {
     return handle && handle <= file->handle_count ? resource_of(file->gpu, file->handles[handle - 1]) : NULL;
 }
 
-// Makes room for handles up to `handle` in `file`.
-static int handles_room(GpuFile *file, uint32_t handle) {
-    if (handle <= file->handle_count) return 0;
-    if (handle > HANDLES_MAX) return -LINUX_ENOSPC;
-    uint32_t count = table_grown(file->handle_count, handle, HANDLES_MAX);
-    uint32_t *grown = realloc(file->handles, count * sizeof(*grown));
+// Makes room for entry `needed`, counted from 1, in a table of numbers.
+static int numbers_room(uint32_t **table, uint32_t *count, uint32_t needed, uint32_t most) {
+    if (needed <= *count) return 0;
+    if (needed > most) return -LINUX_ENOSPC;
+    uint32_t larger = table_grown(*count, needed, most);
+    uint32_t *grown = realloc(*table, larger * sizeof(*grown));
     if (!grown) return -LINUX_ENOMEM;
-    memset(grown + file->handle_count, 0, (count - file->handle_count) * sizeof(*grown));
-    file->handles = grown;
-    file->handle_count = count;
+    memset(grown + *count, 0, (larger - *count) * sizeof(*grown));
+    *table = grown;
+    *count = larger;
+    return 0;
+}
+
+// Whether `file` has a handle of the resource, which is then attached to its context.
+static int file_holds(const GpuFile *file, uint32_t resource) {
+    return resource && resource <= file->held_count && file->held[resource - 1];
+}
+
+// Puts `resource` at `handle`, which is free, and takes over the caller's reference of it.
+static int handle_set(GpuFile *file, uint32_t handle, Resource *resource) {
+    int error = numbers_room(&file->handles, &file->handle_count, handle, HANDLES_MAX);
+    if (!error) error = numbers_room(&file->held, &file->held_count, resource->id, RESOURCES_MAX);
+    if (error) return error;
+    file->handles[handle - 1] = resource->id;
+    if (!file->held[resource->id - 1]++ && file->context)
+        file->gpu->host.context_attach(file->gpu->host.ctx, file->context, resource->id);
     return 0;
 }
 
@@ -311,11 +339,8 @@ static int handles_room(GpuFile *file, uint32_t handle) {
 static int64_t handle_new(GpuFile *file, Resource *resource) {
     uint32_t slot = 0;
     while (slot < file->handle_count && file->handles[slot]) ++slot;
-    int error = handles_room(file, slot + 1);
-    if (error) return error;
-    file->handles[slot] = resource->id;
-    if (file->context) file->gpu->host.context_attach(file->gpu->host.ctx, file->context, resource->id);
-    return slot + 1;
+    int error = handle_set(file, slot + 1, resource);
+    return error ? error : (int64_t)slot + 1;
 }
 
 // The handle `file` has of `resource` already (as Linux's drm_prime_lookup_buf_handle), or 0.
@@ -329,10 +354,51 @@ static int handle_close(GpuFile *file, uint32_t handle) {
     Resource *resource = handle_resource(file, handle);
     if (!resource) return -LINUX_EINVAL;
     file->handles[handle - 1] = 0;
-    if (file->context && !handle_find(file, resource->id))
+    if (!--file->held[resource->id - 1] && file->context)
         file->gpu->host.context_detach(file->gpu->host.ctx, file->context, resource->id);
     resource_put(file->gpu, resource);
     return 0;
+}
+
+// ---- What a virgl context names (virgl_ledger.h), under the lock ----------------------------------
+
+// The ledger's references keep a resource that the context still draws from after the guest closed
+// its last handle: the number then means nothing else, and its contents can still be read.
+static int ledger_pin(void *ctx, uint32_t id) {
+    GpuFile *file = ctx;
+    if (!file_holds(file, id)) return -LINUX_ENOENT;
+    ++resource_of(file->gpu, id)->refs;
+    return 0;
+}
+
+// The ledger is ahead of the host, which reads what the commands before this one name.
+static void ledger_unpin(void *ctx, uint32_t id) {
+    KernelGpu *gpu = ((GpuFile *)ctx)->gpu;
+    Resource *resource = resource_of(gpu, id);
+    if (resource->let_go++) return;
+    resource->next_let_go = gpu->let_go;
+    gpu->let_go = resource;
+}
+
+static void ledger_viewed(void *ctx, uint32_t id, const uint32_t view[VIRGL_VIEW_WORDS]) {
+    Resource *resource = resource_of(((GpuFile *)ctx)->gpu, id);
+    memcpy(resource->last_view, view, sizeof(resource->last_view));
+}
+
+// The host has the commands that let go of these.
+static void ledgers_settle(KernelGpu *gpu) {
+    for (Resource *next, *resource = gpu->let_go; resource; resource = next) {
+        next = resource->next_let_go;
+        uint32_t count = resource->let_go;
+        resource->let_go = 0;
+        resource->refs -= count - 1;
+        resource_put(gpu, resource);
+    }
+    gpu->let_go = NULL;
+}
+
+static int capset_is_virgl(uint32_t capset) {
+    return !capset || capset == HOST_GPU_CAPSET_VIRGL || capset == HOST_GPU_CAPSET_VIRGL2;
 }
 
 // The file's 3D context, made the first time it renders (Linux's virtio_gpu_create_context), with
@@ -346,9 +412,10 @@ static int context_of(GpuFile *file) {
     int error = gpu->host.context_create(gpu->host.ctx, context, file->capset, name);
     if (error) return error;
     file->context = context;
-    for (uint32_t slot = 0; slot < file->handle_count; ++slot)
-        if (file->handles[slot] && handle_find(file, file->handles[slot]) == slot + 1)
-            gpu->host.context_attach(gpu->host.ctx, context, file->handles[slot]);
+    if (capset_is_virgl(file->capset))
+        file->ledger = virgl_ledger_new(&(VirglLedgerOps){file, ledger_pin, ledger_unpin, ledger_viewed, &gpu->ledgers});
+    for (uint32_t id = 1; id <= file->held_count; ++id)
+        if (file->held[id - 1]) gpu->host.context_attach(gpu->host.ctx, context, id);
     return 0;
 }
 
@@ -386,11 +453,14 @@ static void gpu_file_close(void *object) {
         kernel_mutex_lock(&gpu->lock);
         for (uint32_t handle = 1; handle <= file->handle_count; ++handle)
             if (file->handles[handle - 1]) handle_close(file, handle);
+        virgl_ledger_free(file->ledger);
         if (file->context) gpu->host.context_destroy(gpu->host.ctx, file->context);
+        ledgers_settle(gpu);
         kernel_mutex_unlock(&gpu->lock);
     }
     free(file->cmd_buf);
     free(file->handles);
+    free(file->held);
     free(file);
 }
 
@@ -403,7 +473,7 @@ static int gpu_file_memory_object(void *object, uint64_t end, uint64_t *offset, 
     uint32_t id = (uint32_t)(*offset >> MAP_SHIFT);
     uint64_t at = *offset & ((UINT64_C(1) << MAP_SHIFT) - 1);
     kernel_mutex_lock(&gpu->lock);
-    Resource *resource = handle_find(file, id) ? resource_of(gpu, id) : NULL;
+    Resource *resource = file_holds(file, id) ? resource_of(gpu, id) : NULL;
     int error = !resource ? -LINUX_EACCES : end < *offset || end - *offset > resource->size - at ? -LINUX_EINVAL : 0;
     if (!error) {
         *offset = at;
@@ -539,10 +609,9 @@ typedef struct {
 static int handle_restore(GpuFile *file, const HandleRecord *record) {
     KernelGpu *gpu = file->gpu;
     if (!record->handle || record->handle > HANDLES_MAX) return -LINUX_EINVAL;
-    int error = handles_room(file, record->handle);
-    if (error) return error;
-    if (file->handles[record->handle - 1]) return -LINUX_EINVAL;
+    if (handle_resource(file, record->handle)) return -LINUX_EINVAL;
     Resource *resource;
+    int error;
     if ((error = resource_restored(gpu, record->resource, record->size, &resource))) return error;
     if (!resource->on_host) {
         resource->info = record->info;
@@ -551,9 +620,8 @@ static int handle_restore(GpuFile *file, const HandleRecord *record) {
         if (error) return error;
         resource->on_host = 1;
     }
+    if ((error = handle_set(file, record->handle, resource))) return error;
     ++resource->refs;
-    file->handles[record->handle - 1] = resource->id;
-    if (file->context) gpu->host.context_attach(gpu->host.ctx, file->context, resource->id);
     return 0;
 }
 
@@ -818,7 +886,10 @@ static int resource_create_blob(GpuFile *file, const GuestMemory *memory, unsign
         return -LINUX_EINVAL; // commands are the host's blobs'
     }
     Resource *resource;
+    // The host runs the commands in the context: one that sets state as well is followed as any.
+    if (of_host && file->ledger) virgl_ledger_submit(file->ledger, commands, commands_size / 4, 1);
     error = resource_new(file->gpu, &info, size, of_host ? &blob : NULL, &resource);
+    ledgers_settle(file->gpu);
     if (error) return error;
     resource->blob_mem = blob_mem;
     int64_t handle = handle_new(file, resource);
@@ -915,6 +986,7 @@ static int execbuffer(GpuFile *file, const GuestMemory *memory, const unsigned c
     }
     if (!error) {
         uint64_t fence = ++gpu->next_fence;
+        if (file->ledger) virgl_ledger_submit(file->ledger, commands, size / 4, 0);
         error = gpu->host.submit(gpu->host.ctx, file->context, commands, size, fence);
         if (error) --gpu->next_fence; // the host will not retire it: nothing may wait for it
         for (uint32_t index = 0; index < count && !error; ++index) {
@@ -922,6 +994,7 @@ static int execbuffer(GpuFile *file, const GuestMemory *memory, const unsigned c
             res->busy = fence;
             host_memory_publish(res->handle, 0, res->size);
         }
+        ledgers_settle(gpu);
     }
     if (handles && handles != stack_handles) free(handles);
     return error;
