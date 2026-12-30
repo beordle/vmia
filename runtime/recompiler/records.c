@@ -784,3 +784,11 @@ static int results(RcRecords *r) {
     r->result = own;
     return 0;
 }
+
+int rc_records_declares(const RcRecords *r, uint32_t layout, int64_t at) {
+    if (!r || layout >= r->nlayouts) return 0;
+    const RcRecord *rec = &r->records[r->layouts[layout]];
+    for (size_t f = 0; f < rec->nfields; ++f)
+        if (rec->fields[f].declared && rec->fields[f].at == at) return 1;
+    return 0;
+}

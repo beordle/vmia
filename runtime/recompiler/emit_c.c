@@ -749,9 +749,18 @@ static void expression(const Ctx *c, IrValue v, int top) {
     case IR_EQ: case IR_NE: case IR_LTU: case IR_LEU:
         // An int in C: a uint64_t where it is an operand.
         fputs(top ? "" : "(uint64_t)(", out);
-        narrowed(c, op->a, sty);
-        fprintf(out, " %s ", sign);
-        narrowed(c, op->b, sty);
+        if (sty == IR_I64 && address_layout(c, op->a) != UINT32_MAX &&
+            (address_layout(c, op->b) == address_layout(c, op->a) || (op->b != IR_NONE && ir_is_plain_const(&c->b->ops[op->b]) && !c->b->ops[op->b].imm))) {
+            // Two addresses of one structure, or an address and none: compared as they are.
+            address(c, op->a);
+            fprintf(out, " %s ", sign);
+            if (address_layout(c, op->b) != UINT32_MAX) address(c, op->b);
+            else fputs("0", out);
+        } else {
+            narrowed(c, op->a, sty);
+            fprintf(out, " %s ", sign);
+            narrowed(c, op->b, sty);
+        }
         fputs(top ? "" : ")", out);
         return;
     case IR_SHR: // the operand's bits of the type, then the shift
@@ -771,6 +780,14 @@ static void expression(const Ctx *c, IrValue v, int top) {
         fputs(")", out);
         return;
     default:
+        if (op->op == IR_ADD && ty == IR_I64 && op->b != IR_NONE && ir_is_plain_const(&c->b->ops[op->b]) && address_layout(c, op->a) != UINT32_MAX &&
+            rc_records_declares(c->records, address_layout(c, op->a), (int64_t)c->b->ops[op->b].imm)) {
+            // The address of a field of the structure.
+            fputs("(uint64_t)&", out);
+            address(c, op->a);
+            fprintf(out, "->f_%" PRIx64, c->b->ops[op->b].imm);
+            return;
+        }
         fprintf(out, "%s%s", narrow(ty), top && ty == IR_I64 ? "" : "(");
         lo(c, op->a);
         fprintf(out, " %s ", sign);

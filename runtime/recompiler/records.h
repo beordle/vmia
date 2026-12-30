@@ -98,6 +98,9 @@ int rc_records_value(const RcRecords *r, size_t fi, RcValue v, uint32_t *layout)
 // Never where no caller reads the result: what is left in the register is then no result.
 uint32_t rc_records_result(const RcRecords *r, size_t fi);
 
+// Whether the layout declares a field that starts at `at`.
+int rc_records_declares(const RcRecords *r, uint32_t layout, int64_t at);
+
 // The layouts as C: `struct sN { ... }` with a member f_<place in hex> for each field and what lies
 // between them as bytes, and `SN(address)`, the address as one's. `used`: by layout, whether to
 // declare it, or NULL for all.
