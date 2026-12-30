@@ -230,12 +230,26 @@ static uint32_t vn(const Ctx *c, IrValue v) {
     return c->reading ? c->values->ssa.base[c->bi] + v : v;
 }
 
+// In the reading form, the layout of the structure the value v is declared as an address of
+// (`struct sN *const v7`), or UINT32_MAX: it is a number like the others.
+static uint32_t pointer(const Ctx *c, IrValue v) {
+    uint32_t layout;
+    int64_t at;
+    if (!c->records || v == IR_NONE || ir_value_type(c->b, v) != IR_I64 || (c->folded && c->folded[v]) || frame_at(c, v, &at)) return UINT32_MAX;
+    switch ((IrOpcode)c->b->ops[v].op) { // what define() opens a line for and one expression closes
+    case IR_GET: case IR_LOAD: case IR_ADD: case IR_SUB: break;
+    default: return UINT32_MAX;
+    }
+    return rc_records_pointer(c->records, c->fi, c->bi, v, &layout) ? layout : UINT32_MAX;
+}
+
 // Operand v as an integer (the low lane of a vector), and as a vector.
 static void lo(const Ctx *c, IrValue v) {
     int64_t at;
     if (v == IR_NONE) fputs("0", c->out);
     else if (frame_at(c, v, &at)) frame_address(c, at);
     else if (c->folded && c->folded[v]) expression(c, v, 0);
+    else if (pointer(c, v) != UINT32_MAX) fprintf(c->out, "(uint64_t)v%" PRIu32, vn(c, v));
     else fprintf(c->out, ir_value_type(c->b, v) == IR_V128 ? "v%" PRIu32 ".lo" : "v%" PRIu32, vn(c, v));
 }
 
@@ -576,6 +590,11 @@ static void fold(const Ctx *c, uint8_t *folded, uint32_t *uses, uint32_t *user, 
 
 // `v<k> = ` for an operation with a result; the caller writes the expression and `;`.
 static void define(const Ctx *c, uint32_t k) {
+    uint32_t layout = pointer(c, k);
+    if (layout != UINT32_MAX) { // tidy_reading() closes the bracket where the statement ends
+        fprintf(c->out, "    struct s%" PRIu32 " *const v%" PRIu32 " = S%" PRIu32 "(", layout, vn(c, k), layout);
+        return;
+    }
     fprintf(c->out, "    const %s v%" PRIu32 " = ", c->b->ops[k].ty == IR_V128 ? "IrV128" : "uint64_t", vn(c, k));
 }
 
@@ -1174,6 +1193,10 @@ static int field_name(const Ctx *c, uint32_t k) {
         else break;
     }
     if (sum != at) return 0; // the address the record is counted from is not a value of this block
+    if (pointer(c, v) == layout) {
+        fprintf(c->out, "v%" PRIu32 "->f_%" PRIx64, vn(c, v), (uint64_t)at);
+        return 1;
+    }
     fprintf(c->out, "S%" PRIu32 "(", layout);
     lo(c, v);
     fprintf(c->out, ")->f_%" PRIx64, (uint64_t)at);
@@ -2186,7 +2209,10 @@ static int tidy_reading(const char *text, FILE *out) {
         if (*from == '}' && depth) depth--;
         if (*from != '#')
             for (int i = 0; i < 4 * (depth - (label && depth)); ++i) fputc(' ', out);
+        // A value declared as a structure's address (define()): its bracket closes where the statement ends.
+        int close = to - from > 9 && !strncmp(from, "struct s", 8) && to[-1] == ';' && memchr(from, '=', (size_t)(to - from)) != NULL;
         for (const char *p = from; p < to; ++p) {
+            if (close && p == to - 1) fputc(')', out);
             if ((*p == 'v' || *p == 'p') && (p == from || !word(p[-1])) && isdigit((unsigned char)p[1])) {
                 char *stop;
                 size_t id = strtoul(p + 1, &stop, 10);

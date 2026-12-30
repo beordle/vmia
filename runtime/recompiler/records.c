@@ -452,6 +452,17 @@ int rc_records_field(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, 
     return 0;
 }
 
+int rc_records_pointer(const RcRecords *r, size_t fi, uint32_t block, uint32_t v, uint32_t *layout) {
+    const RcSsa *s = &r->s->v->funcs[fi].ssa;
+    int64_t d = 0, dr;
+    RcValue o = origin(s, s->base[block] + v, &d);
+    if (o == RC_NO_VALUE || d || is_const(s, o) || is_stack(s, o)) return 0;
+    uint32_t root = find(r, r->first[fi] + o, &dr);
+    if (r->record[root] == UINT32_MAX) return 0;
+    *layout = r->records[r->records[r->record[root]].as].layout;
+    return *layout != UINT32_MAX;
+}
+
 void rc_records_declare(const RcRecords *r, FILE *out) {
     for (size_t l = 0; l < r->nlayouts; ++l) {
         const RcRecord *rec = &r->records[r->layouts[l]];

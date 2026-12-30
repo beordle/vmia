@@ -80,6 +80,10 @@ int rc_records_field(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, 
 // layout has the ones accessed most in the program's code that do not overlap each other: which
 // of them the structure's author wrote is not known.
 //
+// Of the value v of a block (an operation's result): the layout of the structure it is the address of,
+// when it is the address the structure's places are counted from and the structure is declared.
+int rc_records_pointer(const RcRecords *r, size_t fi, uint32_t block, uint32_t v, uint32_t *layout);
+
 // The layouts as C: `struct sN { ... }` with a member f_<place in hex> for each field and what lies
 // between them as bytes, and `SN(address)`, the address as one's.
 void rc_records_declare(const RcRecords *r, FILE *out);
