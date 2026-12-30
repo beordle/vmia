@@ -683,6 +683,8 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
     memset(&b, 0, sizeof(b));
     b.arg_index = UINT32_MAX;
     int matched = 0;
+    int is_indirect = 0;
+    const BcMdSlot *struct_info_node = NULL;
 
     for (uint32_t i = 0; i < node->count; ++i) {
         const BcMdSlot *el = bc_md_get(p, node->elems[i]);
@@ -697,6 +699,12 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
         if (strcmp(s, "air.buffer") == 0) {
             b.kind = AIR_BIND_BUFFER;
             matched = 1;
+        } else if (strcmp(s, "air.indirect_buffer") == 0) {
+            b.kind = AIR_BIND_BUFFER;
+            matched = 1;
+            is_indirect = 1;
+        } else if (strcmp(s, "air.struct_type_info") == 0 && i + 1 < node->count) {
+            struct_info_node = bc_md_get(p, node->elems[i + 1]);
         } else if (strcmp(s, "air.texture") == 0) {
             b.kind = AIR_BIND_TEXTURE_2D;
             matched = 1;
@@ -815,6 +823,72 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
     if (matched) {
         if (is_fragment && b.kind == AIR_BIND_VERTEX_OUTPUT) b.kind = AIR_BIND_COLOR_OUT;
         m->bindings[m->binding_count++] = b;
+        if (is_indirect && struct_info_node && struct_info_node->kind == MD_NODE) {
+            for (uint32_t k = 0; k < struct_info_node->count; ++k) {
+                const BcMdSlot *el = bc_md_get(p, struct_info_node->elems[k]);
+                if (!el || el->kind != MD_STR || !el->str || strcmp(el->str, "air.indirect_argument") != 0) continue;
+                if (k < 5u || k + 1u >= struct_info_node->count) continue;
+                uint32_t f_off = 0, f_sz = 0;
+                const BcMdSlot *s_off = bc_md_get(p, struct_info_node->elems[k - 5u]);
+                const BcMdSlot *s_sz = bc_md_get(p, struct_info_node->elems[k - 4u]);
+                const BcMdSlot *s_ty = bc_md_get(p, struct_info_node->elems[k - 2u]);
+                const BcMdSlot *sub = bc_md_get(p, struct_info_node->elems[k + 1u]);
+                if (!s_off || s_off->kind != MD_VAL || !bc_const_u32(p, s_off->val_id, &f_off)) continue;
+                if (!s_sz || s_sz->kind != MD_VAL || !bc_const_u32(p, s_sz->val_id, &f_sz)) continue;
+                if (!sub || sub->kind != MD_NODE) continue;
+                uint8_t f_kind = AIR_ARG_CONST;
+                uint8_t is_st = 0, is_cube = 0, is_depth = 0, is_arr = 0, is_3d = 0, is_u = 0, is_s = 0;
+                uint32_t f_id = 0, arr_sz = 1u;
+                const char *ty_str = (s_ty && s_ty->kind == MD_STR && s_ty->str) ? s_ty->str : "";
+                for (uint32_t j = 0; j < sub->count; ++j) {
+                    const BcMdSlot *se = bc_md_get(p, sub->elems[j]);
+                    if (!se || se->kind != MD_STR || !se->str) continue;
+                    if (strcmp(se->str, "air.texture") == 0) f_kind = AIR_ARG_TEXTURE;
+                    else if (strcmp(se->str, "air.sampler") == 0) f_kind = AIR_ARG_SAMPLER;
+                    else if (strcmp(se->str, "air.buffer") == 0) f_kind = AIR_ARG_BUFFER;
+                    else if (strcmp(se->str, "air.indirect_constant") == 0) f_kind = AIR_ARG_CONST;
+                    else if (strcmp(se->str, "air.write") == 0) is_st = 1;
+                    else if (strcmp(se->str, "air.location_index") == 0 && j + 1u < sub->count) {
+                        const BcMdSlot *nv = bc_md_get(p, sub->elems[j + 1u]);
+                        if (nv && nv->kind == MD_VAL) (void)bc_const_u32(p, nv->val_id, &f_id);
+                    } else if (strcmp(se->str, "air.array_size") == 0 && j + 1u < sub->count) {
+                        const BcMdSlot *nv = bc_md_get(p, sub->elems[j + 1u]);
+                        uint32_t av = 1u;
+                        if (nv && nv->kind == MD_VAL && bc_const_u32(p, nv->val_id, &av) && av >= 1u && av <= 16u)
+                            arr_sz = av;
+                    } else if (strcmp(se->str, "air.arg_type_name") == 0 && j + 1u < sub->count) {
+                        const BcMdSlot *ns = bc_md_get(p, sub->elems[j + 1u]);
+                        if (ns && ns->kind == MD_STR && ns->str) ty_str = ns->str;
+                    }
+                }
+                if (f_kind == AIR_ARG_TEXTURE) {
+                    if (strstr(ty_str, "cube")) is_cube = 1;
+                    if (strstr(ty_str, "depth")) is_depth = 1;
+                    if (strstr(ty_str, "array")) is_arr = 1;
+                    if (strstr(ty_str, "3d")) is_3d = 1;
+                    if (strstr(ty_str, "<uint")) is_u = 1;
+                    if (strstr(ty_str, "<int")) is_s = 1;
+                }
+                uint32_t elem_sz = (arr_sz > 1u && f_sz >= arr_sz) ? (f_sz / arr_sz) : f_sz;
+                for (uint32_t ai = 0; ai < arr_sz && m->argbuf_field_count < 64u; ++ai) {
+                    AirArgBufField *af = &m->argbuf_fields[m->argbuf_field_count++];
+                    memset(af, 0, sizeof(*af));
+                    af->buf_slot = b.location_index;
+                    af->arg_index = b.arg_index;
+                    af->field_id = f_id + ai;
+                    af->byte_offset = f_off + ai * elem_sz;
+                    af->byte_size = elem_sz;
+                    af->kind = f_kind;
+                    af->is_cube = is_cube;
+                    af->is_depth = is_depth;
+                    af->is_storage = is_st;
+                    af->is_array = is_arr;
+                    af->is_3d = is_3d;
+                    af->is_uint = is_u;
+                    af->is_sint = is_s;
+                }
+            }
+        }
     }
 }
 

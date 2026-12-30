@@ -44340,3 +44340,99 @@ kernel void cs_w109_wg_variant(device uint *out [[buffer(0)]],
         out[slot] = tpg * 100u + slot;
     }
 }
+
+// ============================================================================
+// Wave 110: P0 #1 — Tier-1 Argument Buffers (MTLArgumentEncoder + VS/FS/CS + Material Arrays) (+6 tests)
+// ============================================================================
+
+// 01 & 03 & 04: Fragment Argument Buffer (texture2d + sampler + inline float4 + device buffer*)
+struct W110MatArgs {
+    texture2d<float>    albedoTex  [[id(0)]];
+    sampler             smp        [[id(1)]];
+    float4              tint       [[id(2)]];
+    const device float4 *specParams [[id(3)]];
+};
+
+fragment float4 fs_w110_argbuf_mat(W96VOut in [[stage_in]],
+                                   constant W110MatArgs &mat [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 L = normalize(float3(0.55f, 0.78f, 0.45f));
+    float3 V = normalize(float3(2.7f, 2.2f, 3.4f) - in.world_pos);
+    float3 H = normalize(L + V);
+    float ndl = max(dot(N, L), 0.0f);
+    float4 sp = mat.specParams[0];
+    float spec = pow(max(dot(N, H), 0.0f), sp.x) * sp.y;
+    float3 texC = mat.albedoTex.sample(mat.smp, in.uv).rgb;
+    float3 col = texC * mat.tint.rgb * (0.22f + 0.78f * ndl) + float3(spec) * sp.z + float3(0.0f, 0.0f, sp.w * 0.15f);
+    return float4(saturate(col), 1.0f);
+}
+
+// 02: Dual VS + FS Argument Buffers
+struct W110VSArgs {
+    const device W96Vert *verts [[id(0)]];
+    const device W96MVP  *mvp   [[id(1)]];
+    float4                scaleOff [[id(2)]];
+};
+
+vertex W96VOut vs_w110_argbuf(constant W110VSArgs &va [[buffer(0)]], uint vid [[vertex_id]]) {
+    W96Vert v = va.verts[vid];
+    float3 lp = v.pos.xyz * va.scaleOff.x + va.scaleOff.yzw;
+    W96VOut o;
+    o.pos = va.mvp->mvp * float4(lp, 1.0f);
+    o.world_pos = lp;
+    o.world_nrm = v.nrm.xyz;
+    o.world_tan = float3(1, 0, 0);
+    o.tan_sign = 1.0f;
+    o.uv = v.uv.xy;
+    o.color = float4(1.0f);
+    return o;
+}
+
+struct W110DualTexArgs {
+    texture2d<float> tex0   [[id(0)]];
+    texture2d<float> tex1   [[id(1)]];
+    sampler          smp    [[id(2)]];
+    float4           blendW [[id(3)]];
+};
+
+fragment float4 fs_w110_argbuf_dual_tex(W96VOut in [[stage_in]],
+                                        constant W110DualTexArgs &fa [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.5f, 0.8f, 0.45f))), 0.0f);
+    float3 c0 = fa.tex0.sample(fa.smp, in.uv).rgb;
+    float3 c1 = fa.tex1.sample(fa.smp, in.uv).rgb;
+    float3 col = mix(c0, c1, fa.blendW.x) * (0.25f + 0.75f * ndl);
+    return float4(saturate(col), 1.0f);
+}
+
+// 05: Compute Argument Buffer (const device buffer + writable device buffer + texture + sampler + inline const)
+struct W110CompArgs {
+    const device float *srcA     [[id(0)]];
+    device uint        *dstOut   [[id(1)]];
+    texture2d<float>    lutTex   [[id(2)]];
+    sampler             smp      [[id(3)]];
+    float4              scaleBias [[id(4)]];
+};
+
+kernel void cs_w110_argbuf_compute(constant W110CompArgs &ca [[buffer(0)]],
+                                   uint lid [[thread_position_in_threadgroup]]) {
+    float2 uv = float2((float(lid) + 0.5f) / 16.0f, 0.5f);
+    float lut = ca.lutTex.sample(ca.smp, uv, level(0.0f)).r;
+    float v = ca.srcA[lid] * ca.scaleBias.x + ca.scaleBias.y + lut * ca.scaleBias.z;
+    ca.dstOut[lid] = uint(round(v * 16.0f));
+}
+
+// 06: Compute Argument Buffer with storage image write + palette buffer + inline params
+struct W110StImgArgs {
+    texture2d<float, access::write> outTex  [[id(0)]];
+    const device float4            *palette [[id(1)]];
+    float4                          params  [[id(2)]];
+};
+
+kernel void cs_w110_argbuf_stimg(constant W110StImgArgs &sa [[buffer(0)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    float2 uv = (float2(gid) + 0.5f) / 32.0f;
+    uint idx = ((gid.x >> 2u) + (gid.y >> 2u)) & 3u;
+    float3 c = sa.palette[idx].rgb * sa.params.x + float3(uv.x * sa.params.y, uv.y * sa.params.z, 0.1f);
+    sa.outTex.write(float4(saturate(c), 1.0f), gid);
+}

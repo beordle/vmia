@@ -190,6 +190,29 @@ typedef struct {
     char name[64];
 } AirBindingDesc;
 
+typedef enum {
+    AIR_ARG_CONST = 0,
+    AIR_ARG_BUFFER = 1,
+    AIR_ARG_TEXTURE = 2,
+    AIR_ARG_SAMPLER = 3,
+} AirArgFieldKind;
+
+typedef struct {
+    uint32_t buf_slot;      // parent [[buffer(N)]] slot of the air.indirect_buffer
+    uint32_t arg_index;     // entry function parameter index of the air.indirect_buffer
+    uint32_t field_id;      // Metal [[id(K)]] index
+    uint32_t byte_offset;   // byte offset inside the argument buffer struct
+    uint32_t byte_size;     // byte size of field
+    uint8_t kind;           // AirArgFieldKind
+    uint8_t is_cube;        // 1 if texturecube
+    uint8_t is_depth;       // 1 if depth texture
+    uint8_t is_storage;     // 1 if write/read_write texture
+    uint8_t is_array;       // 1 if texture2d_array / texturecube_array
+    uint8_t is_3d;          // 1 if texture3d
+    uint8_t is_uint;        // 1 if texture<uint>
+    uint8_t is_sint;        // 1 if texture<int>
+} AirArgBufField;
+
 typedef struct {
     uint32_t ssa_id;    // global SSA ID representing the function constant pointer
     uint32_t const_id;  // Metal [[function_constant(N)]] index N
@@ -207,6 +230,8 @@ typedef struct {
     size_t inst_count;
     AirBindingDesc bindings[64];
     uint32_t binding_count;
+    AirArgBufField argbuf_fields[64];
+    uint32_t argbuf_field_count;
     AirFuncConstGlobal func_consts[128];
     uint32_t func_const_count;
     uint32_t inline_sampler_ssas[32]; // SSA IDs of constexpr @__air_sampler_state* globals
@@ -324,12 +349,25 @@ typedef struct {
 } AirSpirvBinding;
 
 typedef struct {
+    uint8_t argbuf_buf_slot; // Metal [[buffer(N)]] slot holding the encoded argument buffer
+    uint8_t kind;            // AirArgFieldKind (0=CONST, 1=BUFFER, 2=TEXTURE, 3=SAMPLER)
+    uint8_t dst_slot;        // Allocated synthetic Vulkan descriptor slot in this stage
+    uint8_t is_storage;      // 1 if storage image (write/read_write)
+    uint32_t byte_offset;    // Byte offset inside the argument buffer
+    uint32_t field_id;       // Metal [[id(K)]] index
+    uint32_t byte_size;      // Byte size of field
+} AirSpirvArgBufEntry;
+
+typedef struct {
     uint32_t *words;
     size_t word_count;
     AirFuncType stage;
     char entry_name[128];
     AirSpirvBinding bindings[32];
     uint32_t binding_count;
+    AirSpirvArgBufEntry argbuf_entries[32];
+    uint32_t argbuf_entry_count;
+    uint32_t argbuf_encoded_len[16];
     uint32_t translated_insts;
     uint32_t lowered_intrinsics;
     uint32_t fallback_intrinsics;

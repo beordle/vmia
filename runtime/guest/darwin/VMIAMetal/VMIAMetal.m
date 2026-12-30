@@ -135,6 +135,15 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
 }
 @end
 
+@interface VMIAMetalArgumentEncoder : _MTLObjectWithLabel <MTLArgumentEncoder> {
+    @public
+    __weak VMIAMetalDevice *_device;
+    VmiaGpuArgBufLayout _layout;
+    VMIAMetalBuffer *_argBuf;
+    NSUInteger _argOffset;
+}
+@end
+
 @interface VMIAMetalRenderPipelineState : _MTLRenderPipelineState <MTLRenderPipelineState> {
     @public
     __weak VMIAMetalDevice *_device;
@@ -994,16 +1003,39 @@ VMIA_CATCH_MISSING((_library && _library->_device) ? _library->_device->_connect
 - (MTLPatchType)patchType { return MTLPatchTypeNone; }
 - (NSInteger)patchControlPointCount { return -1; }
 - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary { return @{}; }
-- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)idx { (void)idx; return nil; }
-- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)idx reflection:(MTLAutoreleasedArgument *)refl {
-    (void)idx; if (refl) *refl = nil; return nil;
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)idx {
+    if (!_library || !_library->_device || !_handle) return nil;
+    uint64_t inS[2] = {_handle, (uint64_t)idx};
+    VmiaGpuArgBufLayout lay;
+    memset(&lay, 0, sizeof(lay));
+    size_t outSz = sizeof(lay);
+    if (IOConnectCallMethod(_library->_device->_connect, VMIA_GPU_OP_GET_ARGBUF_LAYOUT,
+                            inS, 2, NULL, 0, NULL, NULL, &lay, &outSz) != KERN_SUCCESS ||
+        outSz < sizeof(lay) || lay.encoded_length == 0u) {
+        return nil;
+    }
+    VMIAMetalArgumentEncoder *enc = [VMIAMetalArgumentEncoder new];
+    enc->_device = _library->_device;
+    enc->_layout = lay;
+    return enc;
 }
-- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)idx pipelineLibrary:(id)pl { (void)idx; (void)pl; return nil; }
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)idx reflection:(MTLAutoreleasedArgument *)refl {
+    if (refl) *refl = nil;
+    return [self newArgumentEncoderWithBufferIndex:idx];
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)idx pipelineLibrary:(id)pl {
+    (void)pl;
+    return [self newArgumentEncoderWithBufferIndex:idx];
+}
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)idx reflection:(MTLAutoreleasedArgument *)refl pipelineLibrary:(id)pl {
-    (void)idx; (void)pl; if (refl) *refl = nil; return nil;
+    (void)pl;
+    if (refl) *refl = nil;
+    return [self newArgumentEncoderWithBufferIndex:idx];
 }
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)idx reflection:(MTLAutoreleasedArgument *)refl binaryArchives:(NSArray *)ba {
-    (void)idx; (void)ba; if (refl) *refl = nil; return nil;
+    (void)ba;
+    if (refl) *refl = nil;
+    return [self newArgumentEncoderWithBufferIndex:idx];
 }
 - (NSData *)bitcodeData { return nil; }
 - (const void *)bitCodeHash {
@@ -1034,6 +1066,88 @@ VMIA_CATCH_MISSING((_library && _library->_device) ? _library->_device->_connect
 - (id)reflectionWithOptions:(NSUInteger)opts pipelineLibrary:(id)pl { (void)opts; (void)pl; return nil; }
 - (id)reflectionWithOptions:(NSUInteger)opts binaryArchives:(NSArray *)ba { (void)opts; (void)ba; return nil; }
 - (void)reflectionWithOptions:(NSUInteger)opts completionHandler:(void (^)(id))handler { (void)opts; if (handler) handler(nil); }
+@end
+
+@implementation VMIAMetalArgumentEncoder
+VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
+- (id<MTLDevice>)device { return (id<MTLDevice>)_device; }
+- (NSUInteger)encodedLength { return _layout.encoded_length ? _layout.encoded_length : 16; }
+- (NSUInteger)alignment { return _layout.alignment ? _layout.alignment : 16; }
+- (void)setArgumentBuffer:(id<MTLBuffer>)argumentBuffer offset:(NSUInteger)offset {
+    _argBuf = (VMIAMetalBuffer *)argumentBuffer;
+    _argOffset = offset;
+}
+- (void)setArgumentBuffer:(id<MTLBuffer>)argumentBuffer startOffset:(NSUInteger)startOffset arrayElement:(NSUInteger)arrayElement {
+    _argBuf = (VMIAMetalBuffer *)argumentBuffer;
+    _argOffset = startOffset + arrayElement * [self encodedLength];
+}
+- (const VmiaGpuArgBufField *)_findField:(NSUInteger)index {
+    for (uint32_t i = 0; i < _layout.field_count; ++i) {
+        if (_layout.fields[i].field_id == (uint32_t)index) return &_layout.fields[i];
+    }
+    return NULL;
+}
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    const VmiaGpuArgBufField *f = [self _findField:index];
+    if (!f || !_argBuf || !_argBuf->_bytes) return;
+    NSUInteger pos = _argOffset + f->byte_offset;
+    if (pos + 8 > _argBuf->_length) return;
+    uint32_t h = buffer ? ((VMIAMetalBuffer *)buffer)->_handle : 0u;
+    uint64_t rec = (uint64_t)h | ((uint64_t)(offset & 0xFFFFFFFFu) << 32);
+    memcpy((uint8_t *)_argBuf->_bytes + pos, &rec, sizeof(rec));
+}
+- (void)setBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers offsets:(const NSUInteger [__nonnull])offsets withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
+    }
+}
+- (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    const VmiaGpuArgBufField *f = [self _findField:index];
+    if (!f || !_argBuf || !_argBuf->_bytes) return;
+    NSUInteger pos = _argOffset + f->byte_offset;
+    if (pos + 8 > _argBuf->_length) return;
+    uint32_t h = texture ? ((VMIAMetalTexture *)texture)->_handle : 0u;
+    uint64_t rec = (uint64_t)h;
+    memcpy((uint8_t *)_argBuf->_bytes + pos, &rec, sizeof(rec));
+}
+- (void)setTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setTexture:textures[i] atIndex:range.location + i];
+    }
+}
+- (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    const VmiaGpuArgBufField *f = [self _findField:index];
+    if (!f || !_argBuf || !_argBuf->_bytes) return;
+    NSUInteger pos = _argOffset + f->byte_offset;
+    if (pos + 8 > _argBuf->_length) return;
+    uint32_t h = sampler ? ((VMIAMetalSamplerState *)sampler)->_handle : 0u;
+    uint64_t rec = (uint64_t)h;
+    memcpy((uint8_t *)_argBuf->_bytes + pos, &rec, sizeof(rec));
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setSamplerState:samplers[i] atIndex:range.location + i];
+    }
+}
+- (void *)constantDataAtIndex:(NSUInteger)index {
+    const VmiaGpuArgBufField *f = [self _findField:index];
+    if (!f || !_argBuf || !_argBuf->_bytes) return NULL;
+    NSUInteger pos = _argOffset + f->byte_offset;
+    if (pos + f->byte_size > _argBuf->_length) return NULL;
+    return (uint8_t *)_argBuf->_bytes + pos;
+}
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline atIndex:(NSUInteger)index { (void)pipeline; (void)index; }
+- (void)setRenderPipelineStates:(const id<MTLRenderPipelineState> __nullable [__nonnull])pipelines withRange:(NSRange)range { (void)pipelines; (void)range; }
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline atIndex:(NSUInteger)index { (void)pipeline; (void)index; }
+- (void)setComputePipelineStates:(const id<MTLComputePipelineState> __nullable [__nonnull])pipelines withRange:(NSRange)range { (void)pipelines; (void)range; }
+- (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb atIndex:(NSUInteger)index { (void)icb; (void)index; }
+- (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __nullable [__nonnull])icbs withRange:(NSRange)range { (void)icbs; (void)range; }
+- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)as atIndex:(NSUInteger)index { (void)as; (void)index; }
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)vft atBufferIndex:(NSUInteger)index { (void)vft; (void)index; }
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])vfts withBufferRange:(NSRange)range { (void)vfts; (void)range; }
+- (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)ift atBufferIndex:(NSUInteger)index { (void)ift; (void)index; }
+- (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])ifts withBufferRange:(NSRange)range { (void)ifts; (void)range; }
+- (id<MTLArgumentEncoder>)newArgumentEncoderForBufferAtIndex:(NSUInteger)index { (void)index; return nil; }
 @end
 
 @implementation VMIAMetalRenderPipelineState

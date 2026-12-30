@@ -1103,7 +1103,7 @@ static uint32_t spv_air_type_align(const AirBcModule *mod, uint32_t ty_idx, int 
     const AirType *t = &mod->types[ty_idx];
     if (t->kind == AIR_TY_HALF) return 2u;
     if (t->kind == AIR_TY_FLOAT) return 4u;
-    if (t->kind == AIR_TY_DOUBLE) return 8u;
+    if (t->kind == AIR_TY_DOUBLE || t->kind == AIR_TY_PTR) return 8u;
     if (t->kind == AIR_TY_INT) return t->bits <= 8u ? 1u : (t->bits <= 16u ? 2u : (t->bits <= 32u ? 4u : 8u));
     if (t->kind == AIR_TY_VEC) {
         uint32_t ea = spv_air_type_align(mod, t->elem_type, depth + 1);
@@ -1127,7 +1127,7 @@ static uint32_t spv_air_type_bytes(const AirBcModule *mod, uint32_t ty_idx, int 
     const AirType *t = &mod->types[ty_idx];
     if (t->kind == AIR_TY_HALF) return 2u;
     if (t->kind == AIR_TY_FLOAT) return 4u;
-    if (t->kind == AIR_TY_DOUBLE) return 8u;
+    if (t->kind == AIR_TY_DOUBLE || t->kind == AIR_TY_PTR) return 8u;
     if (t->kind == AIR_TY_INT) return (t->bits + 7u) >> 3;
     if (t->kind == AIR_TY_VEC) {
         uint32_t eb = spv_air_type_bytes(mod, t->elem_type, depth + 1);
@@ -2929,6 +2929,117 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     uint32_t tex_3d_uint_mask = 0u;
     uint32_t tex_3d_sint_mask = 0u;
     uint32_t tex_ms_mask = 0u;
+    uint16_t argbuf_slot_mask = 0u;
+    if (mod->argbuf_field_count > 0u) {
+        for (uint32_t bi = 0; bi < mod->binding_count; ++bi) {
+            if (mod->bindings[bi].kind == AIR_BIND_BUFFER && mod->bindings[bi].location_index < 16u &&
+                mod->bindings[bi].buffer_size > out->argbuf_encoded_len[mod->bindings[bi].location_index]) {
+                out->argbuf_encoded_len[mod->bindings[bi].location_index] = mod->bindings[bi].buffer_size;
+            }
+        }
+        uint32_t stimg_used = 0u;
+        for (uint32_t s = 0; s < 8u; ++s) {
+            if (id_var_stimg_slots[s]) stimg_used |= (1u << s);
+        }
+        for (uint32_t ai = 0; ai < mod->argbuf_field_count && out->argbuf_entry_count < 32u; ++ai) {
+            const AirArgBufField *af = &mod->argbuf_fields[ai];
+            uint32_t bslot = af->buf_slot & 15u;
+            argbuf_slot_mask |= (uint16_t)(1u << bslot);
+            uint32_t end_b = af->byte_offset + af->byte_size;
+            if (end_b > out->argbuf_encoded_len[bslot]) out->argbuf_encoded_len[bslot] = end_b;
+            AirSpirvArgBufEntry *ae = &out->argbuf_entries[out->argbuf_entry_count++];
+            memset(ae, 0, sizeof(*ae));
+            ae->argbuf_buf_slot = (uint8_t)bslot;
+            ae->kind = af->kind;
+            ae->is_storage = af->is_storage;
+            ae->byte_offset = af->byte_offset;
+            ae->field_id = af->field_id;
+            ae->byte_size = af->byte_size;
+            if (af->kind == AIR_ARG_BUFFER) {
+                uint32_t dst = 15u;
+                for (uint32_t s = 0; s < 16u; ++s) {
+                    if (!(buf_slot_mask & (1u << s))) { dst = s; break; }
+                }
+                buf_slot_mask |= (1u << dst);
+                has_buf = 1;
+                ae->dst_slot = (uint8_t)dst;
+                if (out->binding_count < 32u) {
+                    out->bindings[out->binding_count++] = (AirSpirvBinding){
+                        .set = air_vk_stage_set(stage),
+                        .binding = air_vk_binding(stage, AIR_RES_BUFFER, dst),
+                        .kind = AIR_RES_BUFFER,
+                        .metal_index = dst,
+                    };
+                }
+            } else if (af->kind == AIR_ARG_TEXTURE) {
+                if (af->is_storage) {
+                    uint32_t dst = 7u;
+                    for (uint32_t s = 0; s < 8u; ++s) {
+                        if (!(stimg_used & (1u << s))) { dst = s; break; }
+                    }
+                    stimg_used |= (1u << dst);
+                    id_var_stimg_slots[dst] = next_id++;
+                    has_stimg = 1;
+                    ae->dst_slot = (uint8_t)dst;
+                    if (out->binding_count < 32u) {
+                        out->bindings[out->binding_count++] = (AirSpirvBinding){
+                            .set = air_vk_stage_set(stage),
+                            .binding = air_vk_binding(stage, AIR_RES_STORAGE_IMAGE_2D, dst),
+                            .kind = AIR_RES_STORAGE_IMAGE_2D,
+                            .metal_index = dst,
+                        };
+                    }
+                } else {
+                    uint32_t dst = 15u;
+                    for (uint32_t s = 0; s < 16u; ++s) {
+                        if (!(tex_slot_mask & (1u << s))) { dst = s; break; }
+                    }
+                    tex_slot_mask |= (1u << dst);
+                    has_tex = 1;
+                    if (af->is_cube && af->is_array) tex_cube_arr_mask |= (1u << dst);
+                    else if (af->is_cube) tex_cube_mask |= (1u << dst);
+                    else if (af->is_3d) {
+                        tex_3d_mask |= (1u << dst);
+                        if (af->is_uint) tex_3d_uint_mask |= (1u << dst);
+                        if (af->is_sint) tex_3d_sint_mask |= (1u << dst);
+                    } else if (af->is_array) {
+                        tex_2da_mask |= (1u << dst);
+                        if (af->is_uint) tex_2da_uint_mask |= (1u << dst);
+                        if (af->is_sint) tex_2da_sint_mask |= (1u << dst);
+                    } else {
+                        if (af->is_uint) tex_uint_mask |= (1u << dst);
+                        if (af->is_sint) tex_sint_mask |= (1u << dst);
+                    }
+                    ae->dst_slot = (uint8_t)dst;
+                    if (out->binding_count < 32u) {
+                        AirResourceKind rk = af->is_cube ? AIR_RES_TEXTURE_CUBE : AIR_RES_TEXTURE_2D;
+                        out->bindings[out->binding_count++] = (AirSpirvBinding){
+                            .set = air_vk_stage_set(stage),
+                            .binding = air_vk_binding(stage, rk, dst),
+                            .kind = rk,
+                            .metal_index = dst,
+                        };
+                    }
+                }
+            } else if (af->kind == AIR_ARG_SAMPLER) {
+                uint32_t dst = 7u;
+                for (uint32_t s = 0; s < 8u; ++s) {
+                    if (!(smp_slot_mask & (1u << s))) { dst = s; break; }
+                }
+                smp_slot_mask |= (1u << dst);
+                has_tex = 1;
+                ae->dst_slot = (uint8_t)dst;
+                if (out->binding_count < 32u) {
+                    out->bindings[out->binding_count++] = (AirSpirvBinding){
+                        .set = air_vk_stage_set(stage),
+                        .binding = air_vk_binding(stage, AIR_RES_SAMPLER, dst),
+                        .kind = AIR_RES_SAMPLER,
+                        .metal_index = dst,
+                    };
+                }
+            }
+        }
+    }
     // If any read_write STORAGE_IMAGE_2D binding is read via air.read_texture_*, also expose a
     // SAMPLED_IMAGE descriptor at the same slot so reads use OpImageFetch without needing
     // shaderStorageImageReadWithoutFormat (which SwiftShader does not support).
@@ -3518,6 +3629,11 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     SpvVal *ssa_vals = calloc(ssa_cap, sizeof(SpvVal));
     uint8_t buf_is_writable[VMIA_VK_MAX_BUFFERS];
     memset(buf_is_writable, 0, sizeof(buf_is_writable));
+    for (uint32_t ai = 0; ai < out->argbuf_entry_count; ++ai) {
+        if (out->argbuf_entries[ai].kind == AIR_ARG_BUFFER && out->argbuf_entries[ai].dst_slot < VMIA_VK_MAX_BUFFERS) {
+            buf_is_writable[out->argbuf_entries[ai].dst_slot] = 1u;
+        }
+    }
     SpvBuf extra_consts = {0};
     SpvBuf extra_decs = {0};
     SpvBuf fn_vars = {0};
@@ -5776,6 +5892,50 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     }
                     out->translated_insts++;
                 } else if (has_buf) {
+                    // Tier-1 Argument Buffer: loading a texture/sampler/buffer handle from an air.indirect_buffer
+                    // yields the synthetic descriptor slot allocated for that field.
+                    if (pv && pv->kind == SPV_VAL_PTR && pv->res_slot >= 0 && pv->res_slot < 16 &&
+                        (argbuf_slot_mask & (1u << (uint32_t)pv->res_slot))) {
+                        uint32_t boff = pv->has_const_u32 ? (pv->const_u32 * 4u)
+                                                          : (!pv->ptr_word_id ? 0u : UINT32_MAX);
+                        const AirSpirvArgBufEntry *ae = NULL;
+                        if (boff != UINT32_MAX) {
+                            for (uint32_t ai = 0; ai < out->argbuf_entry_count; ++ai) {
+                                if (out->argbuf_entries[ai].argbuf_buf_slot == (uint8_t)pv->res_slot &&
+                                    out->argbuf_entries[ai].kind != AIR_ARG_CONST &&
+                                    out->argbuf_entries[ai].byte_offset == boff) {
+                                    ae = &out->argbuf_entries[ai];
+                                    break;
+                                }
+                            }
+                        }
+                        if (ae) {
+                            if (ae->kind == AIR_ARG_TEXTURE) {
+                                spv_set_val(ssa_vals, ssa_cap, this_val, SPV_VAL_TEX, 0);
+                                if (this_val < ssa_cap && ssa_vals) {
+                                    ssa_vals[this_val].res_slot = (int8_t)ae->dst_slot;
+                                    ssa_vals[this_val].def_bb = cur_bb_tag;
+                                }
+                            } else if (ae->kind == AIR_ARG_SAMPLER) {
+                                spv_set_val(ssa_vals, ssa_cap, this_val, SPV_VAL_SMP, 0);
+                                if (this_val < ssa_cap && ssa_vals) {
+                                    ssa_vals[this_val].res_slot = (int8_t)ae->dst_slot;
+                                    ssa_vals[this_val].def_bb = cur_bb_tag;
+                                }
+                            } else if (ae->kind == AIR_ARG_BUFFER) {
+                                spv_set_val(ssa_vals, ssa_cap, this_val, SPV_VAL_PTR, 0);
+                                if (this_val < ssa_cap && ssa_vals) {
+                                    ssa_vals[this_val].res_slot = (int8_t)ae->dst_slot;
+                                    ssa_vals[this_val].has_const_u32 = 1;
+                                    ssa_vals[this_val].const_u32 = 0;
+                                    ssa_vals[this_val].ptr_word_id = 0;
+                                    ssa_vals[this_val].def_bb = cur_bb_tag;
+                                }
+                            }
+                            out->translated_insts++;
+                            continue;
+                        }
+                    }
                     int8_t bslot = (pv && pv->res_slot >= 0) ? pv->res_slot : (int8_t)buf_binding;
                     uint32_t ssbo_var = (bslot >= 0 && bslot < 16 && id_var_ssbo_slots[bslot])
                                             ? id_var_ssbo_slots[bslot] : id_var_ssbo;
