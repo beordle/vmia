@@ -2032,7 +2032,7 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
     kernel_snapshot_threads_release(&restoring);
     if ((error = start_control(options->control))) return error;
     error = windows_snapshot_ready(options->snapshot_index);
-    if (!options->snapshot_index) kernel_snapshot_finish_session(&worker.instance, &self->kernel_files);
+    if (!options->snapshot_index) kernel_snapshot_finish_session(self->process.instance, &self->kernel_files);
     if (error) return reject("session restore was aborted");
     windows_worker_ready(options->ready);
     return enter_guest();
