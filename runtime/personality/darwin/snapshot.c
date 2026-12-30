@@ -777,6 +777,8 @@ static int restore_ro_file_region(KernelSnapshotRestore *restore, SnapshotReader
     if (source.host_file < 0) error = (int)source.host_file;
     if (!error) error = space->host->map(space, region.start.value, region.size,
                                          mm_host_access(region.permissions), 0, &source, file_offset);
+    if (!error && restore->mapped_code && (region.permissions & (GUEST_EXEC | GUEST_WRITE)) == GUEST_EXEC)
+        restore->mapped_code(file, region.start.value, region.size, file_offset, region.permissions);
     guest_file_release(description);
     if (!error) error = mm_record_map(memory, region.start.value, region.size, region.permissions);
     if (error) return FAIL(restore, error, "cannot map %s back at 0x%llx", path, (unsigned long long)region.start.value);

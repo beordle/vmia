@@ -1345,6 +1345,13 @@ static int64_t checkpoint_mapping_handle(const GuestFdResource *file, KernelObje
     return fd;
 }
 
+static void checkpoint_mapped_code(const GuestFdResource *file, uint64_t start, uint64_t size, uint64_t offset,
+                                   unsigned permissions) {
+    if ((permissions & (GUEST_EXEC | GUEST_WRITE)) != GUEST_EXEC) return;
+    int fd = darwin_file_mappable(file);
+    if (fd >= 0) darwin_guest_notify_mapped_file(root.memory, start, size, offset, fd);
+}
+
 void darwin_guest_checkpoint_save_process(KernelProcess *process, KernelSnapshotSave *save) {
     save->personality = &kernel_darwin_snapshot;
     DarwinGuestProcess *self = owner_of(process);
@@ -1368,6 +1375,7 @@ void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
     restore->block = darwin_io_hooks;
     restore->host_kinds = darwin_snapshot_files(&restore->host_kind_count);
     restore->mapped_file_handle = checkpoint_mapping_handle;
+    restore->mapped_code = checkpoint_mapped_code;
     restore->epolls = host_events_registry();
     restore->required_pid = root.process.pid;
     restore->process_host = getpid();

@@ -289,6 +289,13 @@ typedef struct LinuxSnapshotMapping {
     char path[];
 } LinuxSnapshotMapping;
 
+typedef struct {
+    uint64_t start;
+    uint64_t size;
+    uint64_t offset;
+    ShadowFileIdentity file;
+} LinuxRestoredCodeFile;
+
 // One guest process the worker runs, and what is its own: its kernel process, its memory, its
 // descriptors and file state, its threads, its part in the host's signals. Everything else of the
 // worker (`worker`, below) is the instance's, which all of its guest processes share. A worker
@@ -347,6 +354,11 @@ typedef struct WorkerProcess {
     int ended;
     int exit_code;
     LinuxSnapshotMapping *snapshot_mappings; // read-only shared host file mappings by object id
+    struct {
+        LinuxRestoredCodeFile *items;
+        size_t count;
+        size_t cap;
+    } restored_code_files;
 } WorkerProcess;
 
 // The guest process whose memory `process` runs in: its own, or a vfork child's parent's, which the
@@ -508,17 +520,24 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 // as mmap made the change. The identity is the file's now: a write(2) into the file later changes the
 // mapping's bytes but not its identity, and processes that adopt translations of it then may run
 // what another process translated from the bytes before (x86_64.h, X86FileIdentity).
-static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64_t address, const uint64_t args[6]) {
-    if ((args[2] & (PROT_EXEC | PROT_WRITE)) != PROT_EXEC || !host->ops->stat) return;
-    if (!worker.engine || !worker.engine->mapped_file) return;
+static int mapped_code_identity(const GuestFdResource *host, ShadowFileIdentity *out) {
+    if (!host || !host->ops || !host->ops->stat) return 0;
     struct timespec now;
     KernelStat status;
-    if (clock_gettime(CLOCK_REALTIME, &now) || host->ops->stat(host->metadata, &status)) return;
+    if (clock_gettime(CLOCK_REALTIME, &now) || host->ops->stat(host->metadata, &status)) return 0;
     int64_t tick = host->ops->time_granularity ? host->ops->time_granularity(host->metadata) : -1;
-    if (!kernel_file_settled(&status, (int64_t)now.tv_sec * 1000000000 + now.tv_nsec, tick)) return;
-    ShadowFileIdentity file = {.dev = status.dev, .ino = status.ino, .size = (uint64_t)status.size,
-                               .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
-                               .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
+    if (!kernel_file_settled(&status, (int64_t)now.tv_sec * 1000000000 + now.tv_nsec, tick)) return 0;
+    *out = (ShadowFileIdentity){.dev = status.dev, .ino = status.ino, .size = (uint64_t)status.size,
+                                .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
+                                .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
+    return 1;
+}
+
+static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64_t address, const uint64_t args[6]) {
+    if ((args[2] & (PROT_EXEC | PROT_WRITE)) != PROT_EXEC) return;
+    if (!worker.engine || !worker.engine->mapped_file) return;
+    ShadowFileIdentity file;
+    if (!mapped_code_identity(host, &file)) return;
     uint64_t mask = self->space.memory.page_size - 1;
     worker.engine->mapped_file(self->engine, address, (args[1] + mask) & ~mask, args[5], &file);
 }
@@ -3549,6 +3568,24 @@ static int64_t linux_mapped_file_handle(const GuestFdResource *file, KernelObjec
     return fd;
 }
 
+static void linux_restore_mapped_code(const GuestFdResource *file, uint64_t start, uint64_t size, uint64_t offset,
+                                      unsigned permissions) {
+    WorkerProcess *self = worker.restoring_process;
+    if (!self || !size || (permissions & (GUEST_EXEC | GUEST_WRITE)) != GUEST_EXEC) return;
+    const GuestFdResource *host = guest_resource_host_file(file);
+    ShadowFileIdentity identity;
+    if (!mapped_code_identity(host, &identity)) return;
+    if (self->restored_code_files.count == self->restored_code_files.cap) {
+        size_t cap = self->restored_code_files.cap ? self->restored_code_files.cap * 2 : 16;
+        void *next = realloc(self->restored_code_files.items, cap * sizeof(*self->restored_code_files.items));
+        if (!next) return;
+        self->restored_code_files.items = next;
+        self->restored_code_files.cap = cap;
+    }
+    self->restored_code_files.items[self->restored_code_files.count++] =
+        (LinuxRestoredCodeFile){.start = start, .size = size, .offset = offset, .file = identity};
+}
+
 static int linux_capture_process(LinuxSessionSaveCtx *ctx, unsigned index, SnapshotMemberRole role,
                                  int (*emit)(void *, const void *, size_t), void *context,
                                  char *err_msg, size_t err_cap) {
@@ -4111,6 +4148,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
         .remap = remap, .thread = restore_thread, .host = self,
         .mapped_file_handle = linux_mapped_file_handle,
+        .mapped_code = linux_restore_mapped_code,
         .extra_section = linux_extra_section_cb,
         .personality = &kernel_darwin_snapshot,
         .open_base_source = snapshot_http_open_base_source};
@@ -5001,6 +5039,17 @@ int instance_run(const RunSpec *spec) {
             kernel_wake_ring_self(&worker.instance.wake);
         }
         worker.engine = start_engine(self, self->process.abi->machine, &config);
+        if (worker.engine && worker.engine->mapped_file) {
+            for (size_t i = 0; i < self->restored_code_files.count; ++i) {
+                worker.engine->mapped_file(self->engine, self->restored_code_files.items[i].start,
+                                           self->restored_code_files.items[i].size,
+                                           self->restored_code_files.items[i].offset,
+                                           &self->restored_code_files.items[i].file);
+            }
+        }
+        free(self->restored_code_files.items);
+        self->restored_code_files.items = NULL;
+        self->restored_code_files.count = self->restored_code_files.cap = 0;
         start_restored_threads(self);
         if (restored_pty_notify) {
             // Now that start_restored_threads has registered host PID/TID and armed signal delivery,

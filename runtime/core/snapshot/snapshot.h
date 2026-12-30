@@ -526,6 +526,11 @@ struct KernelSnapshotRestore {
     int (*share_file)(KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file);
     // Returns a mappable handle borrowed from an already reopened and verified guest file.
     int64_t (*mapped_file_handle)(const GuestFdResource *file, KernelObjectId object);
+    // Optional: notifies the worker that a read-only executable private file mapping was restored,
+    // so the execution engine can join the file's shared translation region instead of hashing the
+    // mapping as anonymous code.
+    void (*mapped_code)(const GuestFdResource *file, uint64_t start, uint64_t size, uint64_t offset,
+                        unsigned permissions);
     // Optional: opens an external base snapshot source referenced by SNAPSHOT_BASE_REF
     // (zero-drain incremental snapshots). Returns 0 or a negative Linux errno.
     int (*open_base_source)(void *host, const char *url, const char *etag,
