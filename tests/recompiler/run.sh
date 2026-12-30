@@ -87,7 +87,7 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
     if [ "$level" -ge 9 ]; then # local cells nobody else can see are variables, in the code that runs and in the one to read
         grep -q 'saved registers are private, [1-9][0-9]* of them and [1-9][0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables;' \
             "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
-        grep -q '^    local_[0-9]* = ' "$dir/reading.c" || { echo "recompiler: level 9: no local cell is a variable of the reading form"; exit 1; }
+        grep -q '^ *local_[0-9]* = ' "$dir/reading.c" || { echo "recompiler: level 9: no local cell is a variable of the reading form"; exit 1; }
         grep -q 'held & UINT64_C(0x[0-9a-f]*) ? local_[0-9]* : rc_load(' "$dir"/f_*.c || { echo "recompiler: level 9: no load of a held local"; exit 1; }
     fi
     if [ "$level" -ge 8 ]; then # registers nobody is said to read are made something else, twice: nothing seen depends on them
@@ -117,10 +117,10 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             { echo "recompiler: level $level: types.txt lacks hash(p, n)" >&2; exit 1; }
         # The frame's objects by what they are made of: r[4] of the interpreter an array, indexed;
         # a record's fields by name; a buffer written a byte at a time bytes.
-        grep -q '^    uint32_t frame_[0-9]*\[4\];$' "$dir/reading.c" && grep -q '^    frame_[0-9]*\[r_[a-z0-9]*\] = ' "$dir/reading.c" ||
+        grep -q '^    uint32_t frame_[0-9]*\[4\];$' "$dir/reading.c" && grep -q '^ *frame_[0-9]*\[r_[a-z0-9]*\] = ' "$dir/reading.c" ||
             { echo "recompiler: the reading form has no array of the frame indexed by a register" >&2; exit 1; }
         grep -q '^    struct { uint32_t f_0; uint32_t f_4; uint32_t f_8; } __attribute__((packed)) frame_[0-9]*;$' "$dir/reading.c" &&
-            grep -q '^    frame_[0-9]*\.f_4 = ' "$dir/reading.c" || { echo "recompiler: the reading form has no record of the frame with its fields" >&2; exit 1; }
+            grep -q '^ *frame_[0-9]*\.f_4 = ' "$dir/reading.c" || { echo "recompiler: the reading form has no record of the frame with its fields" >&2; exit 1; }
         grep -q ' objects: of [0-9]*, [1-9][0-9]* are records, [1-9][0-9]* arrays of elements of 2, 4 or 8 bytes and [1-9][0-9]* of bytes; ' "$out/emit.$level.log" ||
             { grep ' objects: of' "$out/emit.$level.log" >&2; echo "recompiler: level $level: no record, array or bytes among the frames' objects" >&2; exit 1; }
         grep -q '^uint32_t f_[0-9a-f]*(uint32_t [ar]_rdi, uint32_t [ar]_rsi, uint32_t [ar]_rdx, uint32_t [ar]_rcx, uint32_t [ar]_r8, uint32_t [ar]_r9, uint64_t stack_0, uint64_t stack_8) {$' "$dir/reading.c" &&
@@ -155,11 +155,22 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             # where it is jumped to, so more returns than functions.
             gotos=$(grep -c 'goto L_' "$dir/reading.c")
             [ "$gotos" -le 10 ] || { echo "recompiler: the reading form has $gotos lines with a goto, more than 10" >&2; exit 1; }
-            grep -q '^    switch (v[0-9]*) {$' "$dir/reading.c" && grep -q '^    default: return rc_jump(v[0-9]*);$' "$dir/reading.c" &&
-                [ "$(grep -c '^case UINT64_C(0x[0-9a-f]*):$' "$dir/reading.c")" -ge 6 ] ||
+            grep -q '^ *switch (v[0-9]*) {$' "$dir/reading.c" && grep -q '^ *default: return rc_jump(v[0-9]*);$' "$dir/reading.c" &&
+                [ "$(grep -c '^ *case UINT64_C(0x[0-9a-f]*):;$' "$dir/reading.c")" -ge 6 ] ||
                 { echo "recompiler: the reading form has no switch with its cases" >&2; exit 1; }
-            [ "$(grep -c '^    return' "$dir/reading.c")" -gt 19 ] ||
+            [ "$(grep -c '^ *return' "$dir/reading.c")" -gt 19 ] ||
                 { echo "recompiler: the reading form has no return written again where it is jumped to" >&2; exit 1; }
+            # Made to be read (emit_c.c, tidy_reading): no line for an instruction's address, no
+            # label nobody jumps to, lines indented by their braces, values numbered from 1 in each
+            # function, a load read once written where it is read.
+            if grep -q '^ *// [0-9a-f]*$' "$dir/reading.c"; then echo "recompiler: the reading form has a line for an instruction's address" >&2; exit 1; fi
+            for label in $(grep -o '^ *L_[0-9a-f]*:;$' "$dir/reading.c" | tr -d ' :;'); do
+                grep -q "goto $label;" "$dir/reading.c" || { echo "recompiler: the reading form has label $label and no jump to it" >&2; exit 1; }
+            done
+            grep -q '^            [a-z]' "$dir/reading.c" && grep -q '^    const uint64_t v1 = ' "$dir/reading.c" ||
+                { echo "recompiler: the reading form is not indented, or its values are not numbered from 1" >&2; exit 1; }
+            grep -q ' = mem[0-9]*(.*) [-+&|^] \|(mem[0-9]*(' "$dir/reading.c" ||
+                { echo "recompiler: the reading form has no load written where it is read" >&2; exit 1; }
         else
             echo "recompiler: the reading form's numbers skipped: no python3"
         fi

@@ -41,6 +41,9 @@ uint64_t rc_stack(unsigned n);     // the n-th word on the stack at a call, wher
 uint64_t rc_jump(uint64_t pc);
 IrV128 rc_jump_vector(uint64_t pc);
 void rc_syscall(void);
+// A helper of the guest's front end, by its name, and its three operands (what it reads and
+// writes of the state besides is the helper's own).
+uint64_t rc_helper(const char *name, uint64_t a, uint64_t b, uint64_t c);
 void rc_trap(unsigned trap, uint64_t pc);
 
 #endif

@@ -9,6 +9,7 @@
 #include "../arch/ir/ir_flags.h"
 
 #include <inttypes.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -148,6 +149,7 @@ static void slots_declare(const Ctx *c) {
 
 
 static void expression(const Ctx *c, IrValue v, int top);
+static void load_reading(const Ctx *c, uint32_t k);
 
 // Whether value v of the block is, in a framed function, an address of the frame: where.
 static int frame_at(const Ctx *c, IrValue v, int64_t *at) {
@@ -200,6 +202,7 @@ static const RcObject *frame_named(const Ctx *c, IrValue v, unsigned bytes, IrVa
 }
 
 static void expression(const Ctx *c, IrValue v, int top);
+static void load_reading(const Ctx *c, uint32_t k);
 static void frame_name(const Ctx *c, IrValue v, unsigned bytes) {
     IrValue index;
     int64_t at = 0;
@@ -216,20 +219,26 @@ static void frame_name(const Ctx *c, IrValue v, unsigned bytes) {
     else fprintf(c->out, "frame_%" PRId64 ".f_%" PRId64, -o->at, at - o->at);
 }
 
+// The number in a value's name: the operation's in its block; in the reading form, where blocks
+// have no braces of their own, its number in the function (tidy_reading() numbers them anew).
+static uint32_t vn(const Ctx *c, IrValue v) {
+    return c->reading ? c->values->ssa.base[c->bi] + v : v;
+}
+
 // Operand v as an integer (the low lane of a vector), and as a vector.
 static void lo(const Ctx *c, IrValue v) {
     int64_t at;
     if (v == IR_NONE) fputs("0", c->out);
     else if (frame_at(c, v, &at)) frame_address(c, at);
     else if (c->folded && c->folded[v]) expression(c, v, 0);
-    else fprintf(c->out, ir_value_type(c->b, v) == IR_V128 ? "v%" PRIu32 ".lo" : "v%" PRIu32, v);
+    else fprintf(c->out, ir_value_type(c->b, v) == IR_V128 ? "v%" PRIu32 ".lo" : "v%" PRIu32, vn(c, v));
 }
 
 static void vec(const Ctx *c, IrValue v) {
     if (v == IR_NONE) {
         fputs("(IrV128){0, 0}", c->out);
     } else if (ir_value_type(c->b, v) == IR_V128) {
-        fprintf(c->out, "v%" PRIu32, v);
+        fprintf(c->out, "v%" PRIu32, vn(c, v));
     } else {
         fputs("(IrV128){", c->out);
         lo(c, v);
@@ -412,6 +421,10 @@ static void expression(const Ctx *c, IrValue v, int top) {
         frame_address(c, at);
         return;
     }
+    if (op->op == IR_LOAD) { // the reading form, where fold() lets a load be written where it is used
+        load_reading(c, v);
+        return;
+    }
     if (op->op == IR_CONST && is_int(ty)) {
         uint64_t x = op->imm & ir_mask(ty);
         fprintf(out, x < 10 ? "%" PRIu64 "ull" : "0x%" PRIx64 "ull", x);
@@ -528,6 +541,18 @@ static void fold(const Ctx *c, uint8_t *folded, uint32_t *uses, uint32_t *user, 
                 if (o->op == IR_PUT && slot_local(c, o) == slot) moves = 0;
             }
             if (!moves) continue;
+        } else if (op->op == IR_LOAD && c->reading) {
+            // To be read, a load read once is written where it is read when nothing between may
+            // write what it reads: no store, no helper. (The code that runs keeps it a statement:
+            // it may fail.)
+            int moves = !(b->term.kind == IR_TERM_JUMP_IND && b->term.target == k);
+            for (uint32_t j = k + 1; moves && j < r; ++j) {
+                const IrOp *o = &b->ops[j];
+                if (!live[j]) continue;
+                moves = o->op != IR_STORE && o->op != IR_ATOMIC_RMW && o->op != IR_CMPXCHG && o->op != IR_CALL && o->op != IR_CALL_IF &&
+                        o->op != IR_LOAD_STATE && o->op != IR_STORE_STATE;
+            }
+            if (!moves) continue;
         } else {
             switch ((IrOpcode)op->op) { // what reads or writes more than its operands stays a statement
             case IR_PUT: case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG: case IR_LOAD_STATE:
@@ -546,7 +571,7 @@ static void fold(const Ctx *c, uint8_t *folded, uint32_t *uses, uint32_t *user, 
 
 // `v<k> = ` for an operation with a result; the caller writes the expression and `;`.
 static void define(const Ctx *c, uint32_t k) {
-    fprintf(c->out, "    const %s v%" PRIu32 " = ", c->b->ops[k].ty == IR_V128 ? "IrV128" : "uint64_t", k);
+    fprintf(c->out, "    const %s v%" PRIu32 " = ", c->b->ops[k].ty == IR_V128 ? "IrV128" : "uint64_t", vn(c, k));
 }
 
 static void operation(const Ctx *c, uint32_t k);
@@ -627,11 +652,12 @@ static const char *out_(const Ctx *c) {
 
 // Before an operation that reads or writes the state on its own, and after it.
 static void barrier_before(const Ctx *c) {
+    if (c->reading) return; // the helper is written by its name, and what it reads and writes with it
     if (c->slots) fprintf(c->out, "    { %s%s}\n", c->reading ? "RC_OUT(); " : out_(c), c->plan && flags_from_entry(c, c->at) ? "fl = 0; " : "");
 }
 
 static void barrier_after(const Ctx *c) {
-    if (c->slots) fputs("    RC_IN();\n", c->out);
+    if (c->slots && !c->reading) fputs("    RC_IN();\n", c->out);
 }
 
 // The function that computes a recipe's flags into the state (where the registers are by then).
@@ -701,6 +727,7 @@ static const char *stale(const Ctx *c, LeaveKind kind) {
 // The guest goes on at pc: inside the function, or it leaves (with the jump's hint).
 // RC_LEVEL_STRUCTURE: the jump from the block being written to the function's block at pc, as the
 // structure has it; `end`: from the block's end (from inside it, going on is not the block's end).
+static int tidy_reading(const char *text, FILE *out);
 static void body(Ctx *c, uint8_t *folded, uint32_t *room);
 static void statements(Ctx *c, uint8_t *folded, uint32_t *room);
 
@@ -1099,12 +1126,12 @@ static void access(const Ctx *c, uint32_t k, unsigned bytes, int write, int writ
     int stack = (op->aux & IR_MEM_STACK) != 0;
     if (c->reading) { // a load or a store is written as one; the others take the address
         if (op->op == IR_LOAD || op->op == IR_STORE) return;
-        fprintf(c->out, "    unsigned char *const p%" PRIu32 " = rc_at(", k);
+        fprintf(c->out, "    unsigned char *const p%" PRIu32 " = rc_at(", vn(c, k));
         lo(c, op->a);
         fputs(");\n", c->out);
         return;
     }
-    fprintf(c->out, "    unsigned char *const p%" PRIu32 " = rc_mem(env, ", k);
+    fprintf(c->out, "    unsigned char *const p%" PRIu32 " = rc_mem(env, ", vn(c, k));
     lo(c, op->a);
     fprintf(c->out, ", %u);\n", bytes);
     if (op->aux & IR_MEM_ALIGNED) {
@@ -1115,10 +1142,35 @@ static void access(const Ctx *c, uint32_t k, unsigned bytes, int write, int writ
         lo(c, op->a);
         fputs("); return; }\n", c->out);
     }
-    fprintf(c->out, "    if (!p%" PRIu32 ") { %s%src_leave_fault(env, IR_FAULT_MAPERR, %d, %d, UINT64_C(0x%" PRIx64 "), ", k,
+    fprintf(c->out, "    if (!p%" PRIu32 ") { %s%src_leave_fault(env, IR_FAULT_MAPERR, %d, %d, UINT64_C(0x%" PRIx64 "), ", vn(c, k),
             out_(c), stale(c, LEAVE_FAULT), write_outside, stack, pc);
     lo(c, op->a);
     fputs("); return; }\n", c->out);
+}
+
+// The reading form: what the load at k reads, as an expression: an argument on the stack, an
+// object of the frame, a cell held in a variable, or memory.
+static void load_reading(const Ctx *c, uint32_t k) {
+    const IrOp *op = &c->b->ops[k];
+    FILE *out = c->out;
+    IrType ty = (IrType)op->ty;
+    int64_t at;
+    unsigned n, bit = 0;
+    IrValue index;
+    if (frame_at(c, op->a, &at) && own_argument(c, at, &n) && is_int(ty)) {
+        if (ty == IR_I64) fprintf(out, "stack_%u", 8 * n);
+        else fprintf(out, "u%u(stack_%u)", 8 * ir_type_bytes(ty), 8 * n);
+    } else if (!held(c, op, &bit) && frame_named(c, op->a, ir_type_bytes(ty), &index)) {
+        frame_name(c, op->a, ir_type_bytes(ty));
+    } else if (held(c, op, &bit) == 2) {
+        fprintf(out, "local_%u", bit);
+    } else if (held(c, op, &bit)) {
+        fprintf(out, "saved_%u", bit);
+    } else {
+        fprintf(out, "mem%u(", 8 * ir_type_bytes(ty));
+        lo(c, op->a);
+        fputs(")", out);
+    }
 }
 
 static void operation(const Ctx *c, uint32_t k) {
@@ -1184,7 +1236,17 @@ static void operation(const Ctx *c, uint32_t k) {
         else fputs("    (void)", out);
         if (ty == IR_V128) fputs("(IrV128){", out);
         fputs("(", out);
-        if (op->op == IR_CALL_IF) {
+        const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
+        if (c->reading) { // by name
+            if (op->op == IR_CALL_IF) lo(c, op->a), fputs(" ? ", out);
+            fprintf(out, "rc_helper(\"%s\", ", helper && helper->name ? helper->name : "?");
+            lo(c, op->op == IR_CALL_IF ? op->b : op->a);
+            fputs(", ", out);
+            lo(c, op->op == IR_CALL_IF ? op->c : op->b);
+            fputs(", ", out);
+            if (op->op == IR_CALL_IF) fputs("0) : 0", out);
+            else lo(c, op->c), fputs(")", out);
+        } else if (op->op == IR_CALL_IF) {
             lo(c, op->a);
             fprintf(out, " ? env->guest->helpers[%" PRIu32 "]->fn(st, ", id);
             lo(c, op->b);
@@ -1226,15 +1288,11 @@ static void operation(const Ctx *c, uint32_t k) {
             int64_t at;
             if (frame_at(c, op->a, &at) && at == 0) return; // the return address: the return is it
         }
-        {
-            int64_t at;
-            unsigned n;
-            if (c->reading && frame_at(c, op->a, &at) && own_argument(c, at, &n) && is_int(ty)) { // an argument on the stack
-                define(c, k);
-                if (ty == IR_I64) fprintf(out, "stack_%u;\n", 8 * n);
-                else fprintf(out, "u%u(stack_%u);\n", 8 * ir_type_bytes(ty), 8 * n);
-                return;
-            }
+        if (c->reading) {
+            define(c, k);
+            load_reading(c, k);
+            fputs(";\n", out);
+            return;
         }
         IrValue index;
         if (!held(c, op, &bit) && frame_named(c, op->a, ir_type_bytes(ty), &index)) {
@@ -1244,32 +1302,20 @@ static void operation(const Ctx *c, uint32_t k) {
             return;
         }
         if (held(c, op, &bit) == 2) { // a local: the variable once it was stored, the memory before
-            if (c->reading) {
-                define(c, k);
-                fprintf(out, "local_%u;\n", bit);
-                return;
-            }
             access(c, k, ir_type_bytes(ty), 0, 0);
             define(c, k);
-            fprintf(out, "held & UINT64_C(0x%" PRIx64 ") ? local_%u : rc_load(p%" PRIu32 ", %u);\n", UINT64_C(1) << bit, bit, k, ir_type_bytes(ty));
+            fprintf(out, "held & UINT64_C(0x%" PRIx64 ") ? local_%u : rc_load(p%" PRIu32 ", %u);\n", UINT64_C(1) << bit, bit, vn(c, k), ir_type_bytes(ty));
             return;
         }
         if (held(c, op, &bit)) { // the cell was stored in this run of the function: the variable has it
             define(c, k);
-            if (c->reading) fprintf(out, "saved_%u;\n", bit);
-            else fprintf(out, "saved_%u;\n    held &= ~UINT64_C(0x%" PRIx64 ");\n", bit, UINT64_C(1) << bit);
+            fprintf(out, "saved_%u;\n    held &= ~UINT64_C(0x%" PRIx64 ");\n", bit, UINT64_C(1) << bit);
             return;
         }
         access(c, k, ir_type_bytes(ty), 0, 0);
         define(c, k);
-        if (c->reading) {
-            fprintf(out, "mem%u(", 8 * ir_type_bytes(ty));
-            lo(c, op->a);
-            fputs(");\n", out);
-            return;
-        }
-        if (ty == IR_V128) fprintf(out, "rc_load_v128(p%" PRIu32 ");\n", k);
-        else fprintf(out, "rc_load(p%" PRIu32 ", %u);\n", k, ir_type_bytes(ty));
+        if (ty == IR_V128) fprintf(out, "rc_load_v128(p%" PRIu32 ");\n", vn(c, k));
+        else fprintf(out, "rc_load(p%" PRIu32 ", %u);\n", vn(c, k), ir_type_bytes(ty));
         return;
     case IR_STORE:
         access(c, k, ir_type_bytes(sty), 1, 1);
@@ -1301,7 +1347,7 @@ static void operation(const Ctx *c, uint32_t k) {
             return;
         }
         if (held(c, op, &bit) == 2) { // a local: the variable has it from here on
-            fprintf(out, "    (void)p%" PRIu32 "; local_%u = (", k, bit);
+            fprintf(out, "    (void)p%" PRIu32 "; local_%u = (", vn(c, k), bit);
             lo(c, op->b);
             fprintf(out, ") & UINT64_C(0x%" PRIx64 "); held |= UINT64_C(0x%" PRIx64 "); rc_elided(env, ",
                     ir_type_bytes(sty) == 8 ? ~UINT64_C(0) : (UINT64_C(1) << (8 * ir_type_bytes(sty))) - 1, UINT64_C(1) << bit);
@@ -1310,17 +1356,17 @@ static void operation(const Ctx *c, uint32_t k) {
             return;
         }
         if (held(c, op, &bit)) { // the access is tested as the guest's would be; the store is not made
-            fprintf(out, "    (void)p%" PRIu32 "; held |= UINT64_C(0x%" PRIx64 "); rc_elided(env, ", k, UINT64_C(1) << bit);
+            fprintf(out, "    (void)p%" PRIu32 "; held |= UINT64_C(0x%" PRIx64 "); rc_elided(env, ", vn(c, k), UINT64_C(1) << bit);
             lo(c, op->a);
             fprintf(out, ", saved_%u, 8);\n", bit);
             return;
         }
         if (sty == IR_V128) {
-            fprintf(out, "    rc_store_v128(p%" PRIu32 ", ", k);
+            fprintf(out, "    rc_store_v128(p%" PRIu32 ", ", vn(c, k));
             vec(c, op->b);
             fputs(");\n", out);
         } else {
-            fprintf(out, "    rc_store(p%" PRIu32 ", ", k);
+            fprintf(out, "    rc_store(p%" PRIu32 ", ", vn(c, k));
             lo(c, op->b);
             fprintf(out, ", %u);\n", ir_type_bytes(sty));
         }
@@ -1328,14 +1374,14 @@ static void operation(const Ctx *c, uint32_t k) {
     case IR_ATOMIC_RMW:
         access(c, k, ir_type_bytes(ty), 1, 0);
         define(c, k);
-        fprintf(out, "rc_atomic_rmw(p%" PRIu32 ", (IrRmw)%" PRIu64 ", ", k, op->imm);
+        fprintf(out, "rc_atomic_rmw(p%" PRIu32 ", (IrRmw)%" PRIu64 ", ", vn(c, k), op->imm);
         lo(c, op->b);
         fprintf(out, ", %u) & ir_mask(%s);\n", ir_type_bytes(ty), type_id(ty));
         return;
     case IR_CMPXCHG:
         access(c, k, ir_type_bytes(ty), 1, 0);
         define(c, k);
-        fprintf(out, "rc_cmpxchg(p%" PRIu32 ", ", k);
+        fprintf(out, "rc_cmpxchg(p%" PRIu32 ", ", vn(c, k));
         lo(c, op->b);
         fputs(", ", out);
         lo(c, op->c);
@@ -1344,7 +1390,7 @@ static void operation(const Ctx *c, uint32_t k) {
     case IR_LOAD_STATE:
         barrier_before(c);
         access(c, k, ir_state_span_bytes(op->imm), 0, 0);
-        fprintf(out, "    memcpy(st + %" PRIu32 ", p%" PRIu32 ", %" PRIu32 ");\n", ir_state_span_offset(op->imm), k,
+        fprintf(out, "    memcpy(st + %" PRIu32 ", p%" PRIu32 ", %" PRIu32 ");\n", ir_state_span_offset(op->imm), vn(c, k),
                 ir_state_span_bytes(op->imm));
         barrier_after(c);
         return;
@@ -1358,7 +1404,7 @@ static void operation(const Ctx *c, uint32_t k) {
             fputs("    {\n", out);
         }
         access(c, k, ir_state_span_bytes(op->imm), 1, 1);
-        fprintf(out, "    memcpy(p%" PRIu32 ", st + %" PRIu32 ", %" PRIu32 ");\n    }\n", k, ir_state_span_offset(op->imm),
+        fprintf(out, "    memcpy(p%" PRIu32 ", st + %" PRIu32 ", %" PRIu32 ");\n    }\n", vn(c, k), ir_state_span_offset(op->imm),
                 ir_state_span_bytes(op->imm));
         return;
     default: break;
@@ -1397,7 +1443,7 @@ static void statements(Ctx *c, uint8_t *folded, uint32_t *room) {
         if (c->values && !c->values->ssa.live[c->values->ssa.base[c->bi] + k]) continue; // nothing needs it
         if (folded && folded[k]) continue;                                               // written where it is used
         if (c->unread && c->unread[c->values->ssa.base[c->bi] + k]) continue;            // nobody reads it
-        if (c->b->ops[k].insn != insn && c->b->ops[k].op != IR_NOP) {
+        if (!c->reading && c->b->ops[k].insn != insn && c->b->ops[k].op != IR_NOP) {
             insn = c->b->ops[k].insn;
             fprintf(out, "    // %" PRIx64 "\n", c->b->insn_pc[insn]);
         }
@@ -1891,6 +1937,10 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
     if (c.plan) flags_function(&c);
     c.reading = e->reading && c.own && c.values;
     if (e->reading && !c.reading) snprintf(why, why_size, "the reading form wants the stack's analysis");
+    char *draft = NULL; // the reading form is written here first, then tidied
+    size_t draft_size = 0;
+    if (c.reading && (out = open_memstream(&draft, &draft_size)) == NULL) c.reading = 0, out = e->out, e->failed = 1;
+    c.out = out;
     if (!c.reading) {
         fprintf(out, "static const uint64_t rc_blocks_%" PRIx64 "[] = {", f->entry);
         for (size_t i = 0; i < f->nblocks; ++i) fprintf(out, "%sUINT64_C(0x%" PRIx64 ")", i ? ", " : "", f->blocks[i]->pc);
@@ -1963,10 +2013,12 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
             if (c.reading && c.structure && structure.copied[i]) continue; // written where it is jumped from
             for (size_t k = 0; k < structure.n; ++k) // a loop is entered at its head's label, inside it
                 if (structure.scopes[k].kind == RC_SCOPE_LOOP && structure.scopes[k].first == at) fputs("for (;;) {\n", out);
-            if (c.reading && c.structure && structure.is_case[i]) fprintf(out, "case UINT64_C(0x%" PRIx64 "):\n", c.b->pc);
-            fprintf(out, "L_%" PRIx64 ": {\n", c.b->pc);
+            if (c.reading && c.structure && structure.is_case[i]) fprintf(out, "case UINT64_C(0x%" PRIx64 "):;\n", c.b->pc);
+            // The reading form: no braces of the block's own (its values have names of the
+            // function's), and tidy_reading() drops the label nobody jumps to.
+            fprintf(out, c.reading ? "L_%" PRIx64 ":;\n" : "L_%" PRIx64 ": {\n", c.b->pc);
             body(&c, folded, room);
-            if (!c.structure || !(rc_structure_if(c.structure, c.bi) || (c.reading && rc_structure_switch(c.structure, c.bi)))) fputs("}\n", out);
+            if (!c.reading && (!c.structure || !rc_structure_if(c.structure, c.bi))) fputs("}\n", out);
             for (size_t k = structure.n; k-- > 0;) { // what ends with this block, innermost first
                 const RcScope *x = &structure.scopes[k];
                 const IrTerm *branch = &f->blocks[structure.order[x->first]]->term; // RC_SCOPE_IF: its sides
@@ -1981,16 +2033,20 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
                     through(&c, other);
                 }
                 if (x->kind == RC_SCOPE_SWITCH) {
-                    if (c.reading) fputs("}\n}\n", out); // the switch, then its block's braces
+                    if (c.reading) fputs("}\n", out);
                 } else if (x->kind == RC_SCOPE_LOOP) {
                     fputs("}\n", out);
                 } else { // the conditional, then its first block's braces
-                    fputs("}\n}\n", out); // skipping it is going to the other side (structure.h)
+                    fputs(c.reading ? "}\n" : "}\n}\n", out); // skipping it is going to the other side (structure.h)
                 }
             }
         }
         if (c.reading) {
-            fputs("#undef RC_IN\n#undef RC_OUT\n}\n\n", out);
+            fputs("#undef RC_IN\n#undef RC_OUT\n}\n", out);
+            if (fclose(out) || tidy_reading(draft, e->out)) e->failed = 1;
+            free(draft);
+            out = c.out = e->out;
+            fputs("\n", out);
             break;
         }
         if (c.whole) {
@@ -2007,6 +2063,77 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
     rc_slots_destroy(&slots);
     e->entries[e->nentries++] = f->entry;
     if (ferror(out)) e->failed = 1;
+    return 0;
+}
+
+// The reading form of a function as it was written, made to be read: lines indented by their
+// braces; labels nobody jumps to, empty statements and the braces around a single statement left
+// out; the values (and the pointers of accesses) numbered in the order they appear. Nothing else changes.
+static int by_pc(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static int word(char ch) { return isalnum((unsigned char)ch) || ch == '_'; }
+
+static int tidy_reading(const char *text, FILE *out) {
+    size_t ngoto = 0, most = 0;
+    for (const char *p = text; (p = strstr(p, "goto L_")) != NULL; p += 7) ngoto++;
+    for (const char *p = text; *p; ++p)
+        if ((*p == 'v' || *p == 'p') && (p == text || !word(p[-1])) && isdigit((unsigned char)p[1])) {
+            size_t id = strtoul(p + 1, NULL, 10);
+            most = id > most ? id : most;
+        }
+    uint64_t *jumped = malloc((ngoto + 1) * sizeof *jumped);
+    uint32_t *names = calloc(most + 2, sizeof *names);
+    if (!jumped || !names) return free(jumped), free(names), -1;
+    ngoto = 0;
+    for (const char *p = text; (p = strstr(p, "goto L_")) != NULL; p += 7) jumped[ngoto++] = strtoull(p + 7, NULL, 16);
+    qsort(jumped, ngoto, sizeof *jumped, by_pc);
+    uint32_t next = 0;
+    int depth = 0;
+    for (const char *line = text; *line;) {
+        const char *end = strchr(line, '\n'), *from = line, *to = end ? end : line + strlen(line);
+        line = end ? end + 1 : to;
+        while (from < to && *from == ' ') from++;
+        while (to > from && to[-1] == ' ') to--;
+        if (to - from >= 2 && from[0] == '{' && to[-1] == '}' && !memchr(from + 1, '{', (size_t)(to - from - 2)) &&
+            !memchr(from + 1, '}', (size_t)(to - from - 2))) { // { one statement; }
+            from++, to--;
+            while (from < to && *from == ' ') from++;
+            while (to > from && to[-1] == ' ') to--;
+        }
+        if (from == to) continue;
+        int label = 0;
+        if (from[0] == 'L' && from[1] == '_' && to - from > 4 && to[-1] == ';' && to[-2] == ':') {
+            char *stop;
+            uint64_t pc = strtoull(from + 2, &stop, 16);
+            if (stop == to - 2) {
+                if (!bsearch(&pc, jumped, ngoto, sizeof *jumped, by_pc)) continue;
+                label = 1;
+            }
+        }
+        label |= !strncmp(from, "case ", 5) || !strncmp(from, "default:", 8);
+        if (*from == '}' && depth) depth--;
+        if (*from != '#')
+            for (int i = 0; i < 4 * (depth - (label && depth)); ++i) fputc(' ', out);
+        for (const char *p = from; p < to; ++p) {
+            if ((*p == 'v' || *p == 'p') && (p == from || !word(p[-1])) && isdigit((unsigned char)p[1])) {
+                char *stop;
+                size_t id = strtoul(p + 1, &stop, 10);
+                if (!word(*stop) && id <= most) {
+                    if (!names[id]) names[id] = ++next;
+                    fprintf(out, "%c%" PRIu32, *p, names[id]);
+                    p = stop - 1;
+                    continue;
+                }
+            }
+            fputc(*p, out);
+        }
+        fputc('\n', out);
+        if (to[-1] == '{') depth++;
+    }
+    free(jumped), free(names);
     return 0;
 }
 
