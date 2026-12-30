@@ -491,6 +491,18 @@ static int read_dir_flags_fd_cb(void *context, uint32_t *out) {
 static int read_dir_flags_at_cb(void *context, uint32_t *out) {
     const DirFlagsReadCtx *c = context;
     *out = 0;
+#ifdef __linux__
+    if (!dir_fs_broker) {
+        uint32_t value = 0;
+        ssize_t got = host_xattr_at(c->parent, c->name, c->nofollow, KXATTR_GET,
+                                    "user.vmia.dirflags", &value, sizeof(value), 0);
+        if (got < 0) return is_noattr_or_unsupported_errno(errno) ? 0 : -LINUX_EIO;
+        if (got != (ssize_t)sizeof(value) || (value & ~(KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT)))
+            return -LINUX_EIO;
+        *out = value;
+        return 0;
+    }
+#endif
     int fd = sys_openat(c->parent, c->name, DIRECTORY_FLAGS | (c->nofollow ? O_NOFOLLOW : 0), 0);
     if (fd >= 0) {
         DirFlagsReadCtx fctx = {.parent = fd};
