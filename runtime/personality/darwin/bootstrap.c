@@ -1820,7 +1820,7 @@ static int darwin_map_anonymous(KernelTask *task, const DarwinHost *darwin,
 }
 
 static int darwin_map_named(KernelTask *task, const DarwinHost *darwin,
-                            const DarwinPort *port, const DarwinMemoryEntryRequest *request, uint64_t *address) {
+                            KernelObjectId object, const DarwinMemoryEntryRequest *request, uint64_t *address) {
     enum { VM_PROT_READ = 1, VM_PROT_WRITE = 2, VM_PROT_IS_MASK = 0x40, VM_INHERIT_SHARE = 0, VM_INHERIT_COPY = 1,
            VM_FLAGS_RETURN_DATA_ADDR = 0x100000 };
     const uint64_t mask = task->process->memory->page_size - 1;
@@ -1838,7 +1838,7 @@ static int darwin_map_named(KernelTask *task, const DarwinHost *darwin,
     Instance *instance = task->process->instance;
     KernelObjectKey key;
     if (!instance || !instance->fetch_handle || !darwin || !darwin->map_shared_object ||
-        kernel_object_key(instance->objects, port->object, &key) || key.kind != KERNEL_OBJECT_BACKED_MEMORY)
+        kernel_object_key(instance->objects, object, &key) || key.kind != KERNEL_OBJECT_BACKED_MEMORY)
         return DARWIN_KERN_INVALID_RIGHT;
     uint64_t backing_size = key.key[1] & ~(uint64_t)1;
     int entry_ro = (key.key[1] & 1ULL) != 0;
@@ -2080,18 +2080,32 @@ int darwin_memory_entry_rpc(KernelTask *task, const DarwinHost *darwin,
                    .local_port = local, .id = request.header.id + 100},
         .ndr = {[4] = 1}, .result = DARWIN_KERN_NO_SPACE, .trailer_size = 8,
     };
-    DarwinPort *entry = darwin_port(kernel_darwin_state(task->process), request.entry.name);
+    DarwinAbiState *state = kernel_darwin_state(task->process);
+    DarwinPort *entry = darwin_port(state, request.entry.name);
     if (!request.entry.name || (entry && entry->send_refs && entry->kind == DARWIN_PORT_MEMORY_ENTRY)) {
+        int relock = kernel_darwin_thread(task)->abi_lock_held && state->abi_lock_ready;
         if (entry) {
+            Instance *instance = task->process->instance;
+            KernelObjectId obj = entry->object;
+            int held_receipt = instance && instance->objects && kernel_object_valid(obj) &&
+                               !kernel_object_receipt_take(instance->objects, obj);
+            if (relock && held_receipt) kernel_darwin_abi_unlock(task->process);
             uint64_t address = 0;
-            reply.result = darwin_map_named(task, darwin, entry, &request, &address);
+            reply.result = darwin_map_named(task, darwin, obj, &request, &address);
             reply.address = address;
+            if (held_receipt && kernel_object_receipt_drop(instance->objects, obj))
+                kernel_instance_reap_backings(instance);
+            if (relock && held_receipt) kernel_darwin_abi_lock(task->process);
         } else {
+            if (relock) kernel_darwin_abi_unlock(task->process);
             reply.result = darwin_map_anonymous(task, darwin, &request, &reply);
+            if (relock) kernel_darwin_abi_lock(task->process);
         }
         if (reply.result) return darwin_vm_status(memory, response_address, reply.header, reply.result);
         if (!guest_copy_out(memory, response_address, &reply, sizeof(reply))) return DARWIN_KERN_SUCCESS;
+        if (relock) kernel_darwin_abi_unlock(task->process);
         darwin_mach_unmap(task, reply.address, request.size);
+        if (relock) kernel_darwin_abi_lock(task->process);
         return DARWIN_KERN_INVALID_ADDRESS;
     }
     if (!darwin->map_memory_entry) return DARWIN_KERN_NOT_SUPPORTED;
@@ -2141,7 +2155,6 @@ void darwin_process_remote_maps(KernelTask *task, const DarwinHost *darwin) {
         if (atomic_load(&slot->state) != 1u || slot->target_pid != my_pid) continue;
         uint32_t expected = 1u;
         if (!atomic_compare_exchange_strong(&slot->state, &expected, 3u)) continue;
-        DarwinPort fake = {.kind = DARWIN_PORT_MEMORY_ENTRY, .send_refs = 1, .object = slot->object};
         DarwinMemoryEntryRequest req = {
             .address = slot->address, .size = slot->size, .mask = slot->mask,
             .flags = slot->flags, .offset = slot->offset, .copy = (uint8_t)slot->copy,
@@ -2151,7 +2164,7 @@ void darwin_process_remote_maps(KernelTask *task, const DarwinHost *darwin) {
         int err = DARWIN_KERN_INVALID_RIGHT;
         if (!kernel_object_receipt_take(instance->objects, slot->object)) {
             kernel_object_inflight_drop(instance->objects, slot->object);
-            err = darwin_map_named(task, darwin, &fake, &req, &mapped);
+            err = darwin_map_named(task, darwin, slot->object, &req, &mapped);
             kernel_object_receipt_drop(instance->objects, slot->object);
         } else {
             kernel_object_inflight_drop(instance->objects, slot->object);
