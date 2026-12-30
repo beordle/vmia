@@ -540,7 +540,7 @@ typedef struct {
     uint64_t armed_timers[DARWIN_PORT_WORDS]; // bit set iff port[slot].timer == DARWIN_TIMER_ARMED
     // Lock-free cache of live DARWIN_PORT_THREAD names and per-bucket ulock waiter counts.
     uint32_t live_thread_cache[64];
-    uint32_t ulock_waiters[64];
+    uint32_t ulock_waiters[512];
     // Lock-free caches for hot Mach IPC fast paths (one-way sink sends, self task_info reply ports).
     uint32_t sink_port_cache[32];
     uint32_t receive_port_cache[32];

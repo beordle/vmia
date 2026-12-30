@@ -542,38 +542,61 @@ int darwin_ulock_owner_error(KernelTask *task, uint64_t address, uint32_t expect
     return ulock_owner_check(task, address, expected, NULL);
 }
 
-// __ulock_wait, __ulock_wake and __ulock_wait2, over the process's private futexes (core/event/futex.h):
+// __ulock_wait, __ulock_wake and __ulock_wait2, over the process's futexes (core/event/futex.h):
 // every waiter, with a timeout or without, waits on the word's one queue, where one wake finds it.
 int64_t darwin_ulock(KernelTask *task, int64_t number, const uint64_t args[8]) {
-    enum { COMPARE_AND_WAIT = 1, UNFAIR_LOCK = 2, WAKE_ALL = 0x100, WAKE_THREAD = 0x200 };
+    enum {
+        COMPARE_AND_WAIT = 1,
+        UNFAIR_LOCK = 2,
+        COMPARE_AND_WAIT_SHARED = 3,
+        UNFAIR_LOCK64_SHARED = 4,
+        COMPARE_AND_WAIT64 = 5,
+        COMPARE_AND_WAIT64_SHARED = 6,
+        WAKE_ALL = 0x100,
+        WAKE_THREAD = 0x200,
+    };
     const int64_t second = 1000000000;
     const unsigned operation = (uint32_t)args[0], opcode = operation & 255u;
     const uint64_t address = args[1];
-    if (opcode != COMPARE_AND_WAIT && opcode != UNFAIR_LOCK) return -LINUX_EOPNOTSUPP;
+    if (opcode < COMPARE_AND_WAIT || opcode > COMPARE_AND_WAIT64_SHARED) return -LINUX_EOPNOTSUPP;
+    const int is_unfair = (opcode == UNFAIR_LOCK || opcode == UNFAIR_LOCK64_SHARED);
+    const int is_shared = (opcode == COMPARE_AND_WAIT_SHARED || opcode == UNFAIR_LOCK64_SHARED ||
+                           opcode == COMPARE_AND_WAIT64_SHARED);
+    const int is_64 = (opcode == UNFAIR_LOCK64_SHARED || opcode == COMPARE_AND_WAIT64 ||
+                       opcode == COMPARE_AND_WAIT64_SHARED);
+    const uint64_t align_mask = is_64 ? 7u : 3u;
     DarwinAbiState *state = kernel_darwin_state(task->process);
-    const uint32_t bucket = (uint32_t)((address >> 2) & 63u);
+    const uint32_t bucket = (uint32_t)(((address >> 2) ^ (address >> 11)) & 511u);
     const HostTask *tasks = task->process->host ? task->process->host->task : NULL;
     if (number == 516) {
-        if (address & 3) return -LINUX_EINVAL;
-        // Seq-cst zero-waiter fast path: waiters increment ulock_waiters[bucket] with seq_cst
-        // before reading *address, so 0 here guarantees no waiter is sleeping (Dekker ordering).
-        if (!__atomic_load_n(&state->ulock_waiters[bucket], __ATOMIC_SEQ_CST))
+        if (address & align_mask) return -LINUX_EINVAL;
+        // Seq-cst zero-waiter fast path (private ulocks only): waiters increment
+        // ulock_waiters[bucket] with seq_cst before reading *address, so 0 guarantees no waiter.
+        if (!is_shared && !__atomic_load_n(&state->ulock_waiters[bucket], __ATOMIC_SEQ_CST))
             return -LINUX_ENOENT;
         // ulock_wait returns the remaining waiter count for UNFAIR_LOCK, so wake a single waiter
         // unless the caller asked for WAKE_ALL / WAKE_THREAD (avoiding thundering herd).
         const int all = (operation & (WAKE_ALL | WAKE_THREAD)) != 0;
         int64_t woken;
-        if (tasks && tasks->futex_wake_private) {
+        if (!is_shared && tasks && tasks->futex_wake_private) {
             woken = tasks->futex_wake_private(task, address, all ? INT32_MAX : 1);
         } else {
-            const GuestSyscall wake = {.number = 98, .args = {address, KERNEL_FUTEX_WAKE | KERNEL_FUTEX_PRIVATE_FLAG,
-                                                              all ? INT32_MAX : 1}};
+            const uint64_t fop = KERNEL_FUTEX_WAKE | (is_shared ? 0u : KERNEL_FUTEX_PRIVATE_FLAG);
+            const GuestSyscall wake = {.number = 98, .args = {address, fop, all ? INT32_MAX : 1}};
             woken = kernel_darwin_linux_syscall(task, &wake).value;
         }
         return woken < 0 ? woken : woken ? 0 : -LINUX_ENOENT;
     }
-    if (!tasks || !tasks->futex_wait_until) return -LINUX_EOPNOTSUPP;
-    const uint32_t expected = (uint32_t)args[2];
+    if (address & align_mask) return -LINUX_EINVAL;
+    if (!is_shared && (!tasks || !tasks->futex_wait_until)) return -LINUX_EOPNOTSUPP;
+    const uint64_t expected64 = args[2];
+    const uint32_t expected = (uint32_t)expected64;
+    if (is_64) {
+        uint64_t cur64 = 0;
+        if (guest_copy_in(task->process->memory, address, &cur64, sizeof(cur64))) return -LINUX_EFAULT;
+        if (cur64 != expected64)
+            return is_unfair ? (int64_t)(is_shared ? 0u : __atomic_load_n(&state->ulock_waiters[bucket], __ATOMIC_ACQUIRE)) : 0;
+    }
     int64_t until = INT64_MAX;
     if (args[3]) {
         uint64_t timeout = number == 515 ? (uint64_t)(uint32_t)args[3] * 1000 : args[3];
@@ -599,11 +622,22 @@ int64_t darwin_ulock(KernelTask *task, int64_t number, const uint64_t args[8]) {
             if (!args[3]) end = kernel_clock_monotonic_ns() + second;
         }
         const KernelTimespec deadline = {.sec = end / second, .nsec = end % second};
-        __atomic_fetch_add(&state->ulock_waiters[bucket], 1u, __ATOMIC_SEQ_CST);
-        int64_t result = tasks->futex_wait_until(task, address, expected, end == INT64_MAX ? NULL : &deadline);
-        uint32_t rem = __atomic_fetch_sub(&state->ulock_waiters[bucket], 1u, __ATOMIC_SEQ_CST) - 1u;
+        int64_t result;
+        uint32_t rem = 0;
+        if (is_shared && end == INT64_MAX) {
+            const GuestSyscall wait = {
+                .number = 98,
+                .args = {address, KERNEL_FUTEX_WAIT, expected, 0, 0, 0},
+            };
+            result = kernel_darwin_linux_syscall(task, &wait).value;
+        } else {
+            if (!tasks || !tasks->futex_wait_until) return -LINUX_EOPNOTSUPP;
+            __atomic_fetch_add(&state->ulock_waiters[bucket], 1u, __ATOMIC_SEQ_CST);
+            result = tasks->futex_wait_until(task, address, expected, end == INT64_MAX ? NULL : &deadline);
+            rem = __atomic_fetch_sub(&state->ulock_waiters[bucket], 1u, __ATOMIC_SEQ_CST) - 1u;
+        }
         if (result == -LINUX_ETIMEDOUT && !args[3]) continue;
-        if (result == 0 || result == -LINUX_EAGAIN) return opcode == UNFAIR_LOCK ? (int64_t)rem : 0;
+        if (result == 0 || result == -LINUX_EAGAIN) return is_unfair ? (int64_t)rem : 0;
         return result;
     }
 }
