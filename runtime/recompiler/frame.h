@@ -1,0 +1,76 @@
+#ifndef ELF_RUNTIME_RECOMPILER_FRAME_H
+#define ELF_RUNTIME_RECOMPILER_FRAME_H
+
+// A function's frame: the cells of the stack it reads and writes at a known place, and which of
+// them nobody else can see.
+//
+// A cell is a run of bytes at "the stack pointer at entry plus a constant" that the function's own
+// loads and stores name (stack.h knows where each address is). What it is:
+//
+//   - the return address (the 8 bytes at +0), an argument (above it);
+//   - a saved register: all that is stored there is what a register held at entry, and the function
+//     returns with that register as entered (RcFuncStack.keeps);
+//   - a local: anything else below the return address.
+//
+// Who else can see it:
+//
+//   - `reachable`: an address of the frame at or below it left the function's hands: it was stored,
+//     computed with (an index, a mask), handed to a callee in a register the callee takes, or to
+//     somebody unknown in a register the program's functions do not keep. Whoever has that address
+//     can reach every cell from it upward (how far an object goes is not known: a guess that it ends
+//     somewhere short of the saved registers would be one nobody could check).
+//   - `passed`: a known callee loads it as an argument on the stack.
+//   - `maybe_passed`: it is in the run of cells at the bottom of the frame at a call of somebody
+//     unknown, where arguments on the stack would be. A guess on the safe side.
+//
+// A cell none of these holds for, in a frame that is `whole` (the stack pointer is known wherever
+// the function is), is private: only the function's own loads and stores at known places touch it.
+// That is what may become a variable of the function. It rests on one guess, stack.h's: a store
+// that is not at a known place of the frame (through a pointer that came from elsewhere) does not
+// write the frame. The run can refute it: rc_frame_private says which bytes, and whoever runs the
+// program may see whether a call left them as they were.
+
+#include <stdio.h>
+
+#include "stack.h"
+
+typedef enum { RC_CELL_LOCAL, RC_CELL_SAVED, RC_CELL_RETURN, RC_CELL_ARGUMENT } RcCellKind;
+
+typedef struct RcCell {
+    int64_t at;      // from the stack pointer at entry
+    uint32_t bytes;
+    uint32_t loads, stores; // of the function, at exactly this place or inside it
+    uint32_t saved;  // RC_CELL_SAVED: the register's state offset
+    uint8_t kind;    // RcCellKind
+    uint8_t mixed;   // accessed as cells of several sizes or places that overlap
+    uint8_t reachable, passed, maybe_passed;
+} RcCell;
+
+typedef struct RcFrame {
+    uint8_t whole;    // the stack pointer is known at every block and operation that was reached
+    uint8_t escapes;  // an address of the frame left the function's hands
+    int64_t lowest;   // the lowest such address (escapes)
+    RcCell *cells;    // ascending by `at`, apart
+    size_t ncells;
+} RcFrame;
+
+typedef struct RcFrames {
+    const RcStack *s;
+    RcFrame *funcs; // as s->funcs
+} RcFrames;
+
+// 0, or -1 without memory.
+int rc_frames_build(RcFrames *fr, const RcStack *s);
+void rc_frames_destroy(RcFrames *fr);
+
+static inline int rc_cell_private(const RcFrame *f, const RcCell *c) {
+    return f->whole && c->kind != RC_CELL_ARGUMENT && !c->reachable && !c->passed && !c->maybe_passed;
+}
+
+// The private cell of function fi that holds the byte at `at` (from the stack pointer at entry), or NULL.
+const RcCell *rc_frame_private(const RcFrames *fr, size_t fi, int64_t at);
+
+// As text, a function a line and its cells.
+void rc_frames_print(const RcFrames *fr, FILE *out);
+
+#endif

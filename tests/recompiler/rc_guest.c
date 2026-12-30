@@ -32,6 +32,7 @@
 #include "recompiler/emit_c.h"
 #include "recompiler/emitted.h"
 #include "recompiler/program.h"
+#include "recompiler/frame.h"
 #include "recompiler/stack.h"
 #include "recompiler/values.h"
 
@@ -140,9 +141,15 @@ static Seen flows; // of every block: where it went, with the jump's hint in the
 // next in the same activation (after a call: when the callee had returned): from is the two
 // addresses, the first in the low half; to, the distances seen.
 static Seen moves;
+#define KEPT 512 // bytes of the stack above the callee's return address that are held over a call
 typedef struct Pending {
     uint64_t from, ret, sp_from, sp_called;
+    uint32_t kept;
+    unsigned char above[KEPT]; // what was at sp_called + 8 when the call was made
 } Pending;
+// The 8 bytes of the stack a call was seen to change above its return address: from is the call's
+// block, to how far above where the stack pointer was when the callee was entered.
+static Seen changed_above;
 static Pending *pending; // the calls that have not returned
 static size_t npending, pending_cap;
 
@@ -514,6 +521,8 @@ static void run(uint32_t compare_runs) {
             while (emit_path && npending && sp > pending[npending - 1].sp_called) {
                 const Pending *c = &pending[--npending];
                 if (c->ret != pc) continue; // left some other way
+                for (uint32_t o = 0; o + 8 <= c->kept; o += 8)
+                    if (memcmp(c->above + o, (const void *)(uintptr_t)(c->sp_called + 8 + o), 8)) saw(&changed_above, c->from, 8 + o);
                 saw(&moves, c->from | pc << 32, sp - c->sp_from);
                 break;
             }
@@ -526,7 +535,13 @@ static void run(uint32_t compare_runs) {
                     pending = realloc(pending, pending_cap * sizeof *pending);
                     if (!pending) _exit(125);
                 }
-                pending[npending++] = (Pending){pc, rc_block_end(&k->b), sp, cpu.gpr[X86_RSP]};
+                Pending *c = &pending[npending++];
+                uint64_t entered = cpu.gpr[X86_RSP], top = STACK + STACK_SIZE;
+                *c = (Pending){.from = pc, .ret = rc_block_end(&k->b), .sp_from = sp, .sp_called = entered};
+                if (entered >= STACK && entered + 8 < top) {
+                    c->kept = top - entered - 8 < KEPT ? (uint32_t)(top - entered - 8) & ~7u : KEPT;
+                    memcpy(c->above, (const void *)(uintptr_t)(entered + 8), c->kept);
+                }
             }
             n_interpreted++;
             interpreted[pc - text0]++;
@@ -833,6 +848,53 @@ static void emit_functions(const char *dir) {
             " are at a known place of the frame; after %zu calls it is a guess; %zu moves of the run checked, %zu differ\n",
             returns_known, p.nfuncs, returns_not, stack.guess.kind == RC_SP_PLUS ? "" : "unknown: ", stack.guess.plus, blocks_known,
             blocks_all, at_frame, accesses, guessed, checked, wrong);
+    // The frames (recompiler/frame.h), and whether the run agrees: no call changed a cell of its
+    // caller's frame that the analysis says nobody else can see.
+    RcFrames frames;
+    if (rc_frames_build(&frames, &stack)) die("out of memory", 0);
+    size_t whole = 0, quiet = 0, cells = 0, private = 0, saved = 0, saved_private = 0, reachable = 0, passed = 0, held = 0, changed_private = 0;
+    for (size_t i = 0; i < p.nfuncs; ++i) {
+        const RcFunc *f = p.funcs[i];
+        const RcFrame *fr = &frames.funcs[i];
+        const RcFuncStack *st = &stack.funcs[i];
+        whole += fr->whole, quiet += fr->whole && !fr->escapes;
+        for (size_t k = 0; k < fr->ncells; ++k) {
+            const RcCell *c = &fr->cells[k];
+            if (c->kind == RC_CELL_ARGUMENT) continue;
+            cells++, private += (size_t)rc_cell_private(fr, c), reachable += c->reachable, passed += c->passed || c->maybe_passed;
+            saved += c->kind == RC_CELL_SAVED, saved_private += c->kind == RC_CELL_SAVED && rc_cell_private(fr, c);
+        }
+        for (size_t m = 0; m < moves.n; ++m) { // the calls that returned: what they could have changed
+            uint32_t from = rc_func_block_index(f, moves.at[m].from & UINT32_MAX);
+            if (from == UINT32_MAX || f->blocks[from]->term.hint != IR_HINT_CALL || st->end[from].kind != RC_SP_PLUS) continue;
+            if (rc_func_block_index(f, moves.at[m].from >> 32) == UINT32_MAX) continue;
+            for (size_t k = 0; k < fr->ncells; ++k)
+                held += rc_cell_private(fr, &fr->cells[k]) && fr->cells[k].at >= st->end[from].plus + 8 &&
+                        fr->cells[k].at < st->end[from].plus + 8 + KEPT;
+        }
+        for (size_t m = 0; m < changed_above.n; ++m) {
+            uint32_t from = rc_func_block_index(f, changed_above.at[m].from);
+            if (from == UINT32_MAX || st->end[from].kind != RC_SP_PLUS) continue;
+            for (size_t k = 0; k < changed_above.at[m].n; ++k) {
+                int64_t at = st->end[from].plus + (int64_t)changed_above.at[m].to[k];
+                if (!rc_frame_private(&frames, i, at)) continue;
+                if (!changed_private++)
+                    fprintf(stderr, "rc_guest: frame: in %#" PRIx64 " the call of %#" PRIx64 " changed the private cell at %+" PRId64 "\n",
+                            f->entry, f->blocks[from]->pc, at);
+            }
+        }
+    }
+    fprintf(stderr,
+            "rc_guest: frame: %zu of %zu functions have their frame known whole, %zu of them with no address of it leaving; of"
+            " %zu cells %zu are private (%zu reachable through an address that left, %zu passed or maybe passed to a callee);"
+            " %zu of %zu saved registers are private; over the calls of the run %zu private cells were held, %zu changed\n",
+            whole, p.nfuncs, quiet, cells, private, reachable, passed, saved_private, saved, held, changed_private);
+    snprintf(name, sizeof name, "%s/frame.txt", dir);
+    FILE *ftext = fopen(name, "w");
+    if (!ftext) die("cannot write the frames", 0);
+    rc_frames_print(&frames, ftext);
+    if (fclose(ftext)) die("cannot write the frames", 0);
+    rc_frames_destroy(&frames);
     snprintf(name, sizeof name, "%s/stack.txt", dir);
     FILE *stext = fopen(name, "w");
     if (!stext) die("cannot write the stack", 0);

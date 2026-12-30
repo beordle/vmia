@@ -584,6 +584,7 @@ recompiler/values.c
 recompiler/structure.c
 recompiler/bits.c
 recompiler/stack.c
+recompiler/frame.c
 recompiler/program.c
 recompiler/emit_c.c
 

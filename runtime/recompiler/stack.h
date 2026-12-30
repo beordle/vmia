@@ -52,6 +52,10 @@ typedef struct RcFuncStack {
     // functions keep for their callers (a guess: RcStack.guess_keeps). What an indirect callee
     // takes is not known, and is not counted; a read after a call on one path of several counts.
     uint64_t *takes, *gives;
+    // What the function hands on, as it was entered with it, to somebody unknown (itself, or through
+    // a callee that does): not known to be an argument, so not in `takes`, but whoever is handed an
+    // address in it may use it.
+    uint64_t *through;
     uint64_t stack_takes; // bit n: it loads the 8 bytes n * 8 above where the stack pointer is when it returns
 } RcFuncStack;
 
@@ -61,6 +65,7 @@ typedef struct RcStack {
     size_t words;       // of a `keeps`
     RcSp guess;         // what an unknown callee is taken to move the stack pointer by (RC_SP_NOT: nothing)
     uint64_t *guess_keeps;
+    uint64_t *every;    // all bits
     uint64_t *ambient;  // what no function of the program writes: it passes between none of them
     unsigned rounds;
 } RcStack;
@@ -71,6 +76,26 @@ typedef struct RcStack {
 // its own result is unknown.
 const uint64_t *rc_stack_call(const RcStack *s, uint64_t target, RcSp *returns, int *guess);
 static inline int rc_stack_bit(const uint64_t *bits, uint32_t offset) { return (int)(bits[offset / 8 / 64] >> (offset / 8 % 64) & 1); }
+
+// Who the end of a block hands the registers to: a callee (what it takes), the function's callers
+// at a return (what it gives), or somebody unknown (an indirect call or jump, a system call, a jump
+// out of the program's functions): then every register the program's functions do not keep for
+// their callers.
+typedef struct RcLeave {
+    const uint64_t *wants; // bits by state offset / 8, or NULL: unknown
+    uint32_t callee;       // RC_NO_FUNC: none, or not known
+    uint8_t unknown, callers, call;
+} RcLeave;
+// 0 when block `block` of function fi ends inside the function or in a trap; else 1 and *leave.
+// *site runs over the function's calls: 0 before its first block, and the blocks in order.
+int rc_stack_leave(const RcStack *s, size_t fi, size_t block, size_t *site, RcLeave *leave);
+// Whether what the slot holds there is handed over (to a callee: in what it takes or hands on to
+// somebody unknown).
+int rc_stack_hands(const RcStack *s, const RcLeave *leave, const RcSlot *slot);
+
+// The bits of each value of function fi somebody wants (bits.h), with the function's leaves as
+// above: bits[] of rc values (operations, then definitions), zeroed by the caller.
+void rc_stack_wants(const RcStack *s, size_t fi, uint64_t *bits);
 
 // As text, a function a line: what it returns with, keeps, takes and gives.
 void rc_stack_print(const RcStack *s, FILE *out);

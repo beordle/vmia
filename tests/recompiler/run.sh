@@ -98,6 +98,12 @@ for level in 0 1 2 3 4 5 6; do
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     grep -q ' stack: an unknown callee is taken to keep rbx rbp ' "$out/emit.$level.log" ||
         { echo "recompiler: level $level: the registers an unknown callee keeps were not found" >&2; exit 1; }
+    # The frames (recompiler/frame.h): cells nobody else can see are found, saved registers among
+    # them, and no call of the run changed one.
+    grep -q ' frame: 9 of 10 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
+        "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+    grep -q '^  -8 8 bytes: saved rbp; .*; private$' "$dir/frame.txt" && grep -q '; reachable$' "$dir/frame.txt" ||
+        { echo "recompiler: level $level: frame.txt lacks a private saved register or a reachable cell" >&2; exit 1; }
     # What passes between functions: hash(p, n) takes its two arguments and gives its result,
     # insert() a third in a vector register.
     grep -q '; takes rsi rdi; gives rax; ' "$dir/stack.txt" && grep -q '; takes rsi rdi xmm0; gives rax; ' "$dir/stack.txt" ||

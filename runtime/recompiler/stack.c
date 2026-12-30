@@ -17,10 +17,12 @@ void rc_stack_destroy(RcStack *s) {
         free(s->funcs[i].keeps);
         free(s->funcs[i].takes);
         free(s->funcs[i].gives);
+        free(s->funcs[i].through);
     }
     free(s->funcs);
     free(s->guess_keeps);
     free(s->ambient);
+    free(s->every);
     memset(s, 0, sizeof *s);
 }
 
@@ -332,7 +334,7 @@ static int untouched_to(const RcStack *s, size_t fi, size_t block, uint32_t offs
 
 // The callee takes what `takes` says: what of it the function, at the end of block `block`, hands
 // on from its own entry. 1 when its takes grew.
-static int hands_on(RcStack *s, size_t fi, size_t block, const uint64_t *takes) {
+static int hands_on(RcStack *s, size_t fi, size_t block, const uint64_t *takes, uint64_t *into) {
     const RcFuncValues *fv = &s->v->funcs[fi];
     RcFuncStack *st = &s->funcs[fi];
     uint32_t nslots = (uint32_t)fv->slots.n, sp = s->v->p->guest->stack_offsets[0];
@@ -343,70 +345,64 @@ static int hands_on(RcStack *s, size_t fi, size_t block, const uint64_t *takes) 
         if (!bit(takes, o) || o == sp || bit(s->guess_keeps, o) || bit(s->ambient, o)) continue;
         const RcSlot *slot = slot_at(fv, o);
         if (!slot) { // not followed here: the function's own entry value when nothing wrote it on the way
-            if (!touches(fv, o) && untouched_to(s, fi, block, o)) changed |= add(st->takes, o);
+            if (!touches(fv, o) && untouched_to(s, fi, block, o)) changed |= add(into, o);
             continue;
         }
         RcValue w = st->pre[block * nslots + (size_t)(slot - fv->slots.slots)];
         RcSp x = w == RC_NO_VALUE ? not_sp : st->of[w];
-        if (x.kind == RC_SP_PLUS && x.base != sp) changed |= add(st->takes, x.base);
+        if (x.kind == RC_SP_PLUS && x.base != sp) changed |= add(into, x.base);
     }
     return changed;
 }
 
-// The function's uses of what its registers held at entry, given what its callees take so far and
-// what it gives: 1 when its takes grew.
-//
-// A use is an operation that wants some bit of such a value (bits.h): not a copy, not the value
-// moved by a constant, not saving it in the frame. Who wants what at the block's ends: a callee
-// what it takes, the callers what the function gives, somebody unknown (an indirect call or jump, a
-// system call) every register the program's functions do not keep for their callers. The value as
-// entered handed to somebody unknown is not counted (stack.h).
-static int uses(RcStack *s, size_t fi) {
+int rc_stack_leave(const RcStack *s, size_t fi, size_t block, size_t *site, RcLeave *leave) {
     const RcProgram *p = s->v->p;
+    const RcFunc *f = p->funcs[fi];
+    const IrTerm *t = &f->blocks[block]->term;
+    *leave = (RcLeave){.callee = RC_NO_FUNC};
+    if (*site < f->ncalls && f->calls[*site].block == block) {
+        leave->call = 1;
+        leave->callee = callee_of(s, fi, (*site)++);
+        leave->unknown = leave->callee == RC_NO_FUNC;
+    } else if (t->kind == IR_TERM_JUMP_IND && t->hint == IR_HINT_RETURN) {
+        leave->wants = s->funcs[fi].gives, leave->callers = 1;
+    } else if (t->kind == IR_TERM_JUMP && !rc_func_block(f, t->pc)) {
+        leave->callee = rc_program_func(p, t->pc);
+        leave->unknown = leave->callee == RC_NO_FUNC;
+    } else if (t->kind == IR_TERM_JUMP_IND || t->kind == IR_TERM_SYSCALL ||
+               (t->kind == IR_TERM_BRANCH && (!rc_func_block(f, t->pc) || !rc_func_block(f, t->pc_false)))) {
+        leave->unknown = 1;
+    } else {
+        return 0;
+    }
+    if (leave->callee != RC_NO_FUNC) leave->wants = s->funcs[leave->callee].takes;
+    return 1;
+}
+
+int rc_stack_hands(const RcStack *s, const RcLeave *leave, const RcSlot *slot) {
+    uint32_t sp = s->v->p->guest->stack_offsets[0];
+    if (!slot->local || slot->flag || slot->offset == sp || bit(s->ambient, slot->offset)) return 0;
+    if (!leave->callers && bit(s->guess_keeps, slot->offset)) return 0;
+    return leave->unknown || bit(leave->wants, slot->offset) ||
+           (leave->callee != RC_NO_FUNC && bit(s->funcs[leave->callee].through, slot->offset));
+}
+
+void rc_stack_wants(const RcStack *s, size_t fi, uint64_t *bits) {
     const RcFuncValues *fv = &s->v->funcs[fi];
     const RcSsa *ssa = &fv->ssa;
-    const RcFunc *f = p->funcs[fi];
-    RcFuncStack *st = &s->funcs[fi];
-    uint32_t nslots = (uint32_t)fv->slots.n, sp = p->guest->stack_offsets[0];
-    if (st->slot == UINT32_MAX) return 0;
-    size_t total = (size_t)ssa->base[f->nblocks] + ssa->ndefs, site = 0;
-    uint64_t *bits = calloc(total ? total : 1, sizeof *bits);
-    if (!bits) return 0;
-    int changed = 0;
+    const RcFunc *f = s->v->p->funcs[fi];
+    const RcFuncStack *st = &s->funcs[fi];
+    uint32_t nslots = (uint32_t)fv->slots.n;
+    size_t site = 0;
+    RcLeave leave;
     for (size_t i = 0; i < f->nblocks; ++i) {
         const IrTerm *t = &f->blocks[i]->term;
         if (t->kind == IR_TERM_BRANCH && t->cond != IR_NONE) bits[ssa->base[i] + t->cond] = ~UINT64_C(0);
         if (t->kind == IR_TERM_JUMP_IND) bits[ssa->base[i] + t->target] = ~UINT64_C(0);
-        const uint64_t *wants = NULL;
-        int unknown = 0, callers = 0;
-        uint32_t callee = RC_NO_FUNC;
-        if (site < f->ncalls && f->calls[site].block == i) {
-            callee = callee_of(s, fi, site++);
-            unknown = callee == RC_NO_FUNC;
-        } else if (t->kind == IR_TERM_JUMP_IND && t->hint == IR_HINT_RETURN) {
-            wants = st->gives, callers = 1;
-        } else if (t->kind == IR_TERM_JUMP && !rc_func_block(f, t->pc)) {
-            callee = rc_program_func(p, t->pc);
-            unknown = callee == RC_NO_FUNC;
-        } else if (t->kind == IR_TERM_JUMP_IND || t->kind == IR_TERM_SYSCALL ||
-                   (t->kind == IR_TERM_BRANCH && (!rc_func_block(f, t->pc) || !rc_func_block(f, t->pc_false)))) {
-            unknown = 1;
-        } else {
-            continue;
-        }
-        if (callee != RC_NO_FUNC) {
-            wants = s->funcs[callee].takes;
-            changed |= hands_on(s, fi, i, wants);
-        }
+        if (!rc_stack_leave(s, fi, i, &site, &leave)) continue;
         for (size_t q = 0; q < nslots; ++q) {
-            const RcSlot *slot = &fv->slots.slots[q];
             RcValue w = st->pre[i * nslots + q];
-            if (!slot->local || slot->flag || slot->offset == sp || bit(s->ambient, slot->offset) || w == RC_NO_VALUE) continue;
-            if (!callers && bit(s->guess_keeps, slot->offset)) continue;
-            if (!unknown && !bit(wants, slot->offset)) continue;
-            bits[w] = ~UINT64_C(0);
-            RcSp x = st->of[w];
-            if (callers && slot->bytes == 8 && !slot->v128 && x.kind == RC_SP_PLUS && x.base != sp) changed |= add(st->takes, x.base);
+            if (w != RC_NO_VALUE && rc_stack_hands(s, &leave, &fv->slots.slots[q])) bits[w] = ~UINT64_C(0);
         }
     }
     // A want of a register after something that kept it is a want of what it held before.
@@ -421,6 +417,42 @@ static int uses(RcStack *s, size_t fi) {
             bits[before] |= bits[after], more = 1;
         }
     }
+}
+
+// The function's uses of what its registers held at entry, given what its callees take so far and
+// what it gives: 1 when its takes grew.
+//
+// A use is an operation that wants some bit of such a value (bits.h): not a copy, not the value
+// moved by a constant, not saving it in the frame. The value as entered handed to somebody unknown
+// is not counted (stack.h).
+static int uses(RcStack *s, size_t fi) {
+    const RcProgram *p = s->v->p;
+    const RcFuncValues *fv = &s->v->funcs[fi];
+    const RcSsa *ssa = &fv->ssa;
+    const RcFunc *f = p->funcs[fi];
+    RcFuncStack *st = &s->funcs[fi];
+    uint32_t nslots = (uint32_t)fv->slots.n, sp = p->guest->stack_offsets[0];
+    if (st->slot == UINT32_MAX) return 0;
+    size_t total = (size_t)ssa->base[f->nblocks] + ssa->ndefs, site = 0;
+    uint64_t *bits = calloc(total ? total : 1, sizeof *bits);
+    if (!bits) return 0;
+    int changed = 0;
+    RcLeave leave;
+    for (size_t i = 0; i < f->nblocks; ++i) {
+        if (!rc_stack_leave(s, fi, i, &site, &leave)) continue;
+        if (leave.callee != RC_NO_FUNC) changed |= hands_on(s, fi, i, leave.wants, st->takes);
+        // What it hands on, as entered, to somebody unknown, itself or through a callee.
+        if (leave.unknown) changed |= hands_on(s, fi, i, s->every, st->through);
+        else if (leave.callee != RC_NO_FUNC) changed |= hands_on(s, fi, i, s->funcs[leave.callee].through, st->through);
+        for (size_t q = 0; leave.callers && q < nslots; ++q) { // handed back as entered
+            const RcSlot *slot = &fv->slots.slots[q];
+            RcValue w = st->pre[i * nslots + q];
+            if (w == RC_NO_VALUE || !rc_stack_hands(s, &leave, slot) || slot->bytes != 8 || slot->v128) continue;
+            RcSp x = st->of[w];
+            if (x.kind == RC_SP_PLUS && x.base != sp) changed |= add(st->takes, x.base);
+        }
+    }
+    rc_stack_wants(s, fi, bits);
     for (size_t i = 0; i < f->nblocks; ++i) {
         const IrBlock *b = f->blocks[i];
         for (uint32_t k = 0; k < b->nops; ++k) {
@@ -578,8 +610,10 @@ int rc_stack_build(RcStack *s, const RcValues *v) {
     s->words = p->guest->state_size / 8 / 64 + 1;
     s->funcs = calloc(p->nfuncs ? p->nfuncs : 1, sizeof *s->funcs);
     s->guess_keeps = calloc(s->words, sizeof *s->guess_keeps);
+    s->every = malloc((s->words ? s->words : 1) * sizeof *s->every);
+    if (s->every) memset(s->every, 0xff, s->words * sizeof *s->every);
     s->ambient = calloc(s->words, sizeof *s->ambient);
-    if (!s->funcs || !s->guess_keeps || !s->ambient) return rc_stack_destroy(s), -1;
+    if (!s->funcs || !s->guess_keeps || !s->ambient || !s->every) return rc_stack_destroy(s), -1;
     for (size_t i = 0; i < p->nfuncs; ++i) {
         const RcFuncValues *fv = &v->funcs[i];
         const RcFunc *f = p->funcs[i];
@@ -598,7 +632,8 @@ int rc_stack_build(RcStack *s, const RcValues *v) {
         st->keeps = calloc(s->words, sizeof *st->keeps);
         st->takes = calloc(s->words, sizeof *st->takes);
         st->gives = calloc(s->words, sizeof *st->gives);
-        if (!st->of || !st->in || !st->end || !st->pre || !st->keeps || !st->takes || !st->gives) return rc_stack_destroy(s), -1;
+        st->through = calloc(s->words, sizeof *st->through);
+        if (!st->of || !st->in || !st->end || !st->pre || !st->keeps || !st->takes || !st->gives || !st->through) return rc_stack_destroy(s), -1;
         // Each slot's writer where a block ends, before what its terminator does.
         for (size_t b = 0; b < nblocks; ++b) {
             RcValue *cur = st->pre + b * nslots;
