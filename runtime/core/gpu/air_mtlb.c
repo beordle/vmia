@@ -718,7 +718,7 @@ static void bc_parse_argbuf_struct_info(BcParser *p, AirBcModule *m, const AirBi
             else if (strcmp(se->str, "air.sampler") == 0) f_kind = AIR_ARG_SAMPLER;
             else if (strcmp(se->str, "air.buffer") == 0) f_kind = AIR_ARG_BUFFER;
             else if (strcmp(se->str, "air.indirect_constant") == 0) f_kind = AIR_ARG_CONST;
-            else if (strcmp(se->str, "air.write") == 0) is_st = 1;
+            else if (strcmp(se->str, "air.write") == 0 || strcmp(se->str, "air.read_write") == 0) is_st = 1;
             else if (strcmp(se->str, "air.location_index") == 0 && j + 1u < sub->count) {
                 const BcMdSlot *nv = bc_md_get(p, sub->elems[j + 1u]);
                 if (nv && nv->kind == MD_VAL) (void)bc_const_u32(p, nv->val_id, &f_id);

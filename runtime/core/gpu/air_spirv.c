@@ -752,7 +752,7 @@ static AirIntrinKind air_classify_intrinsic(const char *name, uint32_t *out_glsl
         return AIR_INTRIN_READ_3D;
     }
     if (strncmp(s, "read_texture_2d", 15) == 0 || strncmp(s, "read_depth_2d", 13) == 0 ||
-        strncmp(s, "read_texture_1d", 15) == 0) {
+        strncmp(s, "read_texture_1d", 15) == 0 || strncmp(s, "read_texture_buffer_1d", 22) == 0) {
         return AIR_INTRIN_READ_2D;
     }
     if (strncmp(s, "gather_texture_2d_array", 23) == 0 || strncmp(s, "gather_depth_2d_array", 21) == 0) {
@@ -768,7 +768,8 @@ static AirIntrinKind air_classify_intrinsic(const char *name, uint32_t *out_glsl
         strncmp(s, "write_texture_1d_array", 22) == 0 || strncmp(s, "write_texture_cube", 18) == 0) {
         return AIR_INTRIN_WRITE_3D;
     }
-    if (strncmp(s, "write_texture_2d", 16) == 0 || strncmp(s, "write_texture_1d", 16) == 0) {
+    if (strncmp(s, "write_texture_2d", 16) == 0 || strncmp(s, "write_texture_1d", 16) == 0 ||
+        strncmp(s, "write_texture_buffer_1d", 23) == 0) {
         return AIR_INTRIN_WRITE_2D;
     }
     if (strncmp(s, "get_width_texture_", 18) == 0 || strncmp(s, "get_width_depth_", 16) == 0) return AIR_INTRIN_TEX_WIDTH;
@@ -3081,9 +3082,11 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             if (!cn) continue;
             int is_u = (strncmp(cn, "air.read_texture_2d.u.", 22) == 0 ||
                         strncmp(cn, "air.read_texture_1d.u.", 22) == 0 ||
+                        strncmp(cn, "air.read_texture_buffer_1d.u.", 29) == 0 ||
                         strncmp(cn, "air.gather_texture_2d.u.", 24) == 0);
             int is_s = (strncmp(cn, "air.read_texture_2d.s.", 22) == 0 ||
                         strncmp(cn, "air.read_texture_1d.s.", 22) == 0 ||
+                        strncmp(cn, "air.read_texture_buffer_1d.s.", 29) == 0 ||
                         strncmp(cn, "air.gather_texture_2d.s.", 24) == 0);
             int is_2da_u = (strncmp(cn, "air.read_texture_2d_array.u.", 28) == 0 ||
                             strncmp(cn, "air.read_texture_1d_array.u.", 28) == 0 ||
@@ -3374,9 +3377,11 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             int is_w3d_u  = (strncmp(cn, "air.write_texture_3d.u.", 23) == 0);
             int is_w3d_s  = (strncmp(cn, "air.write_texture_3d.s.", 23) == 0);
             int is_w2d_u  = (strncmp(cn, "air.write_texture_2d.u.", 23) == 0 ||
-                             strncmp(cn, "air.write_texture_1d.u.", 23) == 0);
+                             strncmp(cn, "air.write_texture_1d.u.", 23) == 0 ||
+                             strncmp(cn, "air.write_texture_buffer_1d.u.", 30) == 0);
             int is_w2d_s  = (strncmp(cn, "air.write_texture_2d.s.", 23) == 0 ||
-                             strncmp(cn, "air.write_texture_1d.s.", 23) == 0);
+                             strncmp(cn, "air.write_texture_1d.s.", 23) == 0 ||
+                             strncmp(cn, "air.write_texture_buffer_1d.s.", 30) == 0);
             if (!is_w3d && !is_w2da && !is_w2d_u && !is_w2d_s) continue;
             uint32_t op0 = ins->ops[0];
             if (op0 >= sba && op0 < sba + mod->func_arg_count) {
@@ -11505,6 +11510,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     int coord_found = 0;
                     int is_read2d = (cname && strncmp(cname, "air.read_texture_2d", 19) == 0);
                     int is_read_depth = (cname && strncmp(cname, "air.read_depth_2d", 17) == 0);
+                    int is_read1d = (cname && (strncmp(cname, "air.read_texture_1d", 19) == 0 ||
+                                               strncmp(cname, "air.read_texture_buffer_1d", 26) == 0));
+                    int max_coord = is_read1d ? 1 : 2;
                     for (uint32_t oi = 0; oi < ins->op_count; ++oi) {
                         if (is_read_depth && oi == 2u) continue; // ops[2] is depth_mode (i32 1), ops[3] is coord
                         const SpvVal *ov = READ_V(ins->ops[oi], tv0);
@@ -11519,7 +11527,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                                 img_slot = (uint32_t)ov->res_slot;
                                 use_stimg_read = 1;
                             }
-                        } else if ((ov->kind == SPV_VAL_U32 || ov->kind == SPV_VAL_I32) && coord_found < 2) {
+                        } else if ((ov->kind == SPV_VAL_U32 || ov->kind == SPV_VAL_I32) && coord_found < max_coord) {
                             uint32_t u = spv_as_u32(&ctx, ov, id_c_u32_zero);
                             if (coord_found == 0) cx = u;
                             else cy = u;
@@ -11928,6 +11936,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     memset(&data_sv, 0, sizeof(data_sv));
                     int coord_found = 0;
                     int data_found = 0;
+                    int is_write1d = (cname && (strncmp(cname, "air.write_texture_1d", 20) == 0 ||
+                                                strncmp(cname, "air.write_texture_buffer_1d", 27) == 0));
+                    int max_coord = is_write1d ? 1 : 2;
                     for (uint32_t oi = 0; oi < ins->op_count; ++oi) {
                         const SpvVal *ov = READ_V(ins->ops[oi], tv0);
                         if (!ov) continue;
@@ -11943,7 +11954,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             spv_op(&body, SPV_OP_CONVERT_F_TO_U, 4); spv_push(&body, id_u32); spv_push(&body, cx); spv_push(&body, fx);
                             spv_op(&body, SPV_OP_CONVERT_F_TO_U, 4); spv_push(&body, id_u32); spv_push(&body, cy); spv_push(&body, fy);
                             coord_found = 2;
-                        } else if (coord_found < 2 && (ov->kind == SPV_VAL_U32 || ov->kind == SPV_VAL_I32)) {
+                        } else if (coord_found < max_coord && (ov->kind == SPV_VAL_U32 || ov->kind == SPV_VAL_I32)) {
                             uint32_t u = spv_as_u32(&ctx, ov, id_c_u32_zero);
                             if (coord_found == 0) cx = u;
                             else cy = u;

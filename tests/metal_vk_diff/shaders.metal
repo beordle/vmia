@@ -44641,3 +44641,82 @@ fragment float4 fs_w113_sample_tex2d(W96VOut in [[stage_in]],
     float3 c = tex.sample(smp, in.uv).rgb;
     return float4(saturate(c * (0.35f + 0.65f * ndl)), 1.0f);
 }
+
+// ============================================================================
+// Wave 114: P2 #1 — MTLTextureTypeTextureBuffer (texture_buffer<T>) (+6 tests)
+// ============================================================================
+
+// 01: RGBA32Float texture_buffer read + write + get_width()
+kernel void cs_w114_texbuf_f32_rw(texture_buffer<float, access::read> src [[texture(0)]],
+                                  texture_buffer<float, access::write> dst [[texture(1)]],
+                                  device uint *outWords [[buffer(0)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    float4 v = src.read(gid);
+    float4 o = v * 2.0f + float4(1.0f, 2.0f, 3.0f, 4.0f);
+    dst.write(o, gid);
+    if (gid == 0u) outWords[16] = src.get_width();
+    outWords[gid] = uint(round(o.x * 10.0f)) + uint(round(o.y * 10.0f)) * 256u;
+}
+
+// 02: RGBA32Uint texture_buffer read + read_write in-place accumulate
+kernel void cs_w114_texbuf_u32_rw(texture_buffer<uint, access::read> src [[texture(0)]],
+                                  texture_buffer<uint, access::read_write> dst [[texture(1)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    uint4 a = src.read(gid);
+    uint4 b = dst.read(gid);
+    dst.write(uint4(a.x + b.x, a.y ^ b.y, a.z * 3u + b.z, a.w + b.w + gid), gid);
+}
+
+// 03: RGBA32Sint texture_buffer signed negative read + write
+kernel void cs_w114_texbuf_i32_rw(texture_buffer<int, access::read> src [[texture(0)]],
+                                  texture_buffer<int, access::write> dst [[texture(1)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    int4 a = src.read(gid);
+    dst.write(int4(-a.x, a.y - 10, a.z * 2, a.w + int(gid) - 8), gid);
+}
+
+// 04: RGBA8Unorm texture_buffer 1D color-ramp LUT sampled in 3D fragment shader
+fragment float4 fs_w114_texbuf_lut(W96VOut in [[stage_in]],
+                                   texture_buffer<float, access::read> lut [[texture(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = saturate(dot(n, normalize(float3(0.55f, 0.72f, 0.62f))));
+    uint w = lut.get_width();
+    uint idx = min(uint(ndl * float(w - 1u)), w - 1u);
+    float3 c = lut.read(idx).rgb;
+    return float4(saturate(c), 1.0f);
+}
+
+// 05: RGBA32Float texture_buffer vertex pulling (per-instance offset + color)
+vertex W96VOut vs_w114_texbuf_pull(const device W96Vert *verts [[buffer(0)]],
+                                   constant W96MVP &u [[buffer(1)]],
+                                   texture_buffer<float, access::read> instTb [[texture(0)]],
+                                   uint vid [[vertex_id]],
+                                   uint iid [[instance_id]]) {
+    W96Vert v = verts[vid];
+    float4 offScale = instTb.read(iid * 2u);
+    float4 instCol  = instTb.read(iid * 2u + 1u);
+    float3 wp = v.pos * offScale.w + offScale.xyz;
+    W96VOut o;
+    o.pos = u.mvp * float4(wp, 1.0f);
+    o.world_pos = wp;
+    o.world_nrm = v.nrm;
+    o.world_tan = v.tan.xyz;
+    o.tan_sign = 1.0f;
+    o.uv = v.uv;
+    o.color = instCol;
+    return o;
+}
+
+fragment float4 fs_w114_vcol_lit(W96VOut in [[stage_in]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.5f, 0.75f, 0.6f))), 0.0f);
+    return float4(saturate(in.color.rgb * (0.28f + 0.72f * ndl)), 1.0f);
+}
+
+// 06: Compute writes RGBA8Unorm texture_buffer -> 3D fragment reads it in same CommandBuffer
+kernel void cs_w114_gen_palette(texture_buffer<float, access::write> dst [[texture(0)]],
+                                uint gid [[thread_position_in_grid]]) {
+    float t = float(gid) / 63.0f;
+    float4 col = float4(0.15f + 0.85f * t, 0.20f + 0.75f * (1.0f - abs(t * 2.0f - 1.0f)), 0.90f - 0.75f * t, 1.0f);
+    dst.write(col, gid);
+}
