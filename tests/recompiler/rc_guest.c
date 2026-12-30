@@ -2,10 +2,15 @@
 // it called as level-0 C (runtime/recompiler), and runs it again with that C compiled, each run of
 // compiled code first checked against the interpreter (refactor/63-recompiler.md, section 0.4).
 //
-//   rc_guest emit LEVEL OUT.c ELF [ARG...]   run interpreted; write the called functions' C at
-//                                            LEVEL: 0 registers in the state, 1 in variables
-//   rc_guest run LIB.so COMPARE ELF [ARG...] run with the compiled functions of LIB.so; compare the
-//                                            first COMPARE runs that start at each block
+//   rc_guest emit LEVEL DIR ELF [ARG...]     run interpreted; write the called functions' C at
+//                                            LEVEL (0 registers in the state, 1 in variables), a
+//                                            function a file DIR/f_ENTRY.c, and their names in
+//                                            DIR/functions.txt. A file whose text would not change
+//                                            is left as it is, so that only what changed compiles
+//                                            again (a library a function: DIR/f_ENTRY.so)
+//   rc_guest run DIR COMPARE ELF [ARG...]    run with the compiled functions DIR/functions.txt
+//                                            names; compare the first COMPARE runs that start at
+//                                            each block
 //   rc_guest interp ELF [ARG...]             run interpreted
 //
 // The guest's memory is the host's at the same addresses and its system calls are the host's, but
@@ -55,7 +60,7 @@ static uint32_t *compared; // by address: comparisons that started there
 static const char *emit_path;
 static RcLevel emit_level;
 static uint32_t *interpreted; // by address: times the block there was interpreted
-static const RcEmitted *emitted;
+static const RcEmitted **emitted; // every library's functions
 static size_t emitted_count;
 static uint8_t *disabled;
 static uint64_t n_compiled, n_interpreted, n_compared, n_differ;
@@ -297,7 +302,7 @@ static void run(uint32_t compare_runs) {
         if (after_call) called[pc - text0] = 1;
         uint32_t fi = owner ? owner[pc - text0] : 0;
         if (fi && !disabled[fi - 1]) {
-            const RcEmitted *f = &emitted[fi - 1];
+            const RcEmitted *f = emitted[fi - 1];
             if (compared[pc - text0] < compare_runs) {
                 compared[pc - text0]++;
                 if (compare(f, &exit)) disabled[fi - 1] = 1;
@@ -383,33 +388,61 @@ static void load(const char *path, int argc, char **argv) {
     cpu.rip = h.e_entry;
 }
 
-static void emit_functions(const char *path) {
-    FILE *out = fopen(path, "w");
-    RcEmitC e;
-    size_t written = 0, refused = 0, nblocks = 0;
+// Writes `text` as the file `path` unless that is what the file holds. 1 when it wrote.
+static int write_if_changed(const char *path, const char *text, size_t size) {
+    FILE *old = fopen(path, "rb");
+    if (old) {
+        char *have = malloc(size + 1);
+        size_t n = have ? fread(have, 1, size + 1, old) : 0;
+        int same = have && n == size && !memcmp(have, text, size);
+        free(have);
+        fclose(old);
+        if (same) return 0;
+    }
+    FILE *out = fopen(path, "wb");
+    if (!out || fwrite(text, 1, size, out) != size || fclose(out)) die("cannot write the C", 0);
+    return 1;
+}
+
+static void emit_functions(const char *dir) {
     RcSource source = {NULL, lift, jump_targets};
-    if (!out) die("cannot write the C", 0);
-    rc_emit_c_begin(&e, out, emit_level);
+    size_t written = 0, changed = 0, refused = 0, nblocks = 0;
+    char name[4096];
+    snprintf(name, sizeof name, "%s/functions.txt", dir);
+    FILE *list = fopen(name, "w");
+    if (!list) die("cannot write the list of functions", 0);
     for (uint64_t pc = text0; pc < text1; ++pc) {
         if (!called[pc - text0]) continue;
         RcFunc f;
-        char why[128];
+        RcEmitC e;
+        char why[128], *text = NULL;
+        size_t size = 0;
         if (rc_func_build(&f, &x86_ir_guest, pc, &source, 4096)) {
             fprintf(stderr, "rc_guest: %#" PRIx64 " does not lift\n", pc);
             refused++;
             continue;
         }
-        if (rc_emit_c_function(&e, &f, why, sizeof why)) {
+        FILE *out = open_memstream(&text, &size);
+        if (!out) die("out of memory", 0);
+        rc_emit_c_begin(&e, out, emit_level);
+        int no = rc_emit_c_function(&e, &f, why, sizeof why);
+        if (rc_emit_c_end(&e) || fclose(out)) die("writing the C failed", pc);
+        if (no) {
             fprintf(stderr, "rc_guest: %#" PRIx64 " not written: %s\n", pc, why);
             refused++;
         } else {
+            snprintf(name, sizeof name, "%s/f_%" PRIx64 ".c", dir, pc);
+            changed += (size_t)write_if_changed(name, text, size);
+            fprintf(list, "f_%" PRIx64 "\n", pc);
             written++;
             nblocks += f.nblocks;
         }
+        free(text);
         rc_func_destroy(&f);
     }
-    if (rc_emit_c_end(&e) || fclose(out)) die("writing the C failed", 0);
-    fprintf(stderr, "rc_guest: %zu functions written (%zu blocks), %zu not\n", written, nblocks, refused);
+    if (fclose(list)) die("cannot write the list of functions", 0);
+    fprintf(stderr, "rc_guest: %zu functions written (%zu blocks; %zu files changed), %zu not\n", written, nblocks, changed,
+            refused);
 }
 
 int main(int argc, char **argv) {
@@ -425,24 +458,42 @@ int main(int argc, char **argv) {
     } else if (argc >= 3 && !strcmp(argv[1], "interp")) {
         first = 2;
     } else {
-        fprintf(stderr, "usage: rc_guest emit 0|1 OUT.c ELF [ARG...] | run LIB.so COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
+        fprintf(stderr, "usage: rc_guest emit 0|1 DIR ELF [ARG...] | run DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
         return 2;
     }
     load(argv[first], argc - first, argv + first);
     if (!strcmp(argv[1], "run")) {
-        void *lib = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
-        const size_t *count = lib ? dlsym(lib, "rc_emitted_count") : NULL;
-        emitted = lib ? dlsym(lib, "rc_emitted") : NULL;
-        if (!emitted || !count) die("the library does not load or has no table", 0);
-        emitted_count = *count;
+        size_t cap = 0;
+        char path[4096], line[128];
+        snprintf(path, sizeof path, "%s/functions.txt", argv[2]);
+        FILE *list = fopen(path, "r");
+        if (!list) die("no list of functions", 0);
+        while (fgets(line, sizeof line, list)) {
+            line[strcspn(line, "\n")] = 0;
+            snprintf(path, sizeof path, "%s/%s.so", argv[2], line);
+            void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+            const size_t *count = lib ? dlsym(lib, "rc_emitted_count") : NULL;
+            const RcEmitted *table = lib ? dlsym(lib, "rc_emitted") : NULL;
+            if (!table || !count) {
+                fprintf(stderr, "rc_guest: %s does not load or has no table\n", path);
+                _exit(125);
+            }
+            if (emitted_count + *count > cap) {
+                cap = (emitted_count + *count) * 2;
+                emitted = realloc(emitted, cap * sizeof *emitted);
+                if (!emitted) die("out of memory", cap);
+            }
+            for (size_t i = 0; i < *count; ++i) emitted[emitted_count++] = &table[i];
+        }
+        fclose(list);
         owner = calloc((size_t)(text1 - text0), sizeof *owner);
         disabled = calloc(emitted_count + 1, 1);
         if (!owner || !disabled) die("out of memory", 0);
         for (size_t i = 0; i < emitted_count; ++i)
-            for (uint32_t k = 0; k < emitted[i].nblocks; ++k) {
-                uint64_t pc = emitted[i].blocks[k];
+            for (uint32_t k = 0; k < emitted[i]->nblocks; ++k) {
+                uint64_t pc = emitted[i]->blocks[k];
                 // A block of several functions runs in the one it is the entry of, else in the first.
-                if (pc == emitted[i].entry || !owner[pc - text0]) owner[pc - text0] = (uint32_t)i + 1;
+                if (pc == emitted[i]->entry || !owner[pc - text0]) owner[pc - text0] = (uint32_t)i + 1;
             }
     }
     run(compare_runs);

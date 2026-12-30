@@ -52,14 +52,24 @@ fi
 # Both levels (recompiler/emit_c.h): the registers in the state, and in C variables. The flags are
 # the ones the emitted C is written for (63-recompiler.md, section 0.5).
 for level in 0 1; do
-    "$out/rc_guest" emit "$level" "$out/guest.$level.c" "$out/guest" >"$out/interp.out" 2>"$out/emit.$level.log"
+    dir=$out/level$level
+    mkdir -p "$dir"
+    "$out/rc_guest" emit "$level" "$dir" "$out/guest" >"$out/interp.out" 2>"$out/emit.$level.log"
     cmp "$out/native.out" "$out/interp.out"
     grep -q ' functions written (.*), 0 not$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
-    # shellcheck disable=SC2046 # one flag per word
-    "$cc" -std=c11 -O2 -shared -fPIC -fno-strict-aliasing -fwrapv -ffp-contract=off -Wall -Wextra -Werror \
-        -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable -I "$runtime" \
-        $(runtime_target_cflags "$runtime" recompiler-tests) "$out/guest.$level.c" -o "$out/guest.$level.so"
-    "$out/rc_guest" run "$out/guest.$level.so" "${COMPARE:-1000}" "$out/guest" >"$out/compiled.out" 2>"$out/run.$level.log"
+    # A function's library is made again only when its C is newer (rc_guest leaves a file whose
+    # text did not change), all at once.
+    pids=
+    while read -r f; do
+        [ "$dir/$f.so" -nt "$dir/$f.c" ] && continue
+        # shellcheck disable=SC2046 # one flag per word
+        "$cc" -std=c11 -O2 -shared -fPIC -fno-strict-aliasing -fwrapv -ffp-contract=off -Wall -Wextra -Werror \
+            -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable -I "$runtime" \
+            $(runtime_target_cflags "$runtime" recompiler-tests) "$dir/$f.c" -o "$dir/$f.so" &
+        pids="$pids $!"
+    done <"$dir/functions.txt"
+    for pid in $pids; do wait "$pid"; done
+    "$out/rc_guest" run "$dir" "${COMPARE:-1000}" "$out/guest" >"$out/compiled.out" 2>"$out/run.$level.log"
     cmp "$out/native.out" "$out/compiled.out"
     grep -q ' 0 blocks interpreted; [1-9][0-9]* runs compared, 0 differ$' "$out/run.$level.log" ||
         { cat "$out/run.$level.log"; exit 1; }
