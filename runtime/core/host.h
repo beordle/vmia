@@ -204,6 +204,9 @@ typedef struct HostTask {
     // -LINUX_ETIMEDOUT, -LINUX_EINTR, or the word's error. Lets go of what the call holds.
     int64_t (*futex_wait_until)(struct KernelTask *task, uint64_t address, uint32_t expected,
                                 const KernelTimespec *deadline);
+    // Optional fast path: wakes up to `count` private futex waiters on `address`. Returns woken
+    // count (>= 0) or a negative Linux errno.
+    int64_t (*futex_wake_private)(struct KernelTask *task, uint64_t address, int count);
     // set_tid_address(2)'s word, which the worker clears and wakes as the thread ends; core/
     // answers the tid.
     int64_t (*set_tid_address)(struct KernelTask *task, uint64_t address);

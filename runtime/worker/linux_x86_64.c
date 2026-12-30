@@ -1341,6 +1341,18 @@ static int64_t futex_wait_until(KernelTask *task, uint64_t address, uint32_t exp
     return host_futex_wait(task, task->process->memory, address, expected, deadline, FUTEX_PRIVATE_FLAG);
 }
 
+static int64_t futex_wake_private(KernelTask *task, uint64_t address, int count) {
+    if (address & 3) return -LINUX_EINVAL;
+    const GuestMemory *memory = task->process->memory;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int ok = guest_memory_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_READ) == sizeof(uint32_t);
+    long woken = ok ? syscall(SYS_futex, guest_memory_data(memory, address), FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0)
+                    : -1;
+    int err = ok ? (woken < 0 ? -errno : 0) : -LINUX_EFAULT;
+    kernel_lock_release(task);
+    return err ? err : woken;
+}
+
 // The words of PI futexes and robust lists (core/event/futex.h, KernelFutexWords) are host futexes:
 // core/ reads and writes them as guest tids, and its waiters sleep in the host kernel on the
 // shared key, which every process that maps the word reaches (a process-shared mutex). A wait
@@ -2370,7 +2382,7 @@ static const HostMem host_mem = {
 };
 static const HostTask host_task = {
     .clone_thread = task_clone_thread, .fork = fork_process, .execve = exec_program, .futex = futex,
-    .futex_wait_until = futex_wait_until,
+    .futex_wait_until = futex_wait_until, .futex_wake_private = futex_wake_private,
     .set_tid_address = task_set_tid_address, .arch_prctl = task_arch_prctl, .thread_bases = task_thread_bases,
 #if !defined(__aarch64__)
     .tls_area = task_tls_area,

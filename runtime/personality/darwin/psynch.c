@@ -550,16 +550,21 @@ int64_t darwin_ulock(KernelTask *task, int64_t number, const uint64_t args[8]) {
     const unsigned operation = (uint32_t)args[0], opcode = operation & 255u;
     const uint64_t address = args[1];
     if (opcode != COMPARE_AND_WAIT && opcode != UNFAIR_LOCK) return -LINUX_EOPNOTSUPP;
+    const HostTask *tasks = task->process->host ? task->process->host->task : NULL;
     if (number == 516) {
         // ulock_wait returns the remaining waiter count for UNFAIR_LOCK, so wake a single waiter
         // unless the caller asked for WAKE_ALL / WAKE_THREAD (avoiding thundering herd).
         const int all = (operation & (WAKE_ALL | WAKE_THREAD)) != 0;
-        const GuestSyscall wake = {.number = 98, .args = {address, KERNEL_FUTEX_WAKE | KERNEL_FUTEX_PRIVATE_FLAG,
-                                                          all ? INT32_MAX : 1}};
-        int64_t woken = kernel_darwin_linux_syscall(task, &wake).value;
+        int64_t woken;
+        if (tasks && tasks->futex_wake_private) {
+            woken = tasks->futex_wake_private(task, address, all ? INT32_MAX : 1);
+        } else {
+            const GuestSyscall wake = {.number = 98, .args = {address, KERNEL_FUTEX_WAKE | KERNEL_FUTEX_PRIVATE_FLAG,
+                                                              all ? INT32_MAX : 1}};
+            woken = kernel_darwin_linux_syscall(task, &wake).value;
+        }
         return woken < 0 ? woken : woken ? 0 : -LINUX_ENOENT;
     }
-    const HostTask *tasks = task->process->host ? task->process->host->task : NULL;
     if (!tasks || !tasks->futex_wait_until) return -LINUX_EOPNOTSUPP;
     DarwinAbiState *state = kernel_darwin_state(task->process);
     const uint32_t expected = (uint32_t)args[2];

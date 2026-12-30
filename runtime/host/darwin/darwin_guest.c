@@ -2971,6 +2971,11 @@ static int64_t task_futex_wait_until(KernelTask *task, uint64_t address, uint32_
                                      deadline, &kernel_block_hooks, (uint32_t)task->tid);
 }
 
+static int64_t task_futex_wake_private(KernelTask *task, uint64_t address, int count) {
+    if (address & 3) return -LINUX_EINVAL;
+    return kernel_futex_wake(darwin_guest_futex_table(task->process), address, count, UINT32_MAX);
+}
+
 // HostMem.map_file: shmat's mapping of a System V segment's file, a tmpfs file of the instance
 // (core/ipc/sysvipc.h), which is mapped as a memfd is.
 int64_t darwin_guest_map_file(KernelTask *caller, const GuestFdResource *file, const uint64_t args[6]) {
@@ -2988,8 +2993,8 @@ const HostMem darwin_guest_mem = {
 };
 const HostTask darwin_guest_task = {
     .fork = darwin_guest_fork, .execve = darwin_guest_execve, .futex = task_futex,
-    .futex_wait_until = task_futex_wait_until, .prlimit = darwin_guest_prlimit,
-    .usage = darwin_guest_usage,
+    .futex_wait_until = task_futex_wait_until, .futex_wake_private = task_futex_wake_private,
+    .prlimit = darwin_guest_prlimit, .usage = darwin_guest_usage,
 };
 
 // ---- Guest processes in this host process (refactor/22-single-process.md, section 15) ------------
