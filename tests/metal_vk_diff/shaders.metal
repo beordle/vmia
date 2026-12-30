@@ -44562,3 +44562,82 @@ kernel void cs_w112_dyn_tg_struct_sort(device W108SortItem *items [[buffer(0)]],
     }
     items[lid] = sh[lid];
 }
+
+// ============================================================================
+// Wave 113: P1 #3 — MSAA Depth Read + Array/Cube Mipgen + Blit Fill & 3D/Slice Copy (+6 tests)
+// ============================================================================
+
+// 01: Custom 4x MSAA color + depth2d_ms resolve
+fragment float4 fs_w113_msaa4_depth_resolve(FSIn in [[stage_in]],
+                                            texture2d_ms<float> msColor [[texture(0)]],
+                                            depth2d_ms<float> msDepth [[texture(1)]]) {
+    uint2 p = uint2(in.pos.xy);
+    float4 cSum = float4(0.0f);
+    float dSum = 0.0f, dMin = 1.0f, dMax = 0.0f;
+    for (uint s = 0u; s < 4u; ++s) {
+        cSum += msColor.read(p, s);
+        float d = msDepth.read(p, s);
+        dSum += d;
+        dMin = min(dMin, d);
+        dMax = max(dMax, d);
+    }
+    float3 col = (cSum * 0.25f).rgb;
+    float dAvg = dSum * 0.25f;
+    float edge = saturate((dMax - dMin) * 12.0f);
+    float depthVis = saturate((1.0f - dAvg) * 1.4f);
+    float3 outC = mix(col * (0.55f + 0.45f * depthVis), float3(1.0f, 0.92f, 0.25f), edge * 0.75f);
+    return float4(saturate(outC), 1.0f);
+}
+
+// 02: Sample 2D array texture at explicit mip level
+fragment float4 fs_w113_sample_arr_mip(W96VOut in [[stage_in]],
+                                       constant uint &sliceIdx [[buffer(0)]],
+                                       texture2d_array<float> arrTex [[texture(0)]],
+                                       sampler smp [[sampler(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.5f, 0.75f, 0.6f))), 0.0f);
+    float3 c = arrTex.sample(smp, in.uv, sliceIdx, level(2.0f)).rgb;
+    return float4(saturate(c * (0.28f + 0.72f * ndl)), 1.0f);
+}
+
+// 03: Sample CubeMap at explicit mip level 3 (rough IBL reflection)
+fragment float4 fs_w113_sample_cube_mip(W96VOut in [[stage_in]],
+                                        texturecube<float> cubeTex [[texture(0)]],
+                                        sampler smp [[sampler(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float3 v = normalize(float3(2.7f, 2.2f, 3.4f) - in.world_pos);
+    float3 r = reflect(-v, n);
+    float3 c = cubeTex.sample(smp, r, level(3.0f)).rgb;
+    return float4(saturate(c), 1.0f);
+}
+
+// 04: Verify blit fillBuffer (aligned + unaligned) & copyFromBuffer
+kernel void cs_w113_verify_fill(const device uint *src [[buffer(0)]],
+                                device uint *dst [[buffer(1)]],
+                                uint lid [[thread_position_in_threadgroup]]) {
+    dst[lid] = src[lid] ^ (lid * 0x01020304u);
+}
+
+// 05: Sample 3D volume texture uploaded via copyFromBuffer + modulate with slice-4 readback
+fragment float4 fs_w113_sample_tex3d(W96VOut in [[stage_in]],
+                                     const device uint *rbSlice [[buffer(0)]],
+                                     texture3d<float> volTex [[texture(0)]],
+                                     sampler smp [[sampler(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float3 uvw = n * 0.5f + 0.5f;
+    float3 c = volTex.sample(smp, uvw).rgb;
+    uint px = rbSlice[8u * 16u + 8u];
+    float3 tint = float3(float(px & 0xFFu), float((px >> 8u) & 0xFFu), float((px >> 16u) & 0xFFu)) / 255.0f;
+    float ndl = max(dot(n, normalize(float3(0.5f, 0.75f, 0.6f))), 0.0f);
+    return float4(saturate((c * 0.75f + tint * 0.25f) * (0.30f + 0.70f * ndl)), 1.0f);
+}
+
+// 06: Sample 2D texture copied from array slice 1 mip 1
+fragment float4 fs_w113_sample_tex2d(W96VOut in [[stage_in]],
+                                     texture2d<float> tex [[texture(0)]],
+                                     sampler smp [[sampler(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.5f, 0.75f, 0.6f))), 0.0f);
+    float3 c = tex.sample(smp, in.uv).rgb;
+    return float4(saturate(c * (0.35f + 0.65f * ndl)), 1.0f);
+}
