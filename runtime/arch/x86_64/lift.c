@@ -347,8 +347,10 @@ static void remember_compared(Lift *l, IrValue p, IrValue q, IrValue r, IrValue 
     l->compared.set = 1;
 }
 
-// r = a - b (- borrow); CF as flags_add's.
+// r = a - b (- borrow); CF as flags_add's. With a CF of the caller's (DEC keeps the one there was),
+// the unsigned conditions are not a comparison of a and b: no CF is remembered for them.
 static void flags_sub(Lift *l, IrValue a, IrValue b, IrValue r, IrValue borrow, IrValue cf) {
+    int own_cf = cf == IR_NONE;
     if (cf == IR_NONE) {
         cf = cmp(l, IR_LTU, a, b);
         if (borrow != IR_NONE) cf = sel(l, borrow, cmp(l, IR_LEU, a, b), cf);
@@ -358,7 +360,7 @@ static void flags_sub(Lift *l, IrValue a, IrValue b, IrValue r, IrValue borrow, 
     lift_put(l, X86_SLOT_FLAG_A, ra);
     lift_put(l, X86_SLOT_FLAG_B, rb);
     IrValue rr = flags_szp(l, r);
-    if (borrow == IR_NONE) remember_compared(l, a, b, rr, ra, rb, cf);
+    if (borrow == IR_NONE) remember_compared(l, a, b, rr, ra, rb, own_cf ? cf : IR_NONE);
 }
 
 // AND, OR, XOR, TEST: the flags of r - 0, but AF, which is undefined and left 0.

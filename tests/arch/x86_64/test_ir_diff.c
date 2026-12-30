@@ -1875,6 +1875,10 @@ int main(void) {
     guest_isa_policy_init(&policy, &model, &host, &x86_isa_translator);
     env.cpu = &model;
 
+    // Every SETcc and CMOVcc, for what comes after an instruction that writes flags.
+    static Spec conditions[32];
+    for (unsigned c = 0; c < 32; ++c) conditions[c] = (Spec){.map = 1, .opcode = (c < 16 ? 0x90 : 0x30) + c, .reg = ANY};
+
     // IR_DIFF_ONLY=MAP:OPCODE[,...] (hex): only those instructions.
     unsigned only[SPEC_COUNT], only_count = 0;
     for (const char *o = getenv("IR_DIFF_ONLY"); o && *o;) {
@@ -1929,7 +1933,13 @@ int main(void) {
                 if (make(other, &next) || !plain(&next) || x87_transcendental(&next.d, next.bytes)) continue;
                 seq[n++] = next;
             }
-        if (n > 1 && rn(2)) { // the last may be anything
+        // Or an integer instruction and a condition of the flags it left or kept, which the front end
+        // reads from the values they are of.
+        Insn reads;
+        if (n == 1 && !x87 && spec->map == 0 && plain(&in) && rn(2) && !getenv("IR_DIFF_SINGLE") &&
+            !make(&conditions[rn(sizeof conditions / sizeof conditions[0])], &reads))
+            seq[n++] = reads;
+        else if (n > 1 && rn(2)) { // the last may be anything
             Insn last;
             if (!make(&specs[rn(SPEC_COUNT)], &last) && !(last.spec->flags & (G_BRANCH | G_STACK_FLAGS)) &&
                 !(last.d.map == 1 && last.d.opcode == 0xae) && !x87_transcendental(&last.d, last.bytes))

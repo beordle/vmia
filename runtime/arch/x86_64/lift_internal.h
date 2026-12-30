@@ -74,7 +74,7 @@ typedef struct Lift {
     unsigned npending, nknown;
     // The block's last subtraction whose flags are of p - q (or of p, with q 0), and the values it
     // left in FLAG_R, FLAG_A, FLAG_B and CF: while those are still the slots', a condition of them
-    // is a comparison of p and q (lift_condition).
+    // is a comparison of p and q (lift_condition). `cf` is IR_NONE when CF is not the subtraction's.
     struct {
         IrValue p, q, r, a, b, cf;
         uint8_t set;
