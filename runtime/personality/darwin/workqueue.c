@@ -598,22 +598,26 @@ static void refresh_fd_watch(KernelProcess *process, DarwinWorkqueueEvent *slot)
 static int64_t next_timer_deadline(const KernelProcess *process, int check_fd) {
     const DarwinWorkqueue *queue = &kernel_darwin_state(process)->workqueue;
     int64_t earliest = -1;
-    int has_fd_watch = 0;
-    size_t max_w = (queue->event_high_water + 63) >> 6;
-    if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
-    for (size_t w = 0; w < max_w; ++w) {
-        if (check_fd && queue->fd_watch_bits[w]) has_fd_watch = 1;
-        uint64_t bits = queue->timer_bits[w];
-        while (bits) {
-            unsigned bit = (unsigned)__builtin_ctzll(bits);
-            bits &= bits - 1;
-            const DarwinWorkqueueEvent *event = &queue->events[(w << 6) | bit];
-            if (event->event.filter != EVFILT_TIMER || !event->enabled || event->pending) continue;
-            if (event->timer_deadline_ns > 0 && (earliest < 0 || event->timer_deadline_ns < earliest))
-                earliest = event->timer_deadline_ns;
+    if (queue->timer_count) {
+        if (queue->earliest_timer_ns > 0) {
+            earliest = queue->earliest_timer_ns;
+        } else {
+            size_t max_w = (queue->event_high_water + 63) >> 6;
+            if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
+            for (size_t w = 0; w < max_w; ++w) {
+                uint64_t bits = queue->timer_bits[w];
+                while (bits) {
+                    unsigned bit = (unsigned)__builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    const DarwinWorkqueueEvent *event = &queue->events[(w << 6) | bit];
+                    if (event->event.filter != EVFILT_TIMER || !event->enabled || event->pending) continue;
+                    if (event->timer_deadline_ns > 0 && (earliest < 0 || event->timer_deadline_ns < earliest))
+                        earliest = event->timer_deadline_ns;
+                }
+            }
         }
     }
-    if (has_fd_watch) {
+    if (check_fd && queue->fd_watch_count) {
         int64_t poll_at = kernel_clock_monotonic_ns() + 20000000LL; // 20ms FD readiness poll (timer_waiter only)
         if (earliest < 0 || poll_at < earliest) earliest = poll_at;
     }
@@ -1125,6 +1129,7 @@ static int64_t request_workers(KernelTask *task, const DarwinHost *darwin,
     return 0;
 }
 
+static int dispatch_pending_event_from(KernelTask *task, const DarwinHost *darwin, DarwinWorkqueueEvent *first);
 static int dispatch_pending_event(KernelTask *task, const DarwinHost *darwin);
 
 static uint64_t total_pending_jobs(const DarwinWorkqueue *queue) {
@@ -1250,7 +1255,8 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
     if (result) {
         continuation->pc = 0;
     } else {
-        if (pending_event(task)) (void)dispatch_pending_event(task, darwin);
+        DarwinWorkqueueEvent *next_ev = pending_event(task);
+        if (next_ev) (void)dispatch_pending_event_from(task, darwin, next_ev);
         if (total_pending_jobs(queue)) dispatch_pending_jobs(task, darwin);
     }
     return result;
@@ -1283,8 +1289,9 @@ static int change_sync_waiter(KernelTask *task, const DarwinHost *darwin, uint64
     if (slot->event.fflags & NOTE_WL_SYNC_WAKE) return 0;
     if (slot->sync_waiter || !darwin->unlock_before_wait || !darwin->lock_after_wait) return -LINUX_EOPNOTSUPP;
     int result = 0;
-    if (pending_event(task)) {
-        result = dispatch_pending_event(task, darwin);
+    DarwinWorkqueueEvent *ev = pending_event(task);
+    if (ev) {
+        result = dispatch_pending_event_from(task, darwin, ev);
         if (result) return result;
     }
     // dispatch_pending_event -> spawn_worker releases abi_lock around mmap/mprotect.
@@ -1623,9 +1630,14 @@ static int return_with_changes(KernelTask *task, const DarwinHost *darwin, const
 }
 
 static int dispatch_pending_event(KernelTask *task, const DarwinHost *darwin) {
+    return dispatch_pending_event_from(task, darwin, NULL);
+}
+
+static int dispatch_pending_event_from(KernelTask *task, const DarwinHost *darwin, DarwinWorkqueueEvent *first) {
     DarwinWorkqueue *queue = &kernel_darwin_state(task->process)->workqueue;
     for (;;) {
-        DarwinWorkqueueEvent *event = pending_event(task);
+        DarwinWorkqueueEvent *event = first ? first : pending_event(task);
+        first = NULL;
         if (!event) {
             if (queue->idle)
                 ensure_timer_waiter_deadline(task->process, next_timer_deadline(task->process, 1));

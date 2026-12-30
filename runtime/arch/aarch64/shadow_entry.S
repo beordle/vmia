@@ -29,9 +29,17 @@ L_fn_restore_and_go:
     ldp x0, x1, [x28, #FN_SAVED_SP]
     ldp x2, x3, [x28, #FN_SAVED_FPCR]
     mov sp, x0
-    msr nzcv, x1
+    mrs x4, fpcr
+    cmp x4, x2
+    b.eq 1f
     msr fpcr, x2
+1:
+    mrs x4, fpsr
+    cmp x4, x3
+    b.eq 2f
     msr fpsr, x3
+2:
+    msr nzcv, x1
     ldr x27, [x28, #FN_FIXED_BIAS]
     ldp x0, x1, [x28, #(FN_SAVED_X + 0 * 8)]
     ldp x2, x3, [x28, #(FN_SAVED_X + 2 * 8)]
