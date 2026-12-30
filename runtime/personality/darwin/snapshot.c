@@ -486,6 +486,7 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
         }
     }
     st->mach_poll_dirty = 1;
+    st->cached_pid_version_pid = 0;
     return in->error;
 }
 

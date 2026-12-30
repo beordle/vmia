@@ -1795,24 +1795,31 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
     if (polling || touched_non_sync) kernel_darwin_poll_mach(task, darwin);
     if (polling && !changes) {
         workloop_unsuppress(task->process, workloop);
+        DarwinAbiState *state = kernel_darwin_state(task->process);
+        KernelProcessTable *ptable = kernel_cred_table(task->process);
+        uint64_t pw_seq = ptable && ptable->records ? kernel_ptable_watch_seq(ptable) + 1 : 0;
+        int check_proc = !pw_seq || pw_seq != state->last_proc_watch_seq;
         int64_t now_mono = 0;
         size_t max_w = (queue->event_high_water + 63) >> 6;
         if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
         for (size_t w = 0; w < max_w; ++w) {
-            uint64_t pbits = queue->proc_watch_bits[w];
+            uint64_t pbits = check_proc ? queue->proc_watch_bits[w] : 0;
             while (pbits) {
                 unsigned bit = (unsigned)__builtin_ctzll(pbits);
                 pbits &= pbits - 1;
                 refresh_process_watch(task->process, &queue->events[(w << 6) | bit]);
             }
             uint64_t tbits = queue->timer_bits[w];
-            if (tbits && !now_mono) now_mono = kernel_clock_monotonic_ns();
             while (tbits) {
                 unsigned bit = (unsigned)__builtin_ctzll(tbits);
                 tbits &= tbits - 1;
-                refresh_timer(queue, &queue->events[(w << 6) | bit], now_mono);
+                DarwinWorkqueueEvent *ev = &queue->events[(w << 6) | bit];
+                if (ev->workloop != workloop) continue;
+                if (!now_mono) now_mono = kernel_clock_monotonic_ns();
+                refresh_timer(queue, ev, now_mono);
             }
         }
+        if (check_proc && pw_seq) state->last_proc_watch_seq = pw_seq;
         for (size_t w = 0; w < max_w; ++w) {
             uint64_t bits = queue->pending_bits[w];
             while (bits) {

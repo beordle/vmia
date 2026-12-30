@@ -591,16 +591,26 @@ uint32_t darwin_process_version(KernelProcessTable *table, int32_t pid) {
 }
 
 void darwin_audit_token(KernelTask *task, uint32_t token[8]) {
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     DarwinAuditInfo info = darwin_audit_info(task);
-    KernelProcessTable *table = kernel_cred_table(task->process);
+    const KernelCredentials *cred = kernel_task_cred(task);
+    int32_t pid = task->process->pid;
+    uint32_t version;
+    if (__atomic_load_n(&state->cached_pid_version_pid, __ATOMIC_ACQUIRE) == pid) {
+        version = __atomic_load_n(&state->cached_pid_version, __ATOMIC_RELAXED);
+    } else {
+        version = darwin_process_version(kernel_cred_table(task->process), pid);
+        __atomic_store_n(&state->cached_pid_version, version, __ATOMIC_RELAXED);
+        __atomic_store_n(&state->cached_pid_version_pid, pid, __ATOMIC_RELEASE);
+    }
     token[0] = info.uid;
-    token[1] = (uint32_t)kernel_sys_getid(task, KERNEL_GETEUID);
-    token[2] = (uint32_t)kernel_sys_getid(task, KERNEL_GETEGID);
-    token[3] = (uint32_t)kernel_sys_getid(task, KERNEL_GETUID);
-    token[4] = (uint32_t)kernel_sys_getid(task, KERNEL_GETGID);
+    token[1] = kernel_cred_guest_id(task, KERNEL_UID_MAP, cred->euid);
+    token[2] = kernel_cred_guest_id(task, KERNEL_GID_MAP, cred->egid);
+    token[3] = kernel_cred_guest_id(task, KERNEL_UID_MAP, cred->uid);
+    token[4] = kernel_cred_guest_id(task, KERNEL_GID_MAP, cred->gid);
     token[5] = (uint32_t)kernel_getpid(task);
     token[6] = (uint32_t)info.session;
-    token[7] = darwin_process_version(table, task->process->pid);
+    token[7] = version;
 }
 
 static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
