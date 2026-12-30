@@ -5936,6 +5936,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         uint32_t cur_vp_count = 0;
         VkRect2D cur_scissors[16];
         uint32_t cur_scissor_count = 0;
+        uint32_t cur_amp_count = 1u;
+        uint32_t cur_amp_vp_idx[4] = {0, 0, 0, 0};
+        uint32_t cur_amp_rt_idx[4] = {0, 0, 0, 0};
         int rp_mega_scaled = 0;
         uint32_t rp_mega_w = 0, rp_mega_h = 0;
         int desc_dirty[VMIA_VK_SET_COUNT] = {1, 1, 1};
@@ -6453,6 +6456,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             pc.rt_array_layer = active_layer;
                             cur_vp_count = 0;
                             cur_scissor_count = 0;
+                            cur_amp_count = 1u;
                             desc_dirty[VMIA_VK_SET_VERTEX] = 1;
                             desc_dirty[VMIA_VK_SET_FRAGMENT] = 1;
                             pc_dirty = 1;
@@ -6519,6 +6523,14 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VmiaGpuCmdU32 fm;
                 memcpy(&fm, p, sizeof(fm));
                 cur_fill = fm.value ? 1u : 0u;
+            } else if (hdr.op == VMIA_GPU_CMD_SET_VERTEX_AMP_COUNT && hdr.size >= sizeof(VmiaGpuCmdVertexAmp)) {
+                VmiaGpuCmdVertexAmp va;
+                memcpy(&va, p, sizeof(va));
+                cur_amp_count = (va.count >= 1u && va.count <= 4u) ? va.count : 1u;
+                for (uint32_t ai = 0; ai < 4u; ++ai) {
+                    cur_amp_vp_idx[ai] = va.has_mappings ? va.viewport_indices[ai] : 0u;
+                    cur_amp_rt_idx[ai] = va.has_mappings ? va.rt_array_indices[ai] : 0u;
+                }
             } else if (hdr.op == VMIA_GPU_CMD_SET_DEPTH_CLIP_MODE && hdr.size >= sizeof(VmiaGpuCmdU32)) {
                 VmiaGpuCmdU32 dc;
                 memcpy(&dc, p, sizeof(dc));
@@ -6910,14 +6922,18 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             (cur_pso && cur_pso->natt > 1) ? cur_pso->cbas[1].colorWriteMask : 0);
                 }
                 uint32_t inst_cnt = dr.instance_count ? dr.instance_count : 1u;
-                uint32_t vp_passes = (cur_pso && cur_pso->vs_has_vp_idx && (cur_vp_count > 1u || cur_scissor_count > 1u))
-                                         ? (cur_vp_count > cur_scissor_count ? cur_vp_count : cur_scissor_count)
-                                         : 1u;
+                uint32_t amp_passes = (cur_amp_count > 1u) ? cur_amp_count : 1u;
+                uint32_t vp_passes = (amp_passes > 1u)
+                                         ? amp_passes
+                                         : ((cur_pso && cur_pso->vs_has_vp_idx && (cur_vp_count > 1u || cur_scissor_count > 1u))
+                                                ? (cur_vp_count > cur_scissor_count ? cur_vp_count : cur_scissor_count)
+                                                : 1u);
                 for (uint32_t vpi = 0; vpi < vp_passes; ++vpi) {
                     if (vp_passes > 1u) {
-                        if (cur_vp_count > 0u && c->cmd_set_vp) c->cmd_set_vp(cb, 0, 1, &cur_vps[vpi < cur_vp_count ? vpi : 0]);
-                        if (cur_scissor_count > 0u && c->cmd_set_scissor) c->cmd_set_scissor(cb, 0, 1, &cur_scissors[vpi < cur_scissor_count ? vpi : 0]);
-                        pc.flags = vpi;
+                        uint32_t sel_vp = (amp_passes > 1u) ? cur_amp_vp_idx[vpi] : vpi;
+                        if (cur_vp_count > 0u && c->cmd_set_vp) c->cmd_set_vp(cb, 0, 1, &cur_vps[sel_vp < cur_vp_count ? sel_vp : 0]);
+                        if (cur_scissor_count > 0u && c->cmd_set_scissor) c->cmd_set_scissor(cb, 0, 1, &cur_scissors[sel_vp < cur_scissor_count ? sel_vp : 0]);
+                        pc.flags = (amp_passes > 1u) ? ((vpi << 16u) | (sel_vp & 0xFFFFu)) : vpi;
                         if (c->cmd_push_constants && c->empty_layout)
                             c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
                     }
@@ -7079,14 +7095,18 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         scaled_this_draw = 1;
                     }
                     uint32_t inst_cnt = di.instance_count ? di.instance_count : 1u;
-                    uint32_t vp_passes = (cur_pso && cur_pso->vs_has_vp_idx && (cur_vp_count > 1u || cur_scissor_count > 1u))
-                                             ? (cur_vp_count > cur_scissor_count ? cur_vp_count : cur_scissor_count)
-                                             : 1u;
+                    uint32_t amp_passes = (cur_amp_count > 1u) ? cur_amp_count : 1u;
+                    uint32_t vp_passes = (amp_passes > 1u)
+                                             ? amp_passes
+                                             : ((cur_pso && cur_pso->vs_has_vp_idx && (cur_vp_count > 1u || cur_scissor_count > 1u))
+                                                    ? (cur_vp_count > cur_scissor_count ? cur_vp_count : cur_scissor_count)
+                                                    : 1u);
                     for (uint32_t vpi = 0; vpi < vp_passes; ++vpi) {
                         if (vp_passes > 1u) {
-                            if (cur_vp_count > 0u && c->cmd_set_vp) c->cmd_set_vp(cb, 0, 1, &cur_vps[vpi < cur_vp_count ? vpi : 0]);
-                            if (cur_scissor_count > 0u && c->cmd_set_scissor) c->cmd_set_scissor(cb, 0, 1, &cur_scissors[vpi < cur_scissor_count ? vpi : 0]);
-                            pc.flags = vpi;
+                            uint32_t sel_vp = (amp_passes > 1u) ? cur_amp_vp_idx[vpi] : vpi;
+                            if (cur_vp_count > 0u && c->cmd_set_vp) c->cmd_set_vp(cb, 0, 1, &cur_vps[sel_vp < cur_vp_count ? sel_vp : 0]);
+                            if (cur_scissor_count > 0u && c->cmd_set_scissor) c->cmd_set_scissor(cb, 0, 1, &cur_scissors[sel_vp < cur_scissor_count ? sel_vp : 0]);
+                            pc.flags = (amp_passes > 1u) ? ((vpi << 16u) | (sel_vp & 0xFFFFu)) : vpi;
                             if (c->cmd_push_constants && c->empty_layout)
                                 c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
                         }

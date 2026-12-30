@@ -2580,7 +2580,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         id_var_fin_slots[1] = id_var_in_col;
         id_var_fout_slots[0] = id_var_out;
     }
-    int has_vertex_id = 0, has_instance_id = 0, has_base_instance = 0, has_base_vertex = 0, has_fragcoord = 0, has_frontfacing = 0, has_pointcoord = 0;
+    int has_vertex_id = 0, has_instance_id = 0, has_base_instance = 0, has_base_vertex = 0, has_amp_id = 0, has_fragcoord = 0, has_frontfacing = 0, has_pointcoord = 0;
     int has_sample_id = 0, has_sample_mask_out = 0, has_sample_mask_in = 0, has_dref_sample = 0;
     int has_point_size_out = 0, has_frag_depth_out = 0, has_dual_src1 = 0;
     int has_layer_out = 0, has_layer_in = 0;
@@ -2607,6 +2607,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         else if (b->kind == AIR_BIND_INSTANCE_ID) has_instance_id = 1;
         else if (b->kind == AIR_BIND_BASE_INSTANCE) has_base_instance = 1;
         else if (b->kind == AIR_BIND_BASE_VERTEX) has_base_vertex = 1;
+        else if (b->kind == AIR_BIND_AMP_ID) has_amp_id = 1;
         else if (stage == AIR_FUNC_FRAGMENT && b->kind == AIR_BIND_POSITION_OUT) has_fragcoord = 1;
         else if (stage == AIR_FUNC_FRAGMENT && b->kind == AIR_BIND_FRONT_FACING) has_frontfacing = 1;
         else if (stage == AIR_FUNC_FRAGMENT && b->kind == AIR_BIND_POINT_COORD) has_pointcoord = 1;
@@ -4608,7 +4609,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 else spv_set_val(ssa_vals, ssa_cap, (uint32_t)(ssa_base_arg + a), SPV_VAL_F32, in_x);
             }
         }
-        uint32_t id_ld_vid = 0, id_ld_iid = 0, id_ld_biid = 0, id_ld_bvid = 0, id_ld_fc = 0, id_ld_ff = 0, id_ld_gid = 0;
+        uint32_t id_ld_vid = 0, id_ld_iid = 0, id_ld_biid = 0, id_ld_bvid = 0, id_ld_ampid = 0, id_ld_fc = 0, id_ld_ff = 0, id_ld_gid = 0;
         if (id_var_gid) {
             id_ld_gid = next_id++;
             spv_op(&body, SPV_OP_LOAD, 4);
@@ -4635,6 +4636,14 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         }
         if (stage == AIR_FUNC_VERTEX && has_base_vertex) {
             id_ld_bvid = spv_emit_push_word(&ctx, 30u);
+        }
+        if (stage == AIR_FUNC_VERTEX && has_amp_id) {
+            uint32_t raw_fl = spv_emit_push_word(&ctx, 25u);
+            uint32_t c16 = next_id++;
+            spv_op(&extra_consts, SPV_OP_CONSTANT, 4); spv_push(&extra_consts, id_u32); spv_push(&extra_consts, c16); spv_push(&extra_consts, 16u);
+            id_ld_ampid = next_id++;
+            spv_op(&body, SPV_OP_SHIFT_RIGHT_LOGICAL, 5);
+            spv_push(&body, id_u32); spv_push(&body, id_ld_ampid); spv_push(&body, raw_fl); spv_push(&body, c16);
         }
         if (id_var_fragcoord) {
             id_ld_fc = next_id++;
@@ -4748,6 +4757,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 spv_set_val(ssa_vals, ssa_cap, slot_val, SPV_VAL_U32, id_ld_biid);
             } else if (b->kind == AIR_BIND_BASE_VERTEX && id_ld_bvid) {
                 spv_set_val(ssa_vals, ssa_cap, slot_val, SPV_VAL_U32, id_ld_bvid);
+            } else if (b->kind == AIR_BIND_AMP_ID && id_ld_ampid) {
+                spv_set_val(ssa_vals, ssa_cap, slot_val, SPV_VAL_U32, id_ld_ampid);
             } else if (b->kind == AIR_BIND_GLOBAL_INVOCATION_ID && id_ld_gid) {
                 SpvValKind pk = (b->arg_index < 32u) ? spv_air_type_to_kind(mod, mod->param_types[b->arg_index]) : SPV_VAL_VEC3;
                 if (pk == SPV_VAL_U32 || pk == SPV_VAL_I32 || pk == SPV_VAL_F32) {

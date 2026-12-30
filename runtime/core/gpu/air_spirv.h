@@ -174,6 +174,7 @@ typedef enum {
     AIR_BIND_BASE_VERTEX = 33,
     AIR_BIND_RENDER_TARGET_ARRAY_INDEX = 34,
     AIR_BIND_VIEWPORT_ARRAY_INDEX = 35,
+    AIR_BIND_AMP_ID = 36,
 } AirBindingKind;
 
 typedef struct {

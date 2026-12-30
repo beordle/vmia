@@ -884,6 +884,9 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
         } else if (strcmp(s, "air.base_vertex") == 0) {
             b.kind = AIR_BIND_BASE_VERTEX;
             matched = 1;
+        } else if (strcmp(s, "air.amplification_id") == 0) {
+            b.kind = AIR_BIND_AMP_ID;
+            matched = 1;
         } else if (strcmp(s, "air.thread_position_in_grid") == 0) {
             b.kind = AIR_BIND_GLOBAL_INVOCATION_ID;
             matched = 1;

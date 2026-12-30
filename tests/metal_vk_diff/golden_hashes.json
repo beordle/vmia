@@ -8575,6 +8575,11 @@
       "stage": "comp",
       "words": 645
     },
+    "cs_w116_fc_spec": {
+      "sha256": "4ecc672528970bc28e4aaf8fa51c02b5ca1e844e936aa717fcec34cea3d8d621",
+      "stage": "comp",
+      "words": 624
+    },
     "cs_w96_frustum_cull": {
       "sha256": "e8f8b31e8099293d8a3d232c475bf3f7c24df6efab899d6ad721283e09d7a981",
       "stage": "comp",
@@ -19205,6 +19210,31 @@
       "stage": "frag",
       "words": 893
     },
+    "fs_w116_composite_layers": {
+      "sha256": "e709f30707c34fdf49f73525c91f0f3491b860525c83d1599d57ad4d9e2cc883",
+      "stage": "frag",
+      "words": 602
+    },
+    "fs_w116_fc_uber": {
+      "sha256": "81eca12942ed46fdcf03fde369df44e7f887789c9abbdc0b21d041b7b5b53844",
+      "stage": "frag",
+      "words": 1294
+    },
+    "fs_w116_layered": {
+      "sha256": "a3eceb506de41bc270d31bab614fed41fee1364817191aedb543905a78bf833c",
+      "stage": "frag",
+      "words": 667
+    },
+    "fs_w116_multi_vp": {
+      "sha256": "49aab4451e20f00251bf10f1d38d230f661c546d87f6f225c3d21e90f03b8d0a",
+      "stage": "frag",
+      "words": 672
+    },
+    "fs_w116_reflect_cube": {
+      "sha256": "bb06f2bdfa58a23e3cd383162f975d875c88407fb7c430c57a29e067b19445ee",
+      "stage": "frag",
+      "words": 870
+    },
     "fs_w95_sample2d": {
       "sha256": "38cd53c1d7fd4a7f34df16c417ec4c2009a3062b9ce7c8e227cf594b1cd1d0ed",
       "stage": "frag",
@@ -21254,6 +21284,26 @@
       "sha256": "0ab7bf49b491fa86a04fdcc158434060375d4cc07e25ddddb92cc03d60e36010",
       "stage": "vert",
       "words": 1837
+    },
+    "vs_w116_cube6": {
+      "sha256": "92e5f011a02cd4c99a10209639081b35863c9a5ade5f77bc48b2ab4e00e6c1d1",
+      "stage": "vert",
+      "words": 1348
+    },
+    "vs_w116_layered": {
+      "sha256": "9cbd8cf457103d9f6334fdc58546a524f539aabaaf322d0d2a2f7a964db27d45",
+      "stage": "vert",
+      "words": 1344
+    },
+    "vs_w116_multi_vp": {
+      "sha256": "e88098543d095f5ae5f359846124a72199aa1b7ae48ddd53ae8082e70aa6a5a5",
+      "stage": "vert",
+      "words": 1349
+    },
+    "vs_w116_vertex_amp": {
+      "sha256": "74671a1cfbf03ea3631b57afcc3a80cf1de0c137036a67bb5024e792345cd2f7",
+      "stage": "vert",
+      "words": 1730
     },
     "vs_w96_clip_plane": {
       "sha256": "8e1aa9674c562dea842e885bc2f9ac70eccef7234a652c2dc23f386def9474b2",

@@ -44779,3 +44779,168 @@ fragment float4 fs_w115_ring_lit(W96VOut in [[stage_in]],
     float ndl = max(dot(n, normalize(float3(0.5f, 0.75f, 0.6f))), 0.0f);
     return float4(saturate(tint.rgb * (0.28f + 0.72f * ndl)), 1.0f);
 }
+
+// ============================================================================
+// Wave 116: P2 #3 — Vertex Amplification, Multi-Viewport, Function Constants, VFT & Layered RT (+6 tests)
+// ============================================================================
+
+// 01: Vertex Amplification stereo split-screen (amplification_id 0=left eye, 1=right eye)
+struct W116StereoVP {
+    float4x4 mvp[2];
+    float4   tint[2];
+};
+
+vertex W96VOut vs_w116_vertex_amp(const device W96Vert *verts [[buffer(0)]],
+                                  constant W116StereoVP &u [[buffer(1)]],
+                                  uint vid [[vertex_id]],
+                                  ushort ampId [[amplification_id]]) {
+    W96Vert v = verts[vid];
+    W96VOut o;
+    o.pos = u.mvp[ampId] * float4(v.pos, 1.0f);
+    o.world_pos = v.pos;
+    o.world_nrm = v.nrm;
+    o.world_tan = v.tan.xyz;
+    o.tan_sign = 1.0f;
+    o.uv = v.uv;
+    o.color = u.tint[ampId];
+    return o;
+}
+
+// 02: Multi-Viewport 4-quadrant single-draw instanced 3D
+struct W116MultiVPOut {
+    float4 pos [[position]];
+    float3 world_nrm;
+    float4 color;
+    uint   vpIdx [[viewport_array_index]];
+};
+
+struct W116QuadUniforms {
+    float4x4 mvp[4];
+    float4   col[4];
+};
+
+vertex W116MultiVPOut vs_w116_multi_vp(const device W96Vert *verts [[buffer(0)]],
+                                       constant W116QuadUniforms &u [[buffer(1)]],
+                                       uint vid [[vertex_id]],
+                                       uint iid [[instance_id]]) {
+    W96Vert v = verts[vid];
+    W116MultiVPOut o;
+    o.pos = u.mvp[iid & 3u] * float4(v.pos, 1.0f);
+    o.world_nrm = v.nrm;
+    o.color = u.col[iid & 3u];
+    o.vpIdx = iid & 3u;
+    return o;
+}
+
+fragment float4 fs_w116_multi_vp(W116MultiVPOut in [[stage_in]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.5f, 0.75f, 0.6f))), 0.0f);
+    return float4(saturate(in.color.rgb * (0.25f + 0.75f * ndl)), 1.0f);
+}
+
+// 03: Function Constants 3D PBR Uber-Shader (bool + float + uint + is_function_constant_defined)
+constant bool  kW116UseRim  [[function_constant(1160)]];
+constant float kW116SpecPow [[function_constant(1161)]];
+constant uint  kW116Mode    [[function_constant(1162)]];
+constant float kW116OptGain [[function_constant(1163)]];
+constant bool  kW116HasGain = is_function_constant_defined(kW116OptGain);
+
+fragment float4 fs_w116_fc_uber(W96VOut in [[stage_in]]) {
+    float3 n = normalize(in.world_nrm);
+    float3 l = normalize(float3(0.55f, 0.75f, 0.60f));
+    float3 v = normalize(float3(2.7f, 2.2f, 3.4f) - in.world_pos);
+    float3 h = normalize(l + v);
+    float ndl = max(dot(n, l), 0.0f);
+    float spec = pow(max(dot(n, h), 0.0f), kW116SpecPow);
+    float3 base = (kW116Mode == 0u) ? float3(0.88f, 0.30f, 0.24f) : float3(0.24f, 0.58f, 0.94f);
+    float3 c = base * (0.22f + 0.78f * ndl) + float3(0.65f) * spec;
+    if (kW116UseRim) {
+        float rim = pow(1.0f - max(dot(n, v), 0.0f), 2.5f);
+        c += float3(0.20f, 0.85f, 0.70f) * rim;
+    }
+    if (kW116HasGain) {
+        c *= kW116OptGain;
+    }
+    return float4(saturate(c), 1.0f);
+}
+
+// 04: Function Constants Compute Specialization (exact u32)
+constant uint kW116CsMul  [[function_constant(1164)]];
+constant int  kW116CsBias [[function_constant(1165)]];
+constant bool kW116CsXor  [[function_constant(1166)]];
+constant uint kW116CsOpt  [[function_constant(1167)]];
+constant bool kW116HasCsOpt = is_function_constant_defined(kW116CsOpt);
+
+kernel void cs_w116_fc_spec(const device uint *src [[buffer(0)]],
+                            device uint *dst [[buffer(1)]],
+                            uint lid [[thread_position_in_threadgroup]]) {
+    uint v = src[lid] * kW116CsMul + uint(kW116CsBias);
+    if (kW116CsXor) v ^= 0x5A5Au;
+    if (kW116HasCsOpt) v += kW116CsOpt;
+    dst[lid] = v;
+}
+
+// 05 & 06: Shared layered output struct
+struct W116LayerOut {
+    float4 pos [[position]];
+    float3 world_nrm;
+    float4 color;
+    uint   layer [[render_target_array_index]];
+};
+
+// 05: Single-Pass 6-Face CubeMap Rendering ([[render_target_array_index]] into MTLTextureTypeCube)
+struct W116CubeUniforms {
+    float4x4 mvp[6];
+    float4   col[6];
+};
+
+vertex W116LayerOut vs_w116_cube6(const device W96Vert *verts [[buffer(0)]],
+                                  constant W116CubeUniforms &u [[buffer(1)]],
+                                  uint vid [[vertex_id]],
+                                  uint iid [[instance_id]]) {
+    W96Vert v = verts[vid];
+    W116LayerOut o;
+    o.pos = u.mvp[iid % 6u] * float4(v.pos, 1.0f);
+    o.world_nrm = v.nrm;
+    o.color = u.col[iid % 6u];
+    o.layer = iid % 6u;
+    return o;
+}
+
+fragment float4 fs_w116_reflect_cube(W96VOut in [[stage_in]],
+                                     texturecube<float> env [[texture(0)]],
+                                     sampler smp [[sampler(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float3 v = normalize(float3(2.7f, 2.2f, 3.4f) - in.world_pos);
+    float3 r = reflect(-v, n);
+    return float4(env.sample(smp, r).rgb, 1.0f);
+}
+
+// 06: Single-Pass Layered Rendering ([[render_target_array_index]]) into 3-slice 2D-Array
+vertex W116LayerOut vs_w116_layered(const device W96Vert *verts [[buffer(0)]],
+                                    constant W116QuadUniforms &u [[buffer(1)]],
+                                    uint vid [[vertex_id]],
+                                    uint iid [[instance_id]]) {
+    W96Vert v = verts[vid];
+    W116LayerOut o;
+    o.pos = u.mvp[iid % 3u] * float4(v.pos, 1.0f);
+    o.world_nrm = v.nrm;
+    o.color = u.col[iid % 3u];
+    o.layer = iid % 3u;
+    return o;
+}
+
+fragment float4 fs_w116_layered(W116LayerOut in [[stage_in]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.5f, 0.75f, 0.6f))), 0.0f);
+    return float4(saturate(in.color.rgb * (0.28f + 0.72f * ndl)), 1.0f);
+}
+
+fragment float4 fs_w116_composite_layers(FSIn in [[stage_in]],
+                                         texture2d_array<float> arr [[texture(0)]],
+                                         sampler smp [[sampler(0)]]) {
+    float x = in.uv.x * 3.0f;
+    uint sl = min(uint(x), 2u);
+    float2 uv = float2(fract(x), in.uv.y);
+    return arr.sample(smp, uv, sl);
+}
