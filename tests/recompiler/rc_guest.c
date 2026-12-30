@@ -29,6 +29,7 @@
 #include "recompiler/emit_c.h"
 #include "recompiler/emitted.h"
 #include "recompiler/program.h"
+#include "recompiler/ssa.h"
 
 #include <dlfcn.h>
 #include <elf.h>
@@ -615,6 +616,34 @@ static void emit_functions(const char *dir) {
     for (size_t i = 0; i < p.nfuncs; ++i)
         if (++size[p.scc[i]] > largest) largest = size[p.scc[i]];
     free(size);
+
+    // Each function's values (recompiler/ssa.h): how many writes of registers nothing needs, when
+    // every leave shows the flags and when a failed access, a call and a return do not; and whether
+    // the flags come into a function from outside, which is what the second may be used on.
+    size_t puts = 0, dead_strict = 0, dead_relaxed = 0, phis = 0, from_entry = 0, from_call = 0;
+    for (size_t i = 0; i < p.nfuncs; ++i) {
+        RcSlots slots;
+        RcSsa ssa;
+        size_t a, b, c;
+        if (rc_slots_build(&slots, p.funcs[i]) || rc_ssa_build(&ssa, p.funcs[i], &slots)) die("out of memory", 0);
+        if (rc_ssa_live(&ssa, RC_SEES_ALL)) die("out of memory", 0);
+        unsigned from = rc_ssa_flags_cross(&ssa);
+        if ((from & RC_FLAGS_FROM_ENTRY) && from_entry++ < 5)
+            fprintf(stderr, "rc_guest: %#" PRIx64 " reads flags its caller set\n", p.funcs[i]->entry);
+        if ((from & RC_FLAGS_FROM_CALL) && from_call++ < 5)
+            fprintf(stderr, "rc_guest: %#" PRIx64 " reads flags a callee left\n", p.funcs[i]->entry);
+        rc_ssa_count(&ssa, &a, &b, &c);
+        puts += a, dead_strict += b, phis += c;
+        if (rc_ssa_live(&ssa, 0)) die("out of memory", 0);
+        rc_ssa_count(&ssa, &a, &b, &c);
+        dead_relaxed += b;
+        rc_ssa_destroy(&ssa);
+        rc_slots_destroy(&slots);
+    }
+    fprintf(stderr,
+            "rc_guest: values: %zu writes of registers and flags, %zu not needed (%zu when a failed access, a call and a return"
+            " do not show the flags), %zu PHIs; flags come in from a caller in %zu functions, from a callee in %zu\n",
+            puts, dead_strict, dead_relaxed, phis, from_entry, from_call);
 
     snprintf(name, sizeof name, "%s/program.txt", dir);
     FILE *text = fopen(name, "w");

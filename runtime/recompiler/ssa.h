@@ -1,0 +1,94 @@
+#ifndef ELF_RUNTIME_RECOMPILER_SSA_H
+#define ELF_RUNTIME_RECOMPILER_SSA_H
+
+// A function's values in one numbering, and where each read of a register gets its value from
+// (refactor/63-recompiler.md, section 0.13). Every analysis above one block asks this.
+//
+// Inside a block the IR is already in SSA form: an operation's result is a value. What a block does
+// not say is which write a GET reads. Here each GET of a local slot (slots.h) has its *writer*:
+//   - a PUT of the slot (the value is the PUT's operand),
+//   - a definition that is no operation (RcDef): the slot as the function was entered with it
+//     (ENTRY), as something that may write any of the state left it (AFTER: a helper, a call, a
+//     system call, an indirect jump), or whichever of several writers the path came with (PHI).
+// The values of a function are numbered: the operation k of block i is base[i] + k, and the
+// definitions follow the operations.
+//
+// Calls, system calls, helpers and indirect jumps define every slot anew, so nothing is assumed of
+// what runs there: emitted code writes the state whole before each and reads it again after.
+//
+// Which values are needed depends on who may look at the state where the function leaves; that is
+// a parameter (RcSees), not built in.
+
+#include "slots.h"
+
+typedef uint32_t RcValue;
+#define RC_NO_VALUE UINT32_MAX
+
+typedef enum { RC_DEF_ENTRY, RC_DEF_AFTER, RC_DEF_PHI } RcDefKind;
+
+// Why a slot is defined anew after an operation (RC_DEF_AFTER).
+typedef enum {
+    RC_AFTER_HELPER,  // CALL, CALL_IF, LOAD_STATE, STORE_STATE
+    RC_AFTER_CALL,    // the block ends with a call of the guest's
+    RC_AFTER_SYSCALL, // with a system call
+    RC_AFTER_JUMP,    // with an indirect jump that is no call
+} RcAfter;
+
+typedef struct RcDef {
+    uint8_t kind;  // RcDefKind
+    uint8_t after; // RC_DEF_AFTER: RcAfter
+    uint32_t slot; // index in the function's slots
+    uint32_t block;
+    uint32_t op;          // RC_DEF_AFTER: the operation, or the block's nops for its terminator
+    uint32_t args, nargs; // RC_DEF_PHI: its writers in phi_args[], one for each edge into the block
+                          // (in the order of RcFunc.by_to), then the entry's for the entry block
+    RcValue same;         // RC_DEF_PHI: the one writer it always is, or RC_NO_VALUE
+} RcDef;
+
+// Who looks at the arithmetic flags (RcSlot.flag) where the function leaves. Every other slot is
+// looked at wherever it leaves: a failed access hands the registers to whoever handles it.
+enum {
+    RC_SEES_FLAGS_AT_FAULT = 1,  // a failed access, a trap
+    RC_SEES_FLAGS_AT_CALL = 2,   // a call of the guest's: the callee
+    RC_SEES_FLAGS_AT_RETURN = 4, // a return: the caller
+    RC_SEES_ALL = 7,
+};
+
+// rc_ssa_flags_cross: the flags come into the function from outside.
+enum {
+    RC_FLAGS_FROM_ENTRY = 1, // a needed operation reads a flag the caller set
+    RC_FLAGS_FROM_CALL = 2,  // or one a callee left
+};
+
+typedef struct RcSsa {
+    const RcFunc *f;
+    const RcSlots *slots;
+    uint32_t *base; // of each block; base[nblocks] is the number of operations
+    RcDef *defs;    // the value base[nblocks] + i is defs[i]
+    size_t ndefs, defs_cap;
+    RcValue *phi_args;
+    size_t nphi_args, phi_args_cap;
+    RcValue *reach;    // of each operation: a GET of a local slot's writer, else RC_NO_VALUE
+    RcValue *in, *out; // [block * slots->n + slot]: the slot's writer where the block starts and ends
+    uint8_t *live;     // of each value, after rc_ssa_live: it is needed
+    int failed;
+} RcSsa;
+
+// 0, or -1 without memory (nothing is then held).
+int rc_ssa_build(RcSsa *s, const RcFunc *f, const RcSlots *slots);
+void rc_ssa_destroy(RcSsa *s);
+
+// Marks the values that are needed when `sees` (RC_SEES_*) look at the flags: an operation with an
+// effect, what a leave shows, and what those are computed from. 0, or -1 without memory.
+int rc_ssa_live(RcSsa *s, unsigned sees);
+
+// After rc_ssa_live: RC_FLAGS_FROM_*, of the needed reads of flags.
+unsigned rc_ssa_flags_cross(const RcSsa *s);
+
+// The writer a value stands for: itself, or what a PHI that is always one writer is.
+RcValue rc_ssa_writer(const RcSsa *s, RcValue v);
+
+// Counts, for whoever reports: PUTs of local slots, and how many of them are not needed.
+void rc_ssa_count(const RcSsa *s, size_t *puts, size_t *dead_puts, size_t *phis);
+
+#endif

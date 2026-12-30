@@ -1,5 +1,7 @@
 #include "emit_c.h"
 
+#include "slots.h"
+
 #include "../arch/ir/ir_flags.h"
 
 #include <inttypes.h>
@@ -45,11 +47,7 @@ static const char *refusal(const RcFunc *f) {
 // RC_IN after an operation that may read or write the state on its own (CALL, CALL_IF,
 // LOAD_STATE, STORE_STATE).
 
-typedef struct Slot {
-    uint32_t offset, bytes;
-    uint8_t v128, local, written;
-    char name[24];
-} Slot;
+typedef RcSlot Slot;
 
 typedef struct Ctx {
     FILE *out;
@@ -71,67 +69,9 @@ typedef struct Prelude {
     uint32_t at;
 } Prelude;
 
-static Slot *slot_find(const Ctx *c, uint32_t offset, uint32_t bytes) {
-    for (size_t i = 0; i < c->nslots; ++i)
-        if (c->slots[i].offset == offset && c->slots[i].bytes == bytes) return &c->slots[i];
-    return NULL;
-}
-
 // The variable of a GET's or PUT's range, or NULL when it is bytes of the state.
 static const Slot *slot_local(const Ctx *c, const IrOp *op) {
-    IrType ty = (IrType)(op->op == IR_GET ? op->ty : op->sty);
-    Slot *s = c->slots ? slot_find(c, (uint32_t)op->imm, ir_type_bytes(ty)) : NULL;
-    return s && s->local ? s : NULL;
-}
-
-static int is_identifier(const char *s) {
-    if (!s || !*s || (*s >= '0' && *s <= '9')) return 0;
-    for (; *s; ++s)
-        if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || (*s >= '0' && *s <= '9') || *s == '_')) return 0;
-    return 1;
-}
-
-// 0, or -1 without memory.
-static int slots_build(Ctx *c) {
-    const RcFunc *f = c->f;
-    size_t cap = 0;
-    for (size_t i = 0; i < f->nblocks; ++i) {
-        const IrBlock *b = f->blocks[i];
-        for (uint32_t k = 0; k < b->nops; ++k) {
-            const IrOp *op = &b->ops[k];
-            if (op->op != IR_GET && op->op != IR_PUT) continue;
-            IrType ty = (IrType)(op->op == IR_GET ? op->ty : op->sty);
-            uint32_t offset = (uint32_t)op->imm, bytes = ir_type_bytes(ty);
-            Slot *s = slot_find(c, offset, bytes);
-            if (!s) {
-                if (c->nslots == cap) {
-                    cap = cap ? cap * 2 : 32;
-                    Slot *p = realloc(c->slots, cap * sizeof *p);
-                    if (!p) return -1;
-                    c->slots = p;
-                }
-                s = &c->slots[c->nslots++];
-                *s = (Slot){.offset = offset, .bytes = bytes, .v128 = ty == IR_V128, .local = 1};
-            }
-            if (s->v128 != (ty == IR_V128)) s->local = 0;
-            if (op->op == IR_PUT) s->written = 1;
-        }
-    }
-    uint32_t pc = f->guest->pc_offset;
-    for (size_t i = 0; i < c->nslots; ++i) {
-        Slot *s = &c->slots[i];
-        if (s->offset < pc + 8 && pc < s->offset + s->bytes) s->local = 0;
-        for (size_t k = 0; k < c->nslots; ++k) {
-            const Slot *o = &c->slots[k];
-            if (k != i && s->offset < o->offset + o->bytes && o->offset < s->offset + s->bytes) s->local = 0;
-        }
-        // The guest's name for the slot where it has one for exactly this range's start; the same
-        // start with another size cannot be a variable too (they overlap), so names are distinct.
-        const char *name = f->guest->slot_name ? f->guest->slot_name(s->offset) : NULL;
-        if (is_identifier(name) && strlen(name) + 3 < sizeof s->name) snprintf(s->name, sizeof s->name, "r_%s", name);
-        else snprintf(s->name, sizeof s->name, "r_%" PRIu32, s->offset);
-    }
-    return 0;
+    return c->slots ? rc_slots_of(&(RcSlots){c->slots, c->nslots}, op) : NULL;
 }
 
 // The function's variables, RC_IN and RC_OUT.
@@ -717,12 +657,13 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, char *why, size_t why_size) 
     Prelude pre = {NULL, NULL, 0};
     IrFlagsPlan plan;
     Ctx c = {.out = out, .f = f, .pre = &pre};
-    if (e->level >= RC_LEVEL_LOCALS && slots_build(&c)) {
-        free(c.slots);
+    RcSlots slots = {0};
+    if (e->level >= RC_LEVEL_LOCALS && rc_slots_build(&slots, f)) {
         e->failed = 1;
         snprintf(why, why_size, "out of memory");
         return -1;
     }
+    c.slots = slots.slots, c.nslots = slots.n;
     // The plan wants the blocks in the order of their addresses, which is the function's. Without
     // one (no memory, or no block is entered pending) the function is as at RC_LEVEL_LOCALS.
     uint32_t *order = e->level >= RC_LEVEL_FLAGS && f->guest->flags_size ? malloc(f->nblocks * sizeof *order) : NULL;
@@ -766,7 +707,7 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, char *why, size_t why_size) 
     fputs(c.slots ? "#undef RC_IN\n#undef RC_OUT\n}\n\n" : "}\n\n", out);
     if (c.plan) ir_flags_plan_destroy(&plan);
     free(pre.text);
-    free(c.slots);
+    rc_slots_destroy(&slots);
     e->entries[e->nentries++] = f->entry;
     if (ferror(out)) e->failed = 1;
     return 0;
