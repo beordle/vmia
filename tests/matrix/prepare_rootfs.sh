@@ -85,6 +85,8 @@ cp -a "$OUT/guest-gles/$ARCH/lib"*.so* "$ROOTFS/usr/lib/vmia/"
     "$ROOT/tests/matrix/spawn_big.c" -lpthread -o "$ROOTFS/usr/bin/spawn_big"
 "$ZIG" cc -target "$TARGET" -fPIE -pie -O2 -Wall -Wextra -Werror \
     "$ROOT/tests/wasm/aot_threads.c" -lpthread -o "$ROOTFS/usr/bin/aot_threads"
+"$ZIG" cc -target "$TARGET" -fPIE -pie -O2 -Wall -Wextra -Werror \
+    "$ROOT/tests/wasm/replaced_chunks.c" -lpthread -o "$ROOTFS/usr/bin/replaced_chunks"
 for name in membarrier proc_peers thread_signals; do
     "$ZIG" cc -target "$TARGET" -fPIE -pie -O2 -Wall -Wextra -Werror \
         "$ROOT/tests/linux/$name.c" -lpthread -o "$ROOTFS/usr/bin/$name"

@@ -50,6 +50,10 @@ if [ -z "$node" ] || ! "$node" --version >/dev/null 2>&1; then
     printf '%s\n' 'wasm: no Node (NODE): built vmia.wasm, ran nothing'
     exit 0
 fi
+# The cache of a lazy source's blocks that all workers share.
+bounded "$native_limit" range_blocks.mjs "$node" "$repo/tests/wasm/range_blocks.mjs"
+# When a replaced chunk of guest memory is used again: the pool as vmia-mt.wasm has it.
+bounded "$native_limit" chunk_pool.sh env ZIG="${ZIG:-zig}" NODE="$node" sh "$repo/tests/wasm/chunk_pool.sh" "$out"
 bounded "$script_limit" image_tool.py python3 "$repo/tests/wasm/image_tool.py" "$out/vmia.wasm" "${ZIG:-zig}" "$node"
 bounded "$script_limit" native_wasm_guest.mjs \
     "$node" "$repo/tests/wasm/native_wasm_guest.mjs" "$out/vmia.wasm" "${ZIG:-zig}" "$out/native-wasm-guest"
@@ -85,6 +89,7 @@ if [ -z "$root" ] || [ ! -x "$root/bin/busybox" ]; then
     [ "$failures" = 0 ]
     exit
 fi
+bounded "$script_limit" 'range_blocks.mjs, a guest' "$node" "$repo/tests/wasm/range_blocks.mjs" "$out/vmia.wasm" "$root"
 if [ -x "$root/sbin/apk" ]; then
     bounded "$script_limit" native_wasm_apk_overlay.mjs "$node" "$repo/tests/wasm/native_wasm_apk_overlay.mjs" \
         "$out/vmia.wasm" "$out/musl-sdk" "$root" "$out/native-wasm-apk"
@@ -339,6 +344,9 @@ for name in fsgsbase proc_peers thread_signals; do
 done
 # Code made hot without end, as a JIT makes it (tests/wasm/jit_churn.c; refactor/39-aot.md, section 10.14).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/jit_churn.c" -o "$out/written/jit_churn"
+# Read-only chunks replaced by equal ones while others read them (tests/wasm/replaced_chunks.c).
+"$zig" cc -target x86_64-linux-musl -O2 -static -Wall -Wextra -Werror "$repo/tests/wasm/replaced_chunks.c" \
+    -o "$out/written/replaced_chunks"
 # Threads in one translation at three places (tests/wasm/aot_threads.c).
 "$zig" cc -target x86_64-linux-musl -O2 -fPIE -static-pie -Wall -Wextra -Werror -Wno-unused-command-line-argument \
     "$repo/tests/wasm/aot_threads.c" -o "$out/written/aot_threads"
@@ -364,6 +372,8 @@ bounded "$script_limit" aot_large_mapping.mjs "$node" "$repo/tests/wasm/aot_larg
 bounded "$script_limit" aot_retire.mjs "$node" "$repo/tests/wasm/aot_retire.mjs" "$out/vmia.wasm" "$out/rootfs.pack"
 bounded "$script_limit" 'aot_retire.mjs aot_threads' "$node" "$repo/tests/wasm/aot_retire.mjs" "$out/vmia.wasm" "$pack" \
     /aot_threads
+bounded "$script_limit" replaced_chunks.mjs "$node" "$repo/tests/wasm/replaced_chunks.mjs" "$out/vmia.wasm" "$pack" \
+    /replaced_chunks
 bounded "$script_limit" jit_reuse.mjs "$node" "$repo/tests/wasm/jit_reuse.mjs" "$out/vmia.wasm" "$pack" "$out/rootfs.pack"
 # The live JIT's memory: the native run decides the output; elsewhere the interpreter does.
 if bounded "$native_limit" 'native jit_churn' "$out/written/jit_churn" >"$out/want-churn" 2>/dev/null; then

@@ -178,6 +178,8 @@ EOF
     -o "$tmp/root/bin/mm_churn"
 "$zig" cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror -pthread "$repo/tests/matrix/spawn_big.c" \
     -o "$tmp/root/bin/spawn_big"
+"$zig" cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror -pthread "$repo/tests/wasm/replaced_chunks.c" \
+    -o "$tmp/root/bin/replaced_chunks"
 "$zig" cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror "$repo/tests/linux/loop_memory.c" \
     -o "$tmp/root/bin/loop_memory"
 "$zig" cc -O2 -Wall -Wextra -Werror "$repo/tests/linux/loop_memory.c" -o "$tmp/loop_memory"
@@ -218,6 +220,8 @@ if [ "$mt" -eq 1 ]; then
     out_big=$(node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm" --image test="$tmp/test.pack" run --root test /bin/spawn_big 1800 3 fork)
     echo "$out_big"
     test "$out_big" = "SPAWN_BIG_OK 1800 3"
+    # Read-only chunks replaced by equal ones while others read them: used again (34-wasm.md 4.0.2).
+    node "$repo/tests/wasm/replaced_chunks.mjs" "$wasm" "$tmp/test.pack" /bin/replaced_chunks
     echo "PASS: tests/wasm/run_aarch64.sh --mt"
     exit 0
 fi

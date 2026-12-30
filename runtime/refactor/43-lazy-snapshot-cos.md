@@ -98,6 +98,33 @@
 | **rootfs 镜像（`ELFROOT3`）** | **已实现**（`KernelImageBlockCache` + **1 MiB 默认 COS 网络块** + 4 MiB 连续合并 + `vmia.imageSource`） | 内存页表保持 64 KiB，COS 网络块默认对齐 **1 MiB**（契合 CDN 分片缓存且支持 2–4 路并发拉取）。实测 8.0 MB Alpine 3.21.3 `alpine.pack` 仅发 **4 次 Range**（从 64 KiB 的 32 次压到 4 次）、拉取 3.83 MB，**节省 52% 流量**。 |
 | **AOT `.wasm` 代码块** | **架构已原生懒加载**（`aot_load`） | 启动仅拉取 `aot.index`；按最多 **2048 块/模块**（`IR_WASM_MODULE_BLOCKS`，Alpine minirootfs 仅 5 个模块、gzip 后 1.0 MB）拆分，执行命中时先由解释器兜底，后台 `compileStreaming` 填进 `WebAssembly.Table` 后热切换。 |
 
+### 4.1 取回的块，一个实例一份（`embed/js/blocks.mjs`）
+
+pack 的块取回来以后留着，核心里的块缓存（16 MiB，`core/fs/imagefs.c`）放不下时不用再取。以前每个 worker 各留各的：
+0 号最多 256 块，每个辅助 worker 最多 128 块，四个 worker 共 640 MiB，同一块留几份。一个 32 位 Windows 游戏的渲染进程里
+有 573 块（515 MB），其中不同的只有 422 块。
+
+现在一个实例一份，最多 128 块（128 MiB，`imageSourceAsync` 的 `maxBlocks` 可改，至少 32 MiB：一次读最多 4 MiB，几个
+worker 同时读要都放得下）。它在一个 `SharedArrayBuffer` 里，辅助 worker 收到的是同一个；没有共享内存时是普通的
+`ArrayBuffer`。缓冲一开始就有整个大小，写到的页才占内存。
+
+- 每个槽三个字：哪一块、几个 worker 正在从它拷（或正在写它）、上次用的时刻。读先占住槽再核对一次是哪一块，拷完放开；
+  腾出的是没人占着的槽里最久没用的。都占着就不留这一块，读照样完成。
+- 辅助 worker 先占槽再发同步请求，别人要同一块就等它，不各取一次：辅助 worker 睡着等，0 号 worker 用 promise 等
+  （`Atomics.waitAsync`，没有就每 5 ms 看一次），它的事件循环照转。等到头（10 秒）或那个请求失败，就自己取。
+- 0 号 worker 的请求是异步的，取回来才占槽，所以没有人睡着等它的事件循环。它先发了请求、辅助 worker 又要同一块时，
+  这块取两次；它的字节到了就放进另一个槽，马上能用，不管辅助 worker 的请求后来怎样。
+- 几个 worker 用同一份块，就要是同一个版本：辅助 worker 的请求也核对 `ETag`（服务器让这个来源看到时）。以前它们
+  不核对。不同时可能是浏览器缓存里的旧块，带 `If-Match` 再问一次（这样的请求不走缓存），还不同或 412 才是 `-ESTALE`。
+- 服务器不认 `Range`、把整个文件发回来，是错（以前当成那一块）：两种 worker 都要求字节数正好是要的那么多。
+- 辅助 worker 惰性恢复时读快照也用这样一份，它们之间共用；0 号 worker 的快照块照旧（4 KiB 一块）。
+
+**检查。** `tests/wasm/range_blocks.mjs`：缓存本身（替换的次序、占着和正在写的槽、等一块等到或等不到、失败的请求、
+旧的 `ETag`、四个线程同时要一块只有一次请求、四个线程边读边替换时读到的都对）；再让 guest 的 18 个进程读 72 MiB 文件，
+缓存只有 32 块，内容要对，0 号 worker 不为同一块接连取两次。检查 V 用 `vmia.wasm`，`live-wasm-mt-node` 用 `vmia-mt.wasm`。
+
+**没有做的。** 0 号 worker 的请求仍是 `no-store`，被替换的块再读时回到服务器，不走浏览器的缓存。
+
 ### AOT 全速执行与 Lazy 缺页的咬合（设计）
 - 未从 COS 拉回的 lazy chunk 在 `GuestPaged.load[] / store[]` 表中保持为 `0`；
 - 已拉回的 chunk 指向真实内存，AOT `.wasm` 直接查表零开销读写；

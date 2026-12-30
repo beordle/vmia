@@ -53,6 +53,7 @@
 #include "host/nommu/snapshot_lazy.h"
 #include "host/wasm/memory.h"
 #include "host/wasm/home.h"
+#include "host/wasm/slices.h"
 #include "host/wasm/net_look.h"
 #include "worker/nommu_aarch64.h"
 #include "worker/wasm_aot_rt.h"
@@ -81,7 +82,6 @@ enum {
     AOT_SLICE_BLOCKS = 65536,
     CACHE_BITS = 13,                 // 8192 IR cache slots
     CACHE_BUDGET = 16 * 1024 * 1024, // 16 MiB IR cache
-    MAX_WASM_WORKERS = 16,
     HELPER_CACHE_BITS = 12,
     HELPER_CACHE_BUDGET = 4 * 1024 * 1024,
     SIGSEGV_ = 11,
@@ -163,6 +163,7 @@ static struct {
     KernelMutex mt_lock;
     KernelCond mt_start_cond;
     _Atomic int mt_ready;
+    _Atomic int home_wanted; // wasm_home_wanted: the slice the first worker runs ends soon
     _Atomic uint32_t mt_aot_sync_gen;
     WasmA64Process *first;
     uint64_t processes_made;
@@ -596,6 +597,10 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
     const int slice_limit = use_aot ? AOT_SLICE_BLOCKS : SLICE_BLOCKS;
     for (int blocks = 0; end < 0 && blocks < slice_limit && !atomic_load_explicit(&worker.finished, memory_order_acquire);
          ++blocks) {
+        if (tls_worker_id == 0 && atomic_load_explicit(&worker.home_wanted, memory_order_relaxed)) {
+            atomic_store_explicit(&worker.home_wanted, 0, memory_order_relaxed);
+            break; // something waits for what the first worker does between its slices
+        }
         // In guest code until wasm_guest_leave (worker/wasm_x86_64.c's run_slice_on, fork_quiesce).
         wasm_guest_enter(&self->quiesce);
         uint64_t pc = t->s.pc;
@@ -696,11 +701,14 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
 
 // Worker 0 reads the jump tables without their lock while it runs a slice: an entries array let go
 // of meanwhile waits for the slice's end (wasm_aot_live_enter, refactor/39-aot.md section 10.14).
+// And every worker says that it is in one (host/wasm/slices.h).
 static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
-    if (tls_worker_id != 0) return run_slice_on(context, thread);
-    wasm_aot_live_enter(&worker.gcache);
+    uint32_t wid = tls_worker_id;
+    wasm_slice_begin(wid);
+    if (!wid) wasm_aot_live_enter(&worker.gcache);
     KernelSliceEnd end = run_slice_on(context, thread);
-    wasm_aot_live_leave(&worker.gcache);
+    if (!wid) wasm_aot_live_leave(&worker.gcache);
+    wasm_slice_end(wid);
     return end;
 }
 
@@ -726,7 +734,8 @@ static const WasmHostWorker host_worker = {
 int wasm_at_home(void) { return tls_worker_id == 0; }
 void wasm_home_wanted(void) {
 #ifdef __wasm_atomics__
-    kernel_cond_broadcast(&worker.sched.wakeup);
+    atomic_store_explicit(&worker.home_wanted, 1, memory_order_release); // a guest thread it runs
+    kernel_cond_broadcast(&worker.sched.wakeup); // and when it sleeps
 #endif
 }
 
@@ -1777,6 +1786,7 @@ int64_t instance_step(int64_t budget_ns, int *status) {
         int64_t deadline = -1;
         int done = atomic_load_explicit(&worker.finished, memory_order_acquire);
         int ran = done ? -1 : kernel_sched_step_worker(&worker.sched, 0, &deadline);
+        wasm_memory_take_back();
         let_go();
         int moved = wasm_stdio_flush(&worker.stdio);
         done = atomic_load_explicit(&worker.finished, memory_order_acquire);

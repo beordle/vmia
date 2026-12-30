@@ -975,9 +975,10 @@ Node 22 不加这个开关时没有收益，也不变慢。
 **表项何时没人用。** 代码只从本进程的跳转表找到别的块；每个时间片在跑代码之前先核对 `aot.generation`
 （`aot_function`），退休会改它并清表。所以退休之后开始的时间片不会再用旧映像的函数号，只要等退休那一刻
 正在跑的时间片都结束。`aot_slots_retire` 把模块的 `[base, base+functions)` 挂到 `leaving`，记下每个
-worker 的片号（`aot.slice[w]`，在片里时是奇数）；`aot_leaving_collect` 在这些片都结束后调用 10.14 的导入
-`aot_jit_free`，在宽限期里又退休的放在 `next`，等下一轮。`vmia.wasm` 是单线程，嵌入方调用 `retire`
-时没有时间片在跑，当场就还；`vmia-mt.wasm` 在 0 号 worker 离开时间片时再看一次。worker 先写片号、再读代数，退休的
+worker 的片号（在片里时是奇数）；`aot_leaving_collect` 在这些片都结束后调用 10.14 的导入
+`aot_jit_free`，在宽限期里又退休的放在 `next`，等下一轮。片号和这两张表在 `host/wasm/slices.[ch]`，被顶替的内存块
+也用它（[34-wasm.md](34-wasm.md) 4.0.2）。`vmia.wasm` 是单线程，嵌入方调用 `retire`
+时没有时间片在跑，当场就还；`vmia-mt.wasm` 在 0 号 worker 的两个时间片之间再看一次。worker 先写片号、再读代数，退休的
 一方先改代数、再读片号，中间都有 `seq_cst` 的栅栏。编译途中就退休的映像，模块装好（`vmia_aot_ready`）时直接还。
 
 还回的表项和在线 JIT 的放在同一个空闲表里（`vmia.mjs` 的 `#tableFree`），离线模块也先从那里取，表不再只增。

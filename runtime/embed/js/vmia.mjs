@@ -76,6 +76,14 @@ import {
 } from './wasm_stream_instrument.mjs';
 import {parseDylinkSection, WasmDylinkContext} from './wasm_dylink.mjs';
 import {handleSharedFutex} from './native_wasm_mt_worker.mjs';
+import {RangeBlocks} from './blocks.mjs';
+
+// A lazy source over HTTP is read in blocks of 1 MiB (a request each, or fewer), of which the instance
+// keeps 128 MiB at most, whatever the number of its workers (blocks.mjs).
+const SOURCE_BLOCK_BYTES = 1024 * 1024, SOURCE_BLOCKS = 128;
+// Enough for every worker's read at once: core asks for 4 MiB at most (core/fs/imagefs.c,
+// block_cache_read), and a read that waits is done only when all its blocks are there.
+const SOURCE_LEAST_BYTES = 32 * 1024 * 1024;
 
 const TOUCH_PHASES = {down: 0, move: 1, up: 2, cancel: 3}; // display_hal.h's DISPLAY_TOUCH_*
 
@@ -2849,9 +2857,9 @@ export class Vmia {
   memoryStats() {
     const linear = this.memoryBytes();
     if (!this.#exports?.vmia_memory_stats) {
-      return {linearBytes: linear, liveChunksBytes: 0, freeChunksBytes: 0, dedupSavedBytes: 0, dedupIndexedBytes: 0, tableBytes: 0, hostOtherBytes: linear};
+      return {linearBytes: linear, liveChunksBytes: 0, freeChunksBytes: 0, waitingChunksBytes: 0, dedupSavedBytes: 0, dedupIndexedBytes: 0, tableBytes: 0, hostOtherBytes: linear};
     }
-    const at = this.#alloc(48);
+    const at = this.#alloc(56);
     if (!at) return null;
     this.#exports.vmia_memory_stats(at);
     const v = this.#view();
@@ -2861,12 +2869,14 @@ export class Vmia {
     const dedupHits = Number(v.getBigUint64(at + 24, true));
     const dedupIndexed = Number(v.getBigUint64(at + 32, true));
     const tableBytes = Number(v.getBigUint64(at + 40, true));
+    const waitingChunks = Number(v.getBigUint64(at + 48, true));
     this.#exports.vmia_free(at);
     const totalChunkBytes = totalChunks * 65536;
     return {
       linearBytes: linear,
       liveChunksBytes: liveChunks * 65536,
       freeChunksBytes: freeChunks * 65536,
+      waitingChunksBytes: waitingChunks * 65536, // replaced by an equal chunk, free after the slices that run now
       dedupSavedBytes: dedupHits * 65536,
       dedupIndexedBytes: dedupIndexed * 65536,
       tableBytes,
@@ -2989,7 +2999,7 @@ export class Vmia {
       readRange: asyncReadRange,
       blockSize,
       headBytes,
-      blocks: new Map(),   // blockIdx -> Uint8Array (up to blockSize)
+      blocks: new Map(),   // blockIdx -> Uint8Array (up to blockSize); an image's are RangeBlocks
       inflight: new Map(), // blockIdx -> Promise<void>
       error: null,
       suspends: 0,
@@ -3009,9 +3019,7 @@ export class Vmia {
     this.#asyncSnapshot = null;
     this.#setPrimaryRef(options);
     const rangeUrl = options.readUrl || options.url || '';
-    if (rangeUrl && this.#workers.length) {
-      this.#tellHelpers({type: 'snapshot_source', url: rangeUrl, size: Number(size)});
-    }
+    this.#shareSource('snapshot_source', rangeUrl, Number(size), options.etag);
   }
 
   // Registers a referenced base snapshot source (for restoring SNAPSHOT_BASE_REF / SNAPSHOT_PAGE_REF
@@ -3099,9 +3107,7 @@ export class Vmia {
     this.#asyncSnapshot = this.#createAsyncSource(size, asyncReadRange, options);
     this.#setPrimaryRef(options);
     const rangeUrl = options.url || '';
-    if (rangeUrl && this.#workers.length) {
-      this.#tellHelpers({type: 'snapshot_source', url: rangeUrl, size: Number(size)});
-    }
+    this.#shareSource('snapshot_source', rangeUrl, Number(size), options.etag);
   }
 
   asyncSnapshotStats() {
@@ -3170,36 +3176,40 @@ export class Vmia {
   }
 
   async #fetchAsyncSourceBlocks(s, firstBlk, lastBlk) {
-    const missing = [];
-    for (let b = firstBlk; b <= lastBlk; ++b) {
-      if (!s.blocks.has(b) && !s.inflight.has(b)) missing.push(b);
-    }
-    if (missing.length) {
-      const start = missing[0] * s.blockSize;
-      const end = Math.min(s.size, (missing[missing.length - 1] + 1) * s.blockSize);
-      const p = Promise.resolve(s.readRange(start, end - start)).then(raw => {
-        const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-        if (bytes.length < end - start) throw new Error(`short async snapshot read (${bytes.length}/${end - start})`);
-        for (let b = missing[0]; b <= missing[missing.length - 1]; ++b) {
-          const bOff = b * s.blockSize - start;
-          const bLen = Math.min(s.blockSize, end - b * s.blockSize);
-          s.blocks.set(b, bytes.slice(bOff, bOff + bLen));
-          if (s.maxBlocks && s.blocks.size > s.maxBlocks) {
-            const oldest = s.blocks.keys().next().value;
-            if (oldest !== undefined && oldest !== b) s.blocks.delete(oldest);
-          }
-        }
-      }, err => {
+    // `list` is in flight until `work` ends; then the threads that wait for blocks look again.
+    const bring = (list, work) => {
+      const p = work.catch(err => {
         s.error = err;
       }).finally(() => {
-        for (const b of missing) s.inflight.delete(b);
+        for (const b of list) s.inflight.delete(b);
         this.#emitIoActivity();
         if (this.#exports.vmia_lazy_resume) this.#exports.vmia_lazy_resume();
         this.#poke();
       });
-      for (const b of missing) s.inflight.set(b, p);
+      for (const b of list) s.inflight.set(b, p);
       this.#emitIoActivity();
+    };
+    const fetchBlocks = async list => { // in one request
+      const start = list[0] * s.blockSize;
+      const end = Math.min(s.size, (list[list.length - 1] + 1) * s.blockSize);
+      const raw = await s.readRange(start, end - start);
+      const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+      // More is wrong as less is: a server that does not know Range sends the whole file.
+      if (bytes.length !== end - start) throw new Error(`a read of ${end - start} bytes gave ${bytes.length}`);
+      for (const b of list) {
+        const bOff = b * s.blockSize - start;
+        const block = bytes.subarray(bOff, bOff + s.blockSize);
+        s.blocks.set(b, s.blocks instanceof RangeBlocks ? block : block.slice()); // which copies it itself
+      }
+    };
+    const missing = [];
+    for (let b = firstBlk; b <= lastBlk; ++b) {
+      if (s.blocks.has(b) || s.inflight.has(b)) continue;
+      if (s.blocks instanceof RangeBlocks && s.blocks.coming(b)) // a helper's request: not one more
+        bring([b], s.blocks.arrived(b).then(() => s.blocks.has(b) ? undefined : fetchBlocks([b])));
+      else missing.push(b);
     }
+    if (missing.length) bring(missing, fetchBlocks(missing));
     const waits = [];
     for (let b = firstBlk; b <= lastBlk; ++b) {
       const p = s.inflight.get(b);
@@ -3210,6 +3220,7 @@ export class Vmia {
   }
 
   #readAsyncSourceCached(s, off, len, dst) {
+    if (s.blocks instanceof RangeBlocks) return s.blocks.read(off, dst.subarray(0, len));
     const firstBlk = Math.floor(off / s.blockSize);
     const lastBlk = Math.floor((off + len - 1) / s.blockSize);
     for (let b = firstBlk; b <= lastBlk; ++b) {
@@ -3327,15 +3338,21 @@ export class Vmia {
     return this.#snapshotRead(offset, len, dst) | 0;
   }
 
+  // The helpers read the source at `url` themselves, all through one cache of its blocks (blocks.mjs):
+  // the first worker's own, when it has one.
+  #shareSource(type, url, size, etag = '', blocks = null) {
+    if (!url || !this.#workers.length) return;
+    if (!url.startsWith('file:')) blocks ??= RangeBlocks.create(size, SOURCE_BLOCK_BYTES, SOURCE_BLOCKS);
+    this.#tellHelpers({type, url, size, etag, blocks: blocks?.handle});
+  }
+
   // Registers a lazy ELFROOT3 rootfs image backed by random-access reads (e.g. COS HTTP 206 Range).
   imageSource(name, size, readRange, url = '') {
     this.#packs.delete(name);
     this.#asyncImage = null;
     this.#imageRead = readRange;
     const rangeUrl = url || readRange?.url || '';
-    if (rangeUrl && this.#workers.length) {
-      this.#tellHelpers({type: 'image_source', url: rangeUrl, size});
-    }
+    this.#shareSource('image_source', rangeUrl, Number(size));
     if (this.#exports.vmia_image_source(this.#string(name), BigInt(size)))
       throw new Error('vmia: no memory for the lazy image');
   }
@@ -3346,9 +3363,11 @@ export class Vmia {
   async imageSourceAsync(name, size, asyncReadRange, options = {}) {
     this.#packs.delete(name);
     this.#imageRead = null;
-    const blockSize = options.blockSize || (1024 * 1024);
-    const s = this.#createAsyncSource(size, asyncReadRange, {blockSize, ...options});
-    s.maxBlocks = options.maxBlocks || 256;
+    const s = this.#createAsyncSource(size, asyncReadRange,
+                                      {...options, blockSize: options.blockSize || SOURCE_BLOCK_BYTES});
+    const {blockSize} = s;
+    const slots = Math.max(options.maxBlocks || SOURCE_BLOCKS, Math.ceil(SOURCE_LEAST_BYTES / blockSize));
+    s.blocks = RangeBlocks.create(s.size, blockSize, slots, this.#workers.length > 0);
     s.syncFallback = typeof options.syncFallback === 'function' ? options.syncFallback : null;
     this.#asyncImage = s;
     // Prime ELFROOT header + record table + string pool (pool_end at bytes 16..24) before kernel_imagefs_open().
@@ -3362,11 +3381,16 @@ export class Vmia {
       }
     }
     const rangeUrl = options.url || '';
-    if (rangeUrl && this.#workers.length) {
-      this.#tellHelpers({type: 'image_source', url: rangeUrl, size});
-    }
+    this.#shareSource('image_source', rangeUrl, Number(size), options.etag, s.blocks);
     if (this.#exports.vmia_image_source(this.#string(name), BigInt(size)))
       throw new Error('vmia: no memory for the lazy image');
+  }
+
+  // Of the lazy image's blocks: how many it keeps now and at most, and how many were fetched so far, by
+  // any worker. A count far above the blocks that are read says that the cache is too small.
+  imageBlocks() {
+    const blocks = this.#asyncImage?.blocks;
+    return blocks ? {kept: blocks.size, most: blocks.slots, fetched: blocks.fetched, bytes: blocks.blockSize} : null;
   }
 
   #onImageRead(offset, length, dstPtr) {
