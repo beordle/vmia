@@ -5849,6 +5849,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
             }
         }
 
+        const uint8_t *rp_layer_loop_p = NULL;
+        uint32_t rp_layer_cur = 0u, rp_layer_total = 0u;
         while (p + sizeof(VmiaGpuCmdHeader) <= end) {
             VmiaGpuCmdHeader hdr;
             memcpy(&hdr, p, sizeof(hdr));
@@ -5868,13 +5870,25 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     uint32_t rcnt = rp.color_count < 4u ? rp.color_count : 4u;
                     uint32_t rp_lvs[4] = {0};
                     uint32_t resolve_mask = 0u;
-                    int has_slice_view = 0;
+                    if (rp_layer_total == 0u && rp.render_target_array_length > 1u && rp.render_target_array_length <= 256u) {
+                        rp_layer_loop_p = p;
+                        rp_layer_cur = 0u;
+                        rp_layer_total = rp.render_target_array_length;
+                    }
+                    uint32_t active_layer = rp_layer_total ? rp_layer_cur : 0u;
+                    if (pc.rt_array_layer != active_layer) {
+                        pc.rt_array_layer = active_layer;
+                        pc_dirty = 1;
+                    }
+                    int has_slice_view = (rp_layer_total > 1u) ? 1 : 0;
                     for (uint32_t ci = 0; ci < rcnt; ++ci) {
                         if (!rp.colors[ci].texture) continue;
                         VkGpuTexture *t = (VkGpuTexture *)kernel_gpu_lookup(gctx, rp.colors[ci].texture, VMIA_GPU_OBJ_TEXTURE);
                         if (!t || !t->view) continue;
                         uint32_t lv = rp.colors[ci].level;
-                        uint32_t sl = (t->texture_type == 7u) ? rp.colors[ci].depth_plane : rp.colors[ci].slice;
+                        uint32_t t_lays = t->array_layers ? t->array_layers : 1u;
+                        uint32_t sl = ((t->texture_type == 7u) ? rp.colors[ci].depth_plane : rp.colors[ci].slice) + active_layer;
+                        if (sl >= t_lays) sl = t_lays - 1u;
                         uint32_t tw = t->width >> lv; if (!tw) tw = 1u;
                         uint32_t th = t->height >> lv; if (!th) th = 1u;
                         uint32_t r0w = natt ? (rts[0]->width >> rp_lvs[0]) : tw; if (!r0w) r0w = 1u;
@@ -5970,13 +5984,16 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     uint32_t view_idx = natt;
                     if (has_depth) {
                         VkImageView dv = dt->view;
-                        if ((dt->array_layers > 1u || rp.depth_slice > 0u || rp.depth_level > 0u) && c->create_img_view) {
+                        uint32_t d_lays = dt->array_layers ? dt->array_layers : 1u;
+                        uint32_t dsl = rp.depth_slice + active_layer;
+                        if (dsl >= d_lays) dsl = d_lays - 1u;
+                        if ((dt->array_layers > 1u || dsl > 0u || rp.depth_level > 0u) && c->create_img_view) {
                             VkImageViewCreateInfo dvci = {
                                 .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                                 .image = dt->img,
                                 .viewType = 1u,
                                 .format = depth_fmt,
-                                .subresourceRange = {dt->has_stencil ? (0x2u | 0x4u) : 0x2u, rp.depth_level, 1u, rp.depth_slice, 1u},
+                                .subresourceRange = {dt->has_stencil ? (0x2u | 0x4u) : 0x2u, rp.depth_level, 1u, dsl, 1u},
                             };
                             VkImageView dsv = 0;
                             if (c->create_img_view(c->device, &dvci, NULL, &dsv) == VK_SUCCESS && dsv) {
@@ -6291,6 +6308,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 }
                             }
                             memset(&pc, 0, sizeof(pc));
+                            pc.rt_array_layer = active_layer;
                             desc_dirty[VMIA_VK_SET_VERTEX] = 1;
                             desc_dirty[VMIA_VK_SET_FRAGMENT] = 1;
                             pc_dirty = 1;
@@ -7277,6 +7295,19 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     }
                 }
                 cur_natt = 0;
+                if (rp_layer_total > 0u && rp_layer_cur + 1u < rp_layer_total && rp_layer_loop_p) {
+                    rp_layer_cur++;
+                    p = rp_layer_loop_p;
+                    continue;
+                } else if (rp_layer_total > 0u) {
+                    rp_layer_total = 0u;
+                    rp_layer_cur = 0u;
+                    rp_layer_loop_p = NULL;
+                    if (pc.rt_array_layer != 0u) {
+                        pc.rt_array_layer = 0u;
+                        pc_dirty = 1;
+                    }
+                }
                 if (g_vk_trace >= 3 && cb) {
                     fprintf(stderr, "[vk-rp-flush] submitting RP (draws=%u idx=%u)\n", stat_draws, stat_indexed);
                     fflush(stderr);

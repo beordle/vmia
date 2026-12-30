@@ -172,6 +172,7 @@ typedef enum {
     AIR_BIND_BASE_INSTANCE = 31,
     AIR_BIND_SAMPLE_MASK_IN = 32,
     AIR_BIND_BASE_VERTEX = 33,
+    AIR_BIND_RENDER_TARGET_ARRAY_INDEX = 34,
 } AirBindingKind;
 
 typedef struct {
@@ -280,7 +281,7 @@ typedef struct {
     uint32_t c_grid_size[3];       // 12B: CS [[threads_per_grid]] (words 26..28)
     uint32_t v_base_instance;      //  4B: VS [[base_instance]] (word 29)
     uint32_t v_base_vertex;        //  4B: VS [[base_vertex]] (word 30)
-    uint32_t reserved[1];          //  4B: pad to 128B
+    uint32_t rt_array_layer;       //  4B: active [[render_target_array_index]] target layer (word 31)
 } VmiaVkPushConst;
 
 // SPIR-V binary output + reflection metadata for Vulkan / WebGPU pipeline creation.
