@@ -1279,11 +1279,12 @@ export class Vmia {
   #nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5, noblock = false) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return -38n; // -ENOSYS
-    refreshed(entry.memory);
-    // If guest called memory.grow (e.g. malloc), extend VMIA WasmSpace mapping before core/ accesses it!
-    mirrorGrowth(this.#mirrorOf(proc, entry));
     const bNr = BigInt(nr), b0 = BigInt(a0), b1 = BigInt(a1), b2 = BigInt(a2),
       b3 = BigInt(a3), b4 = BigInt(a4), b5 = BigInt(a5);
+    // A futex is called often by threads that share a lock, and reads four bytes.
+    refreshed(entry.memory, bNr === 98n ? Number(b0) + 4 : undefined);
+    // If guest called memory.grow (e.g. malloc), extend VMIA WasmSpace mapping before core/ accesses it!
+    mirrorGrowth(this.#mirrorOf(proc, entry));
 
     const nrPriv = Number(bNr);
     const cur = entry.threads.get(entry.curTid) || entry.mainThread;

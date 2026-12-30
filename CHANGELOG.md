@@ -188,6 +188,9 @@ The first public development line. Everything below is new to users of this repo
 - In WebAssembly, the threads of native wasm32 programs reach the files of an embedder's `hostfs` server.
   Every thread can create, remove, rename, look up and list files, and read into memory the program just
   allocated; only the first one could (`runtime/refactor/54-native-wasm-guest.md`, section 2.3).
+- In WebAssembly, threads of a native wasm32 program that allocate memory at once no longer wait for each other: `malloc`
+  and `free` of the wasm32 SDK keep a small cache for each thread, and a futex call no longer takes a lock of the
+  JavaScript engine (`runtime/refactor/54-native-wasm-guest.md`, section 2.10).
 - In WebAssembly, a native wasm32 program ends when it exits or runs out of memory, whatever C++ exceptions it catches.
 - The browser page (<https://play.wisp.me>): an Alpine shell in `vmia.wasm`, with no COOP/COEP
   headers needed; **Download file** saves the session for `vmia restore`, **Share link** uploads it
@@ -449,7 +452,7 @@ The first public development line. Everything below is new to users of this repo
   (`runtime/refactor/34-wasm.md`, section 4.0).
 - wasm32 programs use every page again that they unmapped. Beyond 256 separate free regions the pages were
   lost, so a program that allocates much, above all with several threads, grew until its memory was full.
-  Programs have to be linked again with the SDK (`runtime/refactor/54-native-wasm-guest.md`, section 2.9).
+  Programs have to be linked again with the SDK (`runtime/refactor/54-native-wasm-guest.md`, section 2.10).
 - In WebAssembly, the memory of a wasm32 program is given back when the instance ends, no longer only when the
   embedder lets go of the `Vmia` object.
 - macOS programs on Linux hosts: a system call that a signal handler runs at the end of returns to the program

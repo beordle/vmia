@@ -109,6 +109,23 @@ SDK 的 musl 先用 `0x564d0006`（`VNR_VMIA_THREAD_SPAWN`）建线程：`vmia.m
 
 检查：`tests/core/test_wasm32_page_pool.c`（E）用随机的分配和释放对照逐页的占用表。没有做的：`mremap` 仍返回 `ENOMEM`，`realloc` 大块时新旧两份同时存在；没有在 WebKit 里测。
 
+### 2.10 多个线程同时分配内存
+
+musl 的堆（mallocng）只有一把锁。在 Linux 上抢不到锁只是一次 futex；在这里 futex 要出 wasm 调 JavaScript，线程一多就都耗在抢锁上：一个网格计算任务四线程比单线程还慢，每个线程约 75% 的时间在 futex 里。两处改动：
+
+- `guest/wasm32/musl-arch/vmia_thread_cache.c`：带线程的 libc 里，`malloc` 和 `free` 给每个线程留一个小缓存，4 KB 以内的块多半不碰锁；某一档空了，一次加锁从堆里拿一组。堆仍只有一个，缓存里的块对它来说是用着的块，谁释放的内存别的线程都能用。每个线程每一档最多压 16 KB，线程结束时还回去。归还在 `__pthread_exit` 拿任何锁之前：`fork` 先拿堆的锁再拿线程表的锁，反过来会死锁。单线程的 libc 不变。
+- `shared_memory.mjs` 的 `refreshed`：`memory.grow(0)` 在 V8 里要拿全进程的一把锁并打断每个线程，单独一个线程 0.4 微秒，四个线程同时每次 4 微秒。知道自己读写到哪里的调用者（futex 只读四个字节）说出来，够得着就不刷新。
+
+2026-12-30，Linux x86-64，4 核，Node 22，那个网格计算任务：
+
+| 线程 | 之前 | 只改 `refreshed` | 都改 | 都改后的 CPU 时间 |
+|---|---|---|---|---|
+| 1 | 66 s | | 67 s | 70 s |
+| 2 | 55 s | | 38 s | 69 s |
+| 4 | 101 s | 87 s | 28 s | 72 s |
+
+输出相同，四线程的线性内存峰值从 353 MB 变成 375 MB。WebKitGTK 2.52.6 里四线程从 133 s 到 73 s（单线程 103 s）。检查：`tests/wasm/native_wasm_thread_alloc.mjs`（内容、对齐、跨线程释放，和线程反复起停后内存不再增长）。没有做的：大于 4 KB 的块、`calloc`、`realloc` 和 `aligned_alloc` 仍直接用堆。
+
 ## 3. 实测结果
 
 测试环境：macOS Apple Silicon，Node v24.3.0，`zig 0.15.2`。
