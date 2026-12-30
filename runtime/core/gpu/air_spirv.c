@@ -15212,7 +15212,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                                 spv_op(&body, SPV_OP_BITCAST, 4); spv_push(&body, id_f32); spv_push(&body, rf); spv_push(&body, ru);
                                 PUB_V(this_val, SPV_VAL_F32, rf);
                             } else if (is_cmpxchg) {
-                                uint32_t exp_u = id_c_u32_zero;
+                                uint32_t exp_u;
                                 uint32_t exp_var = 0u;
                                 if (vv && vv->res_slot == -3 && vv->spv_id != 0) {
                                     exp_var = vv->spv_id;
