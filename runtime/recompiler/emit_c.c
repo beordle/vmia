@@ -1,5 +1,7 @@
 #include "emit_c.h"
 
+#include "arch/ir/ir_ops.h"
+
 #include "slots.h"
 
 #include "../arch/ir/ir_flags.h"
@@ -64,6 +66,8 @@ typedef struct Ctx {
     // RC_LEVEL_VALUES: the function's values, and the index of the block being written.
     const RcFuncValues *values;
     uint32_t bi;
+    // RC_LEVEL_EXPRESSIONS: of each operation of the block, whether it is written where it is used.
+    const uint8_t *folded;
 } Ctx;
 
 typedef struct Prelude {
@@ -100,16 +104,25 @@ static void slots_declare(const Ctx *c) {
 }
 
 
+static void expression(const Ctx *c, IrValue v, int top);
+
 // Operand v as an integer (the low lane of a vector), and as a vector.
 static void lo(const Ctx *c, IrValue v) {
     if (v == IR_NONE) fputs("0", c->out);
+    else if (c->folded && c->folded[v]) expression(c, v, 0);
     else fprintf(c->out, ir_value_type(c->b, v) == IR_V128 ? "v%" PRIu32 ".lo" : "v%" PRIu32, v);
 }
 
 static void vec(const Ctx *c, IrValue v) {
-    if (v == IR_NONE) fputs("(IrV128){0, 0}", c->out);
-    else if (ir_value_type(c->b, v) == IR_V128) fprintf(c->out, "v%" PRIu32, v);
-    else fprintf(c->out, "(IrV128){v%" PRIu32 ", 0}", v);
+    if (v == IR_NONE) {
+        fputs("(IrV128){0, 0}", c->out);
+    } else if (ir_value_type(c->b, v) == IR_V128) {
+        fprintf(c->out, "v%" PRIu32, v);
+    } else {
+        fputs("(IrV128){", c->out);
+        lo(c, v);
+        fputs(", 0}", c->out);
+    }
 }
 
 // name(prefix operands...): `spec` says which, a letter an operand: a b c integers, A B C vectors,
@@ -233,6 +246,179 @@ static int pure(const Ctx *c, const IrOp *op) {
     case IR_SITOF: call(c, op, "ir_op_sitof", "tsa"); return 0;
     case IR_FCVT: call(c, op, "ir_op_fcvt", "ta"); return 0;
     default: fputs("0", c->out); return 0;
+    }
+}
+
+// ---- Expressions --------------------------------------------------------------------------------
+//
+// At RC_LEVEL_EXPRESSIONS a value is written where it is used, not as a statement of its own, when
+// that computes the same: a constant; an integer computed from other values without memory or a
+// helper, used once; a read of a register variable used once, when between the read and the
+// statement it ends up in (through the values it is folded into) nothing writes that variable: no
+// PUT of it, nothing that reads the variables back from the state. A value is an integer of its
+// type, in 64 bits (as every statement leaves it), so an expression is a uint64_t: u8, u16 and u32
+// narrow it.
+
+static int is_int(IrType ty) { return ty == IR_I8 || ty == IR_I16 || ty == IR_I32 || ty == IR_I64; }
+
+// Whether C has the operation as an operator on uint64_t (narrowed to the type).
+static int native(const IrBlock *b, const IrOp *op) {
+    IrType ty = (IrType)op->ty, sty = (IrType)op->sty;
+    switch ((IrOpcode)op->op) {
+    case IR_ADD: case IR_SUB: case IR_MUL: case IR_AND: case IR_OR: case IR_XOR: case IR_NOT: case IR_NEG:
+    case IR_TRUNC: return is_int(ty);
+    case IR_SHL: case IR_SHR:
+        return is_int(ty) && op->b != IR_NONE && b->ops[op->b].op == IR_CONST && b->ops[op->b].imm < (uint64_t)ir_bits(ty);
+    case IR_EQ: case IR_NE: case IR_LTU: case IR_LEU:
+    case IR_ZEXT: return is_int(sty) && is_int(ty);
+    default: return 0;
+    }
+}
+
+static const char *narrow(IrType ty) { return ty == IR_I8 ? "u8" : ty == IR_I16 ? "u16" : ty == IR_I32 ? "u32" : ""; }
+
+// Operand v narrowed to ty when its own type is wider.
+static void narrowed(const Ctx *c, IrValue v, IrType ty) {
+    if (v != IR_NONE && is_int(ir_value_type(c->b, v)) && ir_bits(ir_value_type(c->b, v)) <= ir_bits(ty)) {
+        lo(c, v);
+        return;
+    }
+    fprintf(c->out, "%s(", narrow(ty));
+    lo(c, v);
+    fputs(")", c->out);
+}
+
+// The value of operation v as an expression; `top`: it is all of a statement's right side or a
+// condition, and needs no brackets.
+static void expression(const Ctx *c, IrValue v, int top) {
+    const IrOp *op = &c->b->ops[v];
+    FILE *out = c->out;
+    IrType ty = (IrType)op->ty, sty = (IrType)op->sty;
+    if (op->op == IR_CONST && is_int(ty)) {
+        uint64_t x = op->imm & ir_mask(ty);
+        fprintf(out, x < 10 ? "%" PRIu64 "ull" : "0x%" PRIx64 "ull", x);
+        return;
+    }
+    if (op->op == IR_GET && slot_local(c, op) && ty != IR_V128) {
+        fputs(slot_local(c, op)->name, out);
+        return;
+    }
+    if (!native(c->b, op)) {
+        if (ty == IR_V128) {
+            fputs("rc_as_v128(", out);
+            (void)pure(c, op);
+            fputs(")", out);
+        } else {
+            fputs(top ? "rc_as_u64(" : "(rc_as_u64(", out);
+            (void)pure(c, op);
+            fprintf(out, top ? ") & ir_mask(%s)" : ") & ir_mask(%s))", type_id(ty == IR_VOID ? IR_I64 : ty));
+        }
+        return;
+    }
+    const char *sign = NULL;
+    switch ((IrOpcode)op->op) {
+    case IR_ADD: sign = "+"; break;
+    case IR_SUB: sign = "-"; break;
+    case IR_MUL: sign = "*"; break;
+    case IR_AND: sign = "&"; break;
+    case IR_OR: sign = "|"; break;
+    case IR_XOR: sign = "^"; break;
+    case IR_SHL: sign = "<<"; break;
+    case IR_SHR: sign = ">>"; break;
+    case IR_EQ: sign = "=="; break;
+    case IR_NE: sign = "!="; break;
+    case IR_LTU: sign = "<"; break;
+    case IR_LEU: sign = "<="; break;
+    default: break;
+    }
+    switch ((IrOpcode)op->op) {
+    case IR_ZEXT: narrowed(c, op->a, sty); return;
+    case IR_TRUNC: narrowed(c, op->a, ty); return;
+    case IR_EQ: case IR_NE: case IR_LTU: case IR_LEU:
+        // An int in C: a uint64_t where it is an operand.
+        fputs(top ? "" : "(uint64_t)(", out);
+        narrowed(c, op->a, sty);
+        fprintf(out, " %s ", sign);
+        narrowed(c, op->b, sty);
+        fputs(top ? "" : ")", out);
+        return;
+    case IR_SHR: // the operand's bits of the type, then the shift
+        fputs(top ? "" : "(", out);
+        narrowed(c, op->a, ty);
+        fprintf(out, " >> %" PRIu64, c->b->ops[op->b].imm);
+        fputs(top ? "" : ")", out);
+        return;
+    case IR_SHL:
+        fprintf(out, "%s%s", narrow(ty), top && ty == IR_I64 ? "" : "(");
+        lo(c, op->a);
+        fprintf(out, " << %" PRIu64 "%s", c->b->ops[op->b].imm, top && ty == IR_I64 ? "" : ")");
+        return;
+    case IR_NOT: case IR_NEG:
+        fprintf(out, "%s(%s", narrow(ty), op->op == IR_NOT ? "~" : "-");
+        lo(c, op->a);
+        fputs(")", out);
+        return;
+    default:
+        fprintf(out, "%s%s", narrow(ty), top && ty == IR_I64 ? "" : "(");
+        lo(c, op->a);
+        fprintf(out, " %s ", sign);
+        lo(c, op->b);
+        fputs(top && ty == IR_I64 ? "" : ")", out);
+        return;
+    }
+}
+
+// Which operations of the block are written where they are used: folded[k]. `uses`, `user` and
+// `root` are room for the block's operations and one more.
+static void fold(const Ctx *c, uint8_t *folded, uint32_t *uses, uint32_t *user, uint32_t *root) {
+    const IrBlock *b = c->b;
+    const uint8_t *live = c->values->ssa.live + c->values->ssa.base[c->bi];
+    uint32_t n = b->nops;
+    memset(folded, 0, n);
+    memset(uses, 0, n * sizeof *uses);
+    for (uint32_t k = 0; k < n; ++k) {
+        const IrValue operands[3] = {b->ops[k].a, b->ops[k].b, b->ops[k].c};
+        for (int i = 0; live[k] && i < 3; ++i)
+            if (operands[i] != IR_NONE && operands[i] < k) uses[operands[i]]++, user[operands[i]] = k;
+    }
+    // The terminator is the statement at n.
+    if (b->term.kind == IR_TERM_BRANCH && b->term.cond != IR_NONE) uses[b->term.cond]++, user[b->term.cond] = n;
+    if (b->term.kind == IR_TERM_JUMP_IND && b->term.target != IR_NONE) uses[b->term.target]++, user[b->term.target] = n;
+    root[n] = n;
+    for (uint32_t k = n; k-- > 0;) { // users before what they use
+        const IrOp *op = &b->ops[k];
+        IrType ty = (IrType)op->ty;
+        root[k] = k;
+        if (!live[k] || !is_int(ty) || !uses[k]) continue;
+        if (op->op == IR_CONST) {
+            folded[k] = 1;
+            continue;
+        }
+        if (uses[k] != 1) continue;
+        uint32_t r = root[user[k]];
+        if (op->op == IR_GET) {
+            const Slot *slot = slot_local(c, op);
+            int moves = slot != NULL;
+            for (uint32_t j = k + 1; moves && j < r; ++j) {
+                const IrOp *o = &b->ops[j];
+                if (!live[j]) continue;
+                if (o->op == IR_CALL || o->op == IR_CALL_IF || o->op == IR_LOAD_STATE || o->op == IR_STORE_STATE) moves = 0;
+                if (o->op == IR_PUT && slot_local(c, o) == slot) moves = 0;
+            }
+            if (!moves) continue;
+        } else {
+            switch ((IrOpcode)op->op) { // what reads or writes more than its operands stays a statement
+            case IR_PUT: case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG: case IR_LOAD_STATE:
+            case IR_STORE_STATE: case IR_CALL: case IR_CALL_IF: case IR_EXIT_IF: case IR_NOP: continue;
+            default: break;
+            }
+            const IrValue operands[3] = {op->a, op->b, op->c};
+            int vector = op->sty == IR_V128;
+            for (int i = 0; i < 3; ++i) vector |= operands[i] != IR_NONE && ir_value_type(b, operands[i]) == IR_V128;
+            if (vector) continue;
+        }
+        folded[k] = 1;
+        root[k] = r;
     }
 }
 
@@ -464,6 +650,10 @@ static void operation(const Ctx *c, uint32_t k) {
             if (sty == IR_V128) {
                 vec(c, op->a);
                 fputs(";\n", out);
+            } else if (c->folded && is_int(sty)) {
+                if (op->a != IR_NONE && c->folded[op->a] && ir_bits(ir_value_type(c->b, op->a)) <= ir_bits(sty)) expression(c, op->a, 1);
+                else narrowed(c, op->a, sty);
+                fputs(";\n", out);
             } else {
                 lo(c, op->a);
                 fprintf(out, " & ir_mask(%s);\n", type_id(sty));
@@ -511,7 +701,8 @@ static void operation(const Ctx *c, uint32_t k) {
     }
     case IR_EXIT_IF: {
         fputs("    if (", out);
-        lo(c, op->a);
+        if (c->folded && op->a != IR_NONE && c->folded[op->a]) expression(c, op->a, 1);
+        else lo(c, op->a);
         fputs(") ", out);
         if (op->aux == IR_TRAP_NONE) {
             go(c, op->imm, 0);
@@ -580,6 +771,11 @@ static void operation(const Ctx *c, uint32_t k) {
     }
     if (ty == IR_VOID) return; // a pure operation without a value computes nothing
     define(c, k);
+    if (c->folded) {
+        expression(c, k, 1);
+        fputs(";\n", out);
+        return;
+    }
     // Whether the expression is an integer or a vector, it becomes the result's kind as the
     // interpreter's to_v128 makes it: an integer the low lane, a vector its low lane.
     if (ty == IR_V128) {
@@ -600,7 +796,8 @@ static void terminator(const Ctx *c) {
     switch ((IrTermKind)t->kind) {
     case IR_TERM_BRANCH:
         fputs("if (", out);
-        lo(c, t->cond);
+        if (c->folded && t->cond != IR_NONE && c->folded[t->cond]) expression(c, t->cond, 1);
+        else lo(c, t->cond);
         fputs(") ", out);
         go(c, t->pc, 0);
         fputs(" else ", out);
@@ -637,7 +834,8 @@ void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level) {
     e->out = out;
     e->level = level;
     fprintf(out, "// Written by the recompiler (runtime/recompiler/emit_c.c): %s.\n",
-            level == RC_LEVEL_VALUES   ? "registers in variables, only what is needed; the flags right where they are read"
+            level == RC_LEVEL_EXPRESSIONS ? "only what is needed, a value written where it is used"
+            : level == RC_LEVEL_VALUES ? "registers in variables, only what is needed; the flags right where they are read"
             : level == RC_LEVEL_FLAGS  ? "registers in variables, flags where they are needed"
             : level == RC_LEVEL_LOCALS ? "registers in variables"
                                        : "registers in the state");
@@ -649,7 +847,9 @@ void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level) {
           "static inline uint64_t rc_u64_of_u64(uint64_t x) { return x; }\n"
           "static inline uint64_t rc_u64_of_v128(IrV128 x) { return x.lo; }\n"
           "#define rc_as_v128(...) _Generic((__VA_ARGS__), IrV128: rc_v128_of_v128, default: rc_v128_of_u64)((__VA_ARGS__))\n"
-          "#define rc_as_u64(...) _Generic((__VA_ARGS__), IrV128: rc_u64_of_v128, default: rc_u64_of_u64)((__VA_ARGS__))\n\n",
+          "#define rc_as_u64(...) _Generic((__VA_ARGS__), IrV128: rc_u64_of_v128, default: rc_u64_of_u64)((__VA_ARGS__))\n"
+          "#define u8(x) ((uint64_t)(uint8_t)(x))\n#define u16(x) ((uint64_t)(uint16_t)(x))\n"
+          "#define u32(x) ((uint64_t)(uint32_t)(x))\n\n",
           out);
 }
 
@@ -683,7 +883,19 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
     c.slots = slots.slots, c.nslots = slots.n;
     // The plan wants the blocks in the order of their addresses, which is the function's. Without
     // one (no memory, or no block is entered pending) the function is as at RC_LEVEL_LOCALS.
-    if (e->level == RC_LEVEL_VALUES) c.values = values;
+    if (e->level >= RC_LEVEL_VALUES) c.values = values;
+    uint32_t most = 0;
+    for (size_t i = 0; i < f->nblocks; ++i) most = f->blocks[i]->nops > most ? f->blocks[i]->nops : most;
+    uint8_t *folded = e->level >= RC_LEVEL_EXPRESSIONS ? malloc(most + 1u) : NULL;
+    uint32_t *room = folded ? malloc(3 * (most + 1u) * sizeof *room) : NULL;
+    if (e->level >= RC_LEVEL_EXPRESSIONS && (!folded || !room)) {
+        free(folded);
+        free(room);
+        rc_slots_destroy(&slots);
+        e->failed = 1;
+        snprintf(why, why_size, "out of memory");
+        return -1;
+    }
     uint32_t *order = e->level == RC_LEVEL_FLAGS && f->guest->flags_size ? malloc(f->nblocks * sizeof *order) : NULL;
     for (size_t i = 0; order && i < f->nblocks; ++i) order[i] = (uint32_t)i;
     if (order && !ir_flags_plan(&plan, (const IrBlock *const *)f->blocks, order, f->nblocks)) {
@@ -711,13 +923,15 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
         c.bi = (uint32_t)i;
         fprintf(out, "L_%" PRIx64 ": {\n", c.b->pc);
         uint32_t insn = UINT32_MAX;
+        if (folded) fold(&c, folded, room, room + most + 1, room + 2 * (most + 1)), c.folded = folded;
         for (uint32_t k = 0; k < c.b->nops; ++k) {
+            c.at = k;
+            if (c.values && !c.values->ssa.live[c.values->ssa.base[i] + k]) continue; // nothing needs it
+            if (folded && folded[k]) continue;                                           // written where it is used
             if (c.b->ops[k].insn != insn && c.b->ops[k].op != IR_NOP) {
                 insn = c.b->ops[k].insn;
                 fprintf(out, "    // %" PRIx64 "\n", c.b->insn_pc[insn]);
             }
-            c.at = k;
-            if (c.values && !c.values->ssa.live[c.values->ssa.base[i] + k]) continue; // nothing needs it
             if (!flags_deferred(&c, k)) operation(&c, k);
         }
         c.at = c.b->nops;
@@ -727,6 +941,8 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
     fputs(c.slots ? "#undef RC_IN\n#undef RC_OUT\n}\n\n" : "}\n\n", out);
     if (c.plan) ir_flags_plan_destroy(&plan);
     free(pre.text);
+    free(folded);
+    free(room);
     rc_slots_destroy(&slots);
     e->entries[e->nentries++] = f->entry;
     if (ferror(out)) e->failed = 1;

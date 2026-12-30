@@ -52,7 +52,7 @@ fi
 # Each level (recompiler/emit_c.h): the registers in the state, in C variables, and the flags
 # computed where they are needed. The compiler's flags are the ones the emitted C is written for
 # (63-recompiler.md, section 0.5).
-for level in 0 1 2 3; do
+for level in 0 1 2 3 4; do
     dir=$out/level$level
     mkdir -p "$dir"
     "$out/rc_guest" emit "$level" "$dir" "$out/guest" >"$out/interp.out" 2>"$out/emit.$level.log"
@@ -68,7 +68,7 @@ for level in 0 1 2 3; do
         [ "$dir/$f.so" -nt "$dir/$f.c" ] && continue
         # shellcheck disable=SC2046 # one flag per word
         "$cc" -std=c11 -O2 -shared -fPIC -fno-strict-aliasing -fwrapv -ffp-contract=off -Wall -Wextra -Werror \
-            -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable -I "$runtime" \
+            -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable -Wno-type-limits -I "$runtime" \
             $(runtime_target_cflags "$runtime" recompiler-tests) "$dir/$f.c" -o "$dir/$f.so" &
         pids="$pids $!"
     done <"$dir/functions.txt"
@@ -80,7 +80,7 @@ for level in 0 1 2 3; do
         { cat "$out/run.$level.log"; exit 1; }
     # From the values (level 3) the flags are right only where somebody reads them: runs must have
     # left without them, and been compared without them.
-    if [ "$level" = 3 ]; then
+    if [ "$level" -ge 3 ]; then
         grep -q '; [1-9][0-9]* without the flags), 0 differ$' "$out/run.$level.log" || { cat "$out/run.$level.log"; exit 1; }
     fi
     # The program's values (recompiler/values.h): writes nothing needs are found, most of them
