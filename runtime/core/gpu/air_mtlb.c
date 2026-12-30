@@ -749,6 +749,9 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
         } else if (strcmp(s, "air.render_target_array_index") == 0) {
             b.kind = AIR_BIND_RENDER_TARGET_ARRAY_INDEX;
             matched = 1;
+        } else if (strcmp(s, "air.viewport_array_index") == 0) {
+            b.kind = AIR_BIND_VIEWPORT_ARRAY_INDEX;
+            matched = 1;
         } else if (strcmp(s, "air.render_target") == 0) {
             b.kind = is_output ? AIR_BIND_COLOR_OUT : AIR_BIND_COLOR_IN;
             matched = 1;
