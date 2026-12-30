@@ -33,7 +33,8 @@ IrV128 rc_entry_v128(uint32_t offset);
 
 // Leaving for code that is not a function of the program, by address: a call, and a jump (which
 // does not come back; its value is for `return`).
-void rc_call(uint64_t pc);
+uint64_t rc_call(uint64_t pc, ...); // a call by address: what it is read to take, and its result
+uint64_t rc_stack(unsigned n);     // the n-th word on the stack at a call, where the frame is not known
 uint64_t rc_jump(uint64_t pc);
 IrV128 rc_jump_vector(uint64_t pc);
 void rc_syscall(void);

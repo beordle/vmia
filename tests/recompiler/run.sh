@@ -101,11 +101,19 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
     if [ "$level" -ge 7 ]; then
         # The reading form of the same analyses (recompiler/reading.h): every function, C a compiler
         # takes, and what it still holds that nobody would have written. It is not run.
-        grep -q '^rc_guest: reading form: 13 of 13 functions, 12 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+        grep -q '^rc_guest: reading form: 17 of 17 functions, 16 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
         "$cc" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-unused -Wno-type-limits -Wno-maybe-uninitialized -Wno-uninitialized \
             -I "$runtime" -fsyntax-only "$dir/reading.c"
-        grep -q '^uint64_t f_[0-9a-f]*(uint64_t r_rsi, uint64_t r_rdi) {$' "$dir/reading.c" ||
+        # Parameters in the order the program's own functions take them (the most taken first), those on
+        # the stack after them, at the call too; a call by address is read for its result and arguments.
+        grep -q '^uint64_t f_[0-9a-f]*(uint64_t r_rdi, uint64_t r_rsi) {$' "$dir/reading.c" ||
             { echo "recompiler: the reading form has no function of two parameters and a result" >&2; exit 1; }
+        grep -q '^uint64_t f_[0-9a-f]*(uint64_t r_rdi, uint64_t r_rsi, uint64_t r_rdx, uint64_t r_rcx, uint64_t r_r8, uint64_t r_r9, uint64_t stack_0, uint64_t stack_8) {$' "$dir/reading.c" &&
+            grep -q ' = f_[0-9a-f]*(r_rdi, r_rsi, r_rdx, r_rcx, r_r8, r_r9, [a-z_0-9()-]*, [a-z_0-9()-]*);' "$dir/reading.c" &&
+            grep -q 'u32(stack_0)\|= stack_8;' "$dir/reading.c" ||
+            { echo "recompiler: the reading form has no arguments on the stack in a signature and at its call" >&2; exit 1; }
+        grep -q ' r_rax = rc_call([a-z_0-9]*, r_rdi);' "$dir/reading.c" ||
+            { echo "recompiler: the reading form's call by address has no result and argument" >&2; exit 1; }
         # A frame known whole has no stack pointer in it: its objects by name, calls without their return address.
         grep -q '^    unsigned char frame_[0-9]*\[[0-9]*\];$' "$dir/reading.c" && grep -q 'addr(frame_[0-9]*)' "$dir/reading.c" ||
             { echo "recompiler: level $level: the reading form names no object of a frame"; exit 1; }
@@ -139,13 +147,13 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
     fi
     # Where the stack pointer is (recompiler/stack.h): known for the functions that return, and
     # the run moved it between blocks by what the analysis says.
-    grep -q ' stack: 11 of 13 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
+    grep -q ' stack: 15 of 17 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     grep -q ' stack: an unknown callee is taken to keep rbx rbp ' "$out/emit.$level.log" ||
         { echo "recompiler: level $level: the registers an unknown callee keeps were not found" >&2; exit 1; }
     # The frames (recompiler/frame.h): cells nobody else can see are found, saved registers among
     # them, and no call of the run changed one.
-    grep -q ' frame: 12 of 13 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
+    grep -q ' frame: 16 of 17 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     grep -q '^  -8 8 bytes: saved rbp; .*; private, a variable$' "$dir/frame.txt" && grep -q '; reachable$' "$dir/frame.txt" ||
         { echo "recompiler: level $level: frame.txt lacks a private saved register or a reachable cell" >&2; exit 1; }

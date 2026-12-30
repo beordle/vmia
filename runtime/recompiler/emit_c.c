@@ -86,6 +86,7 @@ typedef struct Ctx {
     // variable is read before the function assigns it.
     const uint8_t *unread, *entry_read;
     const uint8_t *reading_in; // while that is worked out: [block][slot] read from the block's start on
+    const uint8_t *call_result; // reading: by block, a call by address there is read for its result
 } Ctx;
 
 typedef struct Prelude {
@@ -699,7 +700,8 @@ static void signature(FILE *out, const RcStack *st, size_t fi) {
         if (rc_stack_bit(fs->gives, o)) r = o;
     fprintf(out, "%s f_%" PRIx64 "(", r == UINT32_MAX ? "void" : vector_at(st, r) ? "IrV128" : "uint64_t", p->funcs[fi]->entry);
     int n = 0;
-    for (uint32_t o = 0; o / 8 < st->words * 64; o += 8) {
+    for (size_t at = 0; at < st->norder; ++at) {
+        uint32_t o = st->order[at];
         if (!rc_stack_bit(fs->takes, o)) continue;
         const char *name = NULL;
         for (size_t k = 0; k < sl->n; ++k)
@@ -707,6 +709,8 @@ static void signature(FILE *out, const RcStack *st, size_t fi) {
         const char *reg = p->guest->slot_name ? p->guest->slot_name(o) : NULL;
         fprintf(out, "%s%s %s%s", n++ ? ", " : "", vector_at(st, o) ? "IrV128" : "uint64_t", name ? "" : "p_", name ? name : reg ? reg : "state");
     }
+    for (unsigned k = 0; k < 64; ++k)
+        if (fs->stack_takes >> k & 1) fprintf(out, "%suint64_t stack_%u", n++ ? ", " : "", 8 * k);
     fputs(n ? ")" : "void)", out);
 }
 
@@ -725,6 +729,90 @@ static uint32_t result_of(const Ctx *c, const RcFuncStack *fs);
 static const char *reading_out(const Ctx *c) { return result_of(c, c->own) == UINT32_MAX ? "" : "return "; }
 static int reading_vector(const Ctx *c) { return result_of(c, c->own) != UINT32_MAX && vector_at(c->stack, result_of(c, c->own)); }
 
+// ---- The reading form: arguments on the stack, and calls by address -----------------------------
+
+static int usable(const Ctx *c, const RcCell *cell);
+static const RcCell *variable(const Ctx *c, unsigned n);
+
+// Whether the frame's place `at` is the function's own argument n on the stack (stack.h's stack_takes).
+static int own_argument(const Ctx *c, int64_t at, unsigned *n) {
+    if (!c->framed || c->own->returns.kind != RC_SP_PLUS || at < c->own->returns.plus || (at - c->own->returns.plus) % 8) return 0;
+    *n = (unsigned)((at - c->own->returns.plus) / 8);
+    return *n < 64 && (c->own->stack_takes >> *n & 1);
+}
+
+// The held local variable that is the 8 bytes at `at`, or -1.
+static int local_word(const Ctx *c, int64_t at) {
+    const RcCell *cell;
+    for (unsigned n = 0; c->whole && (cell = variable(c, n)) != NULL; ++n)
+        if (cell->at == at) return cell->kind == RC_CELL_LOCAL && cell->bytes == 8 && usable(c, cell) ? (int)n : -1;
+    return -1;
+}
+
+// The 8 bytes of the frame at `at`, as the reading form names them.
+static void frame_word(const Ctx *c, int64_t at) {
+    unsigned n;
+    const RcObject *o = rc_frame_object(c->frames, c->fi, at);
+    if (own_argument(c, at, &n)) fprintf(c->out, "stack_%u", 8 * n);
+    else if (local_word(c, at) >= 0) fprintf(c->out, "local_%d", local_word(c, at));
+    else if (o && o->scalar && o->at == at && o->bytes == 8) fprintf(c->out, "frame_%" PRId64, -o->at);
+    else fputs("mem64(", c->out), frame_address(c, at), fputs(")", c->out);
+}
+
+// Where the callee of the call or jump that ends the block starts, in the frame; 0 when not known.
+static int callee_starts(const Ctx *c, int64_t *at) {
+    if (!c->framed || !rc_sp_frame_or_weak(c->stack, c->own->end[c->bi])) return 0;
+    *at = c->own->end[c->bi].plus;
+    return 1;
+}
+
+// A call by address. Nothing says what the callee takes or gives; the reading form reads it by what
+// the program's own functions do. The result is the first register some function gives. The
+// arguments are the registers functions take, in the order of stack.h, for as long as each holds
+// something this function put there for the call: what it computed, or what it was itself given,
+// and not what an earlier call left. A reading, and no more: nothing else rests on it.
+static int fresh(const Ctx *c, RcValue w, int depth) {
+    const RcSsa *ssa = &c->values->ssa;
+    RcValue ops = ssa->base[c->f->nblocks];
+    if (w == RC_NO_VALUE) return 0;
+    if (w < ops) return 1;
+    const RcDef *d = &ssa->defs[w - ops];
+    if (d->kind == RC_DEF_ENTRY) return rc_stack_bit(c->own->takes, c->values->slots.slots[d->slot].offset);
+    if (d->kind == RC_DEF_AFTER) return 0;
+    if (d->same != RC_NO_VALUE) return fresh(c, d->same, depth);
+    if (depth > 6) return 1;
+    for (uint32_t i = 0; i < d->nargs; ++i)
+        if (ssa->phi_args[d->args + i] != w && !fresh(c, ssa->phi_args[d->args + i], depth + 1)) return 0;
+    return 1;
+}
+
+static uint32_t program_result(const Ctx *c) {
+    const RcStack *st = c->stack;
+    for (uint32_t o = 0; o / 8 < st->words * 64; o += 8)
+        for (size_t fi = 0; fi < st->v->p->nfuncs; ++fi)
+            if (rc_stack_bit(st->funcs[fi].gives, o)) return o;
+    return UINT32_MAX;
+}
+
+static void reading_call_by_address(const Ctx *c, IrValue target) {
+    const RcStack *st = c->stack;
+    FILE *out = c->out;
+    uint32_t r = program_result(c);
+    const Slot *into = r == UINT32_MAX || vector_at(st, r) ? NULL : slot_at(c, r);
+    if (into && c->call_result && c->call_result[c->bi]) fprintf(out, "%s = ", into->name);
+    fputs("rc_call(", out);
+    lo(c, target);
+    const RcSlots *vs = &c->values->slots;
+    for (size_t i = 0; i < st->passing; ++i) {
+        const Slot *s = slot_at(c, st->order[i]);
+        size_t vq = 0;
+        while (vq < vs->n && vs->slots[vq].offset != st->order[i]) vq++;
+        if (!s || vq == vs->n || !fresh(c, c->own->pre[c->bi * vs->n + vq], 0)) break;
+        fprintf(out, ", %s", s->name);
+    }
+    fputs(");", out);
+}
+
 // A call of the program's function at `target`, or of code that is none: `x = f_...(a, b)`.
 static void reading_call(const Ctx *c, uint64_t target, int tail) {
     FILE *out = c->out;
@@ -741,11 +829,20 @@ static void reading_call(const Ctx *c, uint64_t target, int tail) {
     else if (into) fprintf(out, "%s = ", into->name);
     fprintf(out, "f_%" PRIx64 "(", target);
     int n = 0;
-    for (uint32_t o = next_register(c, fs->takes, 0); o != UINT32_MAX; o = next_register(c, fs->takes, o + 8)) {
+    for (size_t at = 0; at < c->stack->norder; ++at) {
+        uint32_t o = c->stack->order[at];
+        if (!rc_stack_bit(fs->takes, o)) continue;
         const Slot *s = slot_at(c, o);
         if (s) fprintf(out, "%s%s", n++ ? ", " : "", s->name);
         else if (rc_stack_bit(c->own->takes, o)) fprintf(out, "%sp_%s", n++ ? ", " : "", register_name(c, o));
         else fprintf(out, "%src_entry%s(%s, %" PRIu32 ")", n++ ? ", " : "", vector_at(c->stack, o) ? "_vector" : "", register_name(c, o), o);
+    }
+    int64_t starts;
+    for (unsigned k = 0; k < 64 && fs->returns.kind == RC_SP_PLUS; ++k) { // those on the stack: the words above where it returns to
+        if (!(fs->stack_takes >> k & 1)) continue;
+        fputs(n++ ? ", " : "", out);
+        if (callee_starts(c, &starts)) frame_word(c, starts + fs->returns.plus + 8 * (int64_t)k);
+        else fprintf(out, "rc_stack(%u)", k);
     }
     fputs(tail && r == UINT32_MAX ? "); return;" : ");", out);
     for (uint32_t o = r == UINT32_MAX ? r : next_register(c, fs->gives, r + 8); o != UINT32_MAX; o = next_register(c, fs->gives, o + 8))
@@ -1036,6 +1133,16 @@ static void operation(const Ctx *c, uint32_t k) {
             int64_t at;
             if (frame_at(c, op->a, &at) && at == 0) return; // the return address: the return is it
         }
+        {
+            int64_t at;
+            unsigned n;
+            if (c->reading && frame_at(c, op->a, &at) && own_argument(c, at, &n) && is_int(ty)) { // an argument on the stack
+                define(c, k);
+                if (ty == IR_I64) fprintf(out, "stack_%u;\n", 8 * n);
+                else fprintf(out, "u%u(stack_%u);\n", 8 * ir_type_bytes(ty), 8 * n);
+                return;
+            }
+        }
         if (!held(c, op, &bit) && frame_scalar(c, op->a, ir_type_bytes(ty))) {
             define(c, k);
             fprintf(out, "frame_%" PRId64 ";\n", -frame_scalar(c, op->a, ir_type_bytes(ty))->at);
@@ -1218,6 +1325,10 @@ static void terminator(const Ctx *c) {
             if (t->hint == IR_HINT_RETURN) {
                 reading_return(c);
             } else {
+                if (t->hint == IR_HINT_CALL && c->own) {
+                    reading_call_by_address(c, t->target);
+                    break;
+                }
                 fprintf(out, "%s%s(", t->hint == IR_HINT_CALL ? "rc_call" : reading_out(c)[0] ? "return rc_jump" : "rc_jump",
                         t->hint != IR_HINT_CALL && reading_vector(c) ? "_vector" : "");
                 lo(c, t->target);
@@ -1366,11 +1477,13 @@ static void reading_block(Ctx *c, size_t i, uint8_t *live, uint8_t *used, uint8_
             break;
         case IR_LOAD:
             if (!used[k] && !marked) gone = 1;
+            else if (held(c, op, &bit) == 2) live[c->nslots + bit] = 1;
             else if (!held(c, op, &bit) && !frame_scalar(c, op->a, ir_type_bytes((IrType)op->ty))) used_by(used, op->a, k);
             break;
         case IR_STORE:
             if (held(c, op, &bit) == 1) gone = 1;
-            else if (held(c, op, &bit) == 2 && !variable(c, bit)->loads) gone = 1; // a local the function never loads (a push to align)
+            else if (held(c, op, &bit) == 2 && !live[c->nslots + bit]) gone = 1; // a local nobody loads after (a push to align)
+            else if (held(c, op, &bit) == 2) live[c->nslots + bit] = 0, used_by(used, op->b, k);
             else if (frame_at(c, op->a, &at) && rc_frame_cell(c->frames, c->fi, at) && rc_frame_cell(c->frames, c->fi, at)->link) gone = 1;
             else {
                 if (!held(c, op, &bit) && !frame_scalar(c, op->a, ir_type_bytes((IrType)op->sty))) used_by(used, op->a, k);
@@ -1386,7 +1499,7 @@ static void reading_block(Ctx *c, size_t i, uint8_t *live, uint8_t *used, uint8_
             for (uint32_t e = f->out[i]; e < f->out[i + 1]; ++e)
                 if (f->edges[e].op == k && f->edges[e].kind == RC_EDGE_EXIT_IF) {
                     inside = 1;
-                    for (size_t x = 0; x < c->nslots; ++x) live[x] |= c->reading_in[f->edges[e].to * c->nslots + x];
+                    for (size_t x = 0; x < c->nslots + 64; ++x) live[x] |= c->reading_in[f->edges[e].to * (c->nslots + 64) + x];
                 }
             if (!inside) reading_handed(c, &(RcLeave){.callee = RC_NO_FUNC, .unknown = 1}, live);
             used_by(used, op->a, k), used_by(used, op->b, k), used_by(used, op->c, k);
@@ -1404,10 +1517,10 @@ static void reading_block(Ctx *c, size_t i, uint8_t *live, uint8_t *used, uint8_
 }
 
 // unread[]: by value of the function (zeroed); entry_read[]: by slot. 0, or -1 without memory.
-static int reading_live(const Ctx *c0, unsigned nheld, uint8_t *unread, uint8_t *entry_read) {
+static int reading_live(const Ctx *c0, unsigned nheld, uint8_t *unread, uint8_t *entry_read, uint8_t *call_result) {
     Ctx c = *c0;
     const RcFunc *f = c.f;
-    size_t n = c.nslots ? c.nslots : 1, most = 0;
+    size_t n = c.nslots + 64, most = 0; // by slot, then the local variables (variable())
     for (size_t i = 0; i < f->nblocks; ++i) most = f->blocks[i]->nops > most ? f->blocks[i]->nops : most;
     uint8_t *in = calloc(f->nblocks + 1, n), *used = malloc(most + 1), *handed = calloc(f->nblocks + 1, n);
     if (!in || !used || !handed) return free(in), free(used), free(handed), -1;
@@ -1416,7 +1529,14 @@ static int reading_live(const Ctx *c0, unsigned nheld, uint8_t *unread, uint8_t 
     size_t site = 0;
     for (size_t i = 0; i < f->nblocks; ++i) { // what each block's end hands over
         RcLeave leave;
-        if (rc_stack_leave(c.stack, c.fi, i, &site, &leave)) reading_handed(&c, &leave, handed + i * n);
+        if (!rc_stack_leave(c.stack, c.fi, i, &site, &leave)) continue;
+        reading_handed(&c, &leave, handed + i * n);
+        const RcFuncStack *callee = leave.callee != RC_NO_FUNC ? &c.stack->funcs[leave.callee] : NULL;
+        int64_t starts;
+        c.bi = (uint32_t)i;
+        for (unsigned k = 0; k < 64 && callee && callee->returns.kind == RC_SP_PLUS && callee_starts(&c, &starts); ++k) // its arguments on the stack
+            if (callee->stack_takes >> k & 1 && local_word(&c, starts + callee->returns.plus + 8 * (int64_t)k) >= 0)
+                handed[i * n + c.nslots + (size_t)local_word(&c, starts + callee->returns.plus + 8 * (int64_t)k)] = 1;
     }
     for (int more = 1, last = 0; more || !last;) { // to a fixed point, then once more to say what is not written
         last = !more;
@@ -1425,13 +1545,20 @@ static int reading_live(const Ctx *c0, unsigned nheld, uint8_t *unread, uint8_t 
             memcpy(live, handed + i * n, n);
             for (uint32_t e = f->out[i]; e < f->out[i + 1]; ++e)
                 if (f->edges[e].op == f->blocks[i]->nops)
-                    for (size_t x = 0; x < c.nslots; ++x) live[x] |= in[f->edges[e].to * n + x];
+                    for (size_t x = 0; x < n; ++x) live[x] |= in[f->edges[e].to * n + x];
             reading_block(&c, i, live, used, last ? unread : NULL);
             if (!last && memcmp(in + i * n, live, n)) memcpy(in + i * n, live, n), more = 1;
         }
         if (last) break;
     }
     memcpy(entry_read, in + rc_func_block_index(f, f->entry) * n, c.nslots);
+    uint32_t r = program_result(&c);
+    const Slot *into = r == UINT32_MAX ? NULL : slot_at(&c, r);
+    for (size_t i = 0; into && i < f->nblocks; ++i) { // a call by address whose result is read where it returns to
+        const IrBlock *b = f->blocks[i];
+        if (b->term.kind == IR_TERM_JUMP_IND && b->term.hint == IR_HINT_CALL && rc_func_block(f, rc_block_end(b)))
+            call_result[i] = in[rc_func_block_index(f, rc_block_end(b)) * n + (size_t)(into - c.slots)];
+    }
     free(in), free(used), free(handed);
     return 0;
 }
@@ -1604,8 +1731,9 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
         if (c.reading && c.values && c.own && !c.unread) {
             size_t nvalues = 0;
             for (size_t i = 0; i < f->nblocks; ++i) nvalues = c.values->ssa.base[i] + f->blocks[i]->nops > nvalues ? c.values->ssa.base[i] + f->blocks[i]->nops : nvalues;
-            uint8_t *room = calloc(nvalues + c.nslots + 1, 1);
-            if (room && !reading_live(&c, nheld, room, room + nvalues)) c.unread = room, c.entry_read = room + nvalues;
+            uint8_t *room = calloc(nvalues + c.nslots + f->nblocks + 1, 1);
+            if (room && !reading_live(&c, nheld, room, room + nvalues, room + nvalues + c.nslots))
+                c.unread = room, c.entry_read = room + nvalues, c.call_result = room + nvalues + c.nslots;
             *alias_room = room;
         }
         if (c.reading) reading_head(&c, nheld);

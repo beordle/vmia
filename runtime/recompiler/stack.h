@@ -77,6 +77,11 @@ typedef struct RcStack {
     uint64_t *every;    // all bits
     uint64_t *registers; // what some function holds as 8 bytes of its own, the flags aside
     uint64_t *ambient;  // what no function of the program writes: it passes between none of them
+    // Every register (its offset), in the order arguments are read in: first those some function
+    // takes and callees do not keep, the most taken first (`passing` of them), then the rest by
+    // offset. The program's own functions say so; nothing here knows a calling convention.
+    uint32_t *order;
+    size_t norder, passing;
     unsigned rounds;
 } RcStack;
 

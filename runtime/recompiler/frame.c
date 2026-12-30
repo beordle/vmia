@@ -249,7 +249,7 @@ static int frame(RcFrames *fr, size_t fi) {
     for (size_t k = 0; k < out->ncells; ++k) {
         RcCell *c = &out->cells[k];
         // A saved register that an address which left below it reaches is followed too: `kept`.
-        int saved = c->kind == RC_CELL_SAVED && c->bytes == 8 && out->whole && !c->passed && !c->maybe_passed;
+        int saved = c->kind == RC_CELL_SAVED && c->bytes == 8 && out->whole && !c->passed; // also one a callee nobody knows may be passed: `kept`
         int local = c->kind == RC_CELL_LOCAL && (c->bytes == 1 || c->bytes == 2 || c->bytes == 4 || c->bytes == 8) && rc_cell_private(out, c);
         if ((saved || local) && !c->mixed && ncand < 64) cand[k] = (uint8_t)(1 + ncand++);
     }

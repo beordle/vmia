@@ -22,6 +22,7 @@ void rc_stack_destroy(RcStack *s) {
     }
     free(s->funcs);
     free(s->guess_keeps);
+    free(s->order);
     free(s->ambient);
     free(s->every);
     free(s->registers);
@@ -748,25 +749,58 @@ int rc_stack_build(RcStack *s, const RcValues *v) {
     s->guess = not_sp;
     program(s);
     // The stack pointer: what they all move it by. A register: kept by an unknown callee when
-    // nine in ten of them keep it (one that jumps out of its callers, or is written in assembly,
-    // keeps less than the program's convention has).
+    // nine in ten of the functions that write it keep it all the same (one that jumps out of its
+    // callers, or is written in assembly, keeps less than the program's convention has). A
+    // function that never writes a register says nothing of it: that it comes back unchanged is
+    // no sign that anybody takes care to keep it.
     RcSp agreed = unseen;
-    size_t known = 0, bits = s->words * 64;
-    uint32_t *votes = calloc(bits, sizeof *votes);
-    if (!votes) return rc_stack_destroy(s), -1;
+    size_t bits = s->words * 64;
+    uint32_t *votes = calloc(2 * bits, sizeof *votes), *writes = votes ? votes + bits : NULL;
+    uint64_t *written = calloc(s->words, sizeof *written);
+    if (!votes || !written) return free(votes), free(written), rc_stack_destroy(s), -1;
     for (size_t i = 0; i < p->nfuncs; ++i) {
         if (s->funcs[i].returns.kind != RC_SP_PLUS) continue;
         agreed = meet(agreed, s->funcs[i].returns);
-        known++;
-        for (size_t b = 0; b < bits; ++b) votes[b] += s->funcs[i].keeps[b / 64] >> (b % 64) & 1;
+        const RcFunc *f = p->funcs[i];
+        memset(written, 0, s->words * sizeof *written);
+        for (size_t k = 0; k < f->nblocks; ++k)
+            for (uint32_t n = 0; n < f->blocks[k]->nops; ++n) {
+                const IrOp *op = &f->blocks[k]->ops[n];
+                const RcSlot *slot = op->op == IR_PUT ? rc_slots_of(&v->funcs[i].slots, op) : NULL;
+                for (uint32_t o = slot ? slot->offset / 8 : 1; slot && o <= (slot->offset + slot->bytes - 1) / 8 && o < bits; ++o)
+                    written[o / 64] |= UINT64_C(1) << (o % 64);
+            }
+        for (size_t b = 0; b < bits; ++b) {
+            writes[b] += written[b / 64] >> (b % 64) & 1;
+            votes[b] += written[b / 64] >> (b % 64) & s->funcs[i].keeps[b / 64] >> (b % 64) & 1;
+        }
     }
     if (agreed.kind == RC_SP_PLUS) {
         for (size_t b = 0; b < bits; ++b)
-            if (votes[b] * 10 >= known * 9) s->guess_keeps[b / 64] |= UINT64_C(1) << (b % 64);
+            if (writes[b] && votes[b] * 10 >= writes[b] * 9) s->guess_keeps[b / 64] |= UINT64_C(1) << (b % 64);
         s->guess = agreed;
         program(s);
     }
-    free(votes);
+    free(votes), free(written);
     passes(s);
+    // The order arguments are read in (stack.h).
+    s->norder = bits; // a bit a register: 8 bytes of the state
+    uint32_t *taken = calloc(s->norder + 1, sizeof *taken);
+    s->order = calloc(s->norder + 1, sizeof *s->order);
+    if (!taken || !s->order) return free(taken), rc_stack_destroy(s), -1;
+    for (size_t k = 0; k < s->norder; ++k) {
+        uint32_t o = (uint32_t)(8 * k);
+        if (o == p->guest->stack_offsets[0] || !bit(s->registers, o) || bit(s->guess_keeps, o) || bit(s->ambient, o)) continue;
+        for (size_t i = 0; i < p->nfuncs; ++i) taken[k] += bit(s->funcs[i].takes, o);
+    }
+    for (size_t k = 0; k < s->norder; ++k) { // by how many take it, then by offset
+        if (!taken[k]) continue;
+        size_t at = s->passing++;
+        while (at > 0 && taken[s->order[at - 1] / 8] < taken[k]) s->order[at] = s->order[at - 1], at--;
+        s->order[at] = (uint32_t)(8 * k);
+    }
+    for (size_t k = 0, n = s->passing; k < s->norder; ++k)
+        if (!taken[k]) s->order[n++] = (uint32_t)(8 * k);
+    free(taken);
     return 0;
 }
