@@ -550,8 +550,15 @@ int64_t darwin_ulock(KernelTask *task, int64_t number, const uint64_t args[8]) {
     const unsigned operation = (uint32_t)args[0], opcode = operation & 255u;
     const uint64_t address = args[1];
     if (opcode != COMPARE_AND_WAIT && opcode != UNFAIR_LOCK) return -LINUX_EOPNOTSUPP;
+    DarwinAbiState *state = kernel_darwin_state(task->process);
+    const uint32_t bucket = (uint32_t)((address >> 2) & 63u);
     const HostTask *tasks = task->process->host ? task->process->host->task : NULL;
     if (number == 516) {
+        if (address & 3) return -LINUX_EINVAL;
+        // Seq-cst zero-waiter fast path: waiters increment ulock_waiters[bucket] with seq_cst
+        // before reading *address, so 0 here guarantees no waiter is sleeping (Dekker ordering).
+        if (!__atomic_load_n(&state->ulock_waiters[bucket], __ATOMIC_SEQ_CST))
+            return -LINUX_ENOENT;
         // ulock_wait returns the remaining waiter count for UNFAIR_LOCK, so wake a single waiter
         // unless the caller asked for WAKE_ALL / WAKE_THREAD (avoiding thundering herd).
         const int all = (operation & (WAKE_ALL | WAKE_THREAD)) != 0;
@@ -566,9 +573,7 @@ int64_t darwin_ulock(KernelTask *task, int64_t number, const uint64_t args[8]) {
         return woken < 0 ? woken : woken ? 0 : -LINUX_ENOENT;
     }
     if (!tasks || !tasks->futex_wait_until) return -LINUX_EOPNOTSUPP;
-    DarwinAbiState *state = kernel_darwin_state(task->process);
     const uint32_t expected = (uint32_t)args[2];
-    const uint32_t bucket = (uint32_t)((address >> 2) & 63u);
     int64_t until = INT64_MAX;
     if (args[3]) {
         uint64_t timeout = number == 515 ? (uint64_t)(uint32_t)args[3] * 1000 : args[3];
@@ -578,22 +583,27 @@ int64_t darwin_ulock(KernelTask *task, int64_t number, const uint64_t args[8]) {
     for (;;) {
         int64_t end = until;
         if (opcode == UNFAIR_LOCK) {
-            int changed = 0;
-            int error = ulock_owner_check(task, address, expected, &changed);
-            if (error) return error;
-            if (changed) return (int64_t)__atomic_load_n(&state->ulock_waiters[bucket], __ATOMIC_ACQUIRE);
+            uint32_t owner = expected ? (expected | 3u) : 0u;
+            // Lock-free pre-check: if expected's owner is already cached as a live thread port,
+            // skip ulock_owner_check's KSYS_LOCK_MM_READ; futex_wait_until checks *address == expected.
+            int known_alive = !owner ||
+                __atomic_load_n(&state->live_thread_cache[(owner >> 2) & 63u], __ATOMIC_ACQUIRE) == owner;
+            if (!known_alive) {
+                int changed = 0;
+                int error = ulock_owner_check(task, address, expected, &changed);
+                if (error) return error;
+                if (changed) return (int64_t)__atomic_load_n(&state->ulock_waiters[bucket], __ATOMIC_ACQUIRE);
+            }
             // A dead owner makes no ulock_wake: an untimed waiter that already slept when its owner's
             // thread ended looks again now and then.
             if (!args[3]) end = kernel_clock_monotonic_ns() + second;
         }
         const KernelTimespec deadline = {.sec = end / second, .nsec = end % second};
-        if (opcode == UNFAIR_LOCK) __atomic_fetch_add(&state->ulock_waiters[bucket], 1u, __ATOMIC_ACQ_REL);
+        __atomic_fetch_add(&state->ulock_waiters[bucket], 1u, __ATOMIC_SEQ_CST);
         int64_t result = tasks->futex_wait_until(task, address, expected, end == INT64_MAX ? NULL : &deadline);
-        uint32_t rem = opcode == UNFAIR_LOCK
-                           ? (__atomic_fetch_sub(&state->ulock_waiters[bucket], 1u, __ATOMIC_ACQ_REL) - 1u)
-                           : 0u;
+        uint32_t rem = __atomic_fetch_sub(&state->ulock_waiters[bucket], 1u, __ATOMIC_SEQ_CST) - 1u;
         if (result == -LINUX_ETIMEDOUT && !args[3]) continue;
-        if (result == 0 || result == -LINUX_EAGAIN) return (int64_t)rem;
+        if (result == 0 || result == -LINUX_EAGAIN) return opcode == UNFAIR_LOCK ? (int64_t)rem : 0;
         return result;
     }
 }
