@@ -73,6 +73,9 @@ typedef struct Ctx {
     const RcStructure *structure;
     const RcStack *stack;     // RC_LEVEL_CHECKED: what calls and returns are taken to do
     const RcFuncStack *own;
+    const RcFrames *frames;   // RC_LEVEL_FRAME, in the copy entered at the entry: the cells held in variables
+    size_t fi;
+    int whole;
 } Ctx;
 
 typedef struct Prelude {
@@ -497,6 +500,7 @@ static void flags_write(const Ctx *c, uint32_t i, FILE *out) {
 // What a leave at the operation being written starts with, inside its braces: the state whole.
 static const char *out_(const Ctx *c) {
     if (!c->slots) return "";
+    if (c->whole) return "RC_FRAME_OUT(); RC_OUT(); ";
     if (!c->plan) return "RC_OUT(); ";
     Prelude *p = c->pre;
     if (p->b == c->b && p->at == c->at) return p->text;
@@ -625,16 +629,19 @@ static void go(const Ctx *c, uint64_t pc, unsigned hint) {
 // the callee's code runs from the whole state, and the function goes on at `ret` when the callee
 // left for there.
 static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
+    // The callee runs with the cells this copy holds still in its variables: they are written only
+    // if it does not come back here.
+    const char *frame_out = c->whole ? "RC_FRAME_OUT(); " : "";
     fprintf(c->out, "{ %sRcCode callee = env->resolve ? env->resolve(env, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64
-                    ")) : 0;\n", out_(c), target, ret);
-    fprintf(c->out, "      if (!callee) { %senv->exit.hint = %u; rc_leave(env, IR_EXIT_JUMP, UINT64_C(0x%" PRIx64 ")); return; }\n",
-            stale(c, LEAVE_CALL), (unsigned)IR_HINT_CALL, target);
+                    ")) : 0;\n", c->whole ? "RC_OUT(); " : out_(c), target, ret);
+    fprintf(c->out, "      if (!callee) { %s%senv->exit.hint = %u; rc_leave(env, IR_EXIT_JUMP, UINT64_C(0x%" PRIx64 ")); return; }\n",
+            frame_out, stale(c, LEAVE_CALL), (unsigned)IR_HINT_CALL, target);
     fprintf(c->out, "      env->depth++; callee(env, UINT64_C(0x%" PRIx64 ")); env->depth--;\n", target);
     if (!rc_func_block(c->f, ret)) {
-        fputs("      return; }", c->out);
+        fprintf(c->out, "      %sreturn; }", frame_out);
         return;
     }
-    fprintf(c->out, "      if (env->exit.kind != IR_EXIT_JUMP || env->exit.pc != UINT64_C(0x%" PRIx64 ")) return;\n", ret);
+    fprintf(c->out, "      if (env->exit.kind != IR_EXIT_JUMP || env->exit.pc != UINT64_C(0x%" PRIx64 ")) { %sreturn; }\n", ret, frame_out);
     if (c->stack) { // the callee did what it is taken to do: the state against the variables, which are as at the call
         RcSp returns;
         int guess;
@@ -655,6 +662,30 @@ static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
     if (c->structure) jump(c, ret, 1);
     else fprintf(c->out, "goto L_%" PRIx64 "; ", ret);
     fputs("}", c->out);
+}
+
+// The variable of the function for the 8 bytes of the state at `offset`, or NULL.
+static const char *saved_name(const Ctx *c, uint32_t offset) {
+    for (size_t i = 0; i < c->nslots; ++i)
+        if (c->slots[i].local && c->slots[i].bytes == 8 && !c->slots[i].v128 && c->slots[i].offset == offset) return c->slots[i].name;
+    return NULL;
+}
+
+// The cells of the function that are held in variables, in the order of their bits: the n-th.
+static const RcCell *variable(const Ctx *c, unsigned n) {
+    const RcFrame *fr = &c->frames->funcs[c->fi];
+    for (size_t i = 0; i < fr->ncells; ++i)
+        if (fr->cells[i].variable && !n--) return &fr->cells[i];
+    return NULL;
+}
+
+// Whether the access of `op` is of a cell this copy of the function holds in a variable, and its bit.
+static int held(const Ctx *c, const IrOp *op, unsigned *bit) {
+    if (!c->whole) return 0;
+    RcSp at = c->own->of[c->values->ssa.base[c->bi] + op->a];
+    if (!rc_sp_frame(c->stack, at) || !rc_frame_variable(c->frames, c->fi, at.plus)) return 0;
+    for (*bit = 0;; ++*bit)
+        if (variable(c, *bit)->at == at.plus) return 1;
 }
 
 // p = the host bytes of the access of operation k, or the function leaves with its fault: of the
@@ -682,6 +713,7 @@ static void access(const Ctx *c, uint32_t k, unsigned bytes, int write, int writ
 }
 
 static void operation(const Ctx *c, uint32_t k) {
+    unsigned bit = 0;
     const IrOp *op = &c->b->ops[k];
     FILE *out = c->out;
     IrType ty = (IrType)op->ty, sty = (IrType)op->sty;
@@ -766,6 +798,11 @@ static void operation(const Ctx *c, uint32_t k) {
         return;
     }
     case IR_LOAD:
+        if (held(c, op, &bit)) { // the cell was stored in this run of the function: the variable has it
+            define(c, k);
+            fprintf(out, "saved_%u;\n    held &= ~UINT64_C(0x%" PRIx64 ");\n", bit, UINT64_C(1) << bit);
+            return;
+        }
         access(c, k, ir_type_bytes(ty), 0, 0);
         define(c, k);
         if (ty == IR_V128) fprintf(out, "rc_load_v128(p%" PRIu32 ");\n", k);
@@ -773,6 +810,12 @@ static void operation(const Ctx *c, uint32_t k) {
         return;
     case IR_STORE:
         access(c, k, ir_type_bytes(sty), 1, 1);
+        if (held(c, op, &bit)) { // the access is tested as the guest's would be; the store is not made
+            fprintf(out, "    (void)p%" PRIu32 "; held |= UINT64_C(0x%" PRIx64 "); rc_elided(env, ", k, UINT64_C(1) << bit);
+            lo(c, op->a);
+            fprintf(out, ", saved_%u);\n", bit);
+            return;
+        }
         if (sty == IR_V128) {
             fprintf(out, "    rc_store_v128(p%" PRIu32 ", ", k);
             vec(c, op->b);
@@ -934,8 +977,8 @@ void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level) {
           out);
 }
 
-int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, char *why,
-                       size_t why_size) {
+int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, const RcFrames *frames,
+                       char *why, size_t why_size) {
     const char *no = refusal(f);
     if (no) {
         snprintf(why, why_size, "%s", no);
@@ -1004,59 +1047,90 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
     if (c.plan) flags_function(&c);
     fprintf(out, "static const uint64_t rc_blocks_%" PRIx64 "[] = {", f->entry);
     for (size_t i = 0; i < f->nblocks; ++i) fprintf(out, "%sUINT64_C(0x%" PRIx64 ")", i ? ", " : "", f->blocks[i]->pc);
-    fprintf(out, "};\n\nstatic void rc_fn_%" PRIx64 "(RcEnv *env, uint64_t pc) {\n", f->entry);
-    // An indirect jump goes through the switch: to a block of the function, or out with its hint.
-    fputs("    unsigned char *const st = env->state;\n    unsigned hint = 0;\n"
-          "    memset(&env->exit, 0, sizeof env->exit);\n    env->flags_unspecified = 0;\n    (void)hint;\n", out);
-    if (c.plan) fputs("    unsigned fl = 0;\n    uint64_t fl0 = 0, fl1 = 0;\n", out);
-    if (c.slots) slots_declare(&c);
-    if (c.own) {
-        fprintf(out, "    const int whole = pc == UINT64_C(0x%" PRIx64 ");\n    (void)whole;\n", f->entry);
+    fputs("};\n\n", out);
+    // The copy that is entered at the entry and holds cells of the frame in variables, if any; then
+    // the function, which may be entered at any of its blocks.
+    unsigned nheld = 0;
+    const char *sp_name = NULL;
+    if (e->level >= RC_LEVEL_FRAME && frames && c.own && c.values) {
+        c.frames = frames, c.fi = rc_program_func(stack->v->p, f->entry);
+        while (variable(&c, nheld)) nheld++;
         for (size_t i = 0; i < c.nslots; ++i)
-            if (entry_kept(&c, &c.slots[i])) fprintf(out, "    const uint64_t in_%s = %s;\n", c.slots[i].name, c.slots[i].name);
+            if (c.slots[i].local && c.slots[i].bytes == 8 && !c.slots[i].v128 && c.slots[i].offset == f->guest->stack_offsets[0])
+                sp_name = c.slots[i].name;
+        for (unsigned n = 0; n < nheld; ++n) nheld = saved_name(&c, variable(&c, n)->saved) ? nheld : 0;
+        if (!sp_name) nheld = 0;
     }
-    fputs("dispatch:\n    switch (pc) {\n", out);
-    for (size_t i = 0; i < f->nblocks; ++i)
-        fprintf(out, "    case UINT64_C(0x%" PRIx64 "): goto L_%" PRIx64 ";\n", f->blocks[i]->pc, f->blocks[i]->pc);
-    fprintf(out, "    default: %senv->exit.hint = (uint8_t)hint; rc_leave(env, IR_EXIT_JUMP, pc); return;\n    }\n",
-            c.slots ? "RC_OUT(); " : "");
-    for (size_t i = 0; i < f->nblocks; ++i) {
-        c.b = f->blocks[i];
-        c.fb = c.plan ? &c.plan->blocks[i] : NULL;
-        c.bi = (uint32_t)i;
-        for (size_t k = 0; k < structure.n; ++k) // a loop is entered at its head's label, inside it
-            if (structure.scopes[k].kind == RC_SCOPE_LOOP && structure.scopes[k].first == i) fputs("for (;;) {\n", out);
-        fprintf(out, "L_%" PRIx64 ": {\n", c.b->pc);
-        uint32_t insn = UINT32_MAX;
-        if (folded) fold(&c, folded, room, room + most + 1, room + 2 * (most + 1)), c.folded = folded;
-        for (uint32_t k = 0; k < c.b->nops; ++k) {
-            c.at = k;
-            if (c.values && !c.values->ssa.live[c.values->ssa.base[i] + k]) continue; // nothing needs it
-            if (folded && folded[k]) continue;                                           // written where it is used
-            if (c.b->ops[k].insn != insn && c.b->ops[k].op != IR_NOP) {
-                insn = c.b->ops[k].insn;
-                fprintf(out, "    // %" PRIx64 "\n", c.b->insn_pc[insn]);
-            }
-            if (!flags_deferred(&c, k)) operation(&c, k);
+    for (int copy = nheld ? 0 : 1; copy < 2; ++copy) {
+        c.whole = copy == 0;
+        fprintf(out, "static void rc_%s_%" PRIx64 "(RcEnv *env, uint64_t pc) {\n", c.whole ? "whole" : "fn", f->entry);
+        if (!c.whole && nheld) fprintf(out, "    if (pc == UINT64_C(0x%" PRIx64 ")) { rc_whole_%" PRIx64 "(env, pc); return; }\n", f->entry, f->entry);
+
+        // An indirect jump goes through the switch: to a block of the function, or out with its hint.
+        fputs("    unsigned char *const st = env->state;\n    unsigned hint = 0;\n"
+              "    memset(&env->exit, 0, sizeof env->exit);\n    env->flags_unspecified = 0;\n    (void)hint;\n", out);
+        if (c.plan) fputs("    unsigned fl = 0;\n    uint64_t fl0 = 0, fl1 = 0;\n", out);
+        if (c.slots) slots_declare(&c);
+        if (c.own) {
+            fprintf(out, "    const int whole = pc == UINT64_C(0x%" PRIx64 ");\n    (void)whole;\n", f->entry);
+            for (size_t i = 0; i < c.nslots; ++i)
+                if (entry_kept(&c, &c.slots[i])) fprintf(out, "    const uint64_t in_%s = %s;\n", c.slots[i].name, c.slots[i].name);
         }
-        c.at = c.b->nops;
-        terminator(&c);
-        if (!c.structure || !rc_structure_if(c.structure, c.bi)) fputs("}\n", out);
-        for (size_t k = structure.n; k-- > 0;) { // what ends with this block, innermost first
-            const RcScope *x = &structure.scopes[k];
-            if (x->kind == RC_SCOPE_IF && x->else_first <= x->last && x->else_first == i + 1) fputs("} else {\n", out);
-            if (x->last != i) continue;
-            if (x->kind == RC_SCOPE_LOOP) {
-                fputs("}\n", out);
-            } else { // the conditional, then its first block's braces
-                uint32_t other = x->last + 1;
-                if (x->else_first > x->last && rc_structure_after(&structure, x) != other)
-                    fprintf(out, "} else { goto L_%" PRIx64 "; }\n}\n", f->blocks[other]->pc);
-                else fputs("}\n}\n", out);
+        if (c.whole) {
+            fprintf(out, "    const uint64_t frame_sp = %s;\n    uint64_t held = 0;\n", sp_name);
+            for (unsigned n = 0; n < nheld; ++n)
+                fprintf(out, "    const uint64_t saved_%u = %s;\n", n, saved_name(&c, variable(&c, n)->saved));
+            fputs("#define RC_FRAME_OUT() do {", out);
+            for (unsigned n = 0; n < nheld; ++n)
+                fprintf(out, " if (held & UINT64_C(0x%" PRIx64 ")) { unsigned char *const q = rc_mem(env, frame_sp + UINT64_C(0x%" PRIx64
+                             "), 8); if (q) rc_store(q, saved_%u, 8); }",
+                        UINT64_C(1) << n, (uint64_t)variable(&c, n)->at, n);
+            fputs(" } while (0)\n", out);
+        }
+        fputs("dispatch:\n    switch (pc) {\n", out);
+        for (size_t i = 0; i < f->nblocks; ++i)
+            fprintf(out, "    case UINT64_C(0x%" PRIx64 "): goto L_%" PRIx64 ";\n", f->blocks[i]->pc, f->blocks[i]->pc);
+        fprintf(out, "    default: %senv->exit.hint = (uint8_t)hint; rc_leave(env, IR_EXIT_JUMP, pc); return;\n    }\n",
+                c.slots ? "RC_OUT(); " : "");
+        for (size_t i = 0; i < f->nblocks; ++i) {
+            c.b = f->blocks[i];
+            c.fb = c.plan ? &c.plan->blocks[i] : NULL;
+            c.bi = (uint32_t)i;
+            for (size_t k = 0; k < structure.n; ++k) // a loop is entered at its head's label, inside it
+                if (structure.scopes[k].kind == RC_SCOPE_LOOP && structure.scopes[k].first == i) fputs("for (;;) {\n", out);
+            fprintf(out, "L_%" PRIx64 ": {\n", c.b->pc);
+            uint32_t insn = UINT32_MAX;
+            if (folded) fold(&c, folded, room, room + most + 1, room + 2 * (most + 1)), c.folded = folded;
+            for (uint32_t k = 0; k < c.b->nops; ++k) {
+                c.at = k;
+                if (c.values && !c.values->ssa.live[c.values->ssa.base[i] + k]) continue; // nothing needs it
+                if (folded && folded[k]) continue;                                           // written where it is used
+                if (c.b->ops[k].insn != insn && c.b->ops[k].op != IR_NOP) {
+                    insn = c.b->ops[k].insn;
+                    fprintf(out, "    // %" PRIx64 "\n", c.b->insn_pc[insn]);
+                }
+                if (!flags_deferred(&c, k)) operation(&c, k);
+            }
+            c.at = c.b->nops;
+            terminator(&c);
+            if (!c.structure || !rc_structure_if(c.structure, c.bi)) fputs("}\n", out);
+            for (size_t k = structure.n; k-- > 0;) { // what ends with this block, innermost first
+                const RcScope *x = &structure.scopes[k];
+                if (x->kind == RC_SCOPE_IF && x->else_first <= x->last && x->else_first == i + 1) fputs("} else {\n", out);
+                if (x->last != i) continue;
+                if (x->kind == RC_SCOPE_LOOP) {
+                    fputs("}\n", out);
+                } else { // the conditional, then its first block's braces
+                    uint32_t other = x->last + 1;
+                    if (x->else_first > x->last && rc_structure_after(&structure, x) != other)
+                        fprintf(out, "} else { goto L_%" PRIx64 "; }\n}\n", f->blocks[other]->pc);
+                    else fputs("}\n}\n", out);
+                }
             }
         }
+        if (c.whole) fputs("#undef RC_FRAME_OUT\n", out);
+        fputs(c.slots ? "#undef RC_IN\n#undef RC_OUT\n}\n\n" : "}\n\n", out);
     }
-    fputs(c.slots ? "#undef RC_IN\n#undef RC_OUT\n}\n\n" : "}\n\n", out);
     if (c.plan) ir_flags_plan_destroy(&plan);
     free(pre.text);
     free(folded);

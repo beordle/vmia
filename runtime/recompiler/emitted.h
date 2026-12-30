@@ -44,6 +44,9 @@ struct RcEnv {
     // RC_LEVEL_CHECKED: what the analysis of the stack (stack.h) says of calls and returns, tested
     // each time one runs. Where the first one that did not hold was.
     uint64_t checks, checks_failed, check_failed_pc;
+    // RC_LEVEL_FRAME: told of each store to the stack the code did not make, because it holds the
+    // value in a variable and nobody else can see the cell (frame.h). NULL: nobody asks.
+    void (*elided)(RcEnv *env, uint64_t addr, uint64_t value);
 };
 
 // One emitted function: where it is entered by a call, its code, and the addresses of its blocks
@@ -95,6 +98,10 @@ static inline void rc_store_v128(unsigned char *p, IrV128 v) {
 static inline unsigned char *rc_mem(const RcEnv *env, uint64_t addr, uint64_t size) {
     if (addr >= env->limit || env->limit - addr < size) return NULL;
     return (unsigned char *)(uintptr_t)(addr + env->delta);
+}
+
+static inline void rc_elided(RcEnv *env, uint64_t addr, uint64_t value) {
+    if (env->elided) env->elided(env, addr, value);
 }
 
 static inline void rc_check(RcEnv *env, int holds, uint64_t pc) {

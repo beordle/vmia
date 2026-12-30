@@ -25,6 +25,7 @@
 //   rc_emit_c_function(&e, f, why, sizeof why);   // once a function; one that is refused writes nothing
 //   rc_emit_c_end(&e);                            // const RcEmitted rc_emitted[]; const size_t rc_emitted_count;
 
+#include "frame.h"
 #include "stack.h"
 #include "values.h"
 
@@ -50,6 +51,14 @@
 // that returned, the stack pointer is where the callee's result puts it and the registers the
 // callee keeps hold what they held; at a return of a function entered at its entry, the same of
 // itself. Nothing relies on them yet: the state is whole either way, a failed check only counts.
+// RC_LEVEL_FRAME is that with the saved registers nobody else can see (frame.h: `variable`) held in
+// variables, in a second copy of the function that is run when it is entered at its entry: there a
+// store of such a register to the stack is not made (the access is still tested, and rc_elided
+// told), and a load of it is the variable. Wherever that copy leaves in its middle (a failed
+// access, an indirect jump or call, a callee that left) it first writes the cells it holds, so
+// that whoever goes on finds the stack as the guest's own code leaves it. What differs from the
+// guest's run is then only below the stack pointer, in cells that are dead: the stores never made
+// of registers that were restored from variables.
 typedef enum {
     RC_LEVEL_STATE,
     RC_LEVEL_LOCALS,
@@ -57,7 +66,8 @@ typedef enum {
     RC_LEVEL_VALUES,
     RC_LEVEL_EXPRESSIONS,
     RC_LEVEL_STRUCTURE,
-    RC_LEVEL_CHECKED
+    RC_LEVEL_CHECKED,
+    RC_LEVEL_FRAME
 } RcLevel;
 
 typedef struct RcEmitC {
@@ -72,7 +82,9 @@ void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level);
 // 0, or -1 with the reason in `why` when the function holds an operation this level does not
 // write (nothing of it is written then).
 // `stack` is needed from RC_LEVEL_CHECKED on, and may be NULL below.
-int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, char *why, size_t why_size);
+// `frames` from RC_LEVEL_FRAME on.
+int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, const RcFrames *frames,
+                       char *why, size_t why_size);
 // 0, or -1 when memory ran out or writing failed along the way.
 int rc_emit_c_end(RcEmitC *e);
 

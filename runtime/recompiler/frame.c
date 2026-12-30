@@ -168,7 +168,49 @@ static int frame(RcFrames *fr, size_t fi) {
         else c->kind = RC_CELL_LOCAL;
         if (c->kind != RC_CELL_SAVED) c->saved = UINT32_MAX;
     }
-    return cells.failed ? -1 : 0;
+    if (cells.failed) return -1;
+    // Which saved registers may be variables. First those whose every access is the whole cell,
+    // with every load proven; then, of at most 64 of them, those never loaded twice in a row.
+    size_t ncand = 0;
+    uint8_t *cand = calloc(out->ncells ? out->ncells : 1, 1); // 1 + the cell's bit
+    uint64_t *state = calloc(3 * (f->nblocks ? f->nblocks : 1), sizeof *state);
+    if (!cand || !state) return free(cand), free(state), -1;
+    for (size_t k = 0; k < out->ncells; ++k) {
+        RcCell *c = &out->cells[k];
+        if (c->kind == RC_CELL_SAVED && !c->mixed && c->bytes == 8 && rc_cell_private(out, c) && ncand < 64) cand[k] = (uint8_t)(1 + ncand++);
+    }
+    uint64_t bad = 0, *in = state, *end = state + f->nblocks, *any = state + 2 * f->nblocks;
+    for (int changed = 1; changed && ncand;) {
+        changed = 0;
+        for (size_t i = 0; i < f->nblocks; ++i) {
+            const IrBlock *b = f->blocks[i];
+            uint64_t now = 0, all;
+            for (size_t e = 0; e < f->nedges; ++e)
+                if (f->edges[e].to == i) now |= f->edges[e].kind == RC_EDGE_EXIT_IF ? any[f->edges[e].from] : end[f->edges[e].from];
+            in[i] = all = now;
+            for (uint32_t k = 0; k < b->nops; ++k) {
+                const IrOp *op = &b->ops[k];
+                if (op->op != IR_LOAD && op->op != IR_STORE && op->op != IR_ATOMIC_RMW && op->op != IR_CMPXCHG) continue;
+                RcSp x = st->of[ssa->base[i] + op->a];
+                if (!rc_sp_frame(s, x)) continue;
+                for (size_t q = 0; q < out->ncells; ++q) {
+                    const RcCell *c = &out->cells[q];
+                    if (!cand[q] || x.plus < c->at || x.plus >= c->at + 8) continue;
+                    uint64_t m = UINT64_C(1) << (cand[q] - 1);
+                    RcSp got = st->of[ssa->base[i] + k];
+                    if (op->op == IR_STORE) now &= ~m;
+                    else if (op->op != IR_LOAD || now & m || got.kind != RC_SP_PLUS || got.base != c->saved || got.plus) bad |= m;
+                    else now |= m;
+                }
+                all |= now;
+            }
+            if (end[i] != now || any[i] != all) end[i] = now, any[i] = all, changed = 1;
+        }
+    }
+    for (size_t k = 0; k < out->ncells; ++k) out->cells[k].variable = cand[k] && !(bad >> (cand[k] - 1) & 1);
+    free(cand);
+    free(state);
+    return 0;
 }
 
 int rc_frames_build(RcFrames *fr, const RcStack *s) {
@@ -196,6 +238,13 @@ const RcCell *rc_frame_private(const RcFrames *fr, size_t fi, int64_t at) {
     return NULL;
 }
 
+const RcCell *rc_frame_variable(const RcFrames *fr, size_t fi, int64_t at) {
+    const RcFrame *f = &fr->funcs[fi];
+    for (size_t i = 0; i < f->ncells; ++i)
+        if (f->cells[i].at == at) return f->cells[i].variable ? &f->cells[i] : NULL;
+    return NULL;
+}
+
 void rc_frames_print(const RcFrames *fr, FILE *out) {
     const RcProgram *p = fr->s->v->p;
     for (size_t i = 0; i < p->nfuncs; ++i) {
@@ -211,7 +260,7 @@ void rc_frames_print(const RcFrames *fr, FILE *out) {
                 fprintf(out, " %s", p->guest->slot_name(c->saved));
             fprintf(out, "; %" PRIu32 " loads, %" PRIu32 " stores%s%s%s%s%s\n", c->loads, c->stores, c->mixed ? "; of several sizes" : "",
                     c->reachable ? "; reachable" : "", c->passed ? "; passed to a callee" : "",
-                    c->maybe_passed ? "; may be passed to a callee" : "", rc_cell_private(f, c) ? "; private" : "");
+                    c->maybe_passed ? "; may be passed to a callee" : "", c->variable ? "; private, a variable" : rc_cell_private(f, c) ? "; private" : "");
         }
     }
 }

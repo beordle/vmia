@@ -44,6 +44,11 @@ typedef struct RcCell {
     uint8_t kind;    // RcCellKind
     uint8_t mixed;   // accessed as cells of several sizes or places that overlap
     uint8_t reachable, passed, maybe_passed;
+    // A private saved register that code which runs the function from its entry may hold in a
+    // variable instead of the stack: every store to it is of the register as entered, every load of
+    // it is known to read that (stack.h followed it there), and no load of it comes after another
+    // without a store between (so after a load nobody reads the cell again: it is dead).
+    uint8_t variable;
 } RcCell;
 
 typedef struct RcFrame {
@@ -69,6 +74,9 @@ static inline int rc_cell_private(const RcFrame *f, const RcCell *c) {
 
 // The private cell of function fi that holds the byte at `at` (from the stack pointer at entry), or NULL.
 const RcCell *rc_frame_private(const RcFrames *fr, size_t fi, int64_t at);
+
+// The cell of function fi that is `variable` and starts at `at`, or NULL.
+const RcCell *rc_frame_variable(const RcFrames *fr, size_t fi, int64_t at);
 
 // As text, a function a line and its cells.
 void rc_frames_print(const RcFrames *fr, FILE *out);
