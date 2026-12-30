@@ -77,7 +77,7 @@ import {describeGuestThread, newGuestThread, workerFactory} from './guest_thread
 import {endGuest, reasonOf} from './guest_exit.mjs';
 import {guestMirror, mirrorGrowth, mirrorRange, mirrorSyscall} from './guest_mirror.mjs';
 import {handleSharedFutex} from './shared_futex.mjs';
-import {refreshed} from './shared_memory.mjs';
+import {refreshed, sharedMemoryUpTo} from './shared_memory.mjs';
 import {nativeWasmSwapSyscall, openSwapBackend, swapImports} from './swap.mjs';
 
 const TOUCH_PHASES = {down: 0, move: 1, up: 2, cancel: 3}; // display_hal.h's DISPLAY_TOUCH_*
@@ -1061,6 +1061,7 @@ export class Vmia {
       let dylink = null;
       let isPicMain = false;
       let isSharedMem = false;
+      let memoryLimit = 65536 * 65536;
       let pendingDylinkInit = false;
 
       if (dylinkInfo) {
@@ -1094,15 +1095,9 @@ export class Vmia {
         });
         dylink.isPicMain = true;
       } else {
-        let sharedMem = null;
-        if (isShared) {
-          sharedMem = new WebAssembly.Memory({
-            initial: sharedSpec.initial,
-            maximum: sharedSpec.maximum,
-            shared: true,
-          });
-        }
-        const made = this.#nativeWasmMakeInstance(proc, mod, res.dynamicAsyncBase, 0, sharedMem, sharedSpec, res.bytes);
+        const shared = isShared ? sharedMemoryUpTo(sharedSpec.initial, sharedSpec.maximum) : null;
+        if (shared) memoryLimit = shared.maximum * 65536;
+        const made = this.#nativeWasmMakeInstance(proc, mod, res.dynamicAsyncBase, 0, shared?.memory ?? null, sharedSpec, res.bytes);
         inst = made.instance;
         asyncGlobal = made.asyncGlobal;
         mem = made.memory;
@@ -1119,7 +1114,7 @@ export class Vmia {
               type: 'native_wasm_load',
               proc,
               mod,
-              memory: sharedMem,
+              memory: shared.memory,
               sharedSpec,
               dynamicAsyncBase: res.dynamicAsyncBase,
               instrumented: res.instrumented,
@@ -1207,7 +1202,7 @@ export class Vmia {
       this.#nativeWasm.set(proc, {
         rawBytes, mod, instance: inst, memory: mem, actionPtr, childPtr,
         asyncGlobal, asyncBase, dynamicAsyncBase: res.dynamicAsyncBase,
-        memoryLimit: (isSharedMem && sharedSpec ? sharedSpec.maximum : 65536) * 65536,
+        memoryLimit,
         instrumented: res.instrumented, fpCastEmu, stats: res.stats, isShared,
         pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
         dylink, dylinkInfo, isPicMain, isSharedMem, pendingDylinkInit, pendingSnapRestore,
@@ -2964,8 +2959,8 @@ export class Vmia {
 
   // The memory of the native wasm programs that run now, each of which has its own beside the kernel's:
   // {bytes, limit}, summed over them; zeros while none runs. Linear memory never shrinks, so a program's
-  // share of `bytes` is also its peak. `limit` is what a shared memory was linked with, else 4 GiB: a
-  // module's own maximum cannot be read from outside.
+  // share of `bytes` is also its peak. `limit` is what a shared memory was linked with, or what
+  // this host gave of it (sharedMemoryUpTo), else 4 GiB: a module's own maximum cannot be read from outside.
   get programMemory() {
     let bytes = 0, limit = 0;
     for (const entry of this.#nativeWasm.values()) {

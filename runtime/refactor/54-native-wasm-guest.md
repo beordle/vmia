@@ -124,7 +124,9 @@ musl 的堆（mallocng）只有一把锁。在 Linux 上抢不到锁只是一次
 | 2 | 55 s | | 38 s | 69 s |
 | 4 | 101 s | 87 s | 28 s | 72 s |
 
-输出相同，四线程的线性内存峰值从 353 MB 变成 375 MB。WebKitGTK 2.52.6 里四线程从 133 s 到 73 s（单线程 103 s）。检查：`tests/wasm/native_wasm_thread_alloc.mjs`（内容、对齐、跨线程释放，和线程反复起停后内存不再增长）。没有做的：大于 4 KB 的块、`calloc`、`realloc` 和 `aligned_alloc` 仍直接用堆。
+输出相同，四线程的线性内存峰值从 353 MB 变成 375 MB。WebKitGTK 2.52.6 里四线程从 133 s 到 73 s（单线程 103 s）。检查：`tests/wasm/native_wasm_thread_alloc.mjs`（内容、对齐、跨线程释放，和线程反复起停后内存不再增长）。程序链接时写的最大内存只是愿望：宿主给不了（手机上常见，有的引擎一次就要把上限整段留出来），`sharedMemoryUpTo` 就每次少要四分之一，直到给为止，`programMemory.limit` 说的是实际得到的。
+
+没有做的：大于 4 KB 的块、`calloc`、`realloc` 和 `aligned_alloc` 仍直接用堆。
 
 ## 3. 实测结果
 

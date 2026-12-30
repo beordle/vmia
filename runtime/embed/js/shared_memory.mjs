@@ -12,3 +12,17 @@ export function refreshed(memory, end = Infinity) {
       memory.buffer instanceof SharedArrayBuffer) memory.grow(0);
   return memory;
 }
+
+// A memory that may grow to `maximum` pages, or as near to it as this host allows: an engine without
+// wasm guard pages sets the whole maximum aside at once, and a phone refuses what a desktop gives. A
+// module takes a memory with a smaller maximum than its own. {memory, maximum: what it got}.
+export function sharedMemoryUpTo(initial, maximum) {
+  for (;;) {
+    try {
+      return {memory: new WebAssembly.Memory({initial, maximum, shared: true}), maximum};
+    } catch (error) {
+      if (maximum <= initial) throw error;
+      maximum = Math.max(initial, maximum - (maximum >>> 2));
+    }
+  }
+}

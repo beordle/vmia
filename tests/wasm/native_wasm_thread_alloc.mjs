@@ -22,12 +22,30 @@ execFileSync('python3', [path.join(here, '../../runtime/tools/pack_rootfs.py'), 
 const wasm = fs.readFileSync(vmiaPath), image = fs.readFileSync(pack);
 const text = new TextDecoder();
 const times = [];
+let limit = 0;
 for (const threads of ['1', '2', '4', '8']) {
   let output = '';
   const write = bytes => { output += text.decode(bytes); };
   const vm = await Vmia.load(wasm, {stdout: write, stderr: write, workers: 2});
   vm.image('root', image);
+  // The last run is on a host that refuses the memory the program was linked for: it gets what is left.
+  const Memory = WebAssembly.Memory, linked = limit;
+  const allowed = threads === '8' ? linked / 65536 / 2 : Infinity;
+  WebAssembly.Memory = new Proxy(Memory, {
+    construct(target, [descriptor]) {
+      if (descriptor.shared && descriptor.maximum > allowed && descriptor.maximum <= linked / 65536)
+        throw new RangeError('could not allocate memory');
+      return new target(descriptor);
+    },
+  });
+  const watch = setInterval(() => { limit = vm.programMemory.limit || limit; }, 5);
   const status = await vm.run(['run', '--root', 'root', '/bin/thread_alloc', threads, '200000']);
+  clearInterval(watch);
+  WebAssembly.Memory = Memory;
+  if (threads === '8' && !(limit > 0 && limit <= linked / 2)) {
+    console.error(`FAIL thread_alloc: a limit of ${limit} where the host allows half of ${linked}`);
+    process.exit(1);
+  }
   const took = /^blocks right, (\d+) ms\n$/.exec(output)?.[1];
   if (status !== 0 || took === undefined) {
     console.error(`FAIL thread_alloc with ${threads} threads: status ${status}, ${JSON.stringify(output.slice(0, 600))}`);
