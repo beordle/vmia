@@ -1,7 +1,7 @@
 // The kernel's imports for the host's files (core/fs), over synchronous requests to the embedder's
 // server: what a worker uses, which cannot call the embedder's JavaScript. `config` is
 // {baseUrl, token}; without one, or outside a browser, there are none.
-import {refreshed} from './shared_memory.mjs';
+import {refreshed, release} from './shared_memory.mjs';
 
 export function httpHostfsImports(config, memory) {
   if (!config || !config.baseUrl || typeof XMLHttpRequest === 'undefined') {
@@ -72,6 +72,7 @@ export function httpHostfsImports(config, memory) {
       const src = new Uint8Array(x.response);
       const n = Math.min(src.byteLength, len >>> 0);
       if (n > 0) new Uint8Array(refreshed(memory).buffer, dstPtr >>> 0, n).set(src.subarray(0, n));
+      release(src.buffer);
       return n;
     },
     hostfs_pwrite: (pathPtr, pathLen, offset, srcPtr, len) => {
@@ -81,6 +82,7 @@ export function httpHostfsImports(config, memory) {
         path: readStr(pathPtr, pathLen),
         offset: String(Number(offset)),
       }, slice);
+      release(slice.buffer);
       return x.status === 200 ? n : -1;
     },
     hostfs_ftruncate: (pathPtr, pathLen, size) =>

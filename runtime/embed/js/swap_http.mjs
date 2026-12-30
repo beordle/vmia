@@ -12,6 +12,8 @@
 // `token`, when there is one, is in the query too. A failure has a status that is not 200 and, in its
 // body, the errno.
 
+import {release} from './shared_memory.mjs';
+
 const EIO = 5;
 const PIECE = 1 << 20; // A request costs milliseconds however small it is; the server holds each whole.
 
@@ -42,14 +44,20 @@ export function openSwap({baseUrl, token}) {
   return {
     open: () => number(request('POST', 'open')),
     // A request does not take shared memory: this copy is the one that leaves WebAssembly.
-    write: (area, bytes, offset) => inPieces(bytes, offset, (part, at) =>
-      number(request('POST', 'write', {area, offset: at}, part.slice()))),
+    write: (area, bytes, offset) => inPieces(bytes, offset, (part, at) => {
+      const copy = part.slice();
+      const written = number(request('POST', 'write', {area, offset: at}, copy));
+      release(copy.buffer);
+      return written;
+    }),
     read: (area, bytes, offset) => inPieces(bytes, offset, (part, at) => {
       const xhr = request('GET', 'read', {area, offset: at, length: part.length});
       if (xhr.status !== 200) return failure(xhr);
       const got = new Uint8Array(xhr.response);
       part.set(got);
-      return got.length;
+      const {length} = got;
+      release(got.buffer);
+      return length;
     }),
     discard(area, offset, size) {
       const xhr = request('POST', 'discard', {area, offset, length: size});

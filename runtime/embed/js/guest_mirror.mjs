@@ -35,7 +35,7 @@ export function mirrorRange(mirror, addr, len, toKernel) {
     const take = Math.min(rem, 65536 - offInChunk);
     const hostPtr = mirror.exports.vmia_native_wasm_chunk(mirror.proc, a >>> 16) >>> 0; // 0 for chunk 0
     if (hostPtr) {
-      const kernelBuf = new Uint8Array(refreshed(mirror.kernelMemory).buffer);
+      const kernelBuf = new Uint8Array(refreshed(mirror.kernelMemory, hostPtr + offInChunk + take).buffer);
       if (toKernel) kernelBuf.set(guestBuf.subarray(a, a + take), hostPtr + offInChunk);
       else guestBuf.set(kernelBuf.subarray(hostPtr + offInChunk, hostPtr + offInChunk + take), a);
     }

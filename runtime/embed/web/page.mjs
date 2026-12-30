@@ -709,7 +709,7 @@ if (pushBackBtn) {
   });
 }
 
-const settings = {isolated: self.crossOriginIsolated, wisp: relay, ticket, dns, aot: query.get('aot'), rootSource: packUrl,
+const settings = {isolated: self.crossOriginIsolated, wisp: relay, ticket, dns, aot: query.get('aot'), rootSource: packUrl, packed: site.packed,
                   preload: query.get('preload'), translate: query.get('translate'), mt: query.get('mt'),
                   noWarm: query.get('noWarm') ?? query.get('nowarm'),
                   restore: restoreUrl, postcopy: postcopyUrl, lazyRoot: query.get('lazy-root') ?? query.get('lazyRoot')};

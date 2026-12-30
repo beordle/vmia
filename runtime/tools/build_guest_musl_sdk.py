@@ -261,6 +261,24 @@ def main():
             "setjmp/setjmp.c", "setjmp/longjmp.c",
             "unistd/lseek.c",
         }
+        # The library for programs with threads has malloc and free with a cache for each thread
+        # (vmia_thread_cache.c) in place of musl's wrappers, which only call the heap.
+        for rel, old, new in (
+            ("malloc/lite_malloc.c", "weak_alias(default_malloc, malloc);",
+             "#ifndef VMIA_MT_TLS\nweak_alias(default_malloc, malloc);\n#endif"),
+            ("malloc/free.c", "void free(void *p)\n{\n\t__libc_free(p);\n}",
+             "#ifndef VMIA_MT_TLS\nvoid free(void *p)\n{\n\t__libc_free(p);\n}\n#endif"),
+            ("thread/pthread_create.c", "weak_alias(dummy_0, __pthread_tsd_run_dtors);",
+             "weak_alias(dummy_0, __pthread_tsd_run_dtors);\nweak_alias(dummy_0, __vmia_thread_cache_end);"),
+            ("thread/pthread_create.c", "\t__pthread_tsd_run_dtors();\n",
+             "\t__pthread_tsd_run_dtors();\n\t__vmia_thread_cache_end();\n"),
+        ):
+            with open(os.path.join(src_root, rel), encoding="utf-8") as f:
+                txt = f.read()
+            if txt.count(old) != 1:
+                sys.exit(f"error: musl's {rel} is not the one this patch is for")
+            with open(os.path.join(src_root, rel), "w", encoding="utf-8") as f:
+                f.write(txt.replace(old, new))
         c_files = []
         for sub in sorted(os.listdir(src_root)):
             subdir = os.path.join(src_root, sub)
@@ -280,6 +298,7 @@ def main():
                     c_files.append(os.path.join(subdir, fn))
         c_files.append(os.path.join(musl_arch_dir, "vmia_musl_bridge.c"))
         c_files.append(os.path.join(musl_arch_dir, "pthread_getattr_np.c"))
+        c_files.append(os.path.join(musl_arch_dir, "vmia_thread_cache.c"))
 
         lib_mt_dir = os.path.join(lib_dir, "mt")
         os.makedirs(lib_mt_dir, exist_ok=True)
@@ -310,11 +329,11 @@ def main():
             ]
             musl_jobs = []
             for i, src in enumerate(c_files):
-                extra = []
+                extra = ["-DVMIA_MT_TLS=1"] if is_mt_pass else []
+                if os.path.basename(src) == "vmia_thread_cache.c":
+                    extra += ["-I", os.path.join(src_root, "malloc", "mallocng")]
                 if os.path.basename(src) == "vmia_musl_bridge.c":
                     extra.append("-fwasm-exceptions")
-                    if is_mt_pass:
-                        extra.append("-DVMIA_MT_TLS=1")
                 obj = os.path.join(musl_obj_dir, f"m_{i:04d}.o")
                 musl_jobs.append((src, obj, musl_flags + extra + ["-c", src, "-o", obj]))
             musl_objs = compile_parallel(musl_jobs, f"[1/4] Compiling upstream musl libc.a ({pass_tag})")

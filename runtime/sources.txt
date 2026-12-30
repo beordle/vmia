@@ -965,6 +965,7 @@ guest/ctl/vmia.c
 guest/wasm32/libc.c
 guest/wasm32/musl-arch/pthread_getattr_np.c
 guest/wasm32/musl-arch/vmia_musl_bridge.c
+guest/wasm32/musl-arch/vmia_thread_cache.c
 
 # The browser page's example programs (refactor/39-terminals.md, section 6.6): guest programs that
 # tools/build_web.sh builds static for x86-64 and AArch64, one program a unit.
