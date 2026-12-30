@@ -200,6 +200,13 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
     fi
     # Where the stack pointer is (recompiler/stack.h): known for the functions that return, and
     # the run moved it between blocks by what the analysis says.
+    # The records reached through addresses (records.h): the guest's tree node, two addresses and
+    # two counters, is one of them, with its four fields and no other.
+    grep -q ' records: [1-9][0-9]* loads and stores through a value plus a constant, [1-9][0-9]* of them in the [1-9][0-9]* records of two or more fields (0 with fields that overlap' \
+        "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+    grep -A4 '^record [0-9]*: 4 fields, accessed in 2 functions$' "$dir/records.txt" | tr -s ' \n' ' ' |
+        grep -q '+0 8 bytes: [0-9]* loads, [0-9]* stores +0x8 8 bytes: [0-9]* loads, [0-9]* stores +0x10 4 bytes: [0-9]* loads, [0-9]* stores +0x14 4 bytes: [0-9]* loads, [0-9]* stores' ||
+        { echo "recompiler: level $level: records.txt has no record of the tree's node"; exit 1; }
     grep -q ' stack: 18 of 20 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     grep -q ' stack: an unknown callee is taken to keep rbx rbp ' "$out/emit.$level.log" ||

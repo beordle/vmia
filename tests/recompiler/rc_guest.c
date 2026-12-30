@@ -29,6 +29,7 @@
 #include "arch/ir/ir_interp.h"
 #include "arch/x86_64/cpu_state.h"
 #include "arch/x86_64/lift.h"
+#include "recompiler/records.h"
 #include "recompiler/skips.h"
 #include "recompiler/emit_c.h"
 #include "recompiler/emitted.h"
@@ -1281,6 +1282,24 @@ static void emit_functions(const char *dir) {
                 all, records, arrays, bytes_arrays, in_made, off_made);
     }
     free(where), free(object_reached), free(object_base);
+    {
+        RcRecords records;
+        if (rc_records_build(&records, &stack)) die("out of memory", 0);
+        snprintf(name, sizeof name, "%s/records.txt", dir);
+        FILE *rtext = fopen(name, "w");
+        if (!rtext) die("cannot write the records", 0);
+        rc_records_print(&records, rtext);
+        if (fclose(rtext)) die("cannot write the records", 0);
+        size_t some = 0, mixed = 0, most = 0;
+        for (size_t x = 0; x < records.nrecords; ++x) {
+            some += records.records[x].nfields >= 2, mixed += records.records[x].mixed;
+            most = records.records[x].nfields > most ? records.records[x].nfields : most;
+        }
+        fprintf(stderr, "rc_guest: records: %zu loads and stores through a value plus a constant, %zu of them in the %zu records of two or "
+                        "more fields (%zu with fields that overlap; the most fields: %zu); %zu records in all\n",
+                records.accesses, records.placed, some, mixed, most, records.nrecords);
+        rc_records_destroy(&records);
+    }
     snprintf(name, sizeof name, "%s/types.txt", dir);
     FILE *ttext = fopen(name, "w");
     if (!ttext) die("cannot write the types", 0);
