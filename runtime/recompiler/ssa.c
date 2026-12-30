@@ -46,6 +46,7 @@ static int ends_anew(const IrBlock *b, RcAfter *why) {
 }
 
 static RcValue slot_out(RcSsa *s, uint32_t block, uint32_t slot);
+static RcValue slot_on(RcSsa *s, const RcEdge *e, uint32_t slot);
 
 // The slot's writer where the block starts.
 static RcValue slot_in(RcSsa *s, uint32_t block, uint32_t slot) {
@@ -56,7 +57,7 @@ static RcValue slot_in(RcSsa *s, uint32_t block, uint32_t slot) {
     uint32_t npreds = f->in[block + 1] - f->in[block];
     if (npreds + (uint32_t)entry == 1) {
         RcValue v = entry ? def_new(s, (RcDef){.kind = RC_DEF_ENTRY, .slot = slot, .block = block})
-                          : slot_out(s, f->edges[f->by_to[f->in[block]]].from, slot);
+                          : slot_on(s, &f->edges[f->by_to[f->in[block]]], slot);
         return s->in[at] = v;
     }
     // Several ways in (or none: code nothing reaches, which is then as the entry): a PHI, there
@@ -77,7 +78,7 @@ static RcValue slot_in(RcSsa *s, uint32_t block, uint32_t slot) {
     if (phi == RC_NO_VALUE) return phi;
     s->in[at] = phi;
     for (uint32_t i = 0; i < npreds; ++i) {
-        RcValue v = slot_out(s, f->edges[f->by_to[f->in[block] + i]].from, slot);
+        RcValue v = slot_on(s, &f->edges[f->by_to[f->in[block] + i]], slot);
         s->phi_args[args + i] = v;
     }
     if (entry) s->phi_args[args + npreds] = def_new(s, (RcDef){.kind = RC_DEF_ENTRY, .slot = slot, .block = block});
@@ -88,6 +89,22 @@ static RcValue slot_out(RcSsa *s, uint32_t block, uint32_t slot) {
     size_t at = (size_t)block * s->slots->n + slot;
     if (s->out[at] == RC_NO_VALUE) s->out[at] = slot_in(s, block, slot);
     return s->out[at];
+}
+
+// The slot's writer along an edge: where the edge's block ends, or, of an edge that leaves at one
+// of its operations, there (what the block writes after that operation is not on the edge).
+static RcValue slot_on(RcSsa *s, const RcEdge *e, uint32_t slot) {
+    if (e->kind != RC_EDGE_EXIT_IF) return slot_out(s, e->from, slot);
+    const IrBlock *b = s->f->blocks[e->from];
+    for (uint32_t k = e->op < b->nops ? e->op : b->nops; k-- > 0;) {
+        const IrOp *op = &b->ops[k];
+        if (op->op == IR_PUT && rc_slots_of(s->slots, op) == &s->slots->slots[slot]) return s->base[e->from] + k;
+        if (!is_barrier(op)) continue;
+        for (size_t d = 0; d < s->ndefs; ++d)
+            if (s->defs[d].kind == RC_DEF_AFTER && s->defs[d].block == e->from && s->defs[d].op == k && s->defs[d].slot == slot)
+                return s->base[s->f->nblocks] + (uint32_t)d;
+    }
+    return slot_in(s, e->from, slot);
 }
 
 RcValue rc_ssa_writer(const RcSsa *s, RcValue v) {
