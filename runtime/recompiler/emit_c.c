@@ -71,6 +71,8 @@ typedef struct Ctx {
     const uint8_t *folded;
     // RC_LEVEL_STRUCTURE: the function's scopes.
     const RcStructure *structure;
+    const RcStack *stack;     // RC_LEVEL_CHECKED: what calls and returns are taken to do
+    const RcFuncStack *own;
 } Ctx;
 
 typedef struct Prelude {
@@ -82,6 +84,14 @@ typedef struct Prelude {
 // The variable of a GET's or PUT's range, or NULL when it is bytes of the state.
 static const Slot *slot_local(const Ctx *c, const IrOp *op) {
     return c->slots ? rc_slots_of(&(RcSlots){c->slots, c->nslots}, op) : NULL;
+}
+
+// Whether the function is taken to return with slot s as entered (the stack pointer: moved by a
+// known distance), and could have changed it.
+static int entry_kept(const Ctx *c, const Slot *s) {
+    if (!c->own || !s->local || s->bytes != 8 || s->v128 || s->flag || !s->written) return 0;
+    if (s->offset == c->f->guest->stack_offsets[0]) return c->own->returns.kind == RC_SP_PLUS;
+    return rc_stack_bit(c->own->keeps, s->offset);
 }
 
 // The function's variables, RC_IN and RC_OUT.
@@ -625,6 +635,21 @@ static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
         return;
     }
     fprintf(c->out, "      if (env->exit.kind != IR_EXIT_JUMP || env->exit.pc != UINT64_C(0x%" PRIx64 ")) return;\n", ret);
+    if (c->stack) { // the callee did what it is taken to do: the state against the variables, which are as at the call
+        RcSp returns;
+        int guess;
+        const uint64_t *keeps = rc_stack_call(c->stack, target, &returns, &guess);
+        uint32_t sp = c->f->guest->stack_offsets[0];
+        for (size_t i = 0; i < c->nslots; ++i) {
+            const Slot *s = &c->slots[i];
+            if (!s->local || s->bytes != 8 || s->v128 || s->flag) continue;
+            if (s->offset == sp && returns.kind == RC_SP_PLUS)
+                fprintf(c->out, "      rc_check(env, rc_load(st + %" PRIu32 ", 8) == %s + UINT64_C(%" PRId64 "), UINT64_C(0x%" PRIx64 "));\n",
+                        s->offset, s->name, returns.plus, ret);
+            else if (s->offset != sp && rc_stack_bit(keeps, s->offset))
+                fprintf(c->out, "      rc_check(env, rc_load(st + %" PRIu32 ", 8) == %s, UINT64_C(0x%" PRIx64 "));\n", s->offset, s->name, ret);
+        }
+    }
     fprintf(c->out, "      memset(&env->exit, 0, sizeof env->exit); env->flags_unspecified = 0; %s%s", c->slots ? "RC_IN(); " : "",
             c->plan ? "fl = 0; " : "");
     if (c->structure) jump(c, ret, 1);
@@ -852,6 +877,17 @@ static void terminator(const Ctx *c) {
         // entered again from outside, with the state whole. So the function's edges are all direct
         // (what its values are computed over, ssa.h), and whoever runs it knows without the
         // function's blocks when it is left.
+        if (c->own && t->hint == IR_HINT_RETURN) { // the function did what it is taken to do
+            uint32_t sp = c->f->guest->stack_offsets[0];
+            fputs("{ if (whole) {", out);
+            for (size_t i = 0; i < c->nslots; ++i) {
+                const Slot *s = &c->slots[i];
+                if (!entry_kept(c, s)) continue;
+                if (s->offset == sp) fprintf(out, " rc_check(env, %s == in_%s + UINT64_C(%" PRId64 "), UINT64_C(0x%" PRIx64 "));", s->name, s->name, c->own->returns.plus, c->b->pc);
+                else fprintf(out, " rc_check(env, %s == in_%s, UINT64_C(0x%" PRIx64 "));", s->name, s->name, c->b->pc);
+            }
+            fputs(" } }\n    ", out);
+        }
         fprintf(out, "{ %s%senv->exit.hint = %u; rc_leave(env, IR_EXIT_JUMP, ", out_(c),
                 stale(c, t->hint == IR_HINT_CALL ? LEAVE_CALL : t->hint == IR_HINT_RETURN ? LEAVE_RETURN : LEAVE_OTHER),
                 (unsigned)t->hint);
@@ -898,7 +934,8 @@ void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level) {
           out);
 }
 
-int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, char *why, size_t why_size) {
+int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, char *why,
+                       size_t why_size) {
     const char *no = refusal(f);
     if (no) {
         snprintf(why, why_size, "%s", no);
@@ -929,6 +966,11 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
     // The plan wants the blocks in the order of their addresses, which is the function's. Without
     // one (no memory, or no block is entered pending) the function is as at RC_LEVEL_LOCALS.
     if (e->level >= RC_LEVEL_VALUES) c.values = values;
+    if (e->level >= RC_LEVEL_CHECKED && stack) {
+        uint32_t fi = rc_program_func(stack->v->p, f->entry);
+        if (fi != RC_NO_FUNC) c.stack = stack, c.own = &stack->funcs[fi];
+    }
+
     RcStructure structure = {0};
     if (e->level >= RC_LEVEL_STRUCTURE) {
         if (rc_structure_build(&structure, f)) {
@@ -968,6 +1010,11 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
           "    memset(&env->exit, 0, sizeof env->exit);\n    env->flags_unspecified = 0;\n    (void)hint;\n", out);
     if (c.plan) fputs("    unsigned fl = 0;\n    uint64_t fl0 = 0, fl1 = 0;\n", out);
     if (c.slots) slots_declare(&c);
+    if (c.own) {
+        fprintf(out, "    const int whole = pc == UINT64_C(0x%" PRIx64 ");\n    (void)whole;\n", f->entry);
+        for (size_t i = 0; i < c.nslots; ++i)
+            if (entry_kept(&c, &c.slots[i])) fprintf(out, "    const uint64_t in_%s = %s;\n", c.slots[i].name, c.slots[i].name);
+    }
     fputs("dispatch:\n    switch (pc) {\n", out);
     for (size_t i = 0; i < f->nblocks; ++i)
         fprintf(out, "    case UINT64_C(0x%" PRIx64 "): goto L_%" PRIx64 ";\n", f->blocks[i]->pc, f->blocks[i]->pc);

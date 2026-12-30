@@ -73,6 +73,7 @@ static uint32_t *entry_of; // by address: 1 + the emitted function entered there
 static uint32_t run_compare; // each block's first runs that are compared
 static int direct_calls;   // emitted code calls emitted code (emitted.h, resolve)
 static uint64_t n_direct;
+static uint64_t n_checks, n_checks_failed, check_failed_pc;
 static uint32_t *owner;    // by address: 1 + the emitted function a block there belongs to
 static uint32_t *compared; // by address: comparisons that started there
 static const char *emit_path;
@@ -212,6 +213,11 @@ static void guest_exit(int status) {
                 " blocks interpreted; %" PRIu64 " runs compared (%" PRIu64 " left by a failed access; %" PRIu64
                 " without the flags), %" PRIu64 " differ\n",
                 emitted_count, n_compiled, n_direct, n_interpreted, n_compared, n_faulted, n_unflagged, n_differ);
+    if (emitted && n_checks) {
+        fprintf(stderr, "rc_guest: %" PRIu64 " checks of calls and returns, %" PRIu64 " failed", n_checks, n_checks_failed);
+        if (n_checks_failed) fprintf(stderr, " (the first at %#" PRIx64 ")", check_failed_pc);
+        fputs("\n", stderr);
+    }
     for (int top = 0; emitted && top < 5; ++top) { // what was interpreted most: code no function holds
         uint64_t best = 0;
         for (uint64_t pc = text0; pc < text1; ++pc)
@@ -355,6 +361,9 @@ static void run_compiled(const RcEmitted *f, RcEnv *env, uint64_t limit, uint32_
     env->budget = budget;
     f->code(env, cpu.rip);
     n_compiled++;
+    n_checks += env->checks;
+    if (env->checks_failed && !n_checks_failed) check_failed_pc = env->check_failed_pc;
+    n_checks_failed += env->checks_failed;
 }
 
 // A compared run of compiled code is left through here when it fails in the host or does not end.
@@ -753,6 +762,8 @@ static void emit_functions(const char *dir) {
     snprintf(name, sizeof name, "%s/functions.txt", dir);
     FILE *list = fopen(name, "w");
     if (!list) die("cannot write the list of functions", 0);
+    RcStack stack;
+    if (rc_stack_build(&stack, &values)) die("out of memory", 0);
     for (size_t i = 0; i < p.nfuncs; ++i) {
         const RcFunc *f = p.funcs[i];
         RcEmitC e;
@@ -761,7 +772,7 @@ static void emit_functions(const char *dir) {
         FILE *out = open_memstream(&c, &size_c);
         if (!out) die("out of memory", 0);
         rc_emit_c_begin(&e, out, emit_level);
-        int no = rc_emit_c_function(&e, f, &values.funcs[i], why, sizeof why);
+        int no = rc_emit_c_function(&e, f, &values.funcs[i], &stack, why, sizeof why);
         if (rc_emit_c_end(&e) || fclose(out)) die("writing the C failed", f->entry);
         if (no) {
             fprintf(stderr, "rc_guest: %#" PRIx64 " not written: %s\n", f->entry, why);
@@ -788,8 +799,6 @@ static void emit_functions(const char *dir) {
     // Where the stack pointer is (recompiler/stack.h), and whether the run agrees: wherever two
     // blocks of one function that ran one after the other both start with it known, it moved
     // between them by what the analysis says.
-    RcStack stack;
-    if (rc_stack_build(&stack, &values)) die("out of memory", 0);
     size_t returns_known = 0, returns_not = 0, blocks_known = 0, blocks_all = 0, at_frame = 0, accesses = 0, guessed = 0;
     size_t checked = 0, wrong = 0;
     for (size_t i = 0; i < p.nfuncs; ++i) {
@@ -842,7 +851,7 @@ static void emit_functions(const char *dir) {
 int main(int argc, char **argv) {
     uint32_t compare_runs = 0;
     int first;
-    if (argc >= 5 && !strcmp(argv[1], "emit") && argv[2][0] >= '0' && argv[2][0] <= '5' && !argv[2][1]) {
+    if (argc >= 5 && !strcmp(argv[1], "emit") && argv[2][0] >= '0' && argv[2][0] <= '6' && !argv[2][1]) {
         emit_level = (RcLevel)(argv[2][0] - '0');
         emit_path = argv[3];
         first = 4;
@@ -853,7 +862,7 @@ int main(int argc, char **argv) {
     } else if (argc >= 3 && !strcmp(argv[1], "interp")) {
         first = 2;
     } else {
-        fprintf(stderr, "usage: rc_guest emit 0|1|2|3|4|5 DIR ELF [ARG...] | run[-nocalls] DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
+        fprintf(stderr, "usage: rc_guest emit 0|1|2|3|4|5|6 DIR ELF [ARG...] | run[-nocalls] DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
         return 2;
     }
     load(argv[first], argc - first, argv + first);

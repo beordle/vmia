@@ -265,6 +265,13 @@ static void program(RcStack *s) {
     }
 }
 
+const uint64_t *rc_stack_call(const RcStack *s, uint64_t target, RcSp *returns, int *guess) {
+    uint32_t callee = rc_program_func(s->v->p, target);
+    *returns = returns_of(s, callee);
+    *guess = guess_of(s, callee);
+    return keeps_of(s, callee);
+}
+
 static int add(uint64_t *bits, uint32_t offset) {
     uint64_t m = UINT64_C(1) << (offset / 8 % 64);
     if (bits[offset / 8 / 64] & m) return 0;

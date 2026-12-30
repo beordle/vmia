@@ -25,6 +25,7 @@
 //   rc_emit_c_function(&e, f, why, sizeof why);   // once a function; one that is refused writes nothing
 //   rc_emit_c_end(&e);                            // const RcEmitted rc_emitted[]; const size_t rc_emitted_count;
 
+#include "stack.h"
 #include "values.h"
 
 #include <stddef.h>
@@ -44,13 +45,19 @@
 // RC_LEVEL_STRUCTURE is that with the function's loops and conditionals (structure.h) written as
 // C's: a jump the structure explains is not written, or is a break or a continue. Every block
 // keeps its label, where the function may be entered.
+// RC_LEVEL_CHECKED is that with what the analysis of the stack (stack.h) says tested where it
+// would be relied on, each time the code runs (rc_check, counted in RcEnv): after a direct call
+// that returned, the stack pointer is where the callee's result puts it and the registers the
+// callee keeps hold what they held; at a return of a function entered at its entry, the same of
+// itself. Nothing relies on them yet: the state is whole either way, a failed check only counts.
 typedef enum {
     RC_LEVEL_STATE,
     RC_LEVEL_LOCALS,
     RC_LEVEL_FLAGS,
     RC_LEVEL_VALUES,
     RC_LEVEL_EXPRESSIONS,
-    RC_LEVEL_STRUCTURE
+    RC_LEVEL_STRUCTURE,
+    RC_LEVEL_CHECKED
 } RcLevel;
 
 typedef struct RcEmitC {
@@ -64,7 +71,8 @@ typedef struct RcEmitC {
 void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level);
 // 0, or -1 with the reason in `why` when the function holds an operation this level does not
 // write (nothing of it is written then).
-int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, char *why, size_t why_size);
+// `stack` is needed from RC_LEVEL_CHECKED on, and may be NULL below.
+int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, char *why, size_t why_size);
 // 0, or -1 when memory ran out or writing failed along the way.
 int rc_emit_c_end(RcEmitC *e);
 

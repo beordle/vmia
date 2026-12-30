@@ -65,6 +65,13 @@ typedef struct RcStack {
     unsigned rounds;
 } RcStack;
 
+// What a direct call of the function at `target` is taken to do: by how much the stack pointer has
+// moved when it returns (from where it was at the callee's entry), and the registers it keeps
+// (rc_stack_bit by state offset). A guess (*guess) when the target is no function of the program or
+// its own result is unknown.
+const uint64_t *rc_stack_call(const RcStack *s, uint64_t target, RcSp *returns, int *guess);
+static inline int rc_stack_bit(const uint64_t *bits, uint32_t offset) { return (int)(bits[offset / 8 / 64] >> (offset / 8 % 64) & 1); }
+
 // As text, a function a line: what it returns with, keeps, takes and gives.
 void rc_stack_print(const RcStack *s, FILE *out);
 

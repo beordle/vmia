@@ -41,6 +41,9 @@ struct RcEnv {
     // Set where emitted code leaves without having kept the arithmetic flags right, because nobody
     // on the other side reads them there (values.h); 0 where the state is right whole.
     uint8_t flags_unspecified;
+    // RC_LEVEL_CHECKED: what the analysis of the stack (stack.h) says of calls and returns, tested
+    // each time one runs. Where the first one that did not hold was.
+    uint64_t checks, checks_failed, check_failed_pc;
 };
 
 // One emitted function: where it is entered by a call, its code, and the addresses of its blocks
@@ -92,6 +95,11 @@ static inline void rc_store_v128(unsigned char *p, IrV128 v) {
 static inline unsigned char *rc_mem(const RcEnv *env, uint64_t addr, uint64_t size) {
     if (addr >= env->limit || env->limit - addr < size) return NULL;
     return (unsigned char *)(uintptr_t)(addr + env->delta);
+}
+
+static inline void rc_check(RcEnv *env, int holds, uint64_t pc) {
+    env->checks++;
+    if (!holds && !env->checks_failed++) env->check_failed_pc = pc;
 }
 
 static inline void rc_leave(RcEnv *env, IrExitKind kind, uint64_t pc) {
