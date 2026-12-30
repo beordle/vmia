@@ -74,6 +74,9 @@ typedef struct AArch64ShadowPage {
     // Non-zero when offsets (non-compact) and stub_pcs point directly into an immutable shared/AOT
     // bank rather than heap copies owned by this page record.
     uint8_t borrowed_meta;
+    // Non-zero when `digest` was not computed (e.g. a JIT-published shared immutable unit whose
+    // region is validated by file/content identity and dropped wholesale on any region change).
+    uint8_t no_digest;
 } AArch64ShadowPage;
 
 _Static_assert(offsetof(AArch64ShadowPage, compact) == FN_PAGE_COMPACT, "FN_PAGE_COMPACT");

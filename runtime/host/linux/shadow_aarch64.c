@@ -160,18 +160,38 @@ static void release_code(void *address, size_t size) {
     if (address) munmap(address, size);
 }
 
+// Hardware-aware AArch64 I-cache synchronization using CTR_EL0.IDC (bit 28) and CTR_EL0.DIC (bit 29).
+// On ARMv8.5+ cores with IDC=1 and DIC=1 (Apple Silicon, Cortex-X2+, Neoverse N2/V1+), data-to-
+// instruction coherence is maintained by hardware and only DSB ISH + ISB is required, avoiding
+// per-cacheline DC CVAU / IC IVAU loops across every translated unit.
+static void flush_icache(void *start, size_t size) {
+    static _Atomic uint32_t ctr_state; // 0: uninit, 1: need full clear, 2: IDC+DIC coherent
+    uint32_t state = atomic_load_explicit(&ctr_state, memory_order_relaxed);
+    if (!state) {
+        uint64_t ctr = 0;
+        __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+        state = ((ctr & (1u << 28)) && (ctr & (1u << 29))) ? 2u : 1u;
+        atomic_store_explicit(&ctr_state, state, memory_order_relaxed);
+    }
+    if (state == 2u) {
+        __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+        return;
+    }
+    __builtin___clear_cache((char *)start, (char *)start + size);
+}
+
 static void write_code(void *destination, const void *source, size_t size) {
     // Shared code is written through its writable view; what runs, and is synchronized, is here.
     unsigned char *shared = linux_shadow_share_writable(destination);
     memcpy(shared ? shared : destination, source, size);
-    __builtin___clear_cache((char *)destination, (char *)destination + size);
+    flush_icache(destination, size);
 }
 
 static void patch_code(uint32_t *site, uint32_t instruction) {
     if (linux_shadow_share_readonly(site)) return;
     uint32_t *shared = (uint32_t *)(void *)linux_shadow_share_writable(site);
     __atomic_store_n(shared ? shared : site, instruction, __ATOMIC_RELEASE);
-    __builtin___clear_cache((char *)site, (char *)site + sizeof(uint32_t));
+    flush_icache(site, sizeof(uint32_t));
 }
 
 static int protect(uint64_t guest_address, size_t size, int writable) {

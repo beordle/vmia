@@ -991,9 +991,10 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     const uint32_t *source = guest_memory_data(memory, unit);
     unsigned char digest[SHA256_DIGEST_BYTES] = {0};
     AArch64ShadowPage *cached = *cached_unit(engine, unit);
-    int digested = cached && immutable;
+    int can_reuse = cached && !cached->no_digest;
+    int digested = can_reuse && immutable;
     if (digested) sha256(source, FN_CODE_SIZE, digest);
-    if (cached && aarch64_page_same_source(cached, source, immutable, digest)) {
+    if (can_reuse && aarch64_page_same_source(cached, source, immutable, digest)) {
         atomic_store_explicit(&engine->table[table_index(unit)], cached, memory_order_release);
         *out = cached;
         return 0;
@@ -1047,7 +1048,9 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     ShadowTranslation self;
     shadow_translation_begin(&engine->translations, &self, unit, unit, unit + FN_CODE_SIZE);
     unlock_engine(engine);
-    if (immutable && !digested) sha256(copy, FN_CODE_SIZE, digest);
+    // Shared immutable units are keyed by region identity and dropped wholesale on any region
+    // change (share_leave_locked), so per-page SHA-256 is only needed for private immutable units.
+    if (immutable && !shared && !digested) sha256(copy, FN_CODE_SIZE, digest);
     AArch64TranslateResult res;
     int made = engine->threaded ? aarch64_threaded_translate_page(&req, &res) : aarch64_translate_page(&req, &res);
     lock_engine(engine);
@@ -2189,8 +2192,9 @@ static AArch64ShadowPage *share_keep_locked(AArch64ShadowSpace *engine, uint64_t
         .immutable = 1, .bank = bank, .next_in_bank = atomic_load_explicit(&bank->pages, memory_order_relaxed),
         .share_region = hit->fixed ? 0 : region, // no link from shared code to the image ("Made ahead of time")
         .borrowed_meta = 1,
+        .no_digest = hit->fixed ? 0 : 1,
     };
-    memcpy(page->digest, meta->digest, sizeof(page->digest));
+    if (hit->fixed) memcpy(page->digest, meta->digest, sizeof(page->digest));
     aarch64_page_borrow_offsets(page, aarch64_unit_offsets(meta->offsets, (void *)(uintptr_t)tables), gen);
     bank->live_bytes += page->shadow_bytes;
     atomic_store_explicit(&bank->pages, page, memory_order_release);
