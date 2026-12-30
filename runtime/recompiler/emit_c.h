@@ -98,6 +98,7 @@ typedef struct RcEmitC {
     // running form of the same level, written from the same analyses by the same statements.
     int reading;
     const RcTypes *types;
+    const struct RcGlobals *globals; // the reading form: the variables at constant addresses, or NULL
     const struct RcRecords *records; // the reading form: the records reached through addresses, or NULL
     size_t framed; // of the functions written in the reading form, those without a stack pointer
 } RcEmitC;
@@ -110,7 +111,9 @@ void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level);
 // functions are declared.
 // `types` (types.h), or NULL: every register is then 64 bits of no kind.
 struct RcRecords;
-void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *types, const struct RcRecords *records);
+struct RcGlobals;
+void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *types, const struct RcRecords *records,
+                             const struct RcGlobals *globals);
 // `frames` from RC_LEVEL_FRAME on.
 int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, const RcFrames *frames,
                        char *why, size_t why_size);

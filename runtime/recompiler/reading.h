@@ -14,6 +14,12 @@ typedef uint64_t ptr_t;
 #define mem32(a) (*(uint32_t *)(uintptr_t)(a))
 #define mem64(a) (*(uint64_t *)(uintptr_t)(a))
 #define mem128(a) (*(IrV128 *)(uintptr_t)(a))
+// An address as an array's, by the size of what is read or written through it times a value:
+// u32s(p)[i] is mem32(p + (i << 2)).
+#define u16s(a) ((uint16_t *)(uintptr_t)(a))
+#define u32s(a) ((uint32_t *)(uintptr_t)(a))
+#define u64s(a) ((uint64_t *)(uintptr_t)(a))
+#define v128s(a) ((IrV128 *)(uintptr_t)(a))
 // Of a function whose frame is known whole there is no stack pointer: what was in the frame is
 // the function's own objects (frame_N: N bytes below the return address), and an address in it is
 // addr(frame_N) plus a distance. rc_frame(k) is an address k from where the stack pointer was at

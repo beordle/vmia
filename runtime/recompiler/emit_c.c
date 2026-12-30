@@ -1,3 +1,4 @@
+#include "recompiler/globals.h"
 #include "recompiler/records.h"
 #include "recompiler/skips.h"
 #include "recompiler/tidy.h"
@@ -81,6 +82,7 @@ typedef struct Ctx {
     const RcStack *stack;     // RC_LEVEL_CHECKED: what calls and returns are taken to do
     const RcTypes *types;     // the reading form: what parameters and results are, or NULL
     const RcRecords *records; // the reading form: the records reached through addresses, or NULL
+    const RcGlobals *globals; // the reading form: the variables at constant addresses, or NULL
     const RcFuncStack *own;
     const RcFrames *frames;   // RC_LEVEL_FRAME, in the copy entered at the entry: the cells held in variables
     size_t fi;
@@ -836,12 +838,14 @@ static void signature(FILE *out, const RcStack *st, const RcTypes *types, size_t
     fputs(n ? ")" : "void)", out);
 }
 
-void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *types, const RcRecords *records) {
+void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *types, const RcRecords *records, const RcGlobals *globals) {
     e->reading = 1;
     e->types = types;
     e->records = records;
+    e->globals = globals;
     fputs("#include \"recompiler/reading.h\"\n\n", e->out);
     if (records) rc_records_declare(records, e->out);
+    if (globals) rc_globals_declare(globals, e->out);
     for (size_t i = 0; i < stack->v->p->nfuncs; ++i) {
         signature(e->out, stack, e->types, i);
         fputs(";\n", e->out);
@@ -1176,6 +1180,40 @@ static int field_name(const Ctx *c, uint32_t k) {
     return 1;
 }
 
+// In the reading form, the load or store k as a variable at a constant address or an element of an
+// array there (globals.h), or as an element of the array at an address: `u32s(p)[i]`, where the
+// address is p plus i times the access's size. 0 when it is not written so.
+static int element_name(const Ctx *c, uint32_t k) {
+    uint64_t at;
+    uint32_t bytes;
+    IrValue index;
+    const RcGlobal *g = c->globals && rc_globals_access(c->b, k, &at, &bytes, &index) ? rc_globals_at(c->globals, at, bytes) : NULL;
+    if (g) {
+        fprintf(c->out, "g_%" PRIx64, at);
+        if (index != IR_NONE) fputs("[", c->out), expression(c, index, 1), fputs("]", c->out);
+        else if (g->array) fputs("[0]", c->out);
+        return 1;
+    }
+    const IrOp *op = &c->b->ops[k], *sum = &c->b->ops[op->a];
+    bytes = ir_type_bytes((IrType)(op->op == IR_LOAD ? op->ty : op->sty));
+    if (!c->globals || bytes < 2 || sum->op != IR_ADD || sum->ty != IR_I64) return 0;
+    for (int n = 0; n < 2; ++n) {
+        IrValue base = n ? sum->b : sum->a;
+        const IrOp *scaled = &c->b->ops[n ? sum->a : sum->b];
+        const IrOp *by = scaled->op == IR_SHL && scaled->ty == IR_I64 ? &c->b->ops[scaled->b] : NULL;
+        if (!by || !ir_is_plain_const(by) || by->imm > 4 || (UINT32_C(1) << by->imm) != bytes) continue;
+        const IrOp *other = &c->b->ops[base];
+        if (other->op == IR_SHL || other->op == IR_CONST) return 0; // which of the two is the address is not known
+        fprintf(c->out, bytes == 16 ? "v128s(" : "u%us(", 8 * bytes);
+        lo(c, base);
+        fputs(")[", c->out);
+        expression(c, scaled->a, 1);
+        fputs("]", c->out);
+        return 1;
+    }
+    return 0;
+}
+
 static void load_reading(const Ctx *c, uint32_t k) {
     const IrOp *op = &c->b->ops[k];
     FILE *out = c->out;
@@ -1192,7 +1230,7 @@ static void load_reading(const Ctx *c, uint32_t k) {
         fprintf(out, "local_%u", bit);
     } else if (held(c, op, &bit)) {
         fprintf(out, "saved_%u", bit);
-    } else if (!field_name(c, k)) {
+    } else if (!field_name(c, k) && !element_name(c, k)) {
         fprintf(out, "mem%u(", 8 * ir_type_bytes(ty));
         lo(c, op->a);
         fputs(")", out);
@@ -1365,7 +1403,7 @@ static void operation(const Ctx *c, uint32_t k) {
                 return;
             }
             fputs("    ", out);
-            if (!field_name(c, k)) {
+            if (!field_name(c, k) && !element_name(c, k)) {
                 fprintf(out, "mem%u(", 8 * ir_type_bytes(sty));
                 lo(c, op->a);
                 fputs(")", out);
@@ -1860,7 +1898,7 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
     FILE *out = e->out;
     Prelude pre = {NULL, NULL, 0};
     IrFlagsPlan plan;
-    Ctx c = {.out = out, .f = f, .pre = &pre, .types = e->reading ? e->types : NULL, .records = e->reading ? e->records : NULL};
+    Ctx c = {.out = out, .f = f, .pre = &pre, .types = e->reading ? e->types : NULL, .records = e->reading ? e->records : NULL, .globals = e->reading ? e->globals : NULL};
     RcSlots slots = {0};
     // The slots are the values' where there are values: the function's own and the ones carried through it.
     if (e->level >= RC_LEVEL_LOCALS && rc_slots_build(&slots, f, values ? &values->slots : NULL)) {

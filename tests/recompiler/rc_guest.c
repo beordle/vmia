@@ -29,6 +29,7 @@
 #include "arch/ir/ir_interp.h"
 #include "arch/x86_64/cpu_state.h"
 #include "arch/x86_64/lift.h"
+#include "recompiler/globals.h"
 #include "recompiler/records.h"
 #include "recompiler/skips.h"
 #include "recompiler/emit_c.h"
@@ -1069,6 +1070,8 @@ static void emit_functions(const char *dir) {
     if (rc_types_build(&types, &stack, &(RcSource){.not_address = not_address})) die("out of memory", 0);
     RcRecords records;
     if (rc_records_build(&records, &stack)) die("out of memory", 0);
+    RcGlobals globals;
+    if (rc_globals_build(&globals, &p)) die("out of memory", 0);
     for (size_t i = 0; i < p.nfuncs; ++i) {
         const RcFunc *f = p.funcs[i];
         RcEmitC e;
@@ -1100,7 +1103,7 @@ static void emit_functions(const char *dir) {
         FILE *out = fopen(name, "w");
         if (!out) die("cannot write the reading form", 0);
         rc_emit_c_begin(&e, out, emit_level);
-        rc_emit_c_reading_begin(&e, &stack, &types, &records);
+        rc_emit_c_reading_begin(&e, &stack, &types, &records, &globals);
         for (size_t i = 0; i < p.nfuncs; ++i) {
             if (!rc_emit_c_function(&e, p.funcs[i], &values.funcs[i], &stack, &frames, why, sizeof why)) read++;
             else fprintf(out, "// %" PRIx64 " is not written: %s\n\n", p.funcs[i]->entry, why);
@@ -1335,6 +1338,7 @@ static void emit_functions(const char *dir) {
                 addresses, params, narrow, is_signed, unread, result_addresses, results, result_narrow, seen, seen_zero, seen_mapped,
                 seen - seen_zero - seen_mapped, result_seen, result_seen - result_fine, refuted, result_refuted, missed);
     }
+    rc_globals_destroy(&globals);
     rc_records_destroy(&records);
     rc_types_destroy(&types);
     snprintf(name, sizeof name, "%s/frame.txt", dir);

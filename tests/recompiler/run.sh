@@ -192,6 +192,12 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
                 { echo "recompiler: the reading form does not declare the tree's node" >&2; exit 1; }
             grep -q 'S[0-9]*([a-z_0-9]*)->f_14 = ' "$dir/reading.c" && grep -q ' = .*S[0-9]*([a-z_0-9]*)->f_8' "$dir/reading.c" ||
                 { echo "recompiler: the reading form does not read and write the node's fields by name" >&2; exit 1; }
+            # A load or a store at a constant address is the variable there, at a constant plus a
+            # scaled value an element of the array there (globals.h): both are declared and used.
+            grep -q '^extern uint32_t g_[0-9a-f]*;$' "$dir/reading.c" && grep -q '^extern uint64_t g_[0-9a-f]*\[\];$' "$dir/reading.c" ||
+                { echo "recompiler: the reading form declares no variable or no array at a constant address" >&2; exit 1; }
+            grep -v '^extern' "$dir/reading.c" | grep -q 'g_[0-9a-f]*\[[a-z_0-9]*\]' ||
+                { echo "recompiler: the reading form reads no element of an array at a constant address" >&2; exit 1; }
         else
             echo "recompiler: the reading form's numbers skipped: no python3"
         fi
