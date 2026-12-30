@@ -7,21 +7,23 @@
 // priority-inheritance operations, whose state is the kernel's, still go to it (null).
 //
 // Nor does the kernel wake one when another thread ends the program: `ended` tells, and the wait is 'ended'.
+import {refreshed} from './shared_memory.mjs';
+
 export function handleSharedFutex(guestMemory, a0, a1, a2, a3, a4 = 0n, a5 = 0n, stw = null, ended = null) {
   const addr = Number(a0) >>> 0;
-  if ((addr & 3) !== 0 || addr + 4 > guestMemory.buffer.byteLength) return -14n; // -EFAULT
+  if ((addr & 3) !== 0 || addr + 4 > refreshed(guestMemory, addr + 4).buffer.byteLength) return -14n; // -EFAULT
   const op = Number(a1) | 0;
   const cmd = op & 0x7f;
-  const i32 = new Int32Array(guestMemory.buffer);
+  let i32 = new Int32Array(guestMemory.buffer);
   const secondWord = () => {
     const addr2 = Number(a4) >>> 0;
-    return (addr2 & 3) !== 0 || addr2 + 4 > guestMemory.buffer.byteLength ? -1 : addr2 >>> 2;
+    return (addr2 & 3) !== 0 || addr2 + 4 > refreshed(guestMemory, addr2 + 4).buffer.byteLength ? -1 : addr2 >>> 2;
   };
   if (cmd === 0 /* FUTEX_WAIT */ || cmd === 9 /* FUTEX_WAIT_BITSET */) {
     let timeoutMs = Infinity;
     if (a3 !== 0n) {
       const tsAddr = Number(a3) >>> 0;
-      if (tsAddr + 16 > guestMemory.buffer.byteLength) return -14n;
+      if (tsAddr + 16 > refreshed(guestMemory, tsAddr + 16).buffer.byteLength) return -14n;
       const dv = new DataView(guestMemory.buffer);
       const sec = Number(dv.getBigInt64(tsAddr, true));
       const nsec = Number(dv.getBigInt64(tsAddr + 8, true));
@@ -62,6 +64,7 @@ export function handleSharedFutex(guestMemory, a0, a1, a2, a3, a4 = 0n, a5 = 0n,
   if (cmd === 5 /* FUTEX_WAKE_OP */) {
     const word2 = secondWord();
     if (word2 < 0) return -14n;
+    i32 = new Int32Array(guestMemory.buffer); // which now reaches the second word too
     const enc = Number(a5) | 0;
     const kind = (enc >>> 28) & 7, cmp = (enc >>> 24) & 15;
     let oparg = (enc << 8) >> 20;

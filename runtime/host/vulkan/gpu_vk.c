@@ -1166,6 +1166,7 @@ typedef struct {
     VkMemSlab *img_slab;
     VkImageView view;
     VkImageView storage_view;
+    VkImageView depth_sample_view;
     VkFramebuffer fb;
     VkImageView mip_views[16];
     VkFramebuffer mip_fbs[16];
@@ -3080,6 +3081,8 @@ static void vk_object_destroy_now(void *ctx, uint32_t kind, void *backend_obj) {
         if (t->fb && c && c->device && c->destroy_fb) c->destroy_fb(c->device, t->fb, NULL);
         if (t->storage_view && t->storage_view != t->view && c && c->device && c->destroy_img_view)
             c->destroy_img_view(c->device, t->storage_view, NULL);
+        if (t->depth_sample_view && t->depth_sample_view != t->view && c && c->device && c->destroy_img_view)
+            c->destroy_img_view(c->device, t->depth_sample_view, NULL);
         if (t->view && c && c->device && c->destroy_img_view) c->destroy_img_view(c->device, t->view, NULL);
         if (!t->is_view) {
             if (t->img && c && c->device && c->destroy_img) c->destroy_img(c->device, t->img, NULL);
@@ -3403,7 +3406,8 @@ static inline void vk_sync_stage_img_layouts(VkGpuTexture **stage_texs, VkDescri
         if (!t || !t->view) continue;
         uint32_t lay = vk_tex_layout(t);
         uint32_t want = (lay == VK_IMAGE_LAYOUT_GENERAL) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        if (imgs[i].imageView == t->view && imgs[i].imageLayout != want) {
+        VkImageView sv = t->depth_sample_view ? t->depth_sample_view : t->view;
+        if ((imgs[i].imageView == t->view || imgs[i].imageView == sv) && imgs[i].imageLayout != want) {
             imgs[i].imageLayout = want;
             *dirty = 1;
         }
@@ -3739,7 +3743,8 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
             t->block_h = cbh;
             t->block_bytes = cbb;
         }
-        int has_stencil = (d->pixel_format == 253u || d->pixel_format == 255u || d->pixel_format == 260u);
+        int is_stencil_view = (d->pixel_format == 261u || d->pixel_format == 262u); // X32_Stencil8 / X24_Stencil8
+        int has_stencil = (d->pixel_format == 253u || d->pixel_format == 255u || d->pixel_format == 260u || is_stencil_view);
         int is_depth = (d->pixel_format == 250u || d->pixel_format == 252u || has_stencil);
         if (is_depth) {
             t->is_depth = 1;
@@ -3775,6 +3780,7 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
         t->sample_count = sc;
         t->mip_levels = (sc == 1u && d->mipmap_level_count > 1u && d->mipmap_level_count <= 16u) ? d->mipmap_level_count : 1u;
         uint32_t max_dim = t->width > t->height ? t->width : t->height;
+        if (d->texture_type == 7u && t->depth > max_dim) max_dim = t->depth;
         uint32_t max_mips = 1u;
         while ((max_dim >> max_mips) > 0u) max_mips++;
         if (t->mip_levels > max_mips) t->mip_levels = max_mips;
@@ -3862,12 +3868,17 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                 .viewType = view_type,
                 .format = vk_fmt,
                 .components = {swiz[0], swiz[1], swiz[2], swiz[3]},
-                .subresourceRange = {has_stencil ? (0x2u | 0x4u) : (is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT), bl, lc ? lc : 1u, bs, sc_l ? sc_l : 1u},
+                .subresourceRange = {is_stencil_view ? 0x4u : (has_stencil ? (0x2u | 0x4u) : (is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT)), bl, lc ? lc : 1u, bs, sc_l ? sc_l : 1u},
             };
             VkRenderPass rp = (is_depth || t->sample_count > 1u || !t->has_color_att_usage || !t->has_input_att_usage ||
                                t->has_non_ident_swiz || view_type != 1u || lc != 1u || sc_l != 1u)
                                   ? 0 : vk_get_render_pass(c, vk_fmt, 1u);
             if (c->create_img_view(c->device, &vci, NULL, &t->view) == VK_SUCCESS && t->view) {
+                if (has_stencil && !is_stencil_view) {
+                    VkImageViewCreateInfo dvci = vci;
+                    dvci.subresourceRange.aspectMask = 0x2u; // VK_IMAGE_ASPECT_DEPTH_BIT for SAMPLED_IMAGE
+                    (void)c->create_img_view(c->device, &dvci, NULL, &t->depth_sample_view);
+                }
                 if (t->has_storage_usage && (view_type == 3u || t->has_non_ident_swiz)) {
                     VkImageViewCreateInfo svci = vci;
                     if (view_type == 3u) svci.viewType = 5u;
@@ -3970,6 +3981,11 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                     VkRenderPass rp = (is_depth || t->sample_count > 1u || !t->has_color_att_usage || !t->has_input_att_usage || img_type == 2u)
                                           ? 0 : vk_get_render_pass(c, vk_fmt, 1u);
                     if (c->create_img_view(c->device, &vci, NULL, &t->view) == VK_SUCCESS && t->view) {
+                        if (has_stencil && !is_stencil_view) {
+                            VkImageViewCreateInfo dvci = vci;
+                            dvci.subresourceRange.aspectMask = 0x2u; // VK_IMAGE_ASPECT_DEPTH_BIT for SAMPLED_IMAGE
+                            (void)c->create_img_view(c->device, &dvci, NULL, &t->depth_sample_view);
+                        }
                         if (t->has_storage_usage && (view_type == 3u || t->has_non_ident_swiz)) {
                             VkImageViewCreateInfo svci = vci;
                             if (view_type == 3u) svci.viewType = 5u; // VK_IMAGE_VIEW_TYPE_2D_ARRAY for cube storage writes
@@ -5886,7 +5902,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         VkGpuTexture *t = (VkGpuTexture *)kernel_gpu_lookup(gctx, rp.colors[ci].texture, VMIA_GPU_OBJ_TEXTURE);
                         if (!t || !t->view) continue;
                         uint32_t lv = rp.colors[ci].level;
-                        uint32_t t_lays = t->array_layers ? t->array_layers : 1u;
+                        uint32_t t_lays = (t->texture_type == 7u)
+                                              ? ((t->depth >> lv) ? (t->depth >> lv) : 1u)
+                                              : (t->array_layers ? t->array_layers : 1u);
                         uint32_t sl = ((t->texture_type == 7u) ? rp.colors[ci].depth_plane : rp.colors[ci].slice) + active_layer;
                         if (sl >= t_lays) sl = t_lays - 1u;
                         uint32_t tw = t->width >> lv; if (!tw) tw = 1u;
@@ -6591,7 +6609,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         uint32_t img_lay = (vk_tex_layout(tex) == VK_IMAGE_LAYOUT_GENERAL)
                                                ? VK_IMAGE_LAYOUT_GENERAL
                                                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                        stage_imgs[set][bs.index] = (VkDescriptorImageInfo){0, tex->view, img_lay};
+                        VkImageView sample_v = tex->depth_sample_view ? tex->depth_sample_view : tex->view;
+                        stage_imgs[set][bs.index] = (VkDescriptorImageInfo){0, sample_v, img_lay};
                         cur_stage_texs[set][bs.index] = tex;
                         if (bs.index < VMIA_VK_MAX_STORAGE_IMAGES && tex->has_storage_usage) {
                             stage_simgs[set][bs.index] =
@@ -7873,10 +7892,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         VkMemoryBarrier mb = {
                             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                             .srcAccessMask = 0x00000040u, // VK_ACCESS_SHADER_WRITE_BIT
-                            .dstAccessMask = 0x00000020u | 0x00000004u | 0x00000002u, // SHADER_READ | VERTEX_ATTR | INDEX
+                            .dstAccessMask = 0x00000020u | 0x00000004u | 0x00000002u | 0x00000001u, // SHADER_READ | VERTEX_ATTR | INDEX | INDIRECT_CMD
                         };
                         c->cmd_barrier(cb, 0x00000800u, // VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                                       0x00000004u | 0x00000008u | 0x00000080u | 0x00000800u, // VERTEX_INPUT|VS|FS|COMPUTE
+                                       0x00000002u | 0x00000004u | 0x00000008u | 0x00000080u | 0x00000800u, // DRAW_INDIRECT|VERTEX_INPUT|VS|FS|COMPUTE
                                        0, 1, &mb, 0, NULL, 0, NULL);
                         if (c->cmd_copy_img_to_buf) {
                             for (uint32_t si = 0; si < VMIA_VK_MAX_STORAGE_IMAGES; ++si) {
