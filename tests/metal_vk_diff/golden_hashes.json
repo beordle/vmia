@@ -8590,6 +8590,31 @@
       "stage": "comp",
       "words": 650
     },
+    "cs_w119_bitops": {
+      "sha256": "414350cefee191ea6ff877767c3322fd5668e59d670f2c0beb8e7da32624d0dc",
+      "stage": "comp",
+      "words": 517
+    },
+    "cs_w119_gen_arr2d": {
+      "sha256": "a6d5465abe466002334c766f6378674e84f510b1d05fe0253bf969510bcafce0",
+      "stage": "comp",
+      "words": 896
+    },
+    "cs_w119_gen_sky_cube": {
+      "sha256": "d495e0afd03be6f7d9e8a724d301a62b00100ff9bdcce8bc3d2540630ef349b4",
+      "stage": "comp",
+      "words": 1528
+    },
+    "cs_w119_gen_vol3d": {
+      "sha256": "db5b66fb9d9e452887e7de86dbf924822ad72c0c5a9bae50a47657e2397f44d0",
+      "stage": "comp",
+      "words": 665
+    },
+    "cs_w119_half_pack_unpack": {
+      "sha256": "da5ff85dcb3cec92fa56b0d9f7cd9bdef9b76cd75919b4396caabfc9a4b52653",
+      "stage": "comp",
+      "words": 781
+    },
     "cs_w96_frustum_cull": {
       "sha256": "e8f8b31e8099293d8a3d232c475bf3f7c24df6efab899d6ad721283e09d7a981",
       "stage": "comp",
@@ -19274,6 +19299,31 @@
       "sha256": "bbcaad176c5d0b499f6f0ddba3f9546be96552dac97dec42440360a3a6da4a17",
       "stage": "frag",
       "words": 381
+    },
+    "fs_w119_aces_tonemap": {
+      "sha256": "f6f6ed25c7eb29c6004e2ae30df95d77c14b886eee249e41456a60a5a165d098",
+      "stage": "frag",
+      "words": 717
+    },
+    "fs_w119_deferred_pbr": {
+      "sha256": "1aa6779b047276130e83e7e82fe5482f93339e61702b8a19ade6ea4eda95cf71",
+      "stage": "frag",
+      "words": 2002
+    },
+    "fs_w119_gather_arr": {
+      "sha256": "83793f788ddf97477bcd9f36503088b267f716bb43dcf2ec51d68099e6167a81",
+      "stage": "frag",
+      "words": 1152
+    },
+    "fs_w119_gbuf": {
+      "sha256": "592d6efbd4b3d585dda2ee96a492e76dd32be566a61f8561b3d1831a919ec873",
+      "stage": "frag",
+      "words": 876
+    },
+    "fs_w119_raymarch_vol3d": {
+      "sha256": "3dafaf35584d2e3a141469dca53981d78e48d11bfce64234f8d6394000e26b53",
+      "stage": "frag",
+      "words": 1560
     },
     "fs_w95_sample2d": {
       "sha256": "38cd53c1d7fd4a7f34df16c417ec4c2009a3062b9ce7c8e227cf594b1cd1d0ed",

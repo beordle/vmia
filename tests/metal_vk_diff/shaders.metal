@@ -45146,3 +45146,161 @@ fragment float4 fs_w118_shadow_recv(W118ShadowVOut in [[stage_in]],
     float3 c = in.color.rgb * (0.22f + 0.78f * ndl * (0.25f + 0.75f * vis));
     return float4(saturate(c), 1.0f);
 }
+
+// ============================================================================
+// Wave 119: P3 #3 — 3D/Array/Cube Compute Write, Bitops, Half/Pack & Deferred PBR+ACES (+6 tests)
+// ============================================================================
+
+// 01: Compute writes 16x16x16 3D volume -> fragment raymarches on 3D cube
+kernel void cs_w119_gen_vol3d(texture3d<float, access::write> vol [[texture(0)]],
+                              uint3 gid [[thread_position_in_grid]]) {
+    float3 p = (float3(gid) + 0.5f) / 16.0f * 2.0f - 1.0f;
+    float d = length(p);
+    float density = saturate(1.15f - d * 1.15f);
+    float3 col = float3(0.5f + 0.5f * p.x, 0.5f + 0.5f * p.y, 0.5f + 0.5f * p.z);
+    vol.write(float4(col, density), gid);
+}
+
+fragment float4 fs_w119_raymarch_vol3d(W96VOut in [[stage_in]],
+                                       texture3d<float> vol [[texture(0)]],
+                                       sampler smp [[sampler(0)]]) {
+    float3 ro = float3(2.7f, 2.2f, 3.4f);
+    float3 rd = normalize(in.world_pos - ro);
+    float3 acc = float3(0.0f);
+    float alpha = 0.0f;
+    for (int i = 0; i < 12; ++i) {
+        float3 p = in.world_pos + rd * (float(i) * 0.14f);
+        float3 uvw = p * 0.5f + 0.5f;
+        if (all(uvw >= 0.0f) && all(uvw <= 1.0f)) {
+            float4 s = vol.sample(smp, uvw);
+            float a = s.a * 0.22f * (1.0f - alpha);
+            acc += s.rgb * a;
+            alpha += a;
+        }
+    }
+    return float4(saturate(acc + float3(0.05f, 0.07f, 0.12f) * (1.0f - alpha)), 1.0f);
+}
+
+// 02: Compute writes 3-slice 2D-Array -> fragment samples via gather()
+kernel void cs_w119_gen_arr2d(texture2d_array<float, access::write> arr [[texture(0)]],
+                              uint3 gid [[thread_position_in_grid]]) {
+    float u = (float(gid.x) + 0.5f) / 16.0f;
+    float v = (float(gid.y) + 0.5f) / 16.0f;
+    float3 c;
+    if (gid.z == 0u)      c = float3(0.95f * u, 0.35f + 0.5f * v, 0.25f);
+    else if (gid.z == 1u) c = float3(0.25f, 0.92f * v, 0.40f + 0.5f * u);
+    else                  c = float3(0.35f + 0.5f * u, 0.45f * v, 0.95f);
+    arr.write(float4(c, 1.0f), gid.xy, gid.z);
+}
+
+fragment float4 fs_w119_gather_arr(W96VOut in [[stage_in]],
+                                   constant uint &sl [[buffer(0)]],
+                                   texture2d_array<float> arr [[texture(0)]],
+                                   sampler smp [[sampler(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.55f, 0.72f, 0.62f))), 0.0f);
+    float4 gx = arr.gather(smp, in.uv, sl, int2(0), component::x);
+    float4 gy = arr.gather(smp, in.uv, sl, int2(0), component::y);
+    float4 gz = arr.gather(smp, in.uv, sl, int2(0), component::z);
+    float3 avg = float3(gx.x+gx.y+gx.z+gx.w, gy.x+gy.y+gy.z+gy.w, gz.x+gz.y+gz.z+gz.w) * 0.25f;
+    return float4(saturate(avg * (0.30f + 0.70f * ndl)), 1.0f);
+}
+
+// 03: Compute writes 6-face procedural sky CubeMap -> reflected on 3D metallic sphere
+kernel void cs_w119_gen_sky_cube(texturecube<float, access::write> cube [[texture(0)]],
+                                 uint3 gid [[thread_position_in_grid]]) {
+    float2 uv = (float2(gid.xy) + 0.5f) / 16.0f * 2.0f - 1.0f;
+    float3 dir;
+    switch (gid.z) {
+        case 0u: dir = float3( 1.0f, -uv.y, -uv.x); break;
+        case 1u: dir = float3(-1.0f, -uv.y,  uv.x); break;
+        case 2u: dir = float3( uv.x,  1.0f,  uv.y); break;
+        case 3u: dir = float3( uv.x, -1.0f, -uv.y); break;
+        case 4u: dir = float3( uv.x, -uv.y,  1.0f); break;
+        default: dir = float3(-uv.x, -uv.y, -1.0f); break;
+    }
+    dir = normalize(dir);
+    float skyT = saturate(dir.y * 0.5f + 0.5f);
+    float3 sky = mix(float3(0.22f, 0.18f, 0.30f), float3(0.28f, 0.62f, 0.96f), skyT);
+    float sun = pow(max(dot(dir, normalize(float3(0.45f, 0.65f, 0.60f))), 0.0f), 16.0f);
+    cube.write(float4(saturate(sky + float3(1.0f, 0.85f, 0.55f) * sun), 1.0f), gid.xy, gid.z);
+}
+
+// 04: Bitops compute kernel (popcount, clz, ctz, reverse_bits, extract_bits, insert_bits)
+kernel void cs_w119_bitops(const device uint *src [[buffer(0)]],
+                           device uint *dst [[buffer(1)]],
+                           uint lid [[thread_position_in_threadgroup]]) {
+    uint x = src[lid];
+    uint pc  = popcount(x);
+    uint lz  = clz(x);
+    uint tz  = ctz(x);
+    uint rv  = reverse_bits(x);
+    uint ext = extract_bits(x, 4u, 8u);
+    uint ins = insert_bits(rv, ext, 8u, 8u);
+    dst[lid] = (pc & 0x3Fu) | ((lz & 0x3Fu) << 6u) | ((tz & 0x3Fu) << 12u) ^ ins;
+}
+
+// 05: Half precision + pack/unpack unorm4x8 / snorm2x16 compute kernel
+kernel void cs_w119_half_pack_unpack(const device float4 *src [[buffer(0)]],
+                                     device uint *dst [[buffer(1)]],
+                                     uint lid [[thread_position_in_threadgroup]]) {
+    float4 v = src[lid];
+    uint p4 = pack_float_to_unorm4x8(saturate(v));
+    float4 u4 = unpack_unorm4x8_to_float(p4);
+    uint p2 = pack_float_to_snorm2x16(clamp(v.xy * 2.0f - 1.0f, -1.0f, 1.0f));
+    float2 u2 = unpack_snorm2x16_to_float(p2);
+    half2 h = half2(half(u4.x + u2.x * 0.25f), half(u4.y + u2.y * 0.25f));
+    uint hbits = uint(as_type<ushort>(h.x)) | (uint(as_type<ushort>(h.y)) << 16u);
+    dst[lid] = p4 ^ p2 ^ hbits;
+}
+
+// 06: Deferred PBR + HDR RGBA16Float + ACES Filmic Tone-Mapping
+struct W119GBuf {
+    float4 albedo [[color(0)]];
+    float4 normal [[color(1)]];
+    float4 mr     [[color(2)]];
+};
+
+fragment W119GBuf fs_w119_gbuf(W96VOut in [[stage_in]], constant W96MVP &u [[buffer(0)]]) {
+    W119GBuf g;
+    g.albedo = float4(u.color.rgb, 1.0f);
+    g.normal = float4(normalize(in.world_nrm) * 0.5f + 0.5f, 1.0f);
+    g.mr     = float4(u.color.a, 0.35f, 0.0f, 1.0f); // r=metallic, g=roughness
+    return g;
+}
+
+fragment float4 fs_w119_deferred_pbr(FSIn in [[stage_in]],
+                                     texture2d<float> gAlb [[texture(0)]],
+                                     texture2d<float> gNrm [[texture(1)]],
+                                     texture2d<float> gMR  [[texture(2)]],
+                                     sampler smp [[sampler(0)]]) {
+    float4 alb = gAlb.sample(smp, in.uv);
+    if (alb.a < 0.5f) return float4(0.06f, 0.09f, 0.16f, 1.0f);
+    float3 n = normalize(gNrm.sample(smp, in.uv).xyz * 2.0f - 1.0f);
+    float2 mr = gMR.sample(smp, in.uv).xy;
+    float metallic = mr.x, rough = max(mr.y, 0.08f);
+    float3 v = normalize(float3(0.45f, 0.35f, 0.82f));
+    float3 l = normalize(float3(0.55f, 0.78f, 0.52f));
+    float3 h = normalize(l + v);
+    float ndl = max(dot(n, l), 0.0f);
+    float ndh = max(dot(n, h), 0.0f);
+    float ndv = max(dot(n, v), 0.001f);
+    float3 f0 = mix(float3(0.04f), alb.rgb, metallic);
+    float3 F = f0 + (1.0f - f0) * pow(1.0f - max(dot(h, v), 0.0f), 5.0f);
+    float a = rough * rough;
+    float a2 = a * a;
+    float denom = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    float D = a2 / (3.14159265f * denom * denom + 1e-5f);
+    float3 spec = (D * F) / (4.0f * ndv * ndl + 0.1f);
+    float3 diff = (1.0f - F) * (1.0f - metallic) * alb.rgb / 3.14159265f;
+    float3 hdr = (diff + spec) * ndl * 3.2f + alb.rgb * 0.14f;
+    return float4(hdr, 1.0f);
+}
+
+fragment float4 fs_w119_aces_tonemap(FSIn in [[stage_in]],
+                                     texture2d<float> hdrTex [[texture(0)]],
+                                     sampler smp [[sampler(0)]]) {
+    float3 x = hdrTex.sample(smp, in.uv).rgb;
+    float3 mapped = saturate((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f));
+    return float4(pow(mapped, float3(1.0f / 2.2f)), 1.0f);
+}
