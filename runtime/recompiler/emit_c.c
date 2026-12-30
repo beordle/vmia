@@ -137,7 +137,7 @@ static void expression(const Ctx *c, IrValue v, int top);
 static int frame_at(const Ctx *c, IrValue v, int64_t *at) {
     if (!c->framed || v == IR_NONE || ir_value_type(c->b, v) != IR_I64) return 0;
     RcSp x = c->own->of[c->values->ssa.base[c->bi] + v];
-    if (!rc_sp_frame(c->stack, x)) return 0;
+    if (!rc_sp_frame_or_weak(c->stack, x)) return 0;
     *at = x.plus;
     return 1;
 }
@@ -1399,8 +1399,9 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
             for (uint32_t k = 0; c.framed && k < f->blocks[i]->nops; ++k) {
                 const IrOp *op = &f->blocks[i]->ops[k];
                 if (op->op != IR_PUT || op->imm != f->guest->stack_offsets[0]) continue;
-                c.framed = op->a != IR_NONE && rc_sp_frame(stack, c.own->of[c.values->ssa.base[i] + op->a]);
+                c.framed = op->a != IR_NONE && rc_sp_frame_or_weak(stack, c.own->of[c.values->ssa.base[i] + op->a]);
             }
+        e->framed += (size_t)c.framed;
     }
 
     RcStructure structure = {0};

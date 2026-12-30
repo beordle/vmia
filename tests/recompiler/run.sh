@@ -101,7 +101,7 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
     if [ "$level" -ge 7 ]; then
         # The reading form of the same analyses (recompiler/reading.h): every function, C a compiler
         # takes, and what it still holds that nobody would have written. It is not run.
-        grep -q '^rc_guest: reading form: 11 of 11 functions$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+        grep -q '^rc_guest: reading form: 13 of 13 functions, 12 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
         "$cc" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-unused -Wno-type-limits -Wno-maybe-uninitialized -Wno-uninitialized \
             -I "$runtime" -fsyntax-only "$dir/reading.c"
         grep -q '^uint64_t f_[0-9a-f]*(uint64_t r_rsi, uint64_t r_rdi) {$' "$dir/reading.c" ||
@@ -132,13 +132,13 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
     fi
     # Where the stack pointer is (recompiler/stack.h): known for the functions that return, and
     # the run moved it between blocks by what the analysis says.
-    grep -q ' stack: 10 of 11 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
+    grep -q ' stack: 11 of 13 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     grep -q ' stack: an unknown callee is taken to keep rbx rbp ' "$out/emit.$level.log" ||
         { echo "recompiler: level $level: the registers an unknown callee keeps were not found" >&2; exit 1; }
     # The frames (recompiler/frame.h): cells nobody else can see are found, saved registers among
     # them, and no call of the run changed one.
-    grep -q ' frame: 10 of 11 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
+    grep -q ' frame: 12 of 13 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     grep -q '^  -8 8 bytes: saved rbp; .*; private, a variable$' "$dir/frame.txt" && grep -q '; reachable$' "$dir/frame.txt" ||
         { echo "recompiler: level $level: frame.txt lacks a private saved register or a reachable cell" >&2; exit 1; }

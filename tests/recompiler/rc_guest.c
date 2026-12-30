@@ -919,8 +919,9 @@ static void emit_functions(const char *dir) {
             if (!rc_emit_c_function(&e, p.funcs[i], &values.funcs[i], &stack, &frames, why, sizeof why)) read++;
             else fprintf(out, "// %" PRIx64 " is not written: %s\n\n", p.funcs[i]->entry, why);
         }
+        size_t framed = e.framed;
         if (rc_emit_c_end(&e) || fclose(out)) die("writing the reading form failed", 0);
-        fprintf(stderr, "rc_guest: reading form: %zu of %zu functions\n", read, p.nfuncs);
+        fprintf(stderr, "rc_guest: reading form: %zu of %zu functions, %zu of them without a stack pointer\n", read, p.nfuncs, framed);
     }
     if (fclose(list)) die("cannot write the list of functions", 0);
     fprintf(stderr,

@@ -26,7 +26,11 @@
 
 #include "values.h"
 
-typedef enum { RC_SP_UNSEEN, RC_SP_PLUS, RC_SP_NOT } RcSpKind;
+// RC_SP_WEAK is where no known path leads, but one would if a callee that was never seen to return
+// did return, as callees are guessed to: what the stack pointer would be then. It gives way to
+// anything a known path says, and nothing that is taken of a function (where it returns, what it
+// keeps, its frame) counts it; it is there for whoever writes such a block to be read.
+typedef enum { RC_SP_UNSEEN, RC_SP_PLUS, RC_SP_NOT, RC_SP_WEAK } RcSpKind;
 
 typedef struct RcSp {
     uint8_t kind;  // RcSpKind; RC_SP_UNSEEN: no path reaches it
@@ -109,6 +113,10 @@ void rc_stack_print(const RcStack *s, FILE *out);
 // Whether x is the stack pointer the function was entered with, plus x.plus.
 static inline int rc_sp_frame(const RcStack *s, RcSp x) {
     return x.kind == RC_SP_PLUS && s->v->p->guest->stack_offset_count && x.base == s->v->p->guest->stack_offsets[0];
+}
+// The same, or what it would be (RC_SP_WEAK).
+static inline int rc_sp_frame_or_weak(const RcStack *s, RcSp x) {
+    return (x.kind == RC_SP_PLUS || x.kind == RC_SP_WEAK) && s->v->p->guest->stack_offset_count && x.base == s->v->p->guest->stack_offsets[0];
 }
 
 // 0, or -1 without memory.

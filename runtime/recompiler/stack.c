@@ -33,15 +33,27 @@ static const RcSp not_sp = {RC_SP_NOT, 0, 0}, unseen = {RC_SP_UNSEEN, 0, 0};
 static int same(RcSp a, RcSp b) { return a.kind == b.kind && a.base == b.base && a.plus == b.plus; }
 
 // What is known when it is a and also b.
+// A weak one gives way to anything known; two that differ are weak and say nothing.
 static RcSp meet(RcSp a, RcSp b) {
     if (a.kind == RC_SP_UNSEEN) return b;
     if (b.kind == RC_SP_UNSEEN) return a;
+    if (a.kind == RC_SP_WEAK && b.kind == RC_SP_WEAK) return same(a, b) ? a : (RcSp){RC_SP_WEAK, UINT32_MAX, 0};
+    if (a.kind == RC_SP_WEAK) return b;
+    if (b.kind == RC_SP_WEAK) return a;
     return same(a, b) ? a : not_sp;
 }
 
 static RcSp moved(RcSp a, uint64_t by) {
-    if (a.kind == RC_SP_PLUS) a.plus = (int64_t)((uint64_t)a.plus + by);
+    if (a.kind == RC_SP_PLUS || (a.kind == RC_SP_WEAK && a.base != UINT32_MAX)) a.plus = (int64_t)((uint64_t)a.plus + by);
     return a;
+}
+
+// Past a call whose callee was never seen to return: no path, but what it would be if it did.
+static RcSp past_unseen(const RcStack *s, RcSp was) {
+    if (s->guess.kind != RC_SP_PLUS || (was.kind != RC_SP_PLUS && was.kind != RC_SP_WEAK) || was.base == UINT32_MAX) return unseen;
+    was = moved(was, (uint64_t)s->guess.plus);
+    was.kind = RC_SP_WEAK;
+    return was;
 }
 
 static int set(RcSp *at, RcSp x) {
@@ -154,7 +166,7 @@ static int function(RcStack *s, size_t fi) {
                     for (size_t site = 0; site < f->ncalls; ++site) {
                         if (f->calls[site].block != d->block) continue;
                         RcSp by = returns_of(s, callee_of(s, fi, site));
-                        x = by.kind == RC_SP_PLUS ? moved(was, (uint64_t)by.plus) : by.kind == RC_SP_UNSEEN ? unseen : not_sp;
+                        x = by.kind == RC_SP_PLUS ? moved(was, (uint64_t)by.plus) : by.kind == RC_SP_UNSEEN ? past_unseen(s, was) : not_sp;
                     }
                 }
             }
@@ -206,8 +218,8 @@ static int function(RcStack *s, size_t fi) {
             }
             RcValue in = ssa->in[i * nslots + st->slot], end = st->pre[i * nslots + st->slot];
             RcSp at_in = in == RC_NO_VALUE ? not_sp : st->of[in], at_end = end == RC_NO_VALUE ? not_sp : st->of[end];
-            changed |= set(&st->in[i], at_in.kind == RC_SP_PLUS && at_in.base != sp_offset ? not_sp : at_in);
-            changed |= set(&st->end[i], at_end.kind == RC_SP_PLUS && at_end.base != sp_offset ? not_sp : at_end);
+            changed |= set(&st->in[i], at_in.kind == RC_SP_PLUS && at_in.base != sp_offset ? not_sp : at_in.kind == RC_SP_WEAK && at_in.base != sp_offset ? unseen : at_in);
+            changed |= set(&st->end[i], at_end.kind == RC_SP_PLUS && at_end.base != sp_offset ? not_sp : at_end.kind == RC_SP_WEAK && at_end.base != sp_offset ? unseen : at_end);
         }
     }
     free(fr.in);
@@ -241,7 +253,7 @@ static int function(RcStack *s, size_t fi) {
     for (size_t site = 0; site < f->ncalls; ++site) st->guessed += (uint32_t)guess_of(s, callee_of(s, fi, site));
     for (size_t i = 0; i < f->nblocks; ++i) {
         const IrTerm *t = &f->blocks[i]->term;
-        if (st->in[i].kind == RC_SP_UNSEEN) continue; // no path reaches the block
+        if (st->in[i].kind == RC_SP_UNSEEN || st->in[i].kind == RC_SP_WEAK) continue; // no path reaches the block
         int tail = t->kind == IR_TERM_JUMP && t->hint == IR_HINT_NONE && !rc_func_block(f, t->pc);
         int tail_ind = t->kind == IR_TERM_JUMP_IND && t->hint == IR_HINT_NONE;
         // An indirect jump seen to go to the function's own blocks is one of its switches, not a leave.

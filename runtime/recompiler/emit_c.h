@@ -96,6 +96,7 @@ typedef struct RcEmitC {
     // result. Wants RC_LEVEL_FRAME and its analyses. It is not run: what vouches for it is the
     // running form of the same level, written from the same analyses by the same statements.
     int reading;
+    size_t framed; // of the functions written in the reading form, those without a stack pointer
 } RcEmitC;
 
 void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level);

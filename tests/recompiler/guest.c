@@ -84,6 +84,20 @@ NI Node *insert(Node *n, u32 k) {
 
 NI u32 walk(const Node *n) { return n ? walk(n->l) * 3 + n->key * n->hits + walk(n->r) : 1; }
 
+// A callee that cannot return, which the compiler does not know: the work after the call is
+// compiled, and nothing is known to reach it.
+void stop(u32 code);
+__asm__(".text\n.globl stop\nstop:\n push %rbp\n mov $231, %eax\n syscall\n ud2\n");
+
+NI u32 guard(const u8 *p, u32 x) {
+    u32 k[3] = {x, x >> 3, x >> 7};
+    if (hash((const u8 *)k, sizeof k) == 0x12345678u) {
+        stop(k[1] | 1024);
+        k[2] += tab[p[0]];
+    }
+    return k[0] ^ k[2];
+}
+
 // Locals the compiler has to keep in the frame, of three sizes, that nobody else can see: held
 // across a call, read back after it.
 NI u32 mix(u32 a, u32 b) {
@@ -105,7 +119,7 @@ NI u32 round_(u8 *p, u64 n, u32 s) {
     used = 0;
     Node *t = 0;
     for (u32 i = 0; i < 300; i++) t = insert(t, (u32)(p[i * 7] << 8 | p[i * 7 + 1]) & 2047);
-    return h + walk(t) + tab[h & 255] + mix(h, s);
+    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h);
 }
 
 NI void print(u32 k, u32 v) {
