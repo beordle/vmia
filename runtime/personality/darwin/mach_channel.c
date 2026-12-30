@@ -1707,7 +1707,8 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
                 continue;
             }
             if (!port || (port->kind != DARWIN_PORT_RECEIVE && port->kind != DARWIN_PORT_REMOTE &&
-                          !darwin_object_port(port))) return MACH_SEND_INVALID_RIGHT;
+                          port->kind != DARWIN_PORT_SEMAPHORE && !darwin_object_port(port)))
+                return MACH_SEND_INVALID_RIGHT;
             if (moving_receive) {
                 uint32_t type = port->options & DARWIN_MPO_PORT_TYPE;
                 const int service = type == DARWIN_MPO_SERVICE_PORT;
@@ -1730,7 +1731,8 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
             } else if (making_send_once) {
                 if (port->kind != DARWIN_PORT_RECEIVE) return MACH_SEND_INVALID_RIGHT;
             } else if (moving_send_once) {
-                if (!port->send_once_refs || darwin_object_port(port) || moves->send_onces >= moves->cap)
+                if (!port->send_once_refs || port->kind == DARWIN_PORT_SEMAPHORE || darwin_object_port(port) ||
+                    moves->send_onces >= moves->cap)
                     return MACH_SEND_INVALID_RIGHT;
                 uint32_t used = 1 + (destination == port && destination_disposition == MACH_MOVE_SEND_ONCE);
                 for (uint32_t j = 0; j < moves->send_onces; ++j) used += moves->send_once[j] == port;
@@ -1745,6 +1747,10 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
                 for (uint32_t j = 0; j < moves->sends; ++j) used += moves->send[j] == port;
                 if (used > port->send_refs) return MACH_SEND_INVALID_RIGHT;
                 moves->send[moves->sends++] = port;
+            }
+            if (port->kind == DARWIN_PORT_SEMAPHORE && !kernel_object_valid(port->object)) {
+                int perr = darwin_semaphore_promote_shared(task, state, port);
+                if (perr) return perr;
             }
             if (darwin_object_port(port)) {
                 uint32_t obj_idx = 0;

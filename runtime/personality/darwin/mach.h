@@ -109,6 +109,7 @@ int64_t darwin_mach_check_timers(KernelTask *task, const DarwinHost *darwin, Dar
 // ---- Semaphores (mach_semaphore.c) --------------------------------------------------------------
 
 void darwin_semaphore_finish(DarwinPort *port, int result);
+int darwin_semaphore_promote_shared(KernelTask *task, DarwinAbiState *state, DarwinPort *port);
 int darwin_semaphore_create(KernelTask *task, const GuestMemory *memory, DarwinAbiState *state,
                             uint64_t address, uint32_t local, uint32_t sent, uint32_t capacity);
 int darwin_semaphore_destroy(const GuestMemory *memory, DarwinAbiState *state, uint64_t address,
