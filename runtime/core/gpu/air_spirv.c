@@ -7666,8 +7666,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         ssa_vals[this_val].has_const_u32 = chosen->has_const_u32;
                         ssa_vals[this_val].const_u32 = chosen->const_u32;
                         ssa_vals[this_val].ptr_byte_rem = chosen->ptr_byte_rem;
-                        if (ck == SPV_VAL_PTR && (!use_cfg || chosen->def_bb == cur_bb_tag)) {
-                            ssa_vals[this_val].ptr_word_id = chosen->ptr_word_id;
+                        if (ck == SPV_VAL_PTR && (chosen->ptr_word_id || chosen->fn_var_id)) {
+                            ssa_vals[this_val].ptr_word_id = spv_ptr_word_id(&ctx, stage, chosen, cur_bb_tag);
                         }
                         if (ck == SPV_VAL_PTR) {
                             spv_store_ptr_fn_var(&ctx, ssa_vals, ssa_cap, this_val, stage, cur_bb_tag);

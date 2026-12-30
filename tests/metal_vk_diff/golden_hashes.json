@@ -18605,6 +18605,51 @@
       "stage": "frag",
       "words": 1642
     },
+    "fs_w102_cel_hatch": {
+      "sha256": "1df14dd8bb8bda5f1631cf1725f082be684a31bbedb78eff48bbb3ab4efa8751",
+      "stage": "frag",
+      "words": 1304
+    },
+    "fs_w102_dissolve": {
+      "sha256": "54e91e70dccba7c7cfb39238aff2f7dc9972295a73747ecbb817203326fa324c",
+      "stage": "frag",
+      "words": 1184
+    },
+    "fs_w102_dof_ca": {
+      "sha256": "784a45d388d64baf711ad440bfd79aded52ddd9b42dd23bcb50f3687e94f07b0",
+      "stage": "frag",
+      "words": 1852
+    },
+    "fs_w102_hologram": {
+      "sha256": "2bc83d33714576c6fa93ea9fc7904db73595cbf1c503e34ecf2e30b34e6e9be6",
+      "stage": "frag",
+      "words": 1045
+    },
+    "fs_w102_matcap": {
+      "sha256": "99092dae4b6afa55a7dca83fdb4b44ede2849eed120d91beb12d88b05daf87e8",
+      "stage": "frag",
+      "words": 1235
+    },
+    "fs_w102_poisson_pcf": {
+      "sha256": "0d446fc6cbeb30aaa8b443f3fa5c3e61302f3659e98dfc70f3571b9a0ca2611a",
+      "stage": "frag",
+      "words": 2628
+    },
+    "fs_w102_rough_ibl": {
+      "sha256": "753399ea86083af756a7f19e83acee818a561e716046627addd0cd02ac33b365",
+      "stage": "frag",
+      "words": 1277
+    },
+    "fs_w102_sh9_ibl": {
+      "sha256": "8a128f79c7c62d71c4d603e396cc2504ab918df08ce4652f579bbfd968297324",
+      "stage": "frag",
+      "words": 2148
+    },
+    "fs_w102_water": {
+      "sha256": "85898693019bf9774af924a62326344e7be9f3fdb531878da8f155a5f943ed15",
+      "stage": "frag",
+      "words": 1876
+    },
     "fs_w95_sample2d": {
       "sha256": "38cd53c1d7fd4a7f34df16c417ec4c2009a3062b9ce7c8e227cf594b1cd1d0ed",
       "stage": "frag",
@@ -20579,6 +20624,16 @@
       "sha256": "81f47f94c00764ddeae798ed3c8629299a2a1809fdef451960abfe538bdcfe59",
       "stage": "vert",
       "words": 1119
+    },
+    "vs_w102_grass": {
+      "sha256": "c245d8337a50f418d07e735e4fd634abc8a60b5987f2e79454677bc982b31f40",
+      "stage": "vert",
+      "words": 1781
+    },
+    "vs_w102_packed_vtx": {
+      "sha256": "2281b57b306399dd7daa71c7396fd9c80bf62d91b7eac9306eefcec6f4cc8a80",
+      "stage": "vert",
+      "words": 2325
     },
     "vs_w96_clip_plane": {
       "sha256": "8e1aa9674c562dea842e885bc2f9ac70eccef7234a652c2dc23f386def9474b2",
@@ -39287,6 +39342,51 @@
       "stage": "frag",
       "words": 1386
     },
+    "fs_w102_cel_hatch": {
+      "sha256": "7b10cd39f08e6f967407ec63b9ed28651ccfbbca8817a87846b9dc460fd50687",
+      "stage": "frag",
+      "words": 1230
+    },
+    "fs_w102_dissolve": {
+      "sha256": "9716cbf4ebe604cc43efd1aec83bb0e2e31f9f06c5a0139ce8684480fda6cd29",
+      "stage": "frag",
+      "words": 1067
+    },
+    "fs_w102_dof_ca": {
+      "sha256": "c9cdaf87581de9a6c78e717263d1c314a695fd34ba1bf2c4ecc9344dfced014b",
+      "stage": "frag",
+      "words": 1488
+    },
+    "fs_w102_hologram": {
+      "sha256": "bdc92ab2fa577610d937469c8ce8809df501833fcc126e991ff2d6bafd26e249",
+      "stage": "frag",
+      "words": 877
+    },
+    "fs_w102_matcap": {
+      "sha256": "bd46b6be22fb0e74f4eb7fa8a88feb36f041fc8d28c480125c32eaa2250e19d0",
+      "stage": "frag",
+      "words": 1179
+    },
+    "fs_w102_poisson_pcf": {
+      "sha256": "685023949e41ee161e9f6b6cf8f7db6dc25aa03ee99f08c8cfb5eda242ece7b3",
+      "stage": "frag",
+      "words": 2104
+    },
+    "fs_w102_rough_ibl": {
+      "sha256": "30b70b60328dc05516ab6c20d9b88e628879f844267a3e18b1b0494b6ae4887f",
+      "stage": "frag",
+      "words": 1063
+    },
+    "fs_w102_sh9_ibl": {
+      "sha256": "63dbb931d52a6fa8c1e1985ffbed5b8696dc2cfe12d96ad568eb6642af1f014a",
+      "stage": "frag",
+      "words": 2002
+    },
+    "fs_w102_water": {
+      "sha256": "ca8944bee9a575954ab1d88d10dab73d97e829b3fb066ec40751ff5c490c2def",
+      "stage": "frag",
+      "words": 1576
+    },
     "fs_w95_sample2d": {
       "sha256": "771fb8886213890fcac563e8326bd0d3e026bdc54131cc3e48d1cab13f3580da",
       "stage": "frag",
@@ -41261,6 +41361,16 @@
       "sha256": "89869788caec10491ed60ae9ebe35c2f43a9746f66685e589ac1fe904d4822c2",
       "stage": "vert",
       "words": 1158
+    },
+    "vs_w102_grass": {
+      "sha256": "0c4f7e59b31866889f39a9931532dc99fa2acf627a7810cd2b3b12f787984bb8",
+      "stage": "vert",
+      "words": 1806
+    },
+    "vs_w102_packed_vtx": {
+      "sha256": "c74a817ba514c663c0e39eb0b3e5f87371b5dd1e925e59ce55f226d2b58e7190",
+      "stage": "vert",
+      "words": 2363
     },
     "vs_w96_clip_plane": {
       "sha256": "6ab06eb6899e54a70c054df324137b31d366e0ed5a5d8a78733459fd86255544",

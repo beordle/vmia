@@ -42428,3 +42428,202 @@ fragment float4 fs_w101_bilateral_ao(VOut in [[stage_in]],
     float ao = sum / max(wsum, 1e-4f);
     return float4(ao, ao, ao, 1.0f);
 }
+
+// ============================================================================
+// Wave 102: Packed AAA 3D Vertex Formats, SH9 IBL & Stylized/PBR 3D Shaders
+// ============================================================================
+
+// 01: AAA Packed 20-Byte 3D Vertex (Half4 pos + Int1010102Norm nrm + UShort2Norm uv + UChar4Norm_BGRA col)
+struct W102PackedIn {
+    float4 pos [[attribute(0)]];
+    float4 nrm [[attribute(1)]];
+    float2 uv  [[attribute(2)]];
+    float4 col [[attribute(3)]];
+};
+
+vertex W96VOut vs_w102_packed_vtx(W102PackedIn in [[stage_in]], constant W96MVP &u [[buffer(1)]]) {
+    W96VOut o;
+    float4 wp = u.model * float4(in.pos.xyz, 1.0f);
+    o.pos = u.mvp * float4(in.pos.xyz, 1.0f);
+    o.world_pos = wp.xyz;
+    o.world_nrm = normalize((u.model * float4(in.nrm.xyz, 0.0f)).xyz);
+    o.world_tan = float3(1, 0, 0);
+    o.tan_sign = 1.0f;
+    o.uv = in.uv;
+    o.color = in.col;
+    return o;
+}
+
+// 02: L2 Spherical Harmonics (SH9) Diffuse Irradiance IBL
+struct W102Sh9U {
+    float4 sh[9]; // rgb coefficients
+};
+
+fragment float4 fs_w102_sh9_ibl(W96VOut in [[stage_in]], constant W102Sh9U &u [[buffer(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float3 irr = u.sh[0].rgb * 0.282095f
+               + u.sh[1].rgb * (0.488603f * n.y)
+               + u.sh[2].rgb * (0.488603f * n.z)
+               + u.sh[3].rgb * (0.488603f * n.x)
+               + u.sh[4].rgb * (1.092548f * n.x * n.y)
+               + u.sh[5].rgb * (1.092548f * n.y * n.z)
+               + u.sh[6].rgb * (0.315392f * (3.0f * n.z * n.z - 1.0f))
+               + u.sh[7].rgb * (1.092548f * n.x * n.z)
+               + u.sh[8].rgb * (0.546274f * (n.x * n.x - n.y * n.y));
+    return float4(saturate(in.color.rgb * max(irr, float3(0.04f))), 1.0f);
+}
+
+// 03: Multi-Mip Roughness-Controlled CubeMap Specular IBL
+fragment float4 fs_w102_rough_ibl(W96VOut in [[stage_in]],
+                                  constant float4 &cam_rough [[buffer(0)]],
+                                  texturecube<float> env [[texture(0)]],
+                                  sampler s [[sampler(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(cam_rough.xyz - in.world_pos);
+    float3 R = reflect(-V, N);
+    float rough = cam_rough.w;
+    float3 spec = env.sample(s, R, level(rough * 4.0f)).rgb;
+    float fres = 0.08f + 0.92f * pow(1.0f - max(dot(N, V), 0.0f), 4.0f);
+    return float4(saturate(mix(in.color.rgb * 0.25f, spec, mix(fres, 0.85f, 1.0f - rough))), 1.0f);
+}
+
+// 04: Stylized 3D Cel-Shading + Screen-Space Cross-Hatching
+fragment float4 fs_w102_cel_hatch(W96VOut in [[stage_in]], constant float4 &cam_pos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 L = normalize(float3(0.55f, 0.85f, 0.45f));
+    float3 V = normalize(cam_pos.xyz - in.world_pos);
+    float3 H = normalize(L + V);
+    float ndl = dot(N, L);
+    float band = (ndl > 0.62f) ? 1.0f : ((ndl > 0.20f) ? 0.62f : 0.28f);
+    float spec = (pow(max(dot(N, H), 0.0f), 32.0f) > 0.55f) ? 0.55f : 0.0f;
+    float ink = (max(dot(N, V), 0.0f) < 0.24f) ? 0.12f : 1.0f;
+    int px = int(in.pos.x), py = int(in.pos.y);
+    float hatch = (ndl < 0.22f && (((px + py) & 3) == 0)) ? 0.65f : 1.0f;
+    float3 col = (in.color.rgb * band * hatch + spec) * ink;
+    return float4(saturate(col), 1.0f);
+}
+
+// 05: 3D Water Surface (Fresnel + Depth Absorption + Procedural Caustics)
+fragment float4 fs_w102_water(W96VOut in [[stage_in]],
+                              constant float4 &cam_pos [[buffer(0)]],
+                              texture2d<float> bg_col [[texture(0)]],
+                              depth2d<float> bg_dep [[texture(1)]],
+                              sampler s [[sampler(0)]]) {
+    float2 suv = in.pos.xy / 64.0f;
+    float3 bed = bg_col.sample(s, suv).rgb;
+    float d_bed = bg_dep.sample(s, suv);
+    float water_d = saturate((d_bed - in.pos.z) * 18.0f);
+    float2 p = in.world_pos.xz * 3.5f;
+    float caust = pow(0.5f + 0.5f * sin(p.x * 2.3f + cos(p.y * 2.1f)), 3.0f);
+    float3 deep = float3(0.04f, 0.22f, 0.36f);
+    float3 refr = mix(bed + float3(0.18f, 0.25f, 0.20f) * caust * (1.0f - water_d), deep, water_d * 0.78f);
+    float3 N = normalize(float3(sin(p.x) * 0.15f, 1.0f, cos(p.y) * 0.15f));
+    float3 V = normalize(cam_pos.xyz - in.world_pos);
+    float fres = 0.06f + 0.94f * pow(1.0f - max(dot(N, V), 0.0f), 4.0f);
+    float3 sky = float3(0.55f, 0.78f, 0.98f);
+    float foam = smoothstep(0.16f, 0.0f, water_d) * 0.55f;
+    return float4(saturate(mix(refr, sky, fres) + foam), 1.0f);
+}
+
+// 06: 3D MatCap (View-Space Normal Sphere Mapping)
+fragment float4 fs_w102_matcap(W96VOut in [[stage_in]],
+                               constant float4x4 &view_mat [[buffer(0)]],
+                               texture2d<float> mc [[texture(0)]],
+                               sampler s [[sampler(0)]]) {
+    float3 nv = normalize((view_mat * float4(normalize(in.world_nrm), 0.0f)).xyz);
+    float2 uv = float2(nv.x * 0.48f + 0.5f, 0.5f - nv.y * 0.48f);
+    return mc.sample(s, uv);
+}
+
+// 07: 3D Procedural Dissolve + Emissive Burn Edge + Back-Face Interior
+fragment float4 fs_w102_dissolve(W96VOut in [[stage_in]], bool is_front [[front_facing]]) {
+    float3 p = in.world_pos * 2.6f;
+    float n = 0.5f + 0.25f * sin(p.x * 3.1f + p.y * 2.2f) + 0.25f * cos(p.z * 2.9f - p.x * 1.7f);
+    float thresh = 0.46f;
+    if (n < thresh) discard_fragment();
+    float edge = smoothstep(thresh + 0.11f, thresh, n);
+    float3 N = normalize(in.world_nrm) * (is_front ? 1.0f : -1.0f);
+    float ndl = max(dot(N, normalize(float3(0.55f, 0.85f, 0.45f))), 0.0f);
+    float3 base = is_front ? float3(0.28f, 0.52f, 0.82f) : float3(0.22f, 0.18f, 0.20f);
+    float3 ember = float3(1.0f, 0.42f, 0.08f) * 1.4f;
+    return float4(saturate(mix(base * (0.22f + 0.78f * ndl), ember, edge)), 1.0f);
+}
+
+// 08: GPU-Instanced 64 Wind-Bent 3D Grass Blades
+vertex W96VOut vs_w102_grass(device const float4 *blade [[buffer(0)]],
+                             constant float4x4 &vp [[buffer(1)]],
+                             uint vid [[vertex_id]],
+                             uint iid [[instance_id]]) {
+    uint gx = iid & 7u, gz = iid >> 3;
+    float ox = (float(gx) - 3.5f) * 0.42f;
+    float oz = (float(gz) - 3.5f) * 0.42f;
+    float4 bv = blade[vid]; // xyz = local blade pos, w = height ratio 0..1
+    float wind = sin(ox * 1.9f + oz * 1.3f + 0.8f) * 0.24f * bv.w * bv.w;
+    float3 wp = float3(ox + bv.x + wind, -0.75f + bv.y, oz + bv.z + wind * 0.5f);
+    W96VOut o;
+    o.pos = vp * float4(wp, 1.0f);
+    o.world_pos = wp;
+    o.world_nrm = normalize(float3(-wind, 0.85f, 0.35f));
+    o.world_tan = float3(1, 0, 0);
+    o.tan_sign = 1.0f;
+    o.uv = float2(bv.w, float(gx) / 7.0f);
+    o.color = float4(mix(float3(0.10f, 0.32f, 0.08f), float3(0.45f, 0.86f, 0.22f), bv.w), 1.0f);
+    return o;
+}
+
+// 09: 3D Sci-Fi Hologram (Fresnel + World-Y Scanlines)
+fragment float4 fs_w102_hologram(W96VOut in [[stage_in]], constant float4 &cam_pos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(cam_pos.xyz - in.world_pos);
+    float fres = pow(1.0f - max(dot(N, V), 0.0f), 2.2f);
+    float scan = 0.55f + 0.45f * sin(in.world_pos.y * 28.0f);
+    float intensity = (0.22f + 0.85f * fres) * scan;
+    return float4(float3(0.15f, 0.88f, 1.0f) * intensity, intensity);
+}
+
+// 10: 9-Tap Poisson Disk Soft Shadows (PCF)
+fragment float4 fs_w102_poisson_pcf(W96VOut in [[stage_in]],
+                                    constant W96MVP &u [[buffer(0)]],
+                                    depth2d<float> smap [[texture(0)]],
+                                    sampler cmp_s [[sampler(0)]]) {
+    float4 lp = u.light_vp * float4(in.world_pos, 1.0f);
+    float3 ndc = lp.xyz / max(lp.w, 1e-5f);
+    float2 uv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
+    const float2 offs[9] = {
+        float2( 0.00f,  0.00f), float2(-0.70f, -0.50f), float2( 0.65f, -0.55f),
+        float2(-0.60f,  0.65f), float2( 0.70f,  0.60f), float2( 0.00f, -0.90f),
+        float2( 0.00f,  0.90f), float2(-0.90f,  0.00f), float2( 0.90f,  0.00f),
+    };
+    float sh = 1.0f;
+    if (uv.x > 0.02f && uv.x < 0.98f && uv.y > 0.02f && uv.y < 0.98f && ndc.z > 0.0f && ndc.z < 1.0f) {
+        float acc = 0.0f;
+        for (int i = 0; i < 9; ++i) {
+            acc += smap.sample_compare(cmp_s, uv + offs[i] * (1.8f / 64.0f), ndc.z - 0.007f);
+        }
+        sh = acc / 9.0f;
+    }
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(3.0f, 4.5f, 2.5f))), 0.0f);
+    return float4(saturate(in.color.rgb * (0.20f + 0.80f * ndl * sh)), 1.0f);
+}
+
+// 12: Depth-of-Field (CoC Blur) + Radial Chromatic Aberration
+fragment float4 fs_w102_dof_ca(VOut in [[stage_in]],
+                               texture2d<float> col_tex [[texture(0)]],
+                               depth2d<float> dep_tex [[texture(1)]],
+                               sampler s [[sampler(0)]]) {
+    float d = dep_tex.sample(s, in.uv);
+    float coc = clamp(abs(d - 0.92f) * 32.0f, 0.0f, 2.5f);
+    float3 blur = float3(0.0f);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            blur += col_tex.sample(s, in.uv + float2(float(dx), float(dy)) * (coc / 64.0f)).rgb;
+        }
+    }
+    blur /= 9.0f;
+    float2 dir = (in.uv - 0.5f) * 0.022f;
+    float r = col_tex.sample(s, in.uv + dir).r;
+    float b = col_tex.sample(s, in.uv - dir).b;
+    float3 ca = float3(mix(blur.r, r, 0.45f), blur.g, mix(blur.b, b, 0.45f));
+    return float4(saturate(ca), 1.0f);
+}

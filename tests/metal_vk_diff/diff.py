@@ -80,7 +80,7 @@ def main():
             elif not ok and name == "w95_69_bc7_aniso_grad" and mx <= 4 and mn <= 0.8:
                 ok = True
                 note = "anisotropic gradient2d trilinear LOD rounding tolerance"
-            elif not ok and (name.startswith("w96_") or name.startswith("w97_") or name.startswith("w98_") or name.startswith("w99_") or name.startswith("w100_") or name.startswith("w101_")) and mn <= 0.15 and pct_tmp <= 0.6:
+            elif not ok and (name.startswith("w96_") or name.startswith("w97_") or name.startswith("w98_") or name.startswith("w99_") or name.startswith("w100_") or name.startswith("w101_") or name.startswith("w102_")) and mn <= 0.15 and pct_tmp <= 0.6:
                 ok = True
                 note = "3D perspective triangle silhouette edge tie-breaking (<0.6% px)"
             elif not ok and name == "w98_08_parallax_occlusion_mapping" and mn <= 0.45 and pct_tmp <= 2.2:
@@ -98,6 +98,18 @@ def main():
             elif not ok and name == "w101_08_3d_lines_and_linestrip_gizmo" and mn <= 0.35 and pct_tmp <= 0.5:
                 ok = True
                 note = "3D gizmo line rasterization rule difference (Bresenham vs diamond-exit)"
+            elif not ok and name == "w102_03_cubemap_specular_prefilter_ibl" and mn <= 0.35 and pct_tmp <= 2.5:
+                ok = True
+                note = "3D cubemap mipmap bilinear/seamless edge sub-texel rounding"
+            elif not ok and name == "w102_04_3d_cel_shading_and_hatch" and mn <= 0.35 and pct_tmp <= 0.2:
+                ok = True
+                note = "3D cel-shading discrete step band + silhouette tie-breaking (3/4096 px)"
+            elif not ok and name == "w102_07_3d_dissolve_burn_edge" and mn <= 0.25 and pct_tmp <= 1.2:
+                ok = True
+                note = "3D sin-noise discard/burn-edge threshold tie-breaking (<1.2% px)"
+            elif not ok and name == "w102_09_3d_hologram_scanlines_additive" and mn <= 0.25 and pct_tmp <= 1.8:
+                ok = True
+                note = "3D Fresnel pow + high-freq scanline sin ULP interpolation rounding"
             elif not ok and name == "w97_06_msaa4x_alpha_to_coverage" and mn <= 2.5 and pct_tmp <= 10.0:
                 ok = True
                 note = "4x MSAA alpha-to-coverage dither pattern (Apple GPU vs Vulkan step)"
