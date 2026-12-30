@@ -85,7 +85,7 @@ static const uint32_t MACH_CHANNEL_SERVICE_RETURN = UINT32_C(0x20000000);
 void darwin_mach_release_objects(DarwinAbiState *state, const KernelChannelObjects *objects);
 void darwin_mach_send_once_notify_channel(KernelChannels *channels, uint32_t channel);
 void darwin_mach_discard_moves(DarwinAbiState *state, uint32_t carrier, const void *body, size_t length);
-void darwin_mach_drain_channel_send_once(DarwinAbiState *state, uint32_t channel);
+int darwin_mach_drain_channel_send_once(DarwinAbiState *state, uint32_t channel);
 int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwin, uint32_t carrier,
                                 DarwinMachPacket *packet, uint64_t address, uint32_t padded,
                                 const uint32_t *trailer);

@@ -386,13 +386,19 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
     }
     channel->backup = 0;
     channel->state = KERNEL_CHANNEL_ABORTED;
-    wakeups->aborted = 1;
-    atomic_fetch_add_explicit(&area->notify_seq, 1, memory_order_release);
-    if (atomic_load_explicit(&channel->has_dead_watcher, memory_order_acquire))
+    int dead_watched = atomic_load_explicit(&channel->has_dead_watcher, memory_order_acquire) != 0;
+    if (dead_watched) {
+        wakeups->aborted = 1;
+        wakeups->space_changed = 1;
         atomic_fetch_add_explicit(&area->dead_seq, 1, memory_order_release);
+    }
+    atomic_fetch_add_explicit(&area->notify_seq, 1, memory_order_release);
     atomic_fetch_add_explicit(&area->activity_seq, 1, memory_order_release);
     if (!channel->shut_error) channel->shut_error = shut_error;
-    if (atomic_load_explicit(&area->used_slots, memory_order_relaxed)) {
+    size_t cidx = (size_t)(channel - area->channels);
+    int freed = 0;
+    if (atomic_load_explicit(&area->used_slots, memory_order_relaxed) &&
+        (cidx < KERNEL_CHANNEL_USER_SLOTS || atomic_load_explicit(&channel->queued_count, memory_order_relaxed))) {
         const size_t slot_words = (KERNEL_CHANNEL_SLOTS + 63u) / 64u;
         for (size_t w = 0; w < slot_words; ++w) {
             uint64_t bits = area->used_bitmap[w];
@@ -413,6 +419,7 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
                             slot->reply_channel = 0;
                         }
                         set_slot_state(channels, slot, KERNEL_SLOT_FREE);
+                        freed = 1;
                     } else {
                         set_slot_state(channels, slot, KERNEL_SLOT_REPLIED);
                         slot->error = -LINUX_ENOTCONN;
@@ -444,8 +451,9 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
         }
     }
     channel->pending_backups = 0;
-    wake_slot_waiters(wakeups, area); // freed slots, and waits on the user's record
-    wake_receivers(wakeups, channel, handle);
+    if (freed || cidx < KERNEL_CHANNEL_USER_SLOTS)
+        wake_slot_waiters(wakeups, area); // freed slots, and waits on the user's record
+    if (holders_of(channel)) wake_receivers(wakeups, channel, handle);
 }
 
 // Frees a channel nothing holds or references any more, under the lock.

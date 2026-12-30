@@ -145,10 +145,11 @@ void darwin_mach_discard_moves(DarwinAbiState *state, uint32_t carrier, const vo
     }
 }
 
-void darwin_mach_drain_channel_send_once(DarwinAbiState *state, uint32_t channel) {
-    if (!state->channels || !channel || !kernel_channel_ready(state->channels, channel)) return;
+int darwin_mach_drain_channel_send_once(DarwinAbiState *state, uint32_t channel) {
+    if (!state->channels || !channel || !kernel_channel_ready(state->channels, channel)) return 0;
     unsigned char *buffer = malloc(KERNEL_CHANNEL_PAYLOAD);
-    if (!buffer) return;
+    if (!buffer) return 0;
+    int dropped_objects = 0;
     for (unsigned drained = 0; drained < KERNEL_CHANNEL_SLOTS; ++drained) {
         KernelChannelObjects objects = {0};
         int64_t length = kernel_channel_receive_objects(state->channels, channel, buffer, KERNEL_CHANNEL_PAYLOAD,
@@ -172,6 +173,7 @@ void darwin_mach_drain_channel_send_once(DarwinAbiState *state, uint32_t channel
                             const KernelObjectId *ids = (const KernelObjectId *)((const unsigned char *)view + sizeof(hdr));
                             for (uint32_t j = 0; j < hdr.count; ++j)
                                 kernel_object_inflight_drop(state->channels->objects, ids[j]);
+                            if (hdr.count) dropped_objects = 1;
                         }
                         host_memory_unmap(view, key.key[1]);
                     }
@@ -179,6 +181,7 @@ void darwin_mach_drain_channel_send_once(DarwinAbiState *state, uint32_t channel
                 }
             }
         }
+        if (objects.count) dropped_objects = 1;
         for (uint32_t i = 0; i < objects.count; ++i)
             kernel_object_receipt_drop(state->channels->objects, objects.ids[i]);
         if (length < (int64_t)sizeof(DarwinMachEnvelope)) break;
@@ -192,6 +195,7 @@ void darwin_mach_drain_channel_send_once(DarwinAbiState *state, uint32_t channel
             kernel_channel_sender_drop(state->channels, envelope.reply_channel);
     }
     free(buffer);
+    return dropped_objects;
 }
 
 static int darwin_mach_descriptor_count(const void *body, size_t size, uint32_t *count) {

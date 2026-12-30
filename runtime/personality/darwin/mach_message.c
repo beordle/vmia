@@ -120,11 +120,13 @@ static void darwin_mach_discard_packet(DarwinAbiState *state, const DarwinHost *
 
 void darwin_mach_clear(DarwinAbiState *state, const DarwinHost *darwin, DarwinPort *port) {
     if (port->receiver && darwin->service_receiver_close) darwin->service_receiver_close(port->receiver);
-    int need_reap = port->messages != NULL;
-    while (port->messages) darwin_mach_discard_packet(state, darwin, port);
+    int need_reap = 0;
+    while (port->messages) {
+        if (port->messages->objects.count || port->messages->ext_obj_count) need_reap = 1;
+        darwin_mach_discard_packet(state, darwin, port);
+    }
     if (port->channel_owner && state->channels && port->channel_owner == state->channels->table->self) {
-        need_reap = 1;
-        darwin_mach_drain_channel_send_once(state, port->channel);
+        if (darwin_mach_drain_channel_send_once(state, port->channel)) need_reap = 1;
         kernel_channel_release(state->channels, port->channel, port->channel_owner);
     }
     if (need_reap) kernel_instance_reap_backings(state->memory_instance);
