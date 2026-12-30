@@ -109,8 +109,13 @@ static inline void kernel_rwlock_read_lock(KernelRwLock *l) {
         if (!(seen & barred)) {
             uint32_t mine = (seen + 1) & ~(uint32_t)(owed ? KERNEL_RWLOCK_HANDOFF : 0);
             if (atomic_compare_exchange_weak_explicit(&l->word, &seen, mine, memory_order_acquire,
-                                                      memory_order_relaxed))
+                                                      memory_order_relaxed)) {
+                // The readers its claim held back may come in beside it. Left asleep, they would wait
+                // for a moment without any reader, and readers that overlap need never leave one.
+                if (owed && (mine & (KERNEL_RWLOCK_SLEEPERS | KERNEL_RWLOCK_WAITING)) == KERNEL_RWLOCK_SLEEPERS)
+                    kernel_rwlock_wake(l);
                 return;
+            }
             continue;
         }
         int claimed = owed ? 0 : kernel_rwlock_claim(l, &seen, losses);

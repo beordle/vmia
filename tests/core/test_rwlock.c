@@ -110,6 +110,45 @@ static void handoff(int reading) {
     }
 }
 
+static int take_again(void) { // the write side, if no one has it
+    uint32_t seen = atomic_load(&lock.word);
+    while (!(seen & (KERNEL_RWLOCK_READERS | KERNEL_RWLOCK_WRITER | KERNEL_RWLOCK_HANDOFF)))
+        if (atomic_compare_exchange_weak(&lock.word, &seen, seen | KERNEL_RWLOCK_WRITER)) return 1;
+    return 0;
+}
+
+// Readers the claim held back go in beside the reader it was owed to: they do not wait for a moment
+// without any reader, which readers that overlap need never leave.
+static atomic_int inside;
+static void *stays(void *argument) {
+    (void)argument;
+    kernel_rwlock_read_lock(&lock);
+    atomic_fetch_add(&inside, 1);
+    while (atomic_load(&inside) < 3) usleep(100); // a hang here is the failure
+    kernel_rwlock_read_unlock(&lock);
+    return NULL;
+}
+
+static void readers_behind_a_claim(void) {
+    for (int round = 0; round < WAITED; ++round) {
+        atomic_store(&inside, 0);
+        kernel_rwlock_write_lock(&lock);
+        pthread_t readers[3];
+        for (int i = 0; i < 3; ++i) assert(!pthread_create(&readers[i], NULL, stays, NULL));
+        // Until one of them claims it, or all are in.
+        while (!(atomic_load(&lock.word) & KERNEL_RWLOCK_HANDOFF) && atomic_load(&inside) < 3) {
+            if (!(atomic_load(&lock.word) & KERNEL_RWLOCK_SLEEPERS) || atomic_load(&inside)) {
+                usleep(100);
+                continue;
+            }
+            kernel_rwlock_write_unlock(&lock);
+            if (!take_again()) break; // they are in, or on their way
+        }
+        if (atomic_load(&lock.word) & KERNEL_RWLOCK_WRITER) kernel_rwlock_write_unlock(&lock);
+        for (int i = 0; i < 3; ++i) pthread_join(readers[i], NULL);
+    }
+}
+
 static void *waiting_writer(void *argument) {
     (void)argument;
     for (int i = 0; i < WAITED; ++i) {
@@ -158,6 +197,7 @@ int main(void) {
 
     handoff(0);
     handoff(1);
+    readers_behind_a_claim();
 
     // Barging writers: a writer and a reader that wait each get the lock all the same (a hang here
     // is the failure; check E's time limit ends it).

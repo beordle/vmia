@@ -52,6 +52,7 @@ class Completed:
     stderr: bytes
     duration: float
     stopped: str = ''        # the limit the runner stopped the case for (backends.execute), or ''
+    state: str = ''          # what its processes were doing when it ran out of time (tests/flaky/state.py)
 
 
 @dataclass(frozen=True)
