@@ -2440,6 +2440,11 @@ static GuestFileDescription *parked_call_file(KernelTask *task, unsigned which) 
     return kernel_park_again(task) ? kernel_park_reclaim(task, &call_file_tags[which]) : NULL;
 }
 
+GuestFileDescription *kernel_call_file_kept(const KernelTask *task, unsigned which) {
+    assert(which < sizeof(call_file_tags));
+    return kernel_park_kept(task, &call_file_tags[which]);
+}
+
 int kernel_call_file_use(KernelTask *task, GuestFdTable *table, int fd, unsigned which, GuestFileDescription **out) {
     GuestFileDescription *parked = parked_call_file(task, which);
     if (parked) {
@@ -2461,15 +2466,34 @@ int64_t kernel_call_file_park(KernelTask *task, int was_open, GuestFileDescripti
     return error ? error : result;
 }
 
-static int64_t device_ioctl(GuestFileDescription *description, const GuestMemory *memory,
+// Whether `resource` answers its ioctls itself, guest memory and all (device_ioctl).
+static int answers_ioctls(const GuestFdResource *resource) {
+    return (resource->ops && resource->ops->ioctl_guest) || kernel_gpu_file(resource);
+}
+
+// An ioctl of such a file, which may wait; takes the caller's reference of it.
+static int64_t device_ioctl(KernelFiles *files, GuestFileDescription *description, const GuestMemory *memory,
                              uint32_t request, uint64_t argument) {
     KernelTask *task = kernel_current;
     const GuestFdResource *resource = guest_file_resource(description);
     int was_open = kernel_park_open(task);
-    int64_t result = resource->ops->ioctl_guest(resource->metadata, memory, request, argument);
+    int64_t result = kernel_gpu_file(resource)
+                         ? kernel_gpu_ioctl(resource, memory, files->table, request, argument)
+                         : resource->ops->ioctl_guest(resource->metadata, memory, request, argument);
     result = kernel_call_file_park(task, was_open, description, result);
     guest_file_release(description);
     return result;
+}
+
+// The requests sys_ioctl answers for every file, before the file is asked, and those policy_fd is not
+// asked about.
+static int generic_ioctl(uint32_t request) {
+    switch (request) {
+    case KERNEL_FIOCLEX: case KERNEL_FIONCLEX: case KERNEL_FIONBIO: case KERNEL_FIOASYNC:
+    case KERNEL_FIOSETOWN: case KERNEL_SIOCSPGRP: case KERNEL_FIOGETOWN: case KERNEL_SIOCGPGRP:
+    case KERNEL_FIONREAD: case KERNEL_TIOCGWINSZ: return 1;
+    default: return 0;
+    }
 }
 
 static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
@@ -2504,9 +2528,30 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         {KERNEL_NS_GET_NSTYPE, 0, 0}, {KERNEL_NS_GET_OWNER_UID, 4, 1},
     };
     uint32_t request = (uint32_t)args[1];
+    const GuestFileDescription *kept = kernel_park_again(kernel_current) ? kernel_call_file_kept(kernel_current, 0) : NULL;
+    if (kept && kernel_lock_files_shared(kernel_current)) { // made again beside the others: the same condition
+        const GuestFdResource *own = guest_file_resource(kept);
+        if (!own->ops || !own->ops->concurrent_ioctl) return KERNEL_RESTART_EXCLUSIVE;
+    }
     GuestFileDescription *parked = parked_call_file(kernel_current, 0);
-    if (parked) return device_ioctl(parked, memory, request, args[2]);
+    if (parked) return device_ioctl(files, parked, memory, request, args[2]);
     int fd = (int)args[0];
+    if (kernel_lock_files_shared(kernel_current)) {
+        // Beside the process's other calls only what a file that allows it answers itself; everything
+        // else, the requests below among it, holds the tables alone.
+        GuestFileDescription *description = guest_fd_acquire(files->table, fd);
+        if (!description) return -LINUX_EBADF;
+        const GuestFdResource *own = guest_file_resource(description);
+        if (!own->ops || !own->ops->concurrent_ioctl || !answers_ioctls(own) || generic_ioctl(request)) {
+            guest_file_release(description);
+            return KERNEL_RESTART_EXCLUSIVE;
+        }
+        int error = opened_file_flags(own); // negative: an O_PATH descriptor
+        if (error >= 0) error = policy_open_file(files, KERNEL_POLICY_IOCTL, own, NULL, NULL);
+        if (!error) return device_ioctl(files, description, memory, request, args[2]);
+        guest_file_release(description);
+        return error;
+    }
     const GuestFdResource *resource = guest_fd_get(files->table, fd);
     int current = opened_file_flags(resource);
     if (current < 0) return current;
@@ -2555,19 +2600,13 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         int error = policy_fd(files, KERNEL_POLICY_IOCTL, fd);
         if (error) return error;
     }
-    if (resource->ops && resource->ops->ioctl_guest) {
+    if (answers_ioctls(resource)) {
         GuestFileDescription *description = guest_fd_acquire(files->table, fd);
-        return description ? device_ioctl(description, memory, request, args[2]) : -LINUX_EBADF;
+        return description ? device_ioctl(files, description, memory, request, args[2]) : -LINUX_EBADF;
     }
     if (kernel_ashmem_file(resource)) return kernel_ashmem_ioctl(resource, memory, request, args[2]);
     if (kernel_camera_file(resource)) return kernel_camera_ioctl(resource, memory, request, args[2]);
     if (kernel_audio_file(resource)) return kernel_audio_ioctl(resource, memory, request, args[2]);
-    if (kernel_gpu_file(resource)) {
-        int was_open = kernel_park_open(kernel_current);
-        int64_t gpu_result = kernel_gpu_ioctl(resource, memory, files->table, request, args[2]);
-        kernel_park_close(kernel_current, was_open);
-        return gpu_result;
-    }
     // TIOCGPTPEER makes a descriptor: the core's pseudo-terminals answer it with the caller's table.
     if (request == KERNEL_TIOCGPTPEER && kernel_pty_file(resource)) return kernel_pty_open_peer(resource, args[2], files->table);
     // The interface ioctls, which any socket answers, from the guest's network identity.

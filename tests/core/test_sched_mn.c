@@ -232,6 +232,67 @@ static int check_cpu_budget(void) {
     return ok;
 }
 
+typedef struct {
+    KernelSched *sched;
+    uint32_t worker_id;
+} WorkerArg;
+
+static void *worker_main(void *arg) {
+    WorkerArg *wa = arg;
+    kernel_sched_run_worker(wa->sched, wa->worker_id);
+    return NULL;
+}
+
+// A thread that asks for something over and over, giving its turn up each time, while the one it waits
+// for works: its worker lets go of its CPU between the turns, and comes back when the work is done.
+// With nobody at work its turns follow each other as ever.
+typedef struct {
+    KernelSchedThread *asks, *works;
+    _Atomic int done;
+    int turns, after;
+} Asking;
+
+static KernelSliceEnd asking_slice(void *context, KernelSchedThread *st) {
+    Asking *asking = context;
+    if (st == asking->works) {
+        usleep(100000);
+        atomic_store(&asking->done, 1);
+        return KERNEL_SLICE_GONE;
+    }
+    if (atomic_load(&asking->done)) return ++asking->after < 10000 ? (kernel_sched_give_up(st), KERNEL_SLICE_YIELD) : KERNEL_SLICE_GONE;
+    ++asking->turns;
+    kernel_sched_give_up(st);
+    return KERNEL_SLICE_YIELD;
+}
+
+static int check_rest(void) {
+    KernelSched sched;
+    KernelProcess *process = fresh_process();
+    process->mn_sched = &sched;
+    KernelTask tasks[2] = {{.process = process}, {.process = process}};
+    KernelSchedThread threads[2];
+    Asking asking = {.asks = &threads[1], .works = &threads[0]};
+    TestEnv env = {0};
+    if (pipe(env.wake_pipe)) return 0;
+    const KernelSchedHost host = {.caps = {.can_block = 1, .shared_memory = 1}, .idle = host_idle,
+                                  .wake_poller = host_wake_poller, .context = &env};
+    kernel_sched_init(&sched, &host, asking_slice, &asking);
+    kernel_sched_add(&sched, &threads[0], &tasks[0]);
+    kernel_sched_add(&sched, &threads[1], &tasks[1]);
+    const int64_t began = kernel_clock_monotonic_ns();
+    pthread_t workers[2];
+    WorkerArg args[2] = {{&sched, 0}, {&sched, 1}};
+    for (int i = 0; i < 2; ++i) pthread_create(&workers[i], NULL, worker_main, &args[i]);
+    for (int i = 0; i < 2; ++i) pthread_join(workers[i], NULL);
+    const int64_t took = kernel_clock_monotonic_ns() - began;
+    kernel_sched_destroy(&sched);
+    close(env.wake_pipe[0]), close(env.wake_pipe[1]);
+    // 100 ms of work, at most one turn in 50 us of it; then 10000 turns, which with rests take 500 ms.
+    const int ok = asking.turns <= 2100 && asking.after == 10000 && took < 100 * MS + 400 * MS;
+    if (!ok) fprintf(stderr, "%d turns beside the work, %d after it, %lld ms\n", asking.turns, asking.after, (long long)(took / MS));
+    return ok;
+}
+
 static KernelSliceEnd run_slice(void *ctx, KernelSchedThread *st) {
     TestEnv *env = ctx;
     MockThread *mt = (MockThread *)st;
@@ -282,17 +343,6 @@ static KernelSliceEnd run_slice(void *ctx, KernelSchedThread *st) {
     return KERNEL_SLICE_GONE;
 }
 
-typedef struct {
-    KernelSched *sched;
-    uint32_t worker_id;
-} WorkerArg;
-
-static void *worker_main(void *arg) {
-    WorkerArg *wa = arg;
-    kernel_sched_run_worker(wa->sched, wa->worker_id);
-    return NULL;
-}
-
 static void on_watch_fire(KernelSchedWatch *w) {
     (void)w;
 }
@@ -318,6 +368,10 @@ int main(void) {
     }
     if (!check_signal_while_parking()) {
         fprintf(stderr, "a signal sent just before parking did not wake the waiter\n");
+        return 1;
+    }
+    if (!check_rest()) {
+        fprintf(stderr, "a thread that gives its turns up kept its worker's CPU from the one at work\n");
         return 1;
     }
     TestEnv env = {0};

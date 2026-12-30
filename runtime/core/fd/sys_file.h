@@ -90,6 +90,8 @@ int64_t kernel_files_transfer(KernelFiles *files, GuestFileDescription *file, co
 // while the call waits changes nothing for it. `which` tells a call's files apart: 0 for its only
 // one or a copy's source, 1 for a copy's target.
 struct KernelTask;
+// Without taking it: what the park of the task's call keeps as its file `which`, or NULL.
+GuestFileDescription *kernel_call_file_kept(const struct KernelTask *task, unsigned which);
 int kernel_call_file_use(struct KernelTask *task, GuestFdTable *table, int fd, unsigned which,
                          GuestFileDescription **out);
 // Has the park keep `file` as the call's file `which`, for its run again.

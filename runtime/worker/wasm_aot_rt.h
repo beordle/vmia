@@ -132,13 +132,17 @@ struct WasmAotGlobalCache;
 // (wasm_aot_jumps_name_ahead). Code of either kind looks its jumps up here (IrWasmContext.jumps) and
 // so goes on in the other without its caller. IrWasmJump.reserved says which kind an entry is
 // (WASM_JUMP_AHEAD) and, of a live one, the generation its module came with (mt_gen).
-enum { WASM_JUMP_AHEAD = INT32_MIN };
+// WASM_JUMP_CLEARED: a cell without a block that had an image's while another worker's code may have
+// read it. What a helper worker names does not go there (wasm_aot_jumps_name_ahead_mt): that code
+// would call the new block for the old one's address.
+enum { WASM_JUMP_AHEAD = INT32_MIN, WASM_JUMP_CLEARED = 1 << 30 };
 typedef struct WasmAotJumps {
     WasmJitDeps *deps; // only allocated for cross-instance replay
     IrWasmJump *entries;
     uint32_t mask;
     uint32_t count;
     uint32_t ahead; // of those, images' (WASM_JUMP_AHEAD)
+    uint32_t mt_ahead; // images' in `mt_entries`, some of which `entries` may have had no cell for
     uint32_t alloc_gen;
     uint64_t pc_tags; // the bits of the guest's pcs that are not an address (CrossGuest.pc_tags)
     uint64_t min_pc;
@@ -227,6 +231,7 @@ typedef struct WasmAotLiveCode {
     WasmAotLiveMod *mods;
     uint32_t count, capacity;
     uint64_t bytes, peak, budget;
+    uint64_t wanted; // what a module needed that had no room (wasm_aot_live_room), or 0: worker 0's
     uint64_t made, collected, evicted, reclaims; // modules made, let go of unnamed, evicted named
     void (*released)(uint32_t base, uint32_t functions); // the worker's records of those slots
 #ifdef __wasm_atomics__
@@ -268,6 +273,13 @@ static inline uint32_t wasm_aot_jumps_lookup_mt(const WasmAotJumps *j, uint64_t 
     return e ? e->function : 0;
 }
 void wasm_aot_live_sync_mt(WasmAotGlobalCache *gc, uint32_t min_ack);
+// wasm_aot_jumps_name_ahead by a helper worker, whose compiled code and other workers' may be reading
+// the tables: into free cells of them as they are. A table that is full takes it later, when worker 0
+// has made it larger; until then the block is looked for again. Nor when *generation is no longer
+// `as_of`, what it was before the function was looked up: its image may have been retired since, and
+// the tables cleared of its functions (wasm_aot_jumps_forget_ahead) by who saw the new generation.
+void wasm_aot_jumps_name_ahead_mt(WasmAotJumps *j, uint64_t pc, uint32_t function, uint64_t pc_delta,
+                                  const _Atomic uint32_t *generation, uint32_t as_of);
 #endif
 
 static inline uint32_t wasm_aot_edge_slot(uint64_t from, uint64_t to) {
@@ -368,10 +380,14 @@ enum { WASM_AOT_LIVE_BUDGET_MAX_MIB = 4096 };
 int wasm_aot_live_start(WasmAotGlobalCache *gc, void (*released)(uint32_t, uint32_t), const char *who);
 // A process's jump table, which may name the live code's slots from now on until it is destroyed.
 void wasm_aot_jumps_attach(WasmAotJumps *j, WasmAotGlobalCache *gc);
-// Room for a module whose encoding has `bytes` (letting go of others, which can take entries out
-// of any attached jump table), then once the embedder placed it, its slots. Only where no live
-// code is on the stack: the dispatcher, or a synchronous call of the embedder before a step.
-void wasm_aot_live_reserve(WasmAotGlobalCache *gc, uint64_t bytes);
+// Whether a module whose encoding has `bytes` has room; once the embedder placed it, its slots
+// (wasm_aot_live_add). Without room it is not made now, and wasm_aot_live_reclaim makes the room for
+// the next: it lets go of others, which can take entries out of any attached jump table, and waits
+// for the other workers to leave live code, who may be waiting for an address space's lock there. So
+// the caller holds none (wasm_aot_reading_begin calls it before it takes one), and no live code is
+// on its stack: the dispatcher, or a synchronous call of the embedder before a step.
+int wasm_aot_live_room(WasmAotGlobalCache *gc, uint64_t bytes);
+void wasm_aot_live_reclaim(WasmAotGlobalCache *gc);
 void wasm_aot_live_add(WasmAotGlobalCache *gc, uint32_t base, uint32_t functions, uint64_t bytes);
 
 // Worker 0 around each slice it runs: between the two it may read any attached jump table's
@@ -576,7 +592,6 @@ static inline int wasm_aot_fast_syscall_ok_x86_64(uint64_t nr, uint64_t arg0, ui
     case 302: // prlimit64
     case 309: // getcpu
     case 318: // getrandom
-    case 324: // membarrier
     case 332: // statx
     case 334: // rseq
     case 439: // faccessat2
@@ -668,7 +683,6 @@ static inline int wasm_aot_fast_syscall_ok_aarch64(uint64_t nr, uint64_t arg1, u
     case 223: // fadvise64
     case 261: // prlimit64
     case 278: // getrandom
-    case 283: // membarrier
     case 291: // statx
     case 293: // rseq
     case 439: // faccessat2

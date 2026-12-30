@@ -347,6 +347,13 @@ void kernel_process_group_exit(KernelProcess *process) {
 
 static void default_action(KernelProcess *process, int signal) {
     if (ignored_by_default(signal) || group_exiting(process)) return;
+    // As strace's "+++ killed by", whichever calls are traced: nothing else says why the process is gone.
+    if (!stops_by_default(signal) && linux_trace_mask()) {
+        char line[96];
+        snprintf(line, sizeof line, "[trace:sig %d] signal %d ends process %d\n",
+                 kernel_current ? (int)kernel_current->tid : 0, signal, (int)process->pid);
+        fputs(line, stderr);
+    }
     if (!stops_by_default(signal)) kernel_process_robust_exit(process);
     if (!stops_by_default(signal) && kernel_vfork_active(process)) kernel_vfork_kill(process, signal);
     else if (stops_by_default(signal) || !process->host->proc->end_alone || !process->host->proc->end_alone(process, signal)) {
@@ -832,7 +839,7 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
     int error = process->abi->signal_frame_push(process->memory, regs, &delivery);
     if (error) {
         // Why the thread is about to end with SIGSEGV (force_sigsegv), which nothing else says.
-        if (linux_trace_mask() & TRACE_CAT_SIG)
+        if (linux_trace_mask())
             fprintf(stderr, "[trace:sig %d] no frame for signal %d (error %d, sp %#llx, altstack %#llx+%#llx%s): SIGSEGV\n",
                     task->tid, signal, error, (unsigned long long)process->abi->stack_pointer(regs),
                     (unsigned long long)task->altstack.ss_sp, (unsigned long long)task->altstack.ss_size,
@@ -1126,6 +1133,12 @@ static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info) {
     if (!regs || !delivers(process) || signal < 1 || signal > 64 || task->exiting) return;
     task->regs = NULL;
     int blocked = (task->signal_mask & signal_bit(signal)) != 0;
+    // As strace's "--- SIGSEGV {...} ---": what the thread did that it is sent, and whether it may
+    // take it (a blocked or ignored one ends the process). Whichever calls are traced, as strace's.
+    if (linux_trace_mask())
+        fprintf(stderr, "[trace:sig %d] fault: signal %d code %d address %#llx at %#llx, sp %#llx%s\n", task->tid, signal,
+                info->ssi_code, (unsigned long long)info->ssi_addr, (unsigned long long)process->abi->program_counter(regs),
+                (unsigned long long)process->abi->stack_pointer(regs), blocked ? ", blocked" : "");
     if (blocked || kernel_signal_action(process, signal)->handler == KERNEL_SIG_IGN) {
         set_action(process, signal, (LinuxSigAction){0});
         if (blocked) kernel_signal_swap_mask(task, task->signal_mask & ~signal_bit(signal));
@@ -1448,6 +1461,9 @@ static int64_t sigreturn(KernelTask *task, int legacy) {
     if (failed) {
         // A frame that cannot be read back (or holds state the CPU would refuse) ends the thread;
         // what it says of the mask and the alternate stack is not to be trusted either.
+        if (linux_trace_mask())
+            fprintf(stderr, "[trace:sig %d] no frame to return from at sp %#llx (error %d): SIGSEGV\n", task->tid,
+                    (unsigned long long)process->abi->stack_pointer(regs), failed);
         kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
         set_action(process, SIGSEGV_, (LinuxSigAction){0});
         default_action(process, SIGSEGV_);

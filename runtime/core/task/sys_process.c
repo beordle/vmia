@@ -1,4 +1,5 @@
 #include "abi/guest_abi.h"
+#include "core/task/membarrier.h"
 #include "core/task/policy.h"
 #include "core/tty/pty.h"
 #include "core/task/sys_process.h"
@@ -284,6 +285,7 @@ static void exec_credentials(KernelTask *task, const KernelExec *program) {
 void kernel_process_exec(KernelTask *task, const KernelExec *program) {
     if (task->record.log) record_step(task, REC_EXEC, 0);
     kernel_perf_exec(task); // enable_on_exec (core/perf/perf.h)
+    kernel_membarrier_on_exec(task->process);
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) {
         exec_credentials(task, program);

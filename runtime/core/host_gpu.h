@@ -52,8 +52,8 @@ typedef struct HostGpu {
     int (*context_create)(void *ctx, uint32_t context, uint32_t capset, const char *name);
     void (*context_destroy)(void *ctx, uint32_t context);
     // A resource whose guest copy (its backing) is the `size` bytes at `backing`, memory of this
-    // process that stays valid until resource_destroy. The device keeps it coherent with the guest's
-    // mappings around transfers (core/host_memory.h).
+    // process that stays valid until resource_destroy was carried out (`after`). The device keeps it
+    // coherent with the guest's mappings around transfers (core/host_memory.h).
     int (*resource_create)(void *ctx, uint32_t resource, const HostGpuResource *info, void *backing, uint64_t size);
     // A resource that `context`'s commands `commands` make as their blob `blob`, a buffer whose bytes
     // the guest writes and reads while the GPU uses it (GL's persistent, coherent mappings). They are
@@ -63,6 +63,10 @@ typedef struct HostGpu {
     int (*blob_create)(void *ctx, uint32_t context, uint32_t resource, const void *commands, uint32_t commands_size,
                        uint64_t blob, void *backing, uint64_t size);
     void (*resource_destroy)(void *ctx, uint32_t resource);
+    // Calls then(of) once all that was asked before is carried out, on whatever thread that is: a
+    // host that queues what has no answer still reads the backing of a resource that was let go of.
+    // NULL: the host queues nothing, and the device goes on by itself.
+    void (*after)(void *ctx, void (*then)(void *of), void *of);
     // Whether `context`'s commands may name `resource` (a resource is attached when one of the
     // context's files has a handle of it).
     void (*context_attach)(void *ctx, uint32_t context, uint32_t resource);
@@ -73,7 +77,7 @@ typedef struct HostGpu {
     int (*transfer)(void *ctx, uint32_t context, uint32_t resource, int to_host, uint32_t level, const HostGpuBox *box,
                     uint64_t offset, uint32_t stride, uint32_t layer_stride);
     // Runs `size` bytes of `context`'s commands, then fence `fence` (increasing for the device):
-    // retired once what came before it is done.
+    // retired once what came before it is done. With an error `fence` is not used: the next has it.
     int (*submit)(void *ctx, uint32_t context, const void *commands, uint32_t size, uint64_t fence);
     // The highest fence retired, after it looked for what retired since it was last asked.
     uint64_t (*retired)(void *ctx);

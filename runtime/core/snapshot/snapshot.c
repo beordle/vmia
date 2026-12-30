@@ -1666,6 +1666,8 @@ static int put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
     snapshot_put_u32(out, save->memory->memory->default_flags);
     // Grown: chroot directory path in the unchrooted mount table (empty when not chrooted).
     snapshot_put_string(out, root_path);
+    // Grown: what it registered for with membarrier; a writer without it refused the call.
+    snapshot_put_u32(out, atomic_load(&process->membarriers));
     snapshot_end(out);
     // The hard RLIMIT_NOFILE the process has (its record's, else the instance's), which a process
     // table of version 9 does not carry (snapshot_process_table.c), in a section a reader that does
@@ -2908,6 +2910,7 @@ static int restore_process(KernelSnapshotRestore *restore, RestoreState *state, 
     if (snapshot_more(in)) default_flags = snapshot_get_u32(in) & GUEST_LOCKED;
     state->root_path[0] = 0;
     if (snapshot_more(in)) snapshot_get_string(in, state->root_path, sizeof(state->root_path));
+    atomic_store(&process->membarriers, snapshot_more(in) ? snapshot_get_u32(in) : 0);
     if (error || in->error) return FAIL(restore, error ? error : in->error, "the snapshot's process record is damaged");
     if (restore->memory) restore->memory->memory->default_flags = default_flags;
     // The memory is back: a page of a version this build keeps is kept again (it is off until then).

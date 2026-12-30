@@ -34,6 +34,7 @@
 #include "core/task/task.h"
 #include "core/task/call_memory.h"
 #include "core/task/seccomp.h"
+#include "core/task/membarrier.h"
 #include "core/task/syscall_user_dispatch.h"
 #include "core/task/observe.h"
 #include "core/task/ptrace.h"
@@ -390,6 +391,7 @@ static int64_t memfd_create(KernelTask *task, const uint64_t args[6]) {
 static int64_t ioctl_guest(KernelTask *task, const uint64_t args[6]) {
     uint32_t request = (uint32_t)args[1];
     if (request == GUEST_TEST_IOCTL_HOST_HANDLE || request == GUEST_TEST_IOCTL_IMPORT) {
+        if (kernel_lock_files_shared(task)) return KERNEL_RESTART_EXCLUSIVE;
         GuestTestImport import = {0};
         if (request == GUEST_TEST_IOCTL_IMPORT &&
             guest_copy_in(task->process->memory, args[2], &import, sizeof(import)))
@@ -1471,8 +1473,9 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 441: return (GuestSyscallResult){.value = epoll_wait_guest(task, args, 8, EPOLL_PWAIT2)};
     case 437: return (GuestSyscallResult){.value = file_call(task, KFILE_OPENAT2, args)};
     case 452: return (GuestSyscallResult){.value = file_call(task, KFILE_FCHMODAT, args)};
+    case 283:
+        return (GuestSyscallResult){.value = kernel_sys_membarrier(task, (int32_t)args[0], (uint32_t)args[1])};
     // Explicitly unsupported modern syscalls with safe libc fallbacks:
-    case 283: // membarrier
     case 293: // rseq
     case 425: // io_uring_setup
     default:
@@ -1793,8 +1796,9 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 441: return (GuestSyscallResult){.value = epoll_wait_guest(task, args, 4, EPOLL_PWAIT2)};
     case 437: return (GuestSyscallResult){.value = file_call(task, KFILE_OPENAT2, args)};
     case 452: return (GuestSyscallResult){.value = file_call(task, KFILE_FCHMODAT, args)};
+    case 324:
+        return (GuestSyscallResult){.value = kernel_sys_membarrier(task, (int32_t)args[0], (uint32_t)args[1])};
     // Explicitly unsupported modern syscalls with safe libc fallbacks:
-    case 324: // membarrier
     case 334: // rseq
     case 425: // io_uring_setup
     default:

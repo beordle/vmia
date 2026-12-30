@@ -93,6 +93,7 @@
 #include "core/audio/dsp.h"
 #include "core/gpu/virtgpu.h"
 #include "host/gles/host_gles.h"
+#include "host/common/gpu_home.h"
 #include "host/virgl/host_gpu_virgl.h"
 #include "host/wasm/audio.h"
 #include "host/wasm/gl.h"
@@ -113,6 +114,7 @@
 #include "worker/wasm_aot_rt.h"
 #include "worker/wasm_fast_path.h"
 #include "host/nommu/host_system.h"
+#include "host/wasm/home.h"
 #include "host/wasm/net_look.h"
 
 #include <stdarg.h>
@@ -172,6 +174,7 @@ typedef struct {
 } NativeWasmSignal;
 
 // A guest thread. `sched` is first: the scheduler's record is the thread's.
+enum { UNHELD_SLOTS = 256 }; // WasmThread.unheld
 typedef struct WasmThread {
     KernelSchedThread sched;
     KernelTask task;
@@ -191,7 +194,14 @@ typedef struct WasmThread {
     WasmHostThread host; // interrupted (a safe point before it runs on), and its CPU time
     uint64_t clear_child_tid;
     IrWasmContext aot_ctx;
-    uint64_t compiled_blocks; // run in compiled code
+    // What ran since it began (vmia_threads): blocks in compiled code, the entries of it from here,
+    // and blocks interpreted.
+    uint64_t compiled_blocks, compiled_runs, interpreted_blocks;
+    // Addresses (with the mode in bit 63) no image had a block for as of `as_of` (aot_as_of): most are
+    // blocks of the live JIT, entered again and again, and asking every image takes longer than many
+    // a block runs.
+    struct { uint64_t pc, as_of; } unheld[UNHELD_SLOTS];
+    uint32_t looked_up_as_of; // aot.generation before the last look for an image's block (name_ahead)
     X86Misfits misfits;
     uint64_t aot_ctx_gen;
     int aot_ctx_valid;
@@ -254,6 +264,7 @@ struct WasmProcess {
     uint64_t serial;          // which process it is to the block cache (IrCacheHost.owner)
     _Atomic uint64_t generation; // the changes of its mappings (exec_invalidate), for the blocks kept
     WasmQuiesce quiesce;      // its threads in guest code, and a fork that keeps them out (fork_quiesce)
+    _Atomic uint32_t aot_changes; // of its mappings the images are looked up by (WasmThread.unheld)
     uint64_t ro_gen;          // bumped only when a mapping change overlaps an active RO dependency
     // Its code that the image made ahead of time has (or a profile records): mappings of files
     // known by their content, and where the blocks of the image are in the table (the jump cache).
@@ -339,6 +350,10 @@ static struct {
     HostDisplayCallbacks x11_cb;
     HostGles *gles; // --gpu: GLES 3.0 command-stream forwarding (WebGL2 / WebGPU)
     HostVk *vk;     // --gpu: Vulkan 1.1 compute command-stream forwarding (WebGPU)
+    HostGpuHome *gpu_home; // --gpu: what the guest asks of the GPU goes to the first worker
+    // --gui: how the display shows a window's texture, once the GPU has carried out what drew it.
+    void (*present_gpu)(void *ctx, uint32_t win_id, uint32_t resource, int32_t width, int32_t height, int32_t scale,
+                        int has_alpha);
     // The interpreted blocks of every process (one wasm thread runs them all: no lock). A block is
     // made from code bytes alone, so a process uses one another lifted (a forked shell, a program
     // that another process runs too) once its own code there is the same (IrCacheHost.owner).
@@ -351,7 +366,6 @@ static struct {
     KernelMutex aot_lock;
     KernelCond mt_start_cond;
     _Atomic int mt_ready;
-    _Atomic int mt_wake_w0;
     _Atomic int mt_pause_req;
     _Atomic int mt_active_helpers;
     uint32_t mt_worker_count;
@@ -402,6 +416,7 @@ static WasmProcess *process_of(const KernelProcess *process) {
 static void aot_finish(void);
 
 static _Thread_local uint32_t tls_worker_id;
+static _Thread_local int tls_parked_native; // the slice parked its thread on host sockets
 static _Thread_local int tls_lazy_pending; // per-worker: async snapshot_read or image_read returned -LINUX_EAGAIN
 
 // The instance is over: its first process ended with `status` (as a shell reports it).
@@ -545,6 +560,7 @@ static struct {
     size_t image_count;
     uint32_t module_count; // of every image
     _Atomic uint32_t generation;   // bumped when an image comes or goes: mappings look again
+    _Atomic uint32_t changes; // modules that came (WasmThread.unheld)
     uint32_t retire_gen;   // bumped only on retire: forces jump-cache clear across processes
     // What was replaced or retired (aot_leave): `leaving` goes once every worker that was in a slice
     // when it was put there has left that slice (its number in `since`), `next` after it.
@@ -883,6 +899,7 @@ WASM_EXPORT("vmia_aot_module") int64_t vmia_aot_module(int number, uint32_t modu
 
 // The embedder has put module `module` into the blocks' table at `base` (0: it could not).
 static void aot_module_set_ready(AotImage *im, uint32_t local, uint32_t base, int async_ready) {
+    ++aot.changes;
     im->modules[local].state = base ? MODULE_READY : MODULE_FAILED;
     im->modules[local].base = base;
     if (base) {
@@ -1482,6 +1499,7 @@ static void musl_init(MuslEntries *d, const KernelImageFs *image) {
 
 // Under aot_mt_lock. 0, or -1 without memory.
 static int add_mapping(WasmProcess *self, const AotMapping *mapping) {
+    ++self->aot_changes;
     if (self->aot_map_count == self->aot_map_capacity) {
         size_t capacity = self->aot_map_capacity ? 2 * self->aot_map_capacity : 8;
         AotMapping *grown = realloc(self->aot_maps, capacity * sizeof(*grown));
@@ -1601,6 +1619,7 @@ static void code_forget_jumps(WasmCode *code) {
 static void code_changed(void *context, uint64_t start, uint64_t size) {
     WasmProcess *self = context;
     aot_mt_lock();
+    ++self->aot_changes;
     uint64_t end = start + size;
     if (start < self->musl_text + worker.musl.size && end > self->musl_text) self->musl_text = 0;
     size_t kept = 0;
@@ -2649,6 +2668,14 @@ static int new_images_touch_process(const WasmProcess *self, uint32_t since) {
     return 0;
 }
 
+// Changes with everything that may give an address an image's block that had none: an image or a
+// module that comes, a mapping of the process that does or changes. Not 0 once there is an image.
+static uint64_t aot_as_of(const WasmProcess *self) {
+    return (uint64_t)(atomic_load_explicit(&aot.generation, memory_order_acquire) +
+                      atomic_load_explicit(&aot.changes, memory_order_acquire)) << 32 |
+           atomic_load_explicit(&self->aot_changes, memory_order_acquire);
+}
+
 // The table's function of an image's block at `pc`, or 0: none, or not loaded yet.
 static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_t *delta_out) {
     WasmCode *code = &self->code[compat];
@@ -2767,8 +2794,8 @@ static void jit_released(uint32_t base, uint32_t functions) {
 
 #ifdef __wasm_atomics__
 static void mt_jit_quiesce_begin(void) {
-    atomic_store_explicit(&worker.mt_jit_mutating, 1, memory_order_release);
-    while (atomic_load_explicit(&worker.mt_live_active, memory_order_acquire) > 0) {}
+    atomic_store_explicit(&worker.mt_jit_mutating, 1, memory_order_seq_cst);
+    while (atomic_load_explicit(&worker.mt_live_active, memory_order_seq_cst) > 0) {}
 }
 static void mt_jit_quiesce_end(void) {
     atomic_store_explicit(&worker.mt_jit_mutating, 0, memory_order_release);
@@ -2893,11 +2920,11 @@ static void prepare_context(WasmThread *t, void *state) {
 
 // Where compiled code of one mode looks up its jumps (IrWasmContext.jumps): on worker 0 the process's
 // one table of the mode, so that the live JIT's code goes on in the images' and the images' in the live
-// JIT's. A helper worker's has the images' alone, or for the live JIT's code (`live`) what of it every
-// worker's table has.
+// JIT's. A helper worker's (`live`: it is in live_enter) has of it what every worker's table has; or,
+// while worker 0 changes that, the images' alone.
 static const IrWasmJump *code_table(const WasmCode *code, int live, uint32_t *mask) {
 #ifdef __wasm_atomics__
-    if (tls_worker_id != 0 && live) return *mask = code->live_jumps.mt_mask, code->live_jumps.mt_entries;
+    if (tls_worker_id != 0 && live && code->live_jumps.mt_entries) return *mask = code->live_jumps.mt_mask, code->live_jumps.mt_entries;
 #else
     (void)live;
 #endif
@@ -2922,6 +2949,44 @@ static void give_tables(WasmThread *t, int live) {
     t->aot_ctx.other_mask = mask;
 }
 
+// The process's one table of the mode has the image's block at `pc` from now on; `as_of` is
+// aot.generation as it was before the block was looked up.
+static void name_ahead(WasmCode *code, uint64_t pc, uint32_t function, uint64_t delta, uint32_t as_of) {
+#ifdef __wasm_atomics__
+    if (tls_worker_id != 0) {
+        wasm_aot_jumps_name_ahead_mt(&code->live_jumps, pc, function, delta, &aot.generation, as_of);
+        return;
+    }
+#endif
+    (void)as_of; // worker 0 alone retires images
+    wasm_aot_jumps_name_ahead(&code->live_jumps, pc, function, delta);
+}
+
+// Whether this worker may look into the process's jump tables with the live JIT's blocks, and run
+// them, until live_leave: worker 0, which alone changes them, always; a helper worker unless worker 0
+// is about to (mt_jit_quiesce_begin, which waits for those that are in).
+static int live_enter(void) {
+    if (!live_jit()) return 0;
+#ifdef __wasm_atomics__
+    if (tls_worker_id != 0) {
+        if (atomic_load_explicit(&worker.mt_jit_mutating, memory_order_relaxed)) return 0;
+        atomic_fetch_add_explicit(&worker.mt_live_active, 1, memory_order_seq_cst);
+        if (!atomic_load_explicit(&worker.mt_jit_mutating, memory_order_seq_cst)) return 1;
+        atomic_fetch_sub_explicit(&worker.mt_live_active, 1, memory_order_release);
+        return 0;
+    }
+#endif
+    return 1;
+}
+
+static void live_leave(int entered) {
+#ifdef __wasm_atomics__
+    if (entered && tls_worker_id != 0) atomic_fetch_sub_explicit(&worker.mt_live_active, 1, memory_order_release);
+#else
+    (void)entered;
+#endif
+}
+
 // The jump cache has the block that the code which ran had to search for (IrWasmContext.unnamed).
 static void aot_name_jump(WasmThread *t) {
     WasmProcess *self = t->process;
@@ -2931,19 +2996,20 @@ static void aot_name_jump(WasmThread *t) {
     int mode = is_cross(self) ? 0 : (int)t->aot_ctx.unnamed_compat;
     WasmCode *code = &self->code[mode];
     if (is_cross(self) || (tls_worker_id == 0 && wasm_aot_jumps_lookup(&code->live_jumps, pc))) return;
-    uint32_t function = aot_function(self, pc, mode, &delta); // a helper worker's table has it by this
-    if (function && tls_worker_id == 0) wasm_aot_jumps_name_ahead(&code->live_jumps, pc, function, delta);
+    const uint32_t as_of = atomic_load(&aot.generation);
+    uint32_t function = aot_function(self, pc, mode, &delta); // the images' own table has it by this
+    if (function) name_ahead(code, pc, function, delta, as_of);
 }
 
 // Runs the image's block at t->s.rip (`function`), and what it goes on in, for at most `fuel` blocks
-// (*ran: how many). The X86ExitKind, or AOT_INTERPRET.
-static int aot_run(WasmThread *t, uint32_t function, uint64_t pc_delta, int fuel, int *ran) {
+// (*ran: how many); `live`: it is in live_enter. The X86ExitKind, or AOT_INTERPRET.
+static int aot_run(WasmThread *t, uint32_t function, uint64_t pc_delta, int live, int fuel, int *ran) {
     WasmProcess *self = t->process;
     int mode = thread_mode(t);
     uint64_t entry_pc = t->s.rip;
-    if (tls_worker_id == 0) wasm_aot_jumps_name_ahead(&self->code[mode].live_jumps, entry_pc, function, pc_delta);
+    if (live || tls_worker_id == 0) name_ahead(&self->code[mode], entry_pc, function, pc_delta, t->looked_up_as_of);
     prepare_context(t, &t->s);
-    give_tables(t, 0);
+    give_tables(t, live);
     t->aot_ctx.pc_delta = pc_delta;
     aot_running = self;
     aot_running_thread = t;
@@ -2958,7 +3024,7 @@ static int aot_run(WasmThread *t, uint32_t function, uint64_t pc_delta, int fuel
     SpaceMmGuard mm_g = space_mm_lock(&t->task, KSYS_LOCK_MM_READ);
     if (!t->aot_ctx_valid || t->aot_ctx_gen != proc_ctx_gen(self)) {
         prepare_context(t, &t->s);
-        give_tables(t, 0);
+        give_tables(t, live);
     }
     aot_call_import(function, &t->aot_ctx, fuel);
     space_mm_unlock(&t->task, mm_g);
@@ -3278,8 +3344,8 @@ WASM_EXPORT("vmia_jit_replay") int vmia_jit_replay(const JitReceipt *m, uint32_t
     int done = 0;
     if (n == functions && !wasm_aot_reading_begin(&reading, jumps, &p->process, &deps)) {
         unsigned char digest[SHA256_DIGEST_BYTES];
-        if (jit_digest(p, m, functions, &deps, digest) && !memcmp(m->digest, digest, sizeof digest)) {
-            wasm_aot_live_reserve(&worker.live_gcache, bytes);
+        if (jit_digest(p, m, functions, &deps, digest) && !memcmp(m->digest, digest, sizeof digest) &&
+            wasm_aot_live_room(&worker.live_gcache, bytes)) {
             uint32_t base = wasm_aot_jit_import(NULL, 0, functions);
             if (base) {
                 wasm_aot_live_add(&worker.live_gcache, base, functions, bytes);
@@ -3722,9 +3788,104 @@ static int park_on_async_io(WasmThread *t) {
     return KERNEL_SLICE_PARKED;
 }
 
+// ---- The first worker's calls (host/wasm/home.h) ---------------------------------------------------
+
+int wasm_at_home(void) { return tls_worker_id == 0; }
+
+void wasm_home_wanted(void) {
+#ifdef __wasm_atomics__
+    atomic_store_explicit(&worker.preempt[0], 1, memory_order_release); // a guest thread it runs
+    kernel_cond_broadcast(&worker.sched.wakeup); // what an idle worker sleeps on (vmia_mt_wake_word)
+#endif
+}
+
+#ifdef __wasm_atomics__
+// How long a thread stays by the first worker after a call that needed it. One that draws calls the
+// GPU many times a frame, and going there each time would cost more than it gains; one that has
+// stopped goes where there is room.
+enum { HOME_STAY_NS = 10 * 1000 * 1000 };
+
+// Whether the call reaches what only the first worker's JavaScript has: the GPU, the relay's
+// streams, or a WebAssembly program to compile. By what the descriptor is, not by the call alone: a
+// program's files, pipes and local sockets are any worker's.
+static int call_needs_home(WasmThread *t) {
+    enum { NONE, ANY, GPU, NET, NET_SENDS, NET_PAIR } kind = NONE; // what its descriptor may be
+    const GuestSyscall *call = &t->call;
+    uint64_t nr = call->number;
+    if (is_cross(t->process)) {
+        if (t->process->process.abi->machine == GUEST_AARCH32) nr = kernel_compat_native_number(GUEST_AARCH32, nr);
+        switch (nr) {
+        case 221: case 281: return 1; // execve, execveat
+        case 29: kind = GPU; break;   // ioctl
+        case 63: case 64: case 65: case 66: case 207: case 209: case 210: case 212: case 243: kind = NET; break;
+        case 203: case 206: case 211: case 269: kind = NET_SENDS; break;
+        case 71: case 76: kind = NET_PAIR; break; // sendfile, splice
+        default: return 0;
+        }
+    } else {
+        switch (nr) {
+        case 59: case 322: return 1; // execve, execveat
+        case 16: kind = GPU; break;  // ioctl
+        case 0: case 1: case 19: case 20: case 45: case 47: case 48: case 55: case 299: kind = NET; break;
+        case 42: case 44: case 46: case 307: kind = NET_SENDS; break;
+        case 40: case 275: kind = NET_PAIR; break; // sendfile, splice
+        default: return 0;
+        }
+    }
+    int gpu = worker.instance.instance.gpu != NULL;
+    if (kind == GPU ? !gpu && !wasm_net_has_relayed() : kind != NET_SENDS && !wasm_net_has_relayed()) return 0;
+    int needs = 0;
+    kernel_lock_acquire(&t->task, KSYS_LOCK_FILE);
+    const int fds[2] = {(int)call->args[0], nr == 71 || nr == 40 ? (int)call->args[1] : (int)call->args[2]};
+    for (int i = 0; !needs && i < (kind == NET_PAIR ? 2 : 1); ++i) {
+        // The file the call's park kept, whatever the descriptor has become; or a reference of this
+        // one, for a close beside this call may let go of the table's.
+        GuestFileDescription *kept = t->parked ? kernel_call_file_kept(&t->task, (unsigned)i) : NULL;
+        GuestFileDescription *own = kept ? NULL : guest_fd_acquire(&t->process->files, fds[i]);
+        if (!kept && !own) continue;
+        const GuestFdResource *file = guest_file_resource(kept ? kept : own);
+        const uint32_t request = (uint32_t)call->args[1];
+        needs = kind == GPU && kernel_gpu_file(file)
+                    ? kernel_gpu_ioctl_answers(request) ||
+                          (kernel_gpu_ioctl_submits(request) && host_gpu_home_full(worker.gpu_home))
+                    : wasm_net_needs_home(file, kind == NET_SENDS);
+        if (own) guest_file_release(own);
+    }
+    kernel_lock_release(&t->task);
+    return needs;
+}
+
+// Brings a thread whose call needs the first worker there, and keeps it a while. Nonzero: this is
+// another worker, and the call is made there.
+static int go_home(WasmThread *t) {
+    if (!atomic_load_explicit(&worker.mt_ready, memory_order_relaxed) || !call_needs_home(t)) return 0;
+    kernel_sched_pin_until(&t->sched, 0, kernel_clock_monotonic_ns() + HOME_STAY_NS);
+    return tls_worker_id != 0;
+}
+#endif
+
+// Whether the call may have changed what the process's addresses are: mmap and the like, and a clone
+// or an execve, which share or replace them.
+static int call_moves_memory(const WasmThread *t) {
+    uint64_t nr = t->call.number;
+    if (is_cross(t->process)) {
+        if (t->process->process.abi->machine == GUEST_AARCH32) nr = kernel_compat_native_number(GUEST_AARCH32, nr);
+        return nr == 214 || nr == 215 || nr == 216 || nr == 220 || nr == 221 || nr == 222 || nr == 226 || nr == 233;
+    }
+    return nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 25 || nr == 28 || nr == 30 || nr == 56 || nr == 57 ||
+           nr == 58 || nr == 59 || nr == 67 || nr == 322;
+}
+
 // The thread's system call, made or made again: how the slice ends, or -1 when it goes on.
 static int system_call(WasmThread *t) {
     KernelTask *task = &t->task;
+#ifdef __wasm_atomics__
+    if (!t->process->native_wasm && go_home(t)) {
+        t->lazy_retry = 1; // the first worker makes it, as it stands in t->call
+        return KERNEL_SLICE_YIELD;
+    }
+#endif
+    int moves_memory = call_moves_memory(t);
     GuestSyscallResult result = is_cross(t->process) ? wasm_cross_syscall(task, &t->call)
                                                        : linux_x86_64_syscall(task, &t->call);
     if (tls_lazy_pending && !result.exited) {
@@ -3753,6 +3914,7 @@ static int system_call(WasmThread *t) {
         return end_thread(t, (int)result.value);
     }
     if (result.exited) return end_thread(t, (int)result.value);
+    if (moves_memory) mappings_changed(t->process);
     if (t->process->native_wasm) return KERNEL_SLICE_YIELD;
     load_regs(t);
     return kernel_task_take_yield(task) ? KERNEL_SLICE_YIELD : -1;
@@ -3871,35 +4033,19 @@ WASM_IMPORT("native_wasm_run") int32_t native_wasm_run_import(uint32_t proc, uin
 WASM_IMPORT("native_wasm_resume") void native_wasm_resume_import(uint32_t proc, uint32_t tid, int64_t ret_value);
 WASM_IMPORT("native_wasm_drop") void native_wasm_drop_import(uint32_t proc);
 
-// Worker 0 owns the browser/Node JS WispNetwork (host/wasm/host_net.c). Helper workers
-// stub net_* imports to 0, so any syscall that may open or touch a relayed Wisp socket
-// must execute on Worker 0.
-static int syscall_may_use_wisp(uint64_t nr, GuestMachine machine) {
-    if (machine == GUEST_AARCH32) nr = kernel_compat_native_number(machine, nr); // an AArch64 one
-    int a64 = machine == GUEST_AARCH64 || machine == GUEST_AARCH32;
-    if (a64) {
-        if (nr == 203) return 1; // connect
-        if (!wasm_net_has_relayed()) return 0;
-        switch (nr) {
-        case 21: case 22: case 29: case 57: case 63: case 64: case 65: case 66: case 72: case 73:
-        case 93: case 94: case 204: case 205: case 206: case 207: case 209: case 210: case 211:
-        case 212: case 243: case 269: case 441:
-            return 1;
-        default:
-            return 0;
-        }
-    }
-    if (nr == 42) return 1; // connect
-    if (!wasm_net_has_relayed()) return 0;
-    switch (nr) {
-    case 0: case 1: case 3: case 7: case 16: case 19: case 20: case 23:
-    case 44: case 45: case 46: case 47: case 48: case 51: case 52: case 55:
-    case 60: case 231: case 232: case 233: case 270: case 271: case 281:
-    case 299: case 307: case 441:
-        return 1;
-    default:
-        return 0;
-    }
+// aot_function for the block the thread goes on at.
+static uint32_t thread_aot_function(WasmThread *t, uint64_t pc, int compat, uint64_t *delta) {
+    WasmProcess *self = t->process;
+    const uint64_t key = pc | (uint64_t)compat << 63, as_of = aot_as_of(self);
+    t->looked_up_as_of = atomic_load(&aot.generation);
+    const uint32_t slot = (uint32_t)((pc * UINT64_C(0x9e3779b97f4a7c15)) >> 32) % UNHELD_SLOTS;
+    if (t->unheld[slot].pc == key && t->unheld[slot].as_of == as_of) return 0;
+    void *held = wasm_memory_hold(&self->process); // before aot_mt_lock, as a lift takes them
+    uint32_t function = aot_function(self, pc, compat, delta);
+    wasm_memory_release(held);
+    // Memory that comes as it is touched gets its blocks as it does: nothing is known of it for good.
+    if (!function && !self->space.memory.lazy && !tls_lazy_pending) t->unheld[slot].pc = key, t->unheld[slot].as_of = as_of;
+    return function;
 }
 
 static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
@@ -3989,13 +4135,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
         t->lazy_retry = 0;
         end = system_call(t);
     } else if (t->parked) {
-        if (tls_worker_id != 0 && syscall_may_use_wisp(t->call.number, self->process.abi->machine)) {
-            kernel_sched_pin(&t->sched, 0);
-            atomic_store_explicit(&worker.mt_wake_w0, 1, memory_order_release);
-            end = KERNEL_SLICE_YIELD;
-        } else {
-            end = system_call(t);
-        }
+        end = system_call(t);
     } else if (t->held || wasm_host_kicked(&t->host) || t->task.exiting) end = safe_point(t, NULL, 0);
     // GuestPaged marks unmaterialized lazy chunks with GUEST_WINDOW_PAGE_LAZY (load[c]=store[c]=0),
     // so hot/filled chunks stay on the direct-table & AOT fast path even while cold chunks remain on COS.
@@ -4019,15 +4159,19 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
         uint64_t aot_delta = 0;
         uint32_t function = 0;
         if (!a64 && aot.image_count && !aot.off) {
-            void *held = wasm_memory_hold(&self->process); // before aot_mt_lock, as a lift takes them
-            function = aot_function(self, cur_pc, compat, &aot_delta);
-            wasm_memory_release(held);
+            function = thread_aot_function(t, cur_pc, compat, &aot_delta);
         }
-        if (tls_lazy_pending) break;
+        if (tls_lazy_pending) {
+            wasm_guest_leave(&self->quiesce);
+            break;
+        }
         int kind = AOT_INTERPRET;
+        const int entered = live_enter();
         if (function) {
             int ran = 1;
-            kind = aot_run(t, function, aot_delta, SLICE_BLOCKS - blocks, &ran);
+            kind = aot_run(t, function, aot_delta, entered, SLICE_BLOCKS - blocks, &ran);
+            live_leave(entered);
+            ++t->compiled_runs;
             blocks += ran > 0 ? ran - 1 : 0;
             if (tls_lazy_pending) {
                 wasm_guest_leave(&self->quiesce);
@@ -4038,40 +4182,24 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 }
                 break;
             }
-        } else if (live_jit()) {
+        } else if (entered) {
             const WasmAotJumps *live = &self->code[compat].live_jumps;
             uint32_t live_fn = 0;
-#ifdef __wasm_atomics__
-            int helper_entered = 0;
             if (tls_worker_id == 0) {
                 live_fn = wasm_aot_jumps_lookup(live, cur_pc);
                 if (!live_fn && worker.deferred && !a64)
                     live_fn = jit_on_miss(self, cur_pc, compat);
-            } else {
-                if (!atomic_load_explicit(&worker.mt_jit_mutating, memory_order_acquire)) {
-                    atomic_fetch_add_explicit(&worker.mt_live_active, 1, memory_order_acq_rel);
-                    if (!atomic_load_explicit(&worker.mt_jit_mutating, memory_order_acquire) &&
-                        live->mt_entries) {
-                        live_fn = wasm_aot_jumps_lookup_mt(live, cur_pc);
-                        helper_entered = 1;
-                    } else {
-                        atomic_fetch_sub_explicit(&worker.mt_live_active, 1, memory_order_release);
-                    }
-                }
             }
-#else
-            live_fn = wasm_aot_jumps_lookup(live, cur_pc);
-            if (!live_fn && worker.deferred && !a64)
-                live_fn = jit_on_miss(self, cur_pc, compat);
+#ifdef __wasm_atomics__
+            else live_fn = wasm_aot_jumps_lookup_mt(live, cur_pc);
 #endif
             if (live_fn) {
                 int ran = 1;
                 kind = live_aot_run(t, live_fn, WASM_AOT_SLICE_BLOCKS, &ran, a64_fault, &a64_fault_addr);
+                ++t->compiled_runs;
                 blocks += ran > 0 ? (ran < SLICE_BLOCKS ? ran - 1 : SLICE_BLOCKS - 1) : 0;
             }
-#ifdef __wasm_atomics__
-            if (helper_entered) atomic_fetch_sub_explicit(&worker.mt_live_active, 1, memory_order_release);
-#endif
+            live_leave(entered);
             if (live_fn && tls_lazy_pending) {
                 wasm_guest_leave(&self->quiesce);
                 if (kind == X86_EXIT_SYSCALL || (a64 && kind == WASM_CROSS_SYSCALL)) {
@@ -4206,6 +4334,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 aot_mt_unlock();
             }
             atomic_fetch_add_explicit(&aot.misses, (uint64_t)(ran > 0 ? ran : 1), memory_order_relaxed);
+            t->interpreted_blocks += ran > 0 ? (uint64_t)ran : 1;
             blocks += ran > 0 ? ran - 1 : 0;
             if (kind == 0 && !a64 && exit.kind == IR_EXIT_FAULT && exit.fault != IR_FAULT_GENERAL) {
                 exit.info = nommu_x86_fault_address(&self->space.memory, exit.info, exit.write ? GUEST_WRITE : GUEST_READ);
@@ -4230,12 +4359,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             if (kind == WASM_CROSS_SYSCALL) {
                 save_regs(t);
                 call_from_regs(t);
-                uint64_t nr = t->call.number;
-                int compat = self->process.abi->machine == GUEST_AARCH32;
                 end = system_call(t);
-                if (compat) nr = kernel_compat_native_number(GUEST_AARCH32, nr);
-                if (nr == 214 || nr == 215 || nr == 216 || nr == 220 || nr == 221 || nr == 222 || nr == 226 || nr == 233)
-                    mappings_changed(self);
             } else if (kind == WASM_CROSS_TRAP) {
                 end = safe_point(t, a64_fault, a64_fault_addr);
             } else if (kind < 0) {
@@ -4253,23 +4377,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 wasm_memory_release(held);
                 save_regs(t);
                 call_from_regs(t);
-                uint64_t nr = t->call.number;
-                if (tls_worker_id != 0 &&
-                    ((worker.instance.instance.gpu && (nr == 16 || nr == 3 || nr == 60 || nr == 231)) ||
-                     nr == 59 || nr == 322 || syscall_may_use_wisp(nr, GUEST_X86_64))) {
-                    // Worker 0 owns WebGPU/WebGL2 handles, native_wasm_load, and JS WispNetwork;
-                    // migrate this thread to Worker 0 and re-execute the syscall there.
-                    t->s.rip -= 2;
-                    kernel_sched_pin(&t->sched, 0);
-                    atomic_store_explicit(&worker.mt_wake_w0, 1, memory_order_release);
-                    end = KERNEL_SLICE_YIELD;
-                } else {
-                    end = system_call(t);
-                    if (nr == 42 && wasm_net_has_relayed()) kernel_sched_pin(&t->sched, 0);
-                    if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 25 || nr == 28 || nr == 30 || nr == 56 ||
-                        nr == 57 || nr == 58 || nr == 59 || nr == 67 || nr == 322)
-                        mappings_changed(self);
-                }
+                end = system_call(t);
             }
         } else if (kind == X86_EXIT_TRAP) {
             if (x86_cpu_fetch_faulted(&t->s)) x86_cpu_fetch_fault(&t->s, guest_memory_access_at(&self->space.memory, t->s.exit_info[2]));
@@ -4286,6 +4394,29 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
     return end < 0 ? KERNEL_SLICE_YIELD : (KernelSliceEnd)end;
 }
 
+// The guest thread (0: none) whose slices run below a function of their own, so that a profiler of
+// the host's tells what they do from what the other threads' do, on whichever worker they run: chosen
+// while the guest runs (as `vmia_threads` lists them).
+// Its process's mappings go to stderr once, as /proc/PID/maps has them: what the addresses are of.
+static _Atomic int32_t watched_thread, watched_maps;
+WASM_EXPORT("vmia_watch_thread") void vmia_watch_thread(int32_t tid) {
+    atomic_store(&watched_maps, tid != 0);
+    atomic_store(&watched_thread, tid);
+}
+
+__attribute__((noinline)) static KernelSliceEnd watched_slice(void *context, KernelSchedThread *thread) {
+    if (atomic_exchange(&watched_maps, 0)) {
+        char *text = NULL;
+        size_t length = 0;
+        if (!kernel_procfs_private(thread->task->process, 1, &text, &length))
+            fprintf(stderr, "vmia: the mappings of process %d:\n%.*s\n", thread->task->process->pid, (int)length, text);
+        free(text);
+    }
+    KernelSliceEnd end = run_slice_on(context, thread);
+    __asm__ volatile("" ::: "memory"); // no tail call: the profiler looks for this frame
+    return end;
+}
+
 // Worker 0 reads the jump tables without their lock while it runs a slice: an entries array let go
 // of meanwhile waits for the slice's end (wasm_aot_live_enter, refactor/39-aot.md section 10.14).
 // And every worker says that it is in one: the slots of a retired image go back after it.
@@ -4294,8 +4425,10 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     atomic_fetch_add_explicit(&aot.slice[wid], 1, memory_order_seq_cst);
     atomic_thread_fence(memory_order_seq_cst); // before it reads aot.generation
     if (!wid) wasm_aot_live_enter(&worker.live_gcache);
-    KernelSliceEnd end = run_slice_on(context, thread);
+    KernelSliceEnd end = thread->task->tid == atomic_load_explicit(&watched_thread, memory_order_relaxed)
+                             ? watched_slice(context, thread) : run_slice_on(context, thread);
     if (!wid) wasm_aot_live_leave(&worker.live_gcache);
+    tls_parked_native = end == KERNEL_SLICE_PARKED && thread->task->park.native_count;
     atomic_fetch_add_explicit(&aot.slice[wid], 1, memory_order_seq_cst);
     if (!wid && atomic_load_explicit(&aot.leaving_waits, memory_order_relaxed)) {
         aot_mt_lock();
@@ -4326,29 +4459,6 @@ static const WasmHostWorker host_worker = {
     .thread_of = host_thread_of, .default_action = default_action, .end_alone = end_alone,
 };
 
-// The process table's host part: one host process, which is always there, and whose waits park.
-static void table_yield(void) {}
-static int table_alive(void *context, int64_t host) {
-    (void)context, (void)host;
-    return 1;
-}
-static int table_wait(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen) {
-#ifdef __wasm_atomics__
-    (void)context, (void)task;
-    __builtin_wasm_memory_atomic_wait32((int *)events, (int)seen, 5000000);
-    return 0;
-#else
-    (void)context, (void)task, (void)events, (void)seen;
-    fprintf(stderr, "vmia: a thread waited in place on the process table, which M:1 cannot\n");
-    abort();
-#endif
-}
-static void table_notify(void *context, const KernelPidNotice *notice) { (void)context, (void)notice; }
-
-static const KernelProcessTableHost table_host = {
-    .yield = table_yield, .alive = table_alive, .wait = table_wait, .notify = table_notify,
-};
-
 // The scheduler's host: the embedder's event loop waits, not this (instance_step returns instead);
 // it only looks at the relay's streams the parked calls wait on.
 #ifndef __wasm_atomics__
@@ -4372,6 +4482,40 @@ static void wasm_kick_worker(void *ctx, uint32_t worker_id) {
         atomic_store_explicit(&worker.preempt[worker_id], 1, memory_order_release);
 }
 #endif
+
+// What each guest thread does, on stderr: the state, where it is, and the call it waits in with
+// what ends the wait. For an instance that does not go on; it changes nothing.
+static void show_thread(void *context, const KernelSchedThread *sched) {
+    static const char *const states[] = {"runnable", "running", "parked", "held"};
+    const WasmThread *t = thread_of(sched->task);
+    const KernelPark *park = &sched->task->park;
+    const int64_t now = *(const int64_t *)context;
+    char wait[160] = "";
+    if (sched->state == KERNEL_THREAD_PARKED || t->parked) {
+        unsigned category;
+        const char *name = linux_syscall_name(t->process->process.machine, t->call.number, &category);
+        snprintf(wait, sizeof wait, " %s(%#llx,%#llx,%#llx,%#llx) waits %zu host %zu signaled %d", name,
+                 (unsigned long long)t->call.args[0], (unsigned long long)t->call.args[1],
+                 (unsigned long long)t->call.args[2], (unsigned long long)t->call.args[3], park->wait_count,
+                 park->native_count, park->ready ? (int)atomic_load(&park->blocker.signaled) : -1);
+    }
+    fprintf(stderr, "%d/%d %-15s %s worker %u pin %u at %#llx cpu %llu ms%s", sched->task->process->pid, sched->task->tid,
+            sched->task->comm, states[sched->state], sched->worker_id, sched->pinned, (unsigned long long)t->s.rip,
+            (unsigned long long)(sched->cpu_ns / 1000000), wait);
+    if (sched->state == KERNEL_THREAD_PARKED && park->deadline_ns >= 0)
+        fprintf(stderr, " until %lld ms", (long long)((park->deadline_ns - now) / 1000000));
+    if (sched->state == KERNEL_THREAD_PARKED && park->wait_word)
+        fprintf(stderr, " word %u seen %u", atomic_load(park->word), park->word_seen);
+    fprintf(stderr, " runs %llu blocks %llu interpreted %llu\n", (unsigned long long)t->compiled_runs,
+            (unsigned long long)t->compiled_blocks, (unsigned long long)t->interpreted_blocks);
+}
+
+WASM_EXPORT("vmia_threads") void vmia_threads(void) {
+    int64_t now = kernel_clock_monotonic_ns();
+    int locked = kernel_sched_show(&worker.sched, show_thread, &now);
+    fprintf(stderr, "threads %zu running %zu runnable %zu poller %d%s\n", worker.sched.threads, worker.sched.running,
+            atomic_load(&worker.sched.runnable_count), worker.sched.poller_active, locked ? "" : " (the lock was held)");
+}
 
 static const KernelSchedHost sched_host = {
 #ifdef __wasm_atomics__
@@ -5596,12 +5740,20 @@ static void mux_scale_changed(void *ctx, int32_t scale, int32_t w, int32_t h) {
     if (worker.x11_cb.on_scale_changed) worker.x11_cb.on_scale_changed(worker.x11_cb.ctx, scale, w, h);
 }
 
+static void present_gpu(void *ctx, uint32_t win_id, uint32_t resource, int32_t width, int32_t height, int32_t scale,
+                        int has_alpha) {
+    if (worker.gpu_home) host_gpu_home_settle(worker.gpu_home);
+    worker.present_gpu(ctx, win_id, resource, width, height, scale, has_alpha);
+}
+
 static const char *start_display(WasmProcess *self, const char *gui) {
     static char why[160];
     RunGui settings = {.wayland = true}; // a restore's display: the compositor its snapshot has
     if (gui && run_gui_parse(gui, &settings, why, sizeof(why))) return why;
     if (settings.display[0]) return "--gui: this host has only the embedder's display";
     HostDisplayHal hal = wasm_display_hal();
+    worker.present_gpu = hal.win_present_gpu;
+    hal.win_present_gpu = present_gpu;
     worker.display = display_gui_create(&settings, &worker.instance.instance, &self->kernel_files, &hal,
                                         debug_option("wayland") != NULL, why, sizeof(why));
     if (!worker.display) return why;
@@ -5646,6 +5798,11 @@ static const char *start_display(WasmProcess *self, const char *gui) {
 
 // --gpu: the instance's GPU, GLES 3.0 forwarding (HOST_GPU_CAPSET_GLES) on WebGL2 or WebGPU,
 // with optional virglrenderer fallback when the host supports it (refactor/42-gles.md).
+static void gpu_retired(void *context) {
+    (void)context;
+    kernel_gpu_fence_signal(worker.instance.instance.gpu);
+}
+
 static const char *start_gpu(void) {
     static char why[160];
     const HostGpu *virgl = host_gpu_virgl_start(wasm_gl_contexts(), why, sizeof(why));
@@ -5659,8 +5816,12 @@ static const char *start_gpu(void) {
         worker.vk = host_vk_new(wasm_vk_api(), gpu);
         if (worker.vk) gpu = host_vk_gpu(worker.vk);
     }
-    worker.instance.instance.gpu = kernel_gpu_new(gpu);
+    worker.gpu_home = host_gpu_home_new(gpu, &(HostGpuHomeThread){.at_home = wasm_at_home, .wanted = wasm_home_wanted,
+                                                                  .retired = gpu_retired});
+    if (worker.gpu_home) worker.instance.instance.gpu = kernel_gpu_new(host_gpu_home_gpu(worker.gpu_home));
     if (!worker.instance.instance.gpu) {
+        host_gpu_home_free(worker.gpu_home);
+        worker.gpu_home = NULL;
         if (worker.vk) {
             host_vk_free(worker.vk);
             worker.vk = NULL;
@@ -5674,7 +5835,9 @@ static const char *start_gpu(void) {
 }
 
 WASM_EXPORT("vmia_gpu_wake") void vmia_gpu_wake(void) {
-    if (worker.instance.instance.gpu) kernel_gpu_fence_signal(worker.instance.instance.gpu);
+    if (!worker.instance.instance.gpu) return;
+    host_gpu_home_look(worker.gpu_home);
+    kernel_gpu_fence_signal(worker.instance.instance.gpu);
 }
 
 // ---- Snapshots and lazy restore in vmia.wasm ------------------------------------------------------
@@ -5791,6 +5954,7 @@ static uint64_t wasm_snapshot_description_key(const GuestFdResource *file) {
 }
 
 static int wasm_gles_dev_save(void *ctx, SnapshotWriter *out) {
+    host_gpu_home_settle(worker.gpu_home);
     uint8_t *buf = NULL;
     size_t len = 0;
     int err = host_gles_snapshot_save((HostGles *)ctx, &buf, &len);
@@ -5920,7 +6084,10 @@ static int save_one_wasm_process_to(WasmProcess *self, SnapshotMemberRole role,
         // Copy registers into a snapshot-local buffer so kernel_snapshot_prepare_parked()
         // never mutates the live thread's t->regs when the process continues after snapshot.
         snap_regs[idx] = t->regs;
+        // A call not made yet, which another worker or what it waits for was to make: made after the restore.
         if (t->parked) kernel_snapshot_prepare_parked(tk, self->process.abi, &snap_regs[idx], t->call.number);
+        else if (t->lazy_retry && self->process.abi->syscall_restart)
+            self->process.abi->syscall_restart(&snap_regs[idx], t->call.number);
         threads[idx] = (KernelSnapshotThread){
             .task = tk,
             .regs = &snap_regs[idx],
@@ -6629,7 +6796,8 @@ int instance_start(const RunSpec *spec) {
     // The instance: its state is this module's alone (zeroed is empty), and every process is here.
     worker.shared = wasm_memory_fresh(sizeof(*worker.shared));
     if (!worker.shared) return fail("no memory for the instance");
-    if (kernel_local_instance_init(&worker.instance, worker.shared, 1, &table_host, kernel_wake_host(), NULL))
+    if (kernel_local_instance_init(&worker.instance, worker.shared, 1, &wasm_process_table_host, kernel_wake_host(),
+                                   &worker.inprocess.set))
         return fail("cannot make the instance");
 #ifndef __wasm_atomics__
     worker.instance.processes.transfers = NULL; // M:1 cannot wait in place for remote calls
@@ -6790,6 +6958,18 @@ uint32_t vmia_mt_alloc(uint32_t size) {
     return (uint32_t)(uintptr_t)p;
 }
 
+// The word an idle worker sleeps on (Atomics.waitAsync, embed/js/turns.mjs): it changes, and who
+// waits is told, whenever a thread may run that no worker took. Read before the step that finds
+// nothing, so that no change is missed.
+WASM_EXPORT("vmia_mt_wake_word")
+uint32_t vmia_mt_wake_word(void) {
+#ifdef __wasm_atomics__
+    return (uint32_t)(uintptr_t)&worker.sched.wakeup.seq;
+#else
+    return 0;
+#endif
+}
+
 WASM_EXPORT("vmia_mt_request_sync")
 void vmia_mt_request_sync(void) {
 #ifdef __wasm_atomics__
@@ -6829,12 +7009,13 @@ int vmia_mt_worker_step(uint32_t worker_id) {
         int64_t deadline = -1;
         int ran = kernel_sched_step_worker(&worker.sched, worker_id, &deadline);
         if (ran < 0) { rc = 1; goto out; }
+        // Now that it is among those that wait, the first worker looks at its streams once more.
+        if (ran && tls_parked_native && wasm_net_has_relayed()) wasm_home_wanted();
         if (ran == 0) {
-            rc = atomic_exchange_explicit(&worker.mt_wake_w0, 0, memory_order_acq_rel) ? 6 : 2;
+            rc = 2;
             goto out;
         }
     }
-    rc = atomic_exchange_explicit(&worker.mt_wake_w0, 0, memory_order_acq_rel) ? 4 : 0;
 out:
     if (atomic_fetch_sub_explicit(&worker.mt_active_helpers, 1, memory_order_acq_rel) == 1 &&
         atomic_load_explicit(&worker.mt_pause_req, memory_order_acquire)) {
@@ -6997,6 +7178,10 @@ int64_t instance_step(int64_t budget_ns, int *status) {
         if (atomic_load_explicit(&aot.mt_want_loads, memory_order_acquire)) aot_drain_wanted_loads();
         mt_jit_sync_jumps();
         mt_jit_drain_requests();
+#ifdef __wasm_atomics__
+        if (worker.gpu_home) host_gpu_home_settle(worker.gpu_home);
+        if (wasm_net_has_relayed()) wasm_net_settle();
+#endif
         int64_t deadline = -1;
         int done = atomic_load_explicit(&worker.finished, memory_order_acquire);
         int ran = done ? -1 : kernel_sched_step_worker(&worker.sched, 0, &deadline);

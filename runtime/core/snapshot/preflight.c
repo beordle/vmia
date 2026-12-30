@@ -94,6 +94,7 @@ static int process(Member *m, SnapshotReader in) {
     if (snapshot_more(&in)) snapshot_get_u32(&in); // default flags
     if (snapshot_more(&in) && (!string(&in, path, sizeof(path)) || (*path && !use(m, "root", path, -1, NULL))))
         return 0;
+    if (snapshot_more(&in)) snapshot_get_u32(&in); // what it registered for with membarrier
     return !in.error && !snapshot_more(&in);
 }
 

@@ -71,6 +71,7 @@ static struct {
     uint64_t fence;
     uint32_t blob_context, blob_commands;
     uint64_t blob, blob_size;
+    int refuses; // the next submission
 } fake;
 
 static int capset_info(void *ctx, uint32_t index, uint32_t *id, uint32_t *version, uint32_t *size) {
@@ -126,6 +127,7 @@ static int transfer(void *ctx, uint32_t context, uint32_t resource, int to_host,
 }
 static int submit(void *ctx, uint32_t context, const void *commands, uint32_t size, uint64_t fence) {
     (void)ctx, (void)context;
+    if (fake.refuses) return -LINUX_ENOMEM;
     memcpy(fake.commands, commands, size < sizeof(fake.commands) ? size : sizeof(fake.commands));
     fake.fence = fence;
     return 0;
@@ -306,6 +308,18 @@ static void test_buffer(int fd) {
     fake.fence = 0; // a backend that has not retired it yet
     CHECK_EQ(ioctl_fd(fd, WAIT, wait), -LINUX_EBUSY);
     fake.fence = done;
+
+    // A submission the host refuses: nothing waits for a fence that never retires.
+    fake.refuses = 1;
+    handles[0] = handle;
+    *exec = (struct drm_virtgpu_execbuffer){.size = 5, .command = at(commands), .bo_handles = at(handles),
+                                            .num_bo_handles = 1, .fence_fd = -1};
+    CHECK_EQ(ioctl_fd(fd, EXECBUFFER, exec), -LINUX_ENOMEM);
+    fake.refuses = 0;
+    *transfer = (struct drm_virtgpu_3d_transfer){.bo_handle = handle, .w = 4, .h = 1, .d = 1, .offset = 32};
+    CHECK_EQ(ioctl_fd(fd, TRANSFER_FROM_HOST, transfer), 0);
+    *wait = (struct drm_virtgpu_3d_wait){.handle = handle, .flags = 1};
+    CHECK_EQ(ioctl_fd(fd, WAIT, wait), 0);
 
     struct drm_gem_close *close = (void *)arena;
     *close = (struct drm_gem_close){.handle = handle};

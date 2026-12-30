@@ -139,6 +139,30 @@ void host_thread_yield(void) {}
 void host_thread_faults(uint64_t *minor, uint64_t *major) { *minor = 0, *major = 0; }
 
 #ifdef __wasm_atomics__
+#include <stdarg.h>
+
+// wasi-libc's stdio is built for one thread: its fprintf lends an unbuffered stream (stderr) a
+// buffer of its own stack meanwhile, and another worker's write then took the memory between the
+// two for the stream's. This one, which vmia-mt.wasm's sources get by that name
+// (tools/build_wasm.sh), formats first and writes the text at once, which leaves the stream as it was.
+int wasm_fprintf(FILE *restrict stream, const char *restrict format, ...) {
+    char line[1024], *text = line;
+    va_list arguments;
+    va_start(arguments, format);
+    int size = vsnprintf(line, sizeof line, format, arguments);
+    va_end(arguments);
+    if (size < 0) return size;
+    if ((size_t)size >= sizeof line) {
+        if (!(text = malloc((size_t)size + 1))) return -1;
+        va_start(arguments, format);
+        vsnprintf(text, (size_t)size + 1, format, arguments);
+        va_end(arguments);
+    }
+    size_t written = fwrite(text, 1, (size_t)size, stream);
+    if (text != line) free(text);
+    return written == (size_t)size ? size : -1;
+}
+
 // Thread-safe segregated-freelist allocator for vmia-mt.wasm (wasi-libc's emmalloc is unlocked).
 // Strong malloc/calloc/realloc/free/aligned_alloc/posix_memalign override emmalloc's weak exports.
 // Magic tags guard against freeing pointers from libc's internal __libc_malloc (atexit/__tz/locale).

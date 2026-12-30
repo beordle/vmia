@@ -143,6 +143,13 @@ int kernel_park_keep(KernelTask *task, void *object, void (*release)(void *objec
     return 0;
 }
 
+void *kernel_park_kept(const KernelTask *task, const void *tag) {
+    const KernelPark *park = &task->park;
+    for (size_t i = 0; i < park->kept_count; ++i)
+        if (park->kept[i].tag == tag) return park->kept[i].object;
+    return NULL;
+}
+
 void *kernel_park_reclaim(KernelTask *task, const void *tag) {
     KernelPark *park = &task->park;
     for (size_t i = 0; i < park->kept_count; ++i) {

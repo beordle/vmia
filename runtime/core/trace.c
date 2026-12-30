@@ -508,13 +508,16 @@ GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall 
         if (mask & cat) {
             // The calling thread's guest id, as strace -f shows it: an instance's processes and
             // threads write to the same stream.
-            fprintf(stderr, "[trace:%s %d] %s(#%llu)(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld\n",
+            // One write of a line of its own: a stream that formats in place is not theirs to share.
+            char line[256];
+            snprintf(line, sizeof line, "[trace:%s %d] %s(#%llu)(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld\n",
                     trace_cat_tag(cat), kernel_current ? (int)kernel_current->tid : 0, name,
                     (unsigned long long)call->number,
                     (unsigned long long)call->args[0], (unsigned long long)call->args[1],
                     (unsigned long long)call->args[2], (unsigned long long)call->args[3],
                     (unsigned long long)call->args[4], (unsigned long long)call->args[5],
                     (long long)res.value);
+            fputs(line, stderr);
         }
     }
     return res;

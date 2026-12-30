@@ -32,7 +32,7 @@
     X86(lstat, 6, PATH, BLOCK)                                                           \
     X86(poll, 7, FD, BLOCK)                                                        \
     BOTH(lseek, 8, 62, FILE, 0)                                                      \
-    BOTH(ioctl, 16, 29, FD, 0)                                                     \
+    BOTH(ioctl, 16, 29, FILE, 0)                                                   \
     BOTH(pread64, 17, 67, FILE, BLOCK)                                               \
     BOTH(pwrite64, 18, 68, FILE, BLOCK)                                              \
     BOTH(readv, 19, 65, FILE, BLOCK | DRAIN_R)                                       \
@@ -303,8 +303,8 @@
     BOTH(tkill, 200, 130, MMR, 0)                                                  \
     BOTH(tgkill, 234, 131, MMR, 0)                                                 \
     BOTH(rt_tgsigqueueinfo, 297, 240, MMR, 0)                                      \
-    /* Answered ENOSYS on purpose: the C libraries fall back to older calls */      \
     BOTH(membarrier, 324, 283, NONE, 0)                                            \
+    /* Answered ENOSYS on purpose: the C libraries fall back to older calls */      \
     BOTH(rseq, 334, 293, NONE, 0)                                                  \
     BOTH(io_uring_setup, 425, 425, NONE, 0)                                        \
     BOTH(openat2, 437, 437, PATH, BLOCK)

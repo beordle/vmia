@@ -48,6 +48,11 @@ uint32_t kernel_gpu_dmabuf_resource(const GuestFdResource *file);
 // Installs a PRIME dma-buf fd received over SCM_RIGHTS into `table`.
 int kernel_gpu_dmabuf_install_right(struct Instance *instance, GuestFdTable *table,
                                     uint32_t resource_id, unsigned fd_flags);
+// Whether the render node's ioctl `request` asks the host for an answer (capability sets, a blob, a
+// transfer), and whether it submits commands: a host whose GPU one thread has makes the first there
+// (host/common/gpu_home.h).
+int kernel_gpu_ioctl_answers(uint32_t request);
+int kernel_gpu_ioctl_submits(uint32_t request);
 int64_t kernel_gpu_ioctl(const GuestFdResource *file, const GuestMemory *memory, GuestFdTable *table,
                          uint32_t request, uint64_t address);
 

@@ -56,6 +56,11 @@ static SnapshotBuffer member(unsigned pid, int peer, const char *digest, KernelP
     snapshot_put_string(&w, "/workspace/bin/test");
     snapshot_put_u32(&w, 0);
     snapshot_put_u32(&w, 32);
+    // What the record grew, as core/snapshot/snapshot.c writes it now (put_process).
+    snapshot_put_bytes(&w, zeros, 12); // the vDSO
+    snapshot_put_u32(&w, 0);           // the default flags of its mappings
+    snapshot_put_string(&w, "");       // its root
+    snapshot_put_u32(&w, 16);          // what it registered for with membarrier
     snapshot_end(&w);
     if (digest) {
         snapshot_begin(&w, SNAPSHOT_MOUNT, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1));

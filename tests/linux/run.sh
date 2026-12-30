@@ -148,6 +148,11 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 # Wine's PE ntdll reaches its dispatcher (refactor/57-windows.md). Self-checking; the native kernel
 # is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/sud.c" -o "$out/sud"
+# RDFSBASE and the rest, which AT_HWCAP2 allows; membarrier; signals to threads that run; processes that
+# read each other's /proc while their threads map memory. Self-checking; the native kernel is their oracle.
+for name in fsgsbase membarrier thread_signals proc_peers; do
+    "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/$name.c" -o "$out/$name"
+done
 # The address-size override (0x67) with an FS/GS override: the effective address is 32 bits, the
 # segment base is added in full (mingw's TEB read under Wine 12, TEB above 4 GiB); MOV moffs, the
 # string instructions and XLAT with FS/GS (the engine's). Self-checking; the native kernel is its
@@ -1412,6 +1417,22 @@ expect sud-native 0 "$out/sud"
 expect_line sud-native stdout "sud ok"
 expect "shadow-sud" 0 $run --root / "$out/sud"
 expect_line "shadow-sud" stdout "sud ok"
+# FSGSBASE (abi/cpu_model.c: every engine executes it, whatever the host's CPU or kernel allows),
+# membarrier (core/task/membarrier.c), and threads and processes beside each other: a hang ends at the
+# time limit. Where the host's kernel refuses one, its native run says so and only the guest is checked.
+self_checked() { # NAME LINE [ARG ...]
+    checked=$1 line=$2; shift 2
+    expect "$checked-native" 0 timeout 60 "$out/$checked" "$@"
+    expect_line "$checked-native" stdout "$line"
+    expect "shadow-$checked" 0 timeout 120 $run --root / "$out/$checked" "$@"
+    expect_line "shadow-$checked" stdout "$line"
+}
+expect fsgsbase-native 0 "$out/fsgsbase"
+expect "shadow-fsgsbase" 0 $run --root / "$out/fsgsbase"
+expect_line "shadow-fsgsbase" stdout "fsgsbase ok"
+self_checked membarrier "membarrier ok"
+self_checked thread_signals "thread signals ok, 200 of 200 taken"
+self_checked proc_peers "proc peers ok"
 # 0x67 with FS/GS: native first (the oracle), then under the worker, in each window variant (the
 # segment page is at 0x6d1f6b0000: a linear window of 1 TiB holds it) and on the IR's interpreter.
 expect seg_bases-native 0 "$out/seg_bases"

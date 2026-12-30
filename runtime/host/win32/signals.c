@@ -143,9 +143,22 @@ static int sleep_until(KernelTask *task, int64_t deadline_ns) {
     return result;
 }
 
+// HostThread.barrier: the system interrupts every processor that runs a thread of this process.
+static unsigned barriers(KernelTask *task) {
+    (void)task;
+    return HOST_BARRIER_PROCESS;
+}
+
+static int64_t barrier(KernelTask *task, unsigned whose) {
+    (void)task, (void)whose;
+    FlushProcessWriteBuffers();
+    return 0;
+}
+
 const HostThread windows_host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
                                         .interrupt = windows_thread_interrupt, .start = start_kernel_thread,
-                                        .named = named, .sleep_until = sleep_until};
+                                        .named = named, .sleep_until = sleep_until,
+                                        .barriers = barriers, .barrier = barrier};
 HostProc windows_host_proc = {.default_action = default_action, .job_stopped = job_stopped}; // and start_exec
 
 void windows_signals_set_end_alone(int (*end_alone)(KernelProcess *process, int signal)) {

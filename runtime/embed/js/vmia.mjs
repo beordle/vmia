@@ -69,6 +69,7 @@
 // memory), `vmia run --gpu ...` gives the guest /dev/dri/renderD128. Without one, --gpu fails.
 import {audioImports} from './audio.mjs';
 import {netImports} from './net.mjs';
+import {nextTurn, WakeWord} from './turns.mjs';
 import {emulateFpCasts} from './wasm_fpcast_emu.mjs';
 import {
   instrumentNativeWasm, readVmiaMeta, VMIA_META_PRE_INSTRUMENTED, VMIA_META_HAS_FPCAST_EMU,
@@ -184,17 +185,6 @@ class ExecveReplaced {
 
 // The event loop's next turn, as soon as it can be had: setImmediate where there is one (Node), a
 // message to ourselves elsewhere (a page clamps setTimeout(0) to 4 ms after a few nestings).
-const nextTurn = (() => {
-  if (typeof setImmediate === 'function') return () => new Promise(resolve => setImmediate(resolve));
-  if (typeof MessageChannel === 'function') {
-    const channel = new MessageChannel();
-    const waiting = [];
-    channel.port1.onmessage = () => waiting.shift()?.();
-    return () => new Promise(resolve => { waiting.push(resolve); channel.port2.postMessage(0); });
-  }
-  return () => new Promise(resolve => setTimeout(resolve, 0));
-})();
-
 // Nanoseconds since the page or the process started, on the monotonic clock the module reads.
 const monotonicNs = () => BigInt(Math.round(performance.now() * 1e6));
 const realtimeNs = () => BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6));
@@ -451,7 +441,7 @@ export class Vmia {
   #guestPoolI32 = null;
   #guestPoolCount = 0;
   #guestPoolGen = 0;
-  #mtWakeWord = null; // Int32Array on a tiny SharedArrayBuffer for sub-ms Atomics.notify wakeups
+  #wakeWord = null; // the scheduler's, when helpers run guest threads too (turns.mjs)
   #workerAotAcks = new Map(); // module number or batch key -> {remaining, resolve}
   #aotBatch = []; // queued MT AOT modules waiting for batched broadcast
   #aotBatchTimer = null;
@@ -2568,7 +2558,7 @@ export class Vmia {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return;
     if (entry.isShared && this.#workers.length > 0) {
-      for (const w of this.#workers) w.postMessage({type: 'native_wasm_drop', proc});
+      this.#tellHelpers({type: 'native_wasm_drop', proc});
     }
     if (entry.actionPtr) { this.#exports.vmia_free(entry.actionPtr); entry.actionPtr = 0; }
     if (entry.childPtr) { this.#exports.vmia_free(entry.childPtr); entry.childPtr = 0; }
@@ -2920,15 +2910,15 @@ export class Vmia {
       }
       this.#poke();
     };
-    this.#mtWakeWord = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(16)) : null;
-    const wakeBuffer = this.#mtWakeWord?.buffer ?? null;
+    const wakeWord = this.#exports.vmia_mt_wake_word?.() ?? 0;
+    this.#wakeWord = WakeWord.usable(this.#memory, wakeWord) ? new WakeWord(this.#memory, wakeWord) : null;
     for (let id = 1; id < kernelWorkers; ++id) {
       const stackBase = this.#exports.vmia_mt_alloc(stackSize);
       const stackTop = (stackBase + stackSize) & ~15;
       const tlsBase = this.#exports.vmia_mt_alloc(tlsSize);
       const payload = {
         module: compiled, memory: this.#memory, workerId: id, stackTop, tlsBase,
-        hostfsConfig, wakeBuffer, timeOrigin: performance.timeOrigin,
+        hostfsConfig, timeOrigin: performance.timeOrigin,
       };
       const transfer = [];
       if (this.#output.audio) { // its own way to the player (audio.mjs)
@@ -3018,7 +3008,7 @@ export class Vmia {
     this.#setPrimaryRef(options);
     const rangeUrl = options.url || '';
     if (rangeUrl && this.#workers.length) {
-      for (const w of this.#workers) w.postMessage({type: 'snapshot_source', url: rangeUrl, size: Number(size)});
+      this.#tellHelpers({type: 'snapshot_source', url: rangeUrl, size: Number(size)});
     }
   }
 
@@ -3108,7 +3098,7 @@ export class Vmia {
     this.#setPrimaryRef(options);
     const rangeUrl = options.url || '';
     if (rangeUrl && this.#workers.length) {
-      for (const w of this.#workers) w.postMessage({type: 'snapshot_source', url: rangeUrl, size: Number(size)});
+      this.#tellHelpers({type: 'snapshot_source', url: rangeUrl, size: Number(size)});
     }
   }
 
@@ -3342,7 +3332,7 @@ export class Vmia {
     this.#imageRead = readRange;
     const rangeUrl = url || readRange?.url || '';
     if (rangeUrl && this.#workers.length) {
-      for (const w of this.#workers) w.postMessage({type: 'image_source', url: rangeUrl, size});
+      this.#tellHelpers({type: 'image_source', url: rangeUrl, size});
     }
     if (this.#exports.vmia_image_source(this.#string(name), BigInt(size)))
       throw new Error('vmia: no memory for the lazy image');
@@ -3371,7 +3361,7 @@ export class Vmia {
     }
     const rangeUrl = options.url || '';
     if (rangeUrl && this.#workers.length) {
-      for (const w of this.#workers) w.postMessage({type: 'image_source', url: rangeUrl, size});
+      this.#tellHelpers({type: 'image_source', url: rangeUrl, size});
     }
     if (this.#exports.vmia_image_source(this.#string(name), BigInt(size)))
       throw new Error('vmia: no memory for the lazy image');
@@ -4243,14 +4233,18 @@ export class Vmia {
     return this.#table.grow(functions);
   }
 
+  // A message to every helper, which one that sleeps wakes to read (turns.mjs, block).
+  #tellHelpers(message) {
+    for (const w of this.#workers) w.postMessage(message);
+    this.#wakeWord?.nudge();
+  }
+
   #flushJitBroadcast() {
     if (!this.#jitBroadcastQueue.length || !this.#workers.length) return;
     const items = this.#jitBroadcastQueue;
     this.#jitBroadcastQueue = [];
     const gen = this.#jitBroadcastGen;
-    for (const w of this.#workers) {
-      w.postMessage({type: 'jit_batch', items, gen});
-    }
+    this.#tellHelpers({type: 'jit_batch', items, gen});
   }
 
   // The import "aot_jit_free": the live JIT let go of a module, or a retired image's went
@@ -4261,7 +4255,7 @@ export class Vmia {
     this.#flushJitBroadcast();
     for (let i = 0; i < functions; ++i) this.#table.set(base + i, null);
     if (this.#workers.length > 0) {
-      for (const w of this.#workers) w.postMessage({type: 'jit_free', base, functions});
+      this.#tellHelpers({type: 'jit_free', base, functions});
     }
     if (this.#jitCandidates) this.#jitCandidates = this.#jitCandidates.filter(c => c.base !== base);
     const free = this.#tableFree;
@@ -4299,7 +4293,7 @@ export class Vmia {
         for (const it of batch) it.resolve(it.base);
       },
     });
-    for (const w of this.#workers) w.postMessage({type: 'aot_batch', batchId, items});
+    this.#tellHelpers({type: 'aot_batch', batchId, items});
     this.#exports.vmia_mt_request_sync?.();
   }
 
@@ -4738,10 +4732,6 @@ export class Vmia {
   }
 
   #poke() {
-    if (this.#mtWakeWord) {
-      Atomics.add(this.#mtWakeWord, 0, 1);
-      Atomics.notify(this.#mtWakeWord, 0);
-    }
     const wake = this.#wake;
     this.#wake = null;
     wake?.();
@@ -4835,6 +4825,7 @@ export class Vmia {
       for (;;) {
         while (this.#capture) await this.#capture;
         this.#feedInput();
+        this.#wakeWord?.see();
         const next = this.#exports.vmia_step(SLICE_NS, status);
         this.#flushJitBroadcast();
         if (next === STEP_DONE) {
@@ -4856,6 +4847,12 @@ export class Vmia {
         // A reader that drained the pipe during the step takes more now.
         if (this.#feedInput()) continue;
         // Nothing to do until standard input comes, or the deadline (on the monotonic clock) passes.
+        if (this.#wakeWord) { // or a helper made a thread runnable, or left this worker something
+          const ms = next === STEP_WAIT ? 5 : Math.max(0, Number(next - monotonicNs()) / 1e6);
+          await this.#wakeWord.sleep(ms, resolve => { this.#wake = resolve; });
+          this.#wake = null;
+          continue;
+        }
         await new Promise(resolve => {
           this.#wake = resolve;
           if (next !== STEP_WAIT) {

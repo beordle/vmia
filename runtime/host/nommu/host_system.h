@@ -7,6 +7,7 @@
 // a process's end means for the instance is the worker's (WasmHostWorker).
 
 #include "core/host.h"
+#include "core/instance/process_table.h"
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -34,5 +35,11 @@ int wasm_host_kicked(WasmHostThread *thread);
 static inline int wasm_host_kick_waits(WasmHostThread *thread) {
     return atomic_load_explicit(&thread->kicked, memory_order_relaxed) != 0;
 }
+
+// The process table's host part (KernelProcessTable.host): one host process, always there. Its context
+// is the worker's KernelProcessSet (core/task/process_set.h): a thread that waits in place, as one that
+// asks another process does (core/task/remote.h), answers for the processes itself first, so that all
+// workers may wait at once with nobody left to run the relay.
+extern const KernelProcessTableHost wasm_process_table_host;
 
 #endif

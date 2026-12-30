@@ -26,8 +26,9 @@
 //                read or update Linux user selectors, including guest TLS descriptors for FS and
 //                GS. The host's FS and GS stay assigned to the worker and engine.
 //   RDFSBASE, WRFSBASE, RDGSBASE, WRGSBASE
-//                SIGILL, as on a Linux that has not enabled FSGSBASE for user space: the guest's
-//                AT_HWCAP2 says so (guest_cpu_auxv).
+//                on the guest's own bases, as on a Linux that has enabled FSGSBASE for user space
+//                (guest_cpu_auxv, AT_HWCAP2), whatever the host has; SIGILL (#UD) when the guest's CPU
+//                model has none, and in 32-bit code.
 //   RDPKRU, WRPKRU
 //                on the guest's own PKRU (X86ThreadState.pkru) when its CPU model has PKU, SIGILL
 //                (#UD) otherwise. The host's PKRU is never the guest's.
@@ -476,9 +477,35 @@ static void segment(Insn *insn) {
     state->saved_rip = insn->next;
 }
 
-static int guest_has_pku(const X86ThreadState *state) {
+static int guest_has(const X86ThreadState *state, GuestCpuFeature feature) {
     const GuestCpuModel *cpu = &x86_shadow_host(state)->policy.cpu;
-    return cpu->machine == GUEST_X86_64 && guest_cpu_words_have(cpu->words, GUEST_X86_PKU);
+    return cpu->machine == GUEST_X86_64 && guest_cpu_words_have(cpu->words, feature);
+}
+
+static int guest_has_pku(const X86ThreadState *state) { return guest_has(state, GUEST_X86_PKU); }
+
+static void base_instruction(Insn *insn) {
+    X86ThreadState *state = insn->state;
+    if (in_compat(state) || !guest_has(state, GUEST_X86_FSGSBASE)) {
+        invalid_opcode(insn);
+        return;
+    }
+    const X86Decoded *d = &insn->d;
+    const unsigned op = d->modrm >> 3 & 7u, reg = (d->modrm & 7u) | (d->ext & 1u) << 3;
+    const uint64_t kept = d->ext & 8u ? UINT64_MAX : UINT32_MAX; // REX.W, or a 32-bit operand
+    uint64_t *base = op & 1u ? &state->gs_base : &state->fs_base;
+    if (op < 2) {
+        if (reg == 4) x86_set_guest_rsp(state, *base & kept);
+        else *gpr(state, reg) = *base & kept;
+    } else {
+        uint64_t value = (reg == 4 ? x86_guest_rsp(state) : *gpr(state, reg)) & kept;
+        if ((uint64_t)((int64_t)(value << 16) >> 16) != value) { // not canonical
+            general_protection_error(insn, 0);
+            return;
+        }
+        *base = value; // the selector stays
+    }
+    state->saved_rip = insn->next;
 }
 
 static void protection_keys(Insn *insn, int write) {
@@ -1348,7 +1375,7 @@ void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info)
     case X86_SYSTEM_SEGMENT_BRANCH: segment_branch(&insn); return;
     case X86_SYSTEM_SEGMENT_STRING: segment_string(&insn); return;
     case X86_SYSTEM_SEGMENT: segment(&insn); return;
-    case X86_SYSTEM_FSGSBASE: invalid_opcode(&insn); return;
+    case X86_SYSTEM_FSGSBASE: base_instruction(&insn); return;
     case X86_SYSTEM_RDPKRU: protection_keys(&insn, 0); return;
     case X86_SYSTEM_WRPKRU: protection_keys(&insn, 1); return;
     case X86_SYSTEM_XRSTOR: restore_extended_state(&insn); return;

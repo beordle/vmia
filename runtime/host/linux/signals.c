@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
+#include <linux/membarrier.h>
 #include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
@@ -347,11 +348,36 @@ static int cpu_time(KernelTask *task, uint64_t *user_ns, uint64_t *system_ns) {
     return 0;
 }
 
+// HostThread.barriers: what the host's own membarrier can do, asked once.
+static unsigned barriers(KernelTask *task) {
+    (void)task;
+    static _Atomic unsigned known; // the answer, plus one
+    unsigned answer = atomic_load_explicit(&known, memory_order_relaxed);
+    if (!answer) {
+        long commands = syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 0, 0);
+        answer = 1;
+        if (commands > 0 && (commands & MEMBARRIER_CMD_PRIVATE_EXPEDITED)) answer += HOST_BARRIER_PROCESS;
+        if (commands > 0 && (commands & MEMBARRIER_CMD_GLOBAL)) answer += HOST_BARRIER_INSTANCE;
+        atomic_store_explicit(&known, answer, memory_order_relaxed);
+    }
+    return answer - 1;
+}
+
+// HostThread.barrier: the guest's threads are the host's. The host process registers when it first
+// has to; a guest process that is not registered never comes here.
+static int64_t barrier(KernelTask *task, unsigned whose) {
+    (void)task;
+    if (whose == HOST_BARRIER_INSTANCE) return syscall(SYS_membarrier, MEMBARRIER_CMD_GLOBAL, 0, 0) ? -errno : 0;
+    if (!syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0)) return 0;
+    if (errno != EPERM || syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0)) return -errno;
+    return syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) ? -errno : 0;
+}
+
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
                                        .interrupt = interrupt_task, .host_call = host_call,
                                        .interrupt_seen = interrupt_seen,
                                        .start = posix_kernel_thread_start, .named = named,
-                                       .cpu_time = cpu_time};
+                                       .cpu_time = cpu_time, .barriers = barriers, .barrier = barrier};
 // `process` stopped by `signal`, or continued (0), in the kernel (core/task/sys_signal.c, "Stops"):
 // for guest pid 1, it tells the broker, which follows a stop of the terminal's (^Z) so that the
 // caller's shell sees its job stop (host/linux/broker.h, linux_broker_first_stopped).

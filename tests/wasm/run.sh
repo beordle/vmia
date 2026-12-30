@@ -92,8 +92,10 @@ fi
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$root" "$out/rootfs.pack"
 
-for test_name in jit_policy direct_span; do
-    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I"$runtime" -I"$runtime/host/nommu" -I"$runtime/host/wasm" \
+# jump_mirror takes worker/wasm_aot_rt.c whole for the part of it that needs nothing else.
+case $(uname -s) in Darwin) unused=-Wl,-dead_strip ;; *) unused=-Wl,--gc-sections ;; esac
+for test_name in jit_policy direct_span jump_mirror; do
+    "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -ffunction-sections "$unused" -Wall -Wextra -Werror -I"$runtime" -I"$runtime/host/nommu" -I"$runtime/host/wasm" \
         "$repo/tests/wasm/$test_name.c" -o "$out/$test_name"
     bounded "$native_limit" "$test_name" "$out/$test_name"
 done
@@ -329,6 +331,11 @@ mkdir -p "$out/written"
 # (tests/linux/fast_calls.c; refactor/39-aot.md, section 10.20).
 "$zig" cc -target x86_64-linux-musl -O2 -static -Wall -Wextra -Werror "$repo/tests/linux/fast_calls.c" \
     -o "$out/written/fast_calls"
+# The bases of FS and GS, by the four instructions (tests/linux/fsgsbase.c); processes that read each
+# other's /proc (tests/linux/proc_peers.c); signals to many threads (tests/linux/thread_signals.c).
+for name in fsgsbase proc_peers thread_signals; do
+    "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$repo/tests/linux/$name.c" -o "$out/written/$name"
+done
 # Code made hot without end, as a JIT makes it (tests/wasm/jit_churn.c; refactor/39-aot.md, section 10.14).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/jit_churn.c" -o "$out/written/jit_churn"
 # Threads in one translation at three places (tests/wasm/aot_threads.c).
@@ -429,6 +436,9 @@ written_native "$out/want-fork-copy-out" "$out/written/fork_copy_out"
 written_native "$out/want-loops" "$out/written/loop_memory"
 written_native "$out/want-rep" "$out/written/rep_strings"
 written_native "$out/want-calls" "$out/written/fast_calls"
+printf 'fsgsbase ok\n' >"$out/want-bases" # what a kernel that allows them prints
+written_native "$out/want-peers" "$out/written/proc_peers"
+written_native "$out/want-signals" "$out/written/thread_signals"
 written_native "$out/want-reservation" "$out/written/big_reservation"
 written_native "$out/want-remap" "$out/written/remap_file" "$out/written/big" "$out/written/tmp"
 # In the interpreter and with the profile: code written over, and a file mapping's growth, which the
@@ -449,6 +459,9 @@ written_others() { # the rest, in this $mode
     written_check 'loops over memory' "$out/want-loops" /loop_memory
     written_check 'repeated string instructions' "$out/want-rep" /rep_strings
     written_check 'calls from compiled code' "$out/want-calls" /fast_calls
+    written_check 'the bases of FS and GS' "$out/want-bases" /fsgsbase
+    written_check 'processes that read each other' "$out/want-peers" /proc_peers
+    written_check 'signals to threads that run' "$out/want-signals" /thread_signals
     written_check 'terabytes reserved' "$out/want-reservation" /big_reservation
 }
 written_others

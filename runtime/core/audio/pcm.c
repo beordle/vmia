@@ -760,6 +760,7 @@ static const KernelFileOps pcm_ops = {
     .scope = KSCOPE_PROCESS,
     .after_fork = pcm_after_fork,
     .ioctl_guest = pcm_ioctl,
+    .concurrent_ioctl = 1, // the stream is under the file's lock
     .memory_object = pcm_memory_object,
     .poll_mask = pcm_poll,
     .wait_queue = pcm_wait_queue,

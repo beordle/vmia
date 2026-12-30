@@ -171,6 +171,7 @@ static const KernelFileOps control_ops = {
     .after_fork = control_after_fork,
     .read = control_read,
     .ioctl_guest = control_ioctl,
+    .concurrent_ioctl = 1, // its answers never change
     .poll_mask = control_poll,
     .wait_queue = control_wait_queue,
     .get_flags = control_get_flags,

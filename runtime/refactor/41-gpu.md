@@ -50,6 +50,7 @@ context_attach / context_detach(context, resource) 文件有句柄的资源挂�
 transfer(context, resource, 方向, level, box, offset, stride, layer_stride)
 submit(context, 命令, 长度, fence)                  fence 单调递增，由 core 发
 retired()                                          已完成的最大 fence
+after(then, of)                                    之前要求的都做完以后调用 then(of)；宿主不排队时没有它
 ```
 
 后备内存在建资源时就给（Linux 的驱动建完资源立刻 `ATTACH_BACKING`，两者之间 guest 碰不到资源），是
@@ -72,6 +73,29 @@ core 用 `host_memory_create` 建、映射在 worker 里的那一块；guest 的
 
 virglrenderer 的 GL 用法只依赖"一个 GLES 3.x 上下文"，所以 macOS、Windows、浏览器共用它，宿主只差在
 GLES 从哪来：ANGLE 或 WebGL2。
+
+### 3.1 只有一个线程能碰的 GPU：排队（`vmia-mt.wasm`，已做）
+
+WebGL2 的上下文属于建它的那个 Web Worker，而 guest 的线程跑在好几个 worker 上。原来的做法是把要画的线程搬到
+0 号 worker 去调用，于是 guest 画图的线程一边等渲染器，一边占着 0 号 worker。真的 virtio-gpu 不是这样：驱动把
+命令放进队列就返回，设备在另一头按顺序做。`host/common/gpu_home.h` 就是这个队列，夹在 core 的设备和后端之间，
+两边都不知道它：
+
+- **没有回答的要求**（提交、建和放掉资源、建和拆上下文、挂上和摘下资源）在别的 worker 上只排队，连同命令的
+  字节；0 号 worker 在两个时间片之间按顺序做完。提交会叫醒它，并让它正在跑的时间片提前结束。
+- **有回答的**（`kernel_gpu_ioctl_answers`：能力、blob、传输）仍由那个线程到 0 号 worker 上去问，排在前面的先做完。
+- **fence**：做完一次提交就公布 `retired`，并叫醒停在 `VIRTGPU_WAIT` 里的线程（`kernel_gpu_fence_signal`）。
+- **内存**：放掉一个资源时，排在前面的提交还要读它的后备内存，所以 core 把内存交给 `after`，等渲染器放掉以后
+  才释放。资源号可以马上重用，因为顺序不变。
+- **上限**：等着的提交到 64 个或 8 MB（`host_gpu_home_full`），再提交的线程自己到 0 号 worker 上去做，跑得快的
+  程序就这样被拖住。
+- **看画面之前先做完**：窗口上屏（`win_present_gpu`）和快照保存 GPU 状态之前都先 `host_gpu_home_settle`。
+
+与单 worker 的一处不同：排队的提交失败时 ioctl 已经返回 0，和 Linux 一样；它的 fence 照样完成，没有人会一直等。
+
+数字见 [39-aot.md](39-aot.md) 第 10.21 节。`tests/core/test_gpu_home.c`（检查 B）：顺序、字节、fence、失败、上限，和一个
+提交、等待、放掉两万个资源的线程与 0 号线程并行（ThreadSanitizer 下也过）。没做：资源的内容仍可能被别的
+worker 上的 guest 在提交做完之前改写，这和真的设备一样，要由 guest 等 fence。
 
 ## 4. `mmap` 的偏移
 

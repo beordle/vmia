@@ -169,6 +169,7 @@ void kernel_park_finally(struct KernelTask *task, void (*finish)(void *context, 
 // is over, or until its run again takes it back (kernel_park_reclaim with the same tag).
 int kernel_park_keep(struct KernelTask *task, void *object, void (*release)(void *object), const void *tag);
 void *kernel_park_reclaim(struct KernelTask *task, const void *tag);
+void *kernel_park_kept(const struct KernelTask *task, const void *tag); // it stays the park's
 
 // What the parked call did (bytes written, say), which it reads back when it runs again.
 void kernel_park_progress(struct KernelTask *task, int64_t done);

@@ -56,7 +56,7 @@ else
     out_wasm="$build_dir/vmia.wasm"
 fi
 if [ "$mt" -eq 1 ]; then
-    mt_cflags="-pthread -matomics"
+    mt_cflags="-pthread -matomics -Dfprintf=wasm_fprintf" # host/nommu/host_sync.c
     mt_ldflags="-Wl,--import-memory,--shared-memory,--export=__wasm_init_tls,--export=__tls_base,--export=__tls_size,--export=__tls_align,--export=__stack_pointer"
     obj_dir="${obj_dir}-mt"
     out_wasm="${out_wasm%.wasm}-mt.wasm"

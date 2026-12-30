@@ -178,16 +178,24 @@ void kernel_gpu_fence_signal(KernelGpu *gpu) {
     kernel_wq_notify(&gpu->fence_waiters, GUEST_EVENT_IN | GUEST_EVENT_OUT);
 }
 
+static void resource_free(void *of) {
+    Resource *resource = of;
+    host_memory_unmap(resource->view, resource->size);
+    host_memory_close(resource->handle);
+    free(resource);
+}
+
+// Has the host let go of `resource`, and frees it once it has: what was submitted before uses it.
+static void resource_retire(KernelGpu *gpu, Resource *resource) {
+    gpu->host.resource_destroy(gpu->host.ctx, resource->id);
+    if (gpu->host.after) gpu->host.after(gpu->host.ctx, resource_free, resource);
+    else resource_free(resource);
+}
+
 void kernel_gpu_free(KernelGpu *gpu) {
     if (!gpu) return;
-    for (uint32_t index = 0; index < gpu->resource_count; ++index) {
-        Resource *resource = gpu->resources[index];
-        if (!resource) continue;
-        gpu->host.resource_destroy(gpu->host.ctx, resource->id);
-        host_memory_unmap(resource->view, resource->size);
-        host_memory_close(resource->handle);
-        free(resource);
-    }
+    for (uint32_t index = 0; index < gpu->resource_count; ++index)
+        if (gpu->resources[index]) resource_retire(gpu, gpu->resources[index]);
     free(gpu->resources);
     free(gpu);
 }
@@ -243,10 +251,7 @@ static int resource_new(KernelGpu *gpu, const HostGpuResource *info, uint64_t si
 static void resource_put(KernelGpu *gpu, Resource *resource) {
     if (--resource->refs) return;
     gpu->resources[resource->id - 1] = NULL;
-    gpu->host.resource_destroy(gpu->host.ctx, resource->id);
-    host_memory_unmap(resource->view, resource->size);
-    host_memory_close(resource->handle);
-    free(resource);
+    resource_retire(gpu, resource);
 }
 
 // ---- Handles (under the lock) ------------------------------------------------------------------
@@ -412,8 +417,9 @@ static int gpu_file_snapshot(void *object, SnapshotWriter *out) {
     return out->error;
 }
 
+// Its ioctls run beside the process's other calls: what they use is under the device's lock.
 static const KernelFileOps gpu_file_ops = {
-    .scope = KSCOPE_PROCESS, .poll_mask = gpu_file_poll, .get_flags = gpu_file_get_flags,
+    .scope = KSCOPE_PROCESS, .concurrent_ioctl = 1, .poll_mask = gpu_file_poll, .get_flags = gpu_file_get_flags,
     .set_flags = gpu_file_set_flags, .stat = gpu_file_stat, .memory_object = gpu_file_memory_object,
     .describe = gpu_file_describe, .snapshot = gpu_file_snapshot, .close = gpu_file_close,
 };
@@ -605,7 +611,7 @@ static int gpu_buffer_describe(void *object, char *out, size_t capacity) {
 }
 
 static const KernelFileOps gpu_buffer_ops = {
-    .scope = KSCOPE_PROCESS, .stat = gpu_buffer_stat, .memory_object = gpu_buffer_memory_object,
+    .scope = KSCOPE_PROCESS, .concurrent_ioctl = 1, .stat = gpu_buffer_stat, .memory_object = gpu_buffer_memory_object,
     .describe = gpu_buffer_describe, .close = gpu_buffer_close,
 };
 
@@ -843,6 +849,7 @@ static int execbuffer(GpuFile *file, const GuestMemory *memory, const unsigned c
     if (!error) {
         uint64_t fence = ++gpu->next_fence;
         error = gpu->host.submit(gpu->host.ctx, file->context, commands, size, fence);
+        if (error) --gpu->next_fence; // the host will not retire it: nothing may wait for it
         for (uint32_t index = 0; index < count && !error; ++index) {
             Resource *res = handle_resource(file, handles[index]);
             res->busy = fence;
@@ -945,12 +952,12 @@ static int64_t file_ioctl(GpuFile *file, const GuestMemory *memory, GuestFdTable
         default: put64(arg, 8, 0); return 0;
         }
     case NR_SET_CLIENT_CAP: return -LINUX_EINVAL; // none of the modesetting ones: a render node
-    case NR_GETPARAM: return get_param(gpu, memory, arg);
-    case NR_GET_CAPS: return get_caps(gpu, memory, arg);
     }
     kernel_mutex_lock(&gpu->lock);
     int64_t result;
     switch (nr) {
+    case NR_GETPARAM: result = get_param(gpu, memory, arg); break;
+    case NR_GET_CAPS: result = get_caps(gpu, memory, arg); break;
     case NR_GEM_CLOSE: result = handle_close(file, u32(arg, 0)); break;
     case NR_RESOURCE_CREATE: result = resource_create(file, arg); break;
     case NR_RESOURCE_CREATE_BLOB: result = resource_create_blob(file, memory, arg); break;
@@ -977,6 +984,16 @@ static int64_t file_ioctl(GpuFile *file, const GuestMemory *memory, GuestFdTable
     kernel_mutex_unlock(&gpu->lock);
     return result;
 }
+
+int kernel_gpu_ioctl_answers(uint32_t request) {
+    switch (request & 0xff) {
+    case NR_GETPARAM: case NR_GET_CAPS: case NR_CONTEXT_INIT: case NR_RESOURCE_CREATE_BLOB:
+    case NR_TRANSFER_FROM_HOST: case NR_TRANSFER_TO_HOST: return 1;
+    default: return 0;
+    }
+}
+
+int kernel_gpu_ioctl_submits(uint32_t request) { return (request & 0xff) == NR_EXECBUFFER; }
 
 int64_t kernel_gpu_ioctl(const GuestFdResource *resource, const GuestMemory *memory, GuestFdTable *table,
                          uint32_t request, uint64_t address) {

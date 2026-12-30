@@ -13,6 +13,10 @@
 // it (WasmRelay). AF_UNIX sockets and socketpair's kernel sockets are core's already and do not
 // come here.
 //
+// The embedder's side is the first worker's alone (host/wasm/home.h): the worker makes the calls
+// that open a stream and move its bytes there (wasm_net_needs_home). What is only asked of it, for a
+// poll above all, is answered on every worker, from what the first saw last.
+//
 // The sockets' numbers also name a relayed one's stream to the embedder. A parked call that waits
 // on one is a native of the scheduler's (KernelSchedNative): the worker looks at them between two
 // steps (wasm_net_look), the embedder having stepped the module again when a stream moved.
@@ -20,6 +24,7 @@
 #include "host/wasm/net_look.h"
 
 #include "host/common/offline_net.h"
+#include "host/wasm/home.h"
 
 #include "core/net/host_net.h"
 #include "core/linux_errno.h"
@@ -93,7 +98,11 @@ enum {
 // What a socket of the table has of the relay's: whether it is a stream of it (connect_relay),
 // and shutdown's, which a Wisp stream cannot tell the relay.
 typedef struct {
-    int relayed;
+    _Atomic int relayed;
+    // What the embedder said last (relay_look), for the workers that cannot ask it.
+    _Atomic uint32_t state, queued;
+    _Atomic int32_t error;
+    _Atomic int closing; // closed on another worker: the first lets go of it (wasm_net_settle)
     int is_udp;
     int read_shut, write_shut;
     char udp_host[300];
@@ -116,7 +125,37 @@ static WasmRelay *socket_of(KernelHostSocket socket) {
 // A relayed stream's state, or NULL for any other socket.
 static WasmRelay *relay_of(KernelHostSocket socket) {
     WasmRelay *r = socket_of(socket);
-    return r && r->relayed ? r : NULL;
+    return r && atomic_load_explicit(&r->relayed, memory_order_acquire) ? r : NULL;
+}
+
+int wasm_net_needs_home(const GuestFdResource *resource, int sends) {
+    if (!guest_socket_resource(*resource)) return 0;
+    KernelHostSocket socket = guest_socket_handle(*resource);
+    return relay_of(socket) != NULL || (sends && socket_of(socket) != NULL);
+}
+
+// Asks the embedder where the stream `id` is; on the first worker.
+static void relay_ask(uint32_t id, WasmRelay *r) {
+    uint32_t state = net_import_state(id);
+    atomic_store_explicit(&r->queued, net_import_queued(id), memory_order_relaxed);
+    atomic_store_explicit(&r->error, state & NET_FAILED ? net_import_error(id, 0) : 0, memory_order_relaxed);
+    atomic_store_explicit(&r->state, state, memory_order_release);
+}
+
+// Where it is now, or on another worker where the first last saw it: the call that waits is looked
+// at there again (wasm_net_look), so nothing that came meanwhile is missed.
+static uint32_t relay_state(KernelHostSocket socket, WasmRelay *r) {
+    if (wasm_at_home()) relay_ask((uint32_t)socket, r);
+    return atomic_load_explicit(&r->state, memory_order_acquire);
+}
+
+// After a call that moved bytes: what the other workers are told does not lag behind it.
+static void relay_moved(KernelHostSocket socket, WasmRelay *r) {
+#ifdef __wasm_atomics__
+    relay_ask((uint32_t)socket, r);
+#else
+    (void)socket, (void)r;
+#endif
 }
 
 static int net_open(unsigned family, unsigned type, KernelHostSocket *out) {
@@ -130,12 +169,28 @@ static int net_configure(KernelHostSocket socket) { return host_offline_net_conf
 static void net_close(KernelHostSocket socket) {
     WasmRelay *r = socket_of(socket);
     if (!r) return;
-    if (r->relayed) {
+    if (atomic_load_explicit(&r->relayed, memory_order_acquire)) {
+        if (!wasm_at_home()) { // its number stays taken until then
+            atomic_store_explicit(&r->closing, 1, memory_order_release);
+            wasm_home_wanted();
+            return;
+        }
         net_import_close((uint32_t)socket);
         atomic_fetch_sub_explicit(&relayed_count, 1, memory_order_acq_rel);
     }
     *r = (WasmRelay){0};
     host_offline_net_close(&net, socket);
+}
+
+void wasm_net_settle(void) {
+    int left = atomic_load_explicit(&relayed_count, memory_order_acquire);
+    for (KernelHostSocket socket = 0; left > 0 && socket < HOST_OFFLINE_SOCKETS; ++socket) {
+        WasmRelay *r = relay_of(socket);
+        if (!r) continue;
+        --left;
+        if (atomic_load_explicit(&r->closing, memory_order_acquire)) net_close(socket);
+        else relay_ask((uint32_t)socket, r);
+    }
 }
 
 static int net_pair(KernelHostSocket out[2]) {
@@ -149,7 +204,8 @@ static int net_bind(KernelHostSocket socket, const KernelSockaddr *address, uint
 }
 
 static int net_connect(KernelHostSocket socket, const KernelSockaddr *address, uint32_t size) {
-    if (relay_of(socket)) return net_import_state((uint32_t)socket) & NET_OPEN ? -LINUX_EISCONN : -LINUX_EALREADY;
+    WasmRelay *r = relay_of(socket);
+    if (r) return relay_state(socket, r) & NET_OPEN ? -LINUX_EISCONN : -LINUX_EALREADY;
     return host_offline_net_connect(&net, socket, address, size);
 }
 
@@ -201,7 +257,7 @@ static int net_connect_relay(KernelHostSocket socket, const KernelEgressProxy *p
         if (is_unsupported_udp_destination(destination)) return -LINUX_ENETUNREACH;
         if (r->relayed && r->is_udp && r->udp_port == destination->port && strcmp(r->udp_host, host) == 0)
             return 0;
-        if (r->relayed) {
+        if (atomic_load_explicit(&r->relayed, memory_order_relaxed)) {
             net_import_close((uint32_t)socket);
             atomic_fetch_sub_explicit(&relayed_count, 1, memory_order_acq_rel);
             r->relayed = 0;
@@ -244,11 +300,12 @@ static int net_accept(KernelHostSocket socket, KernelSockaddr *peer, uint32_t *s
 // the guest asked for, which core keeps (the routed peer): here only whether it has one. Any other
 // socket's are the table's.
 static int net_name(KernelHostSocket socket, int peer, unsigned family, KernelSockaddr *out, uint32_t *size) {
-    if (!relay_of(socket)) return host_offline_net_name(&net, socket, peer, family, out, size);
+    WasmRelay *r = relay_of(socket);
+    if (!r) return host_offline_net_name(&net, socket, peer, family, out, size);
     memset(out, 0, sizeof(*out));
     out->family = (uint16_t)family;
     *size = family == LINUX_AF_INET6 ? KERNEL_SOCKADDR_IN6_SIZE : KERNEL_SOCKADDR_IN_SIZE;
-    if (peer) return net_import_state((uint32_t)socket) & NET_OPEN ? 0 : -LINUX_ENOTCONN;
+    if (peer) return relay_state(socket, r) & NET_OPEN ? 0 : -LINUX_ENOTCONN;
     KernelNetAddress guest = kernel_net_guest_address();
     if (family == LINUX_AF_INET) memcpy(out->in.address, guest.bytes + 12, 4);
     else memcpy(out->in6.address, guest.bytes, 16);
@@ -261,7 +318,7 @@ static int net_name(KernelHostSocket socket, int peer, unsigned family, KernelSo
 static int net_shutdown(KernelHostSocket socket, int how) {
     WasmRelay *r = relay_of(socket);
     if (!r) return host_offline_net_shutdown(&net, socket, how);
-    if (!(net_import_state((uint32_t)socket) & NET_OPEN)) return -LINUX_ENOTCONN;
+    if (!(relay_state(socket, r) & NET_OPEN)) return -LINUX_ENOTCONN;
     if (how != 1) r->read_shut = 1;
     if (how != 0) r->write_shut = 1;
     return 0;
@@ -278,7 +335,9 @@ static int64_t net_send(KernelHostSocket socket, const void *data, size_t size, 
         r->peer_len = to_size;
     }
     if (!size && !r->is_udp) return 0;
-    return net_import_send((uint32_t)socket, data, size > INT32_MAX ? INT32_MAX : (uint32_t)size);
+    int32_t n = net_import_send((uint32_t)socket, data, size > INT32_MAX ? INT32_MAX : (uint32_t)size);
+    relay_moved(socket, r);
+    return n;
 }
 
 static int64_t net_receive(KernelHostSocket socket, void *data, size_t size, unsigned flags, KernelSockaddr *from,
@@ -286,9 +345,10 @@ static int64_t net_receive(KernelHostSocket socket, void *data, size_t size, uns
     WasmRelay *r = relay_of(socket);
     if (!r) return host_offline_net_receive(&net, socket, data, size, flags, from, from_size, timestamp);
     if (flags & LINUX_MSG_OOB) return -LINUX_EINVAL;
-    if (r->read_shut && !(net_import_state((uint32_t)socket) & NET_DATA)) return 0;
+    if (r->read_shut && !(relay_state(socket, r) & NET_DATA)) return 0;
     int32_t n = net_import_receive((uint32_t)socket, data, size > INT32_MAX ? INT32_MAX : (uint32_t)size,
                                    (flags & LINUX_MSG_PEEK) != 0);
+    relay_moved(socket, r);
     if (n >= 0 && r->is_udp && from && from_size && r->peer_len > 0) {
         *from = r->peer_addr;
         *from_size = r->peer_len;
@@ -309,7 +369,9 @@ static int net_apply(KernelHostSocket socket, const KernelSockApply *apply) {
 }
 
 static int net_take_error(KernelHostSocket socket) {
-    return relay_of(socket) ? net_import_error((uint32_t)socket, 1) : host_offline_net_take_error(&net, socket);
+    WasmRelay *r = relay_of(socket);
+    if (!r) return host_offline_net_take_error(&net, socket);
+    return wasm_at_home() ? net_import_error((uint32_t)socket, 1) : atomic_load_explicit(&r->error, memory_order_relaxed);
 }
 
 static int net_describe(KernelHostSocket socket, unsigned *family, unsigned *type, KernelSocketLinger *linger) {
@@ -322,10 +384,10 @@ static int net_describe(KernelHostSocket socket, unsigned *family, unsigned *typ
 static int64_t net_poll(KernelHostSocket socket, uint32_t events) {
     WasmRelay *s = relay_of(socket);
     if (!s) return host_offline_net_poll(&net, socket, events);
-    uint32_t state = net_import_state((uint32_t)socket), ready = 0;
+    uint32_t state = relay_state(socket, s), ready = 0;
     if (state & NET_FAILED) {
         ready = GUEST_EVENT_IN | GUEST_EVENT_OUT | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP;
-        if (net_import_error((uint32_t)socket, 0)) ready |= GUEST_EVENT_ERR;
+        if (atomic_load_explicit(&s->error, memory_order_relaxed)) ready |= GUEST_EVENT_ERR;
     } else if (state & NET_OPEN) {
         if (state & (NET_DATA | NET_END) || s->read_shut) ready |= GUEST_EVENT_IN;
         if (state & NET_END || s->read_shut) ready |= GUEST_EVENT_RDHUP;
@@ -360,25 +422,33 @@ size_t wasm_net_look(const KernelSchedNative *natives, size_t count) {
     return woken;
 }
 
+static int64_t relay_queued(KernelHostSocket socket, WasmRelay *r) {
+    (void)relay_state(socket, r);
+    return atomic_load_explicit(&r->queued, memory_order_relaxed);
+}
+
 static int64_t net_stream_queued(KernelHostSocket socket) {
-    return relay_of(socket) ? (int64_t)net_import_queued((uint32_t)socket) : host_offline_net_stream_queued(&net, socket);
+    WasmRelay *r = relay_of(socket);
+    return r ? relay_queued(socket, r) : host_offline_net_stream_queued(&net, socket);
 }
 
 static int64_t net_datagram_queued(KernelHostSocket socket) {
     WasmRelay *r = relay_of(socket);
-    if (r && r->is_udp) return (int64_t)net_import_queued((uint32_t)socket);
+    if (r && r->is_udp) return relay_queued(socket, r);
     return host_offline_net_datagram_queued(&net, socket);
 }
 
 static int net_stream_fin(KernelHostSocket socket) {
-    return relay_of(socket) && (net_import_state((uint32_t)socket) & NET_END) != 0;
+    WasmRelay *r = relay_of(socket);
+    return r && (relay_state(socket, r) & NET_END) != 0;
 }
 
 // A probe that consumes nothing: 1 for the destination's end, -ECONNRESET for a reset.
 static int net_stream_end(KernelHostSocket socket) {
-    if (!relay_of(socket)) return 0;
-    uint32_t state = net_import_state((uint32_t)socket);
-    if (state & NET_FAILED) return net_import_error((uint32_t)socket, 0) ? -LINUX_ECONNRESET : 1;
+    WasmRelay *r = relay_of(socket);
+    if (!r) return 0;
+    uint32_t state = relay_state(socket, r);
+    if (state & NET_FAILED) return atomic_load_explicit(&r->error, memory_order_relaxed) ? -LINUX_ECONNRESET : 1;
     return (state & NET_END) != 0;
 }
 

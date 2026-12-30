@@ -82,6 +82,7 @@ typedef struct KernelProcess {
     // What its signal frames hold, from the CPU it is shown (kernel_signal_set_cpu; unset, the
     // default model's: guest_cpu_model_default).
     GuestSignalLayout signal_layout;
+    _Atomic uint32_t membarriers; // the membarrier commands it registered for (core/task/membarrier.h)
     // Pending signals and the wake counter belong to this process even if it shares dispositions.
     KernelSignalQueue shared_pending;
     _Atomic uint32_t signal_events;
@@ -411,6 +412,7 @@ static inline void kernel_process_inherit_kind(KernelProcess *child, const Kerne
     child->vdso_sigreturn = parent->vdso_sigreturn;
     child->vdso_sigreturn_legacy = parent->vdso_sigreturn_legacy;
     child->signal_layout = parent->signal_layout;
+    atomic_store(&child->membarriers, atomic_load(&parent->membarriers));
 }
 
 static inline int kernel_task_take_yield(KernelTask *task) {

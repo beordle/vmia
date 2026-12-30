@@ -126,6 +126,11 @@ typedef struct KernelFileOps {
     // any of these calls. Without it, such a call runs again holding the tables alone
     // (KERNEL_RESTART_EXCLUSIVE).
     uint8_t concurrent;
+    // The same promise for the file's own ioctls (ioctl_guest; the GPU's), as Linux's unlocked_ioctl:
+    // they run beside the process's other calls, and beside each other, on this object too. For a
+    // device whose requests take long or are many (a GPU's submissions, a sound card's writes). The
+    // requests the core answers for every file (FIONBIO and its like) still hold the tables alone.
+    uint8_t concurrent_ioctl;
     // Nonzero: the file's stat names its bytes in any instance, not only this one (dev, ino, size,
     // mtime and ctime are the host's, as a host file's are; a tmpfs's or an image file system's are
     // the instance's own). What may key translations kept for later instances

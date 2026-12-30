@@ -105,6 +105,7 @@ def build_worker_source(runtime: Path) -> str:
     net_js = strip_es_module_syntax((runtime / "embed/js/net.mjs").read_text("utf-8"))
     stream_instr_js = strip_es_module_syntax((runtime / "embed/js/wasm_stream_instrument.mjs").read_text("utf-8"))
     audio_js = strip_es_module_syntax((runtime / "embed/js/audio.mjs").read_text("utf-8"))
+    turns_js = strip_es_module_syntax((runtime / "embed/js/turns.mjs").read_text("utf-8"))
     vmia_js = strip_es_module_syntax((runtime / "embed/js/vmia.mjs").read_text("utf-8"))
     runner = r"""
 // Inline Blob Worker entry for VMIAHTML1 single-file distribution.
@@ -335,6 +336,7 @@ self.onmessage = async ({ data }) => {
         f"const {{ evdevKey }} = (() => {{\n{keys_js}\nreturn {{ evdevKey }};\n}})();\n"
         f"const {{ createScreen }} = (() => {{\n{screen_js}\nreturn {{ createScreen }};\n}})();\n"
         f"const {{ Desktop }} = (() => {{\n{desktop_js}\nreturn {{ Desktop }};\n}})();\n"
+        f"const {{ nextTurn, WakeWord }} = (() => {{\n{turns_js}\nreturn {{ nextTurn, WakeWord }};\n}})();\n"
         f"const {{ audioImports }} = (() => {{\n{audio_js}\nreturn {{ audioImports }};\n}})();\n"
         f"const {{ netImports }} = (() => {{\n{net_js}\nreturn {{ netImports }};\n}})();\n"
         f"const {{ instrumentNativeWasm }} = (() => {{\n{stream_instr_js}\nreturn {{ instrumentNativeWasm }};\n}})();\n"

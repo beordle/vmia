@@ -36,6 +36,24 @@ The first public development line. Everything below is new to users of this repo
   64 KiB copies about 25 times as fast as before. `REP MOVS` and `REP STOS`, in 32-bit and 64-bit code,
   move whole pages at once, wherever source and destination are
   (`runtime/refactor/61-regions.md`, section 10.7).
+- In the browser page on several workers (`?mt=1`), a program that draws, plays sound or uses the network
+  runs beside its own other threads: only the calls that need the page's objects go to the first worker,
+  and what a program submits to the GPU is queued there while the program goes on
+  (`runtime/refactor/34-wasm.md`, section 6.4; `41-gpu.md`, section 3.1). A 32-bit
+  Direct3D game under Wine makes about twice the frames a second it did, 38 to 43 for 13 to 20, with the
+  drawing itself turned off (4-core Xeon without a GPU; with the drawing done on the same CPUs, 15 as before).
+- `membarrier`, on every host that can give the barrier (`runtime/refactor/36-scheduler.md`).
+- On hosts with a scheduler of their own (WebAssembly on several workers, Hypervisor.framework), a thread
+  that gives its turn up over and over with no other to take it leaves its CPU to the machine's other
+  work for 50 us at a time (`runtime/refactor/36-scheduler.md`).
+- On several workers in WebAssembly, a program no longer ends now and then with `null function` as it
+  starts: the table other workers look compiled code up in kept blocks of images that had gone.
+- Guests may use RDFSBASE, WRFSBASE, RDGSBASE and WRGSBASE on every named x86-64 CPU baseline, whatever
+  the host has, and are told so in AT_HWCAP2 as on Linux 5.9 and later. Wine does without two system
+  calls for each call into Unix code.
+- For whoever debugs an instance in WebAssembly: `vmia_threads()` lists what each guest thread does, and
+  `vmia_watch_thread(TID)` sets one apart for the host's profiler; `node.mjs --image-file` works with
+  several workers.
 - On WebAssembly, programs leave compiled code far less often: for system calls made one after another,
   for changes between 64-bit and 32-bit code, and for blocks that took turns and were never compiled
   (`runtime/refactor/39-aot.md`, section 10.20).

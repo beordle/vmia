@@ -56,6 +56,11 @@ static const uint64_t X86_V3_XCR0 = 0x7;                       // x87, SSE, AVX
 // is missing from CPUs of every level.
 static const uint64_t X86_V3_XSAVE = BIT(0);
 static const uint64_t X86_CRYPTO_LEAF1 = HIGH(1) | HIGH(25); // pclmulqdq aes
+// FSGSBASE, which no level has: the bases of FS and GS are the guest's own on every engine, which
+// executes the four instructions itself, whatever the host's CPU has (shortfall). A program that
+// changes a base often (Wine's, twice for each call from Windows code into Unix code) does it without
+// a system call where AT_HWCAP2 says it may.
+static const uint64_t X86_ENGINE_LEAF7 = BIT(0);
 static const uint64_t X86_V4_LEAF7 = BIT(16) | BIT(17) | BIT(28) | BIT(30) | BIT(31); // avx512 f dq cd bw vl
 static const uint64_t X86_V4_XCR0 = 0xe0; // opmask, ZMM_Hi256, Hi16_ZMM
 
@@ -70,24 +75,24 @@ typedef struct {
     GuestCpuBaseline baseline;
     GuestMachine machine;
     const char *name;
-    uint64_t words[GUEST_CPU_WORDS]; // what the guest sees, all of which the host must have
+    uint64_t words[GUEST_CPU_WORDS]; // what the guest sees, all of which the host must have (but X86_ENGINE_LEAF7)
 } Baseline;
 
 static const Baseline baselines[] = {
     {GUEST_CPU_HOST, GUEST_X86_64, "host", {0}},
-    {GUEST_CPU_X86_64_V1, GUEST_X86_64, "x86-64-v1", {X86_V1_LEAF1, 0, 0, X86_V1_EXT1, 0, 0}},
+    {GUEST_CPU_X86_64_V1, GUEST_X86_64, "x86-64-v1", {X86_V1_LEAF1, X86_ENGINE_LEAF7, 0, X86_V1_EXT1, 0, 0}},
     {GUEST_CPU_X86_64_V2, GUEST_X86_64, "x86-64-v2",
-     {X86_V1_LEAF1 | X86_V2_LEAF1, 0, 0, X86_V1_EXT1 | X86_V2_EXT1, 0, 0}},
+     {X86_V1_LEAF1 | X86_V2_LEAF1, X86_ENGINE_LEAF7, 0, X86_V1_EXT1 | X86_V2_EXT1, 0, 0}},
     {GUEST_CPU_X86_64_V3, GUEST_X86_64, "x86-64-v3",
-     {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_V3_LEAF1, X86_V3_LEAF7, 0, X86_V1_EXT1 | X86_V2_EXT1 | X86_V3_EXT1,
+     {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_V3_LEAF1, X86_ENGINE_LEAF7 | X86_V3_LEAF7, 0, X86_V1_EXT1 | X86_V2_EXT1 | X86_V3_EXT1,
       X86_V3_XCR0, X86_V3_XSAVE}},
     {GUEST_CPU_X86_64_V2_CRYPTO, GUEST_X86_64, "x86-64-v2-crypto",
-     {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_CRYPTO_LEAF1, 0, 0, X86_V1_EXT1 | X86_V2_EXT1, 0, 0}},
+     {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_CRYPTO_LEAF1, X86_ENGINE_LEAF7, 0, X86_V1_EXT1 | X86_V2_EXT1, 0, 0}},
     {GUEST_CPU_X86_64_V3_CRYPTO, GUEST_X86_64, "x86-64-v3-crypto",
-     {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_V3_LEAF1 | X86_CRYPTO_LEAF1, X86_V3_LEAF7, 0,
+     {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_V3_LEAF1 | X86_CRYPTO_LEAF1, X86_ENGINE_LEAF7 | X86_V3_LEAF7, 0,
       X86_V1_EXT1 | X86_V2_EXT1 | X86_V3_EXT1, X86_V3_XCR0, X86_V3_XSAVE}},
     {GUEST_CPU_X86_64_V4, GUEST_X86_64, "x86-64-v4",
-     {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_V3_LEAF1, X86_V3_LEAF7 | X86_V4_LEAF7, 0,
+     {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_V3_LEAF1, X86_ENGINE_LEAF7 | X86_V3_LEAF7 | X86_V4_LEAF7, 0,
       X86_V1_EXT1 | X86_V2_EXT1 | X86_V3_EXT1, X86_V3_XCR0 | X86_V4_XCR0, X86_V3_XSAVE}},
     {GUEST_CPU_HOST, GUEST_AARCH64, "host", {0}},
     {GUEST_CPU_ARMV8, GUEST_AARCH64, "armv8", {A64_ARMV8}},
@@ -352,13 +357,15 @@ const char *guest_cpu_feature_name(GuestMachine machine, GuestCpuFeature feature
 }
 
 // Which bits of `want` `have` lacks, split by whether `emulated` (optional) makes up for them:
-// the first of each by name. Returns whether any is not made up for.
+// the first of each by name. Returns whether any is not made up for. What the engines execute
+// themselves on every host (X86_ENGINE_LEAF7) no host lacks.
 static int shortfall(GuestMachine machine, const uint64_t want[GUEST_CPU_WORDS], const uint64_t have[GUEST_CPU_WORDS],
                      const uint64_t emulated[GUEST_CPU_WORDS], GuestCpuShortfall *out) {
     GuestCpuShortfall found = {0};
     int fatal = 0;
     for (unsigned word = 0; word < GUEST_CPU_WORDS; ++word) {
         uint64_t lacking = want[word] & ~have[word];
+        if (machine == GUEST_X86_64 && word == GUEST_CPU_X86_LEAF7) lacking &= ~X86_ENGINE_LEAF7;
         uint64_t made_up = emulated ? lacking & emulated[word] : 0;
         lacking &= ~made_up;
         if (lacking && !fatal) {
@@ -430,10 +437,14 @@ void guest_cpu_auxv(const GuestCpuModel *model, GuestCpuAux *out) {
         out->compat32.hwcap2 = AES | PMULL | SHA1 | SHA2 | CRC32;
         out->compat32.platform = "v8l";
     } else {
-        // Linux's x86 AT_HWCAP is CPUID 1 EDX. Its AT_HWCAP2 (ring-3 MWAIT, FSGSBASE) stays 0: the
-        // engines keep the guest's FS base themselves.
-        *out = (GuestCpuAux){.hwcap = (uint32_t)model->words[GUEST_CPU_X86_LEAF1], .hwcap2 = 0, .platform = "x86_64"};
+        // Linux's x86 AT_HWCAP is CPUID 1 EDX; its AT_HWCAP2 says that user code may use ring-3 MWAIT
+        // (never here) and FSGSBASE.
+        enum { HWCAP2_FSGSBASE = 1 << 1 };
+        *out = (GuestCpuAux){.hwcap = (uint32_t)model->words[GUEST_CPU_X86_LEAF1],
+                             .hwcap2 = model->words[GUEST_CPU_X86_LEAF7] & X86_ENGINE_LEAF7 ? HWCAP2_FSGSBASE : 0,
+                             .platform = "x86_64"};
         out->compat32.hwcap = out->hwcap;
+        out->compat32.hwcap2 = out->hwcap2;
         out->compat32.platform = "i686";
     }
     out->minsigstksz = frame.min_stack;

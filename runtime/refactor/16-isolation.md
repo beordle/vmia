@@ -62,7 +62,7 @@ and `engine/shadow/x86_64_system.c` carries out the system instructions as Linux
 | `RETF`, `IRETQ` | to CS `0x33` or `0x23` only (and, for 64-bit code's `IRETQ`, SS `0x2b`; 32-bit code's `IRETD` pops EIP, CS and EFLAGS), with the flags `IRET` may set; otherwise #GP |
 | `MOV Sreg` and `POP` to FS or GS, `LFS`, `LGS` | a null selector, or one of Linux's user selectors (`0x23`, `0x2b`, `0x33`, `0x7b`), loads base 0 (FS: the guest's FS base becomes 0; GS: the guest's GS base is always 0); anything else #GP |
 | segment override prefixes | FS rewritten to the guest's FS base (05-engine.md); every other one dropped: in 64-bit mode their base is 0, and the host's GS base is the engine's thread block |
-| `RDFSBASE`, `WRFSBASE`, `RDGSBASE`, `WRGSBASE` | `SIGILL`: this kernel does not enable FSGSBASE for user space (`AT_HWCAP2` without `HWCAP2_FSGSBASE`) |
+| `RDFSBASE`, `WRFSBASE`, `RDGSBASE`, `WRGSBASE` | on the guest's own FS and GS bases, in 64-bit code (`AT_HWCAP2` has `HWCAP2_FSGSBASE`, as Linux since 5.9); a base that is not canonical is #GP, 32-bit code #UD; `SIGILL` for a guest whose CPU model lacks it (a snapshot of an older vmia) |
 | `RDPKRU`, `WRPKRU` | on a virtual PKRU in the thread state (initially Linux's `0x55555554`), when the guest's CPU model has PKU; ECX (and EDX) not 0 is #GP; without PKU `SIGILL` |
 | `XRSTOR` (every form, also those the CPU refuses) | checked as the CPU checks (alignment, header, MXCSR), then every component the thread state keeps loaded into it; PKRU from the area into the virtual PKRU, never into the host's |
 | `CPUID`, `RDTSC`, `RDTSCP`, `RDRAND`, `RDSEED` | `ELFRUN_INSN_POLICY`: run, emulate or forbid |

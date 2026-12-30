@@ -689,6 +689,21 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 规则：**同一个 guest 进程的线程总在同一个 Worker 上**，只在进程之间并行。一个进程内不会真正并行，TSO 自动成立；只有跨进程的共享内存（shm、`MAP_SHARED`）才用原子操作。需要单进程多核的计算型程序以后可以按进程升档，换成原子访存的翻译（和第 4.2 节同一套机制）。
 
+### 6.4 几个 worker 一起跑页面里的客体（`vmia-mt.wasm`，已做）
+
+JavaScript 一侧的东西（GL 和 WebGPU 的上下文、中继的流、窗口、把字节变成 WebAssembly 模块）都在 0 号 worker 里，
+别的 worker 够不着。原来凡是用到它们的 guest 线程一直钉在 0 号 worker 上，程序于是仍像只有一个 CPU。
+
+- **按调用去，不按线程钉。** `call_needs_home` 看的是这次调用的描述符是什么：GPU 要回答的 ioctl、经中继的套接字、
+  `execve`。是的话 `go_home` 把线程钉到 0 号 worker 上 10 毫秒（`kernel_sched_pin_until`），过后哪个 worker 有空哪个跑。
+- **不需要回答的不用去。** GPU 的提交排队（[41-gpu.md](41-gpu.md) 第 3.1 节），套接字的关闭也排队（`host/wasm/home.h`）。
+- **没事做的 worker 睡在 futex 里**（`embed/js/turns.mjs` 的 `WakeWord.block`），不经事件循环，最多 4 毫秒回去看一次
+  消息；有消息时 0 号 worker 用 `nudge` 叫醒它们。以前用 `Atomics.waitAsync`，每次唤醒要多转一圈事件循环。
+- **ioctl 与同进程的其他调用并行**：文件自己说能不能（`KernelFileOps.concurrent_ioctl`，GPU 和声卡），能的话只拿
+  `files` 的读端，画图的线程不再挡住别的线程开关文件。
+
+内存模型：x86 的 TSO 在 wasm 的共享内存上没有保证（第 6.3 节），x86 宿主上由硬件给出，ARM 宿主上没有验证。
+
 ## 7. 内核的阻塞：停下、之后重做
 
 ### 7.1 为什么是地基

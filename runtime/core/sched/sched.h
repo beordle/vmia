@@ -144,16 +144,19 @@ typedef struct KernelSchedThread {
     unsigned polled : 1; // poller holds the native wait storage
     unsigned due : 1;     // its deadline passed
     uint32_t worker_id;   // worker running this thread while state == KERNEL_THREAD_RUNNING
+    uint64_t slice;       // RUNNING: the number of its slice (KernelSched.slices_begun)
     // The worker this thread may run on, plus one; 0: any. A host pins a thread whose state one
     // worker holds and the others cannot reach: worker 0 owns the browser's GPU handles, and a
     // native wasm guest's thread lives in the instance of the worker that first ran it.
     uint32_t pinned;
+    int64_t pinned_until; // monotonic ns: then it may run on any again; 0: until it is unpinned
     KernelSchedTimer timer;
     // Its place in the run queue (refactor/36-scheduler.md section 3): the CPU time it is charged
     // with, never far behind the others', and what it has run of its turn, charged when the turn ends.
     uint64_t virtual_ns, turn_ns;
     uint64_t cpu_ns;  // the time its slices took, but for what it waited having lent its worker
     unsigned gave_up; // it gave the rest of its turn up (kernel_sched_give_up)
+    unsigned untaken; // so many of its last turns, short ones, it gave up with nobody to take the next
     struct KernelSched *sched;
     struct KernelSchedThread *next, *prev;
     struct KernelSchedThread *passive_next, **passive_link;
@@ -165,10 +168,19 @@ typedef struct KernelSchedThread {
 
 static inline void kernel_sched_pin(KernelSchedThread *thread, uint32_t worker_id) {
     thread->pinned = worker_id + 1;
+    thread->pinned_until = 0;
 }
-static inline void kernel_sched_unpin(KernelSchedThread *thread) { thread->pinned = 0; }
-static inline int kernel_sched_may_run_on(const KernelSchedThread *thread, uint32_t worker_id) {
-    return !thread->pinned || thread->pinned == worker_id + 1;
+// The same until `until_ns`: a thread whose calls ask for what one worker has stays by it while they
+// come one after another, and runs on any once they stopped. A pin that has no end stays as it is.
+static inline void kernel_sched_pin_until(KernelSchedThread *thread, uint32_t worker_id, int64_t until_ns) {
+    if (thread->pinned && !thread->pinned_until) return;
+    thread->pinned = worker_id + 1;
+    thread->pinned_until = until_ns;
+}
+static inline void kernel_sched_unpin(KernelSchedThread *thread) { thread->pinned = 0, thread->pinned_until = 0; }
+static inline int kernel_sched_may_run_on(const KernelSchedThread *thread, uint32_t worker_id, int64_t now_ns) {
+    return !thread->pinned || thread->pinned == worker_id + 1 ||
+           (thread->pinned_until && thread->pinned_until <= now_ns);
 }
 
 // The worker runs `thread` for one slice: where it was preempted, or its parked call again (the
@@ -200,6 +212,8 @@ typedef struct KernelSched {
     KernelSchedNative *natives;
     size_t native_capacity;
     _Atomic unsigned slices; // since the host was last asked for what it finished
+    uint64_t slices_begun;          // of all threads: a slice's number
+    _Atomic uint32_t slices_ended;  // what kernel_sched_barrier waits by
     // A freeze the scheduler carries out (kernel_sched_freeze).
     struct KernelProcess *freezing;
     void (*frozen)(void *context, struct KernelProcess *process);
@@ -248,6 +262,16 @@ void kernel_sched_signal_changed(KernelSched *sched, const struct KernelProcess 
 void kernel_sched_blocker_ready(void *context, uint32_t events);
 // Wakes idle workers and the poller (e.g. after a cross-thread futex wake or external signal).
 void kernel_sched_notify(KernelSched *sched);
+// Every thread of `task`'s process (`all`: of the scheduler) that runs a slice now executes a full
+// memory barrier: it ends the slice, and the scheduler's lock is one. Threads that do not run have
+// passed it. 0, or KERNEL_PARK while one still runs that slice: the call is made again then, with
+// no lock of the kernel's held meanwhile, so that two threads that ask at once do not wait for each
+// other. Uninterruptible, as membarrier is.
+int64_t kernel_sched_barrier(struct KernelTask *task, int all);
+// Shows each thread and its state, for a look at an instance that does not go on (Linux's sysrq-t).
+// Under the scheduler's lock unless another holds it, which the look must survive too: `show` only
+// reads. Returns whether it got the lock.
+int kernel_sched_show(KernelSched *sched, void (*show)(void *context, const KernelSchedThread *thread), void *context);
 // Preempts all workers currently running threads of `process` (NULL: all processes).
 void kernel_sched_kick(KernelSched *sched, const struct KernelProcess *process);
 

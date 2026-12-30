@@ -1289,6 +1289,22 @@ static void lift_insn(Lift *l) {
         lift_unimplemented(l);
 }
 
+// RDFSBASE, RDGSBASE, WRFSBASE, WRGSBASE (F3 0F AE /0 to /3, 64-bit code's): the selector stays.
+static void lift_base(Lift *l, unsigned op) {
+    const uint32_t slot = op & 1u ? X86_SLOT_GS_BASE : X86_SLOT_FS_BASE;
+    const unsigned size = l->d.ext & 8u ? 8 : 4;
+    if (op < 2) {
+        lift_write_reg(l, modrm_rm(l), size, lift_zext(l, lift_get(l, IR_I64, slot), lift_type(size)));
+        return;
+    }
+    IrValue base = lift_zext(l, lift_read_reg(l, modrm_rm(l), size), IR_I64);
+    if (size == 8) {
+        IrValue canonical = bin(l, IR_SAR, bin(l, IR_SHL, base, C64(l, 16)), C64(l, 16));
+        ir_exit_if(l->b, cmp(l, IR_NE, base, canonical), IR_TRAP_GENERAL, 0);
+    }
+    lift_put(l, slot, base);
+}
+
 static void lift_map1(Lift *l) {
     const X86Decoded *d = &l->d;
     uint8_t op = d->opcode;
@@ -1480,7 +1496,8 @@ static void lift_map1(Lift *l) {
         if (modrm_is_reg(l)) {
             unsigned reg = modrm_op(l);
             if (reg >= 5 && l->rep == 0 && !d->has_66) return; // LFENCE, MFENCE, SFENCE
-            lift_unimplemented(l);                            // RDFSBASE and the like
+            if (reg <= 3 && l->rep == 0xf3 && !l->compat) lift_base(l, reg);
+            else lift_unimplemented(l);
             return;
         }
         if (modrm_op(l) == 7 && !d->has_66 && !l->rep) return; // CLFLUSH

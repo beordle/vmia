@@ -6,6 +6,7 @@
 // from core/sched/sched.h in parallel via vmia_mt_worker_step(workerId).
 
 import {audioImports} from './audio.mjs';
+import {nextTurn, WakeWord} from './turns.mjs';
 
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
 let mainTimeOrigin = performance.timeOrigin;
@@ -20,10 +21,6 @@ const AOT_TRAMPOLINE = new Uint8Array([
   0x07, 0x08, 0x01, 0x04, 0x63, 0x61, 0x6c, 0x6c, 0x00, 0x00,
   0x0a, 0x0d, 0x01, 0x0b, 0x00, 0x20, 0x01, 0x20, 0x02, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b,
 ]);
-
-const nextTurn = typeof setImmediate === 'function'
-  ? () => new Promise(resolve => setImmediate(resolve))
-  : () => new Promise(resolve => setTimeout(resolve, 0));
 
 let nodeFs = null;
 if (typeof process !== 'undefined' && process.versions?.node) {
@@ -273,10 +270,8 @@ function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hos
   return {env: {memory}, wasi_snapshot_preview1: wasi, vmia, gl, vk};
 }
 
-async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsConfig, wakeBuffer, timeOrigin, audio}, postMsg, onMsg) {
+async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsConfig, timeOrigin, audio}, postMsg, onMsg) {
   if (typeof timeOrigin === 'number') mainTimeOrigin = timeOrigin;
-  const wakeWord = wakeBuffer ? new Int32Array(wakeBuffer) : null;
-  const hasWaitAsync = !!(wakeWord && typeof Atomics.waitAsync === 'function');
   let imageRead = null;
   let snapshotRead = null;
   const table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
@@ -567,26 +562,23 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
   });
 
   if (exports.vmia_mt_worker_step) {
+    const address = exports.vmia_mt_wake_word?.() ?? 0;
+    const word = WakeWord.usable(memory, address) ? new WakeWord(memory, address) : null;
+    const TURN_MS = 4; // messages wait no longer for a turn of the event loop
+    let turned = performance.now();
     for (;;) {
       drainAot();
       drainNativeWasm();
-      const raw = exports.vmia_mt_worker_step(workerId);
-      const st = raw & 3;
-      if (raw & 4) postMsg({type: 'wake', workerId});
+      word?.see();
+      const st = exports.vmia_mt_worker_step(workerId);
       drainAot();
       drainNativeWasm();
       if (st === 1) break;
       if (st === 2) {
-        if (hasWaitAsync) {
-          const seq = Atomics.load(wakeWord, 0);
-          const waited = Atomics.waitAsync(wakeWord, 0, seq, 4);
-          if (waited.async) {
-            await Promise.race([
-              waited.value,
-              new Promise(resolve => { wake = resolve; }),
-            ]);
-            wake = null;
-          }
+        if (word) {
+          if (word.block(TURN_MS) && performance.now() - turned < TURN_MS) continue;
+          await nextTurn();
+          turned = performance.now();
         } else {
           await new Promise(resolve => {
             wake = resolve;
@@ -595,6 +587,7 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
         }
       } else {
         await nextTurn();
+        turned = performance.now();
       }
     }
   } else {

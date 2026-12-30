@@ -583,7 +583,7 @@ The Linux x86-64, Windows x64 and macOS x86-64 workers run `KERNEL_LOCKS_FINE` (
 | 阻塞读写在睡眠时持有的描述引用 | 尚未遇到 | 与 `epoll-sleep-fork` 同类：`host/posix/host_file.c` 阻塞的 read/write 睡眠时持有描述，宿主 fork 后子进程里不会归还 | 若出现，用同样的登记表 |
 | AF_UNIX socketpair 的边沿触发 `EPOLLOUT` | 无 | 偶有多余的 `EPOLLOUT` | 小问题 |
 
-`membarrier` 故意返回 `ENOSYS`（没有应用因此失败）。其余 x86-64 路由缺口见上文"syscall 表的缺口"。
+其余 x86-64 路由缺口见上文"syscall 表的缺口"。
 
 ### CI 运行器上的未修失败（AMD EPYC 9754，非特权用户，2026-12-14）
 

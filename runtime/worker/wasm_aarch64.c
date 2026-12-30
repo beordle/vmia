@@ -52,6 +52,7 @@
 #include "host/nommu/mem_ops.h"
 #include "host/nommu/snapshot_lazy.h"
 #include "host/wasm/memory.h"
+#include "host/wasm/home.h"
 #include "host/wasm/net_look.h"
 #include "worker/nommu_aarch64.h"
 #include "worker/wasm_aot_rt.h"
@@ -717,26 +718,12 @@ static const WasmHostWorker host_worker = {
     .thread_of = host_thread_of, .default_action = default_action, .end_alone = end_alone,
 };
 
-static void table_yield(void) {}
-static int table_alive(void *context, int64_t host) {
-    (void)context;
-    (void)host;
-    return 1;
+int wasm_at_home(void) { return tls_worker_id == 0; }
+void wasm_home_wanted(void) {
+#ifdef __wasm_atomics__
+    kernel_cond_broadcast(&worker.sched.wakeup);
+#endif
 }
-static int table_wait(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen) {
-    (void)context;
-    (void)task;
-    (void)events;
-    (void)seen;
-    abort();
-}
-static void table_notify(void *context, const KernelPidNotice *notice) {
-    (void)context;
-    (void)notice;
-}
-static const KernelProcessTableHost table_host = {
-    .yield = table_yield, .alive = table_alive, .wait = table_wait, .notify = table_notify,
-};
 
 static void sched_idle(void *context, const KernelSchedNative *natives, size_t count, int64_t deadline_ns) {
     (void)context;
@@ -1616,7 +1603,8 @@ int instance_start(const RunSpec *spec) {
 
     worker.shared = wasm_memory_fresh(sizeof(*worker.shared));
     if (!worker.shared) return fail("no memory for the instance");
-    if (kernel_local_instance_init(&worker.instance, worker.shared, 1, &table_host, kernel_wake_host(), NULL))
+    if (kernel_local_instance_init(&worker.instance, worker.shared, 1, &wasm_process_table_host, kernel_wake_host(),
+                                   &worker.inprocess.set))
         return fail("cannot make the instance");
     worker.instance.processes.transfers = NULL;
     const char *egress_err = configure_egress();
@@ -1716,6 +1704,15 @@ uint32_t vmia_mt_alloc(uint32_t size) {
     void *p = aligned_alloc(16, aligned ? aligned : 16);
     if (p) memset(p, 0, aligned ? aligned : 16);
     return (uint32_t)(uintptr_t)p;
+}
+
+WASM_EXPORT("vmia_mt_wake_word")
+uint32_t vmia_mt_wake_word(void) {
+#ifdef __wasm_atomics__
+    return (uint32_t)(uintptr_t)&worker.sched.wakeup.seq;
+#else
+    return 0;
+#endif
 }
 
 WASM_EXPORT("vmia_mt_request_sync")

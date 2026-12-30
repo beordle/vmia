@@ -418,6 +418,7 @@ tasks:
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
       - 'tests/wasm/aot_threads.c'
+      - 'tests/linux/{membarrier,proc_peers,thread_signals}.c'
       - 'runtime/tools/pack_rootfs.py'
 
   pack-rootfs-x86_64:
@@ -431,6 +432,7 @@ tasks:
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
       - 'tests/wasm/aot_threads.c'
+      - 'tests/linux/{membarrier,proc_peers,thread_signals}.c'
       - 'runtime/tools/pack_rootfs.py'
 
   # ---- 3. Cross-host builds (6 targets, run in parallel) --------------------------------------
@@ -1121,6 +1123,13 @@ tasks:
       # Threads on every worker in code that is translated and put in place meanwhile, at three places
       # of the program at once (refactor/39-aot.md, section 10.19).
       node tests/wasm/aot_retire.mjs "$WASM" "$PACK" /usr/bin/aot_threads
+      # membarrier by the scheduler; two processes that read each other's /proc while their threads map
+      # memory; signals to threads on other workers (refactor/36-scheduler.md; 34-wasm.md, section 6.4).
+      for check in 'membarrier:membarrier ok' 'proc_peers:proc peers ok' 'thread_signals:thread signals ok, 200 of 200 taken'; do
+        got="$(timeout 120 node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine "/usr/bin/${check%%:*}")"
+        echo "$got"
+        test "$got" = "${check#*:}"
+      done
       export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
       node tests/wasm/native_wasm_mt.mjs "$WASM"
     deps: ['build-wasm-mt', 'pack-rootfs-x86_64']
@@ -1143,6 +1152,7 @@ tasks:
       - 'tests/matrix/spawn_big.c'
       - 'tests/wasm/aot_retire.mjs'
       - 'tests/wasm/aot_threads.c'
+      - 'tests/linux/{membarrier,proc_peers,thread_signals}.c'
       - 'tests/wasm/native_wasm_mt.mjs'
 
   live-wasm-aarch64-node:

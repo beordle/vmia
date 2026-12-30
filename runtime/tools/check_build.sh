@@ -531,6 +531,9 @@ tests/linux/fork_after_write.c      V
 tests/linux/loop_memory.c           V
 tests/linux/rep_strings.c           V
 tests/linux/fast_calls.c            V
+tests/linux/fsgsbase.c              LV
+tests/linux/proc_peers.c            LV
+tests/linux/thread_signals.c        LV
 tests/linux/isa_*                   LK
 tests/linux/*                       LK
 tests/leak/*                        K

@@ -71,7 +71,19 @@ typedef struct HostThread {
     // comes after it ends that call as any does. A host whose interrupt is not remembered past
     // the wait it ends needs none.
     void (*interrupt_seen)(struct KernelTask *task);
+    // Optional, both or neither: what membarrier is made of (core/task/membarrier.h). `barriers`
+    // says whose threads the host can reach for `task` (HOST_BARRIER_*, or-ed; 0: nobody's), and
+    // `barrier` makes each of them that runs now execute a full memory barrier before it returns:
+    // 0, a negative Linux errno, or KERNEL_PARK where the thread waits by its scheduler for the
+    // others (the call is then made again, core/event/park.h).
+    unsigned (*barriers)(struct KernelTask *task);
+    int64_t (*barrier)(struct KernelTask *task, unsigned whose);
 } HostThread;
+
+enum {
+    HOST_BARRIER_PROCESS = 1,  // the threads of the task's process
+    HOST_BARRIER_INSTANCE = 2, // every guest process's
+};
 
 typedef enum {
     HOST_SIGNAL_CATCH,  // caught and posted (kernel_signal_post), which decides what it does

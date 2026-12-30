@@ -3,6 +3,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/task/clock.h"
 #include "core/instance/record_mm.h"
+#include "core/linux_errno.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 
@@ -130,9 +131,26 @@ static void push_ran_locked(KernelSched *sched, KernelSchedThread *thread) {
 
 void kernel_sched_give_up(KernelSchedThread *thread) { thread->gave_up = 1; }
 
+// A thread that asks for something over and over and gives its turn up each time (sched_yield, a loop
+// around PAUSE) wants another to run. When none of the instance's is there to, the host's other work
+// is: on a machine of its own sched_yield would let that run. So after a few such turns the worker
+// lets go of its CPU for REST_NS before the next, unless something comes that it can run. Only while
+// another thread is running, whose work it can be waiting for.
+enum { UNTAKEN_TURNS = 4, REST_NS = 50000, SHORT_TURN_NS = 200000 };
+
+static void count_untaken_locked(const KernelSched *sched, KernelSchedThread *thread, KernelSliceEnd end, int64_t ran_ns) {
+    const int untaken = end == KERNEL_SLICE_YIELD && thread->gave_up && ran_ns < SHORT_TURN_NS && !sched->runnable;
+    thread->untaken = untaken ? thread->untaken + 1 : 0;
+}
+
+static int rests_locked(const KernelSched *sched, const KernelSchedThread *thread) {
+    return thread->untaken >= UNTAKEN_TURNS && thread == sched->runnable && !thread->next && sched->running;
+}
+
 static void push_running_locked(KernelSched *sched, KernelSchedThread *thread, uint32_t worker_id) {
     thread->state = KERNEL_THREAD_RUNNING;
     thread->worker_id = worker_id;
+    thread->slice = ++sched->slices_begun;
     thread->prev = NULL;
     thread->next = sched->running_list;
     if (sched->running_list) sched->running_list->prev = thread;
@@ -496,6 +514,41 @@ void kernel_sched_kick(KernelSched *sched, const KernelProcess *process) {
     for (size_t i = 0; i < n; ++i) sched->host->kick_worker(sched->host->context, workers[i]);
 }
 
+int kernel_sched_show(KernelSched *sched, void (*show)(void *context, const KernelSchedThread *thread), void *context) {
+    int locked = kernel_mutex_trylock(&sched->lock);
+    for (const KernelSchedThread *t = sched->running_list; t; t = t->next) show(context, t);
+    for (const KernelSchedThread *t = sched->runnable; t; t = t->next) show(context, t);
+    for (size_t slot = 0; slot < sizeof sched->waiting / sizeof *sched->waiting; ++slot)
+        for (const KernelSchedThread *t = sched->waiting[slot]; t; t = t->next) show(context, t);
+    if (locked) kernel_mutex_unlock(&sched->lock);
+    return locked;
+}
+
+// Only a parked call's word: its thread waits by the scheduler, never in place.
+static int wait_by_scheduler(void *context, KernelTask *task, _Atomic uint32_t *word, uint32_t seen,
+                             int64_t deadline_ns) {
+    (void)context, (void)task, (void)word, (void)seen, (void)deadline_ns;
+    return -LINUX_ENOSYS;
+}
+
+int64_t kernel_sched_barrier(KernelTask *task, int all) {
+    KernelSched *sched = task->sched->sched;
+    // The slices that ran as the call was first made; those that began since are not waited for.
+    const int64_t before = kernel_park_redo(task);
+    kernel_mutex_lock(&sched->lock);
+    const uint64_t last = before >= 0 ? (uint64_t)before : sched->slices_begun;
+    const uint32_t ended = atomic_load_explicit(&sched->slices_ended, memory_order_acquire);
+    int runs = 0;
+    // A thread that lent its worker is in the kernel, and takes a lock before it leaves.
+    for (const KernelSchedThread *t = sched->running_list; t && !runs; t = t->next)
+        runs = t->task != task && !t->lent && t->slice <= last && (all || t->task->process == task->process);
+    kernel_mutex_unlock(&sched->lock);
+    if (!runs) return 0;
+    if (before < 0) kernel_sched_kick(sched, all ? NULL : task->process);
+    kernel_park_progress(task, (int64_t)last);
+    return kernel_park_hold_word_uninterruptible(task, wait_by_scheduler, NULL, &sched->slices_ended, ended, -1);
+}
+
 // ---- Freezing -------------------------------------------------------------------------------------
 
 void kernel_sched_freeze(KernelSched *sched, KernelProcess *process,
@@ -556,15 +609,21 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
         kernel_mutex_unlock(&sched->lock);
         return -1;
     }
-    // What may wake a thread first (a timer, a watch, the end of a freeze, which may thaw), then the
-    // look.
-    const int64_t began = kernel_clock_monotonic_ns();
-    fire_due_locked(sched, began);
-    fire_moved_locked(sched);
-    end_freeze_locked(sched);
-    wake_ready_locked(sched);
-    KernelSchedThread *thread = can_run_locked(sched) ? sched->runnable : NULL;
-    while (thread && !kernel_sched_may_run_on(thread, worker_id)) thread = thread->next;
+    int64_t began;
+    KernelSchedThread *thread;
+    for (int rested = 0;; rested = 1) {
+        // What may wake a thread first (a timer, a watch, the end of a freeze, which may thaw), then the
+        // look.
+        began = kernel_clock_monotonic_ns();
+        fire_due_locked(sched, began);
+        fire_moved_locked(sched);
+        end_freeze_locked(sched);
+        wake_ready_locked(sched);
+        thread = can_run_locked(sched) ? sched->runnable : NULL;
+        while (thread && !kernel_sched_may_run_on(thread, worker_id, began)) thread = thread->next;
+        if (!thread || rested || !rests_locked(sched, thread)) break;
+        kernel_cond_wait_ns(&sched->wakeup, &sched->lock, REST_NS);
+    }
     if (!thread) {
         *deadline_ns = sched->timers ? sched->timers->deadline_ns : -1;
         // A word that moved since the look (a callback's change of another's): the host only looks.
@@ -576,6 +635,7 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     unlink_thread(&sched->runnable, &sched->runnable_tail, thread);
     atomic_fetch_sub_explicit(&sched->runnable_count, 1, memory_order_relaxed);
     push_running_locked(sched, thread, worker_id);
+    if (thread->pinned_until && thread->pinned_until <= began) kernel_sched_unpin(thread);
     if (thread->virtual_ns > sched->virtual_ns) sched->virtual_ns = thread->virtual_ns;
     thread->gave_up = 0;
     unsigned depth = thread->task->record.log ? (unsigned)atomic_load(&sched->runnable_count) : 0;
@@ -636,10 +696,12 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     }
     unlink_thread(&sched->running_list, NULL, thread);
     --sched->running;
+    atomic_fetch_add_explicit(&sched->slices_ended, 1, memory_order_release);
     if (thread->lent) {
         thread->lent = 0;
         --sched->lent;
     }
+    if (end != KERNEL_SLICE_GONE) count_untaken_locked(sched, thread, end, ran_ns);
     switch (end) {
     case KERNEL_SLICE_YIELD:
         if (task->record.log) record_step(task, REC_YIELD, 0);
@@ -660,7 +722,10 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     // Collect passive changes before the last worker can go idle.
     wake_ready_locked(sched);
     int wake_others = (sched->runnable != NULL || sched->threads == 0);
-    if (!sched->threads || (sched->runnable && sched->runnable->pinned))
+    // One worker alone may run a pinned thread: the head of the queue, or this one, which may have been
+    // pinned to another in its slice.
+    const int pinned = (sched->runnable && sched->runnable->pinned) || (end == KERNEL_SLICE_YIELD && thread->pinned);
+    if (!sched->threads || pinned)
         kernel_cond_broadcast(&sched->wakeup);
     else if (sched->runnable && can_run_locked(sched)) kernel_cond_signal(&sched->wakeup);
     need_poller = sched->poller_active &&

@@ -176,16 +176,17 @@ static void test_cpuid(void) {
     guest_cpu_x86_cpuid(&v3, 1, 0, r);
     CHECK(r[2] & 1u << 28 && r[2] & 1u << 27 && !(r[2] & 1u << 31));
 
-    // Leaf 7: AVX2 for v3, AVX-512 only for v4; no subleaf beyond 0.
+    // Leaf 7: FSGSBASE for all, which the engine has on every host; AVX2 for v3, AVX-512 only for v4;
+    // no subleaf beyond 0.
     host_cpuid(7, 0, r);
     guest_cpu_x86_cpuid(&v2, 7, 0, r);
     CHECK_EQ(r[0], 0);
-    CHECK_EQ(r[1], 0);
+    CHECK_EQ(r[1], 1u << 0);
     CHECK_EQ(r[2], 0);
     CHECK_EQ(r[3], 0);
     host_cpuid(7, 0, r);
     guest_cpu_x86_cpuid(&v3, 7, 0, r);
-    CHECK_EQ(r[1], (1u << 3 | 1u << 5 | 1u << 8));
+    CHECK_EQ(r[1], (1u << 0 | 1u << 3 | 1u << 5 | 1u << 8));
     host_cpuid(7, 0, r);
     guest_cpu_x86_cpuid(&v4, 7, 0, r);
     CHECK(r[1] & 1u << 16 && r[1] & 1u << 31 && !(r[1] & 1u << 29)); // avx512f, avx512vl, no sha_ni
@@ -295,13 +296,13 @@ static void test_views(void) {
     GuestCpuAux aux;
     guest_cpu_auxv(&v2, &aux);
     CHECK_EQ(aux.hwcap, 0x07888111);
-    CHECK_EQ(aux.hwcap2, 0);
+    CHECK_EQ(aux.hwcap2, 1u << 1); // HWCAP2_FSGSBASE
     CHECK(!strcmp(aux.platform, "x86_64"));
     char text[512];
     size_t length = guest_cpu_features_text(&v2, text, sizeof(text));
     CHECK_EQ(length, strlen(text));
     CHECK(!strcmp(text, "fpu tsc cx8 cmov clflush mmx fxsr sse sse2 syscall nx lm pni ssse3 cx16 sse4_1 sse4_2 "
-                        "popcnt lahf_lm"));
+                        "popcnt lahf_lm fsgsbase"));
     // Cut to fit, at a name's end.
     length = guest_cpu_features_text(&v2, text, 12);
     CHECK(!strcmp(text, "fpu tsc cx8"));

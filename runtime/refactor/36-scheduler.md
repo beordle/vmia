@@ -128,3 +128,26 @@ Darwin HV 为每次调度提供当前 pthread 的句柄。core 在进程 CPU 锁
 HV 的 4 ms 虚拟定时器提供检查时机。若宿主抢占导致实际 CPU 用量仍有余量，core 在检查信号、冻结、借出的执行名额、字变化及最近期限后给出可继续运行的预算。到期事件先处理。未取得有效 CPU 增量时交还时间片，避免无法计时的后端无限续期。主动让出、阻塞和外部 kick 按原路径处理。睡眠超时仍使用客体单调时钟。
 
 检查 I 的 hv_sched_clock 用单 vCPU 验证阻塞者没有收到另一个线程的 CPU 时间，并在该线程退出后复查进程总量。hv_sched_wake 用一对管道往返传输序号，同时保留一组无关读者，检查 I 的 test_recording.py 核对 1 和 4 个 vCPU 的定向通知。test_sched_mn 覆盖登记前通知、合并重复事件、信号、超时和剩余预算。此次回归在 Apple Silicon 原生 HV 上执行，未运行独立 Linux 宿主对照或 Windows 宿主测试。
+
+### 限时钉住和 membarrier
+
+`kernel_sched_pin_until` 把线程钉在一个 worker 上到某个时刻，之后任何 worker 都能跑它。给“这几次调用要用某个
+worker 才有的东西”的宿主用（34-wasm 第 6.4 节）；没有期限的钉住不受影响。
+
+`membarrier`（`core/task/membarrier.c`）要的是：调用返回时，别的线程都已经过了一次完整的屏障。命令、登记和错误码
+在 core，屏障由宿主给（`HostThread.barriers` 说能给谁，`barrier` 去做）。有调度器的宿主用 `kernel_sched_barrier`：换
+时间片时必经一把锁，也就必有一次完整的屏障，所以记下此刻正在跑的时间片，踢它们一脚，等它们都结束。等的时候
+调用的线程停下（park），不占 worker。Linux 宿主用宿主自己的 `membarrier`。登记随快照保存，execve 时清掉。
+`tests/linux/membarrier.c`：命令和错误码与原生比较，再用两个线程以 store buffering 检查屏障真的有效。
+Windows 和 macOS 的实现写了，没有编译以外的验证。
+
+### 让出了却没有人接手
+
+`sched_yield` 和绕着 `PAUSE` 转的代码是在等别的线程。实例里有别的线程可跑时，让出就是换它来跑；一个也没有时，
+调度器原来立刻又选中同一个线程，于是它一秒转上万圈，占满一个宿主 CPU，而它等的线程、画面的进程正缺 CPU。
+真的机器上 `sched_yield` 会让给机器上别的程序，我们只在实例里让，等于没有让。
+
+现在一个线程连续 4 次很短的时间片（不到 200 微秒）都这样让出、仍没有别人可跑时，它的 worker 在下一次之前先在
+`sched->wakeup` 上睡 50 微秒，有可跑的线程就提前醒。只有别的线程正在跑时才睡：没有人在干活，就没有可等的。单 worker 的
+宿主因此从不睡。`tests/core/test_sched_mn.c` 的 `check_rest`：旁边的线程干 100 毫秒的活时让出的次数有上限；没有人干活时
+一万次让出不睡。代价：等的事情发生后最多晚 50 微秒加上宿主的定时器误差才看到。

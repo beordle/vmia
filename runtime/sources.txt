@@ -44,7 +44,7 @@ target test-darwin-task-name: test-darwin-task-name
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
-target wasm32-x86_64-worker: core abi host-nommu host-wasm abi-x86_64 abi-aarch64 ir ir-x86_64 ir-aarch64 cross-arm-guests softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
+target wasm32-x86_64-worker: core abi host-nommu host-wasm abi-x86_64 abi-aarch64 ir ir-x86_64 ir-aarch64 cross-arm-guests softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm gpu-home virglrenderer virglrenderer-wasi
 target wasm32-aarch64-worker: core abi host-nommu host-wasm abi-aarch64 ir ir-aarch64 softfloat3 wasm-aarch64 cli cli-embed display-kernel display-wasm
 target esp32-x86_64-worker: core abi host-nommu host-esp32 abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode esp32-x86_64
 # tests/wasm/linux: AArch64 user-mode execution for an external kernel.
@@ -219,6 +219,7 @@ core/task/remote.c
 core/task/observe.c
 core/task/seccomp.c
 core/task/syscall_user_dispatch.c
+core/task/membarrier.c
 core/fs/binfmt_misc.c
 core/fs/cgroup.c
 core/fs/cloudfs.c
@@ -329,6 +330,7 @@ core/task/sys_task.c
 core/task/observe.c
 core/task/seccomp.c
 core/task/syscall_user_dispatch.c
+core/task/membarrier.c
 core/instance/record.c
 
 # Exactly one host section goes into every build that compiles core/: the host's primitives for
@@ -948,6 +950,10 @@ target guest-vulkan: guest-vulkan
 target guest-vmia: guest-vmia
 target guest-examples: guest-examples
 target win32-media-tests: gpu-gles-native gpu-win32
+
+# A GPU one host thread has, for guests on several (host/common/gpu_home.h): a queue, with no host in it.
+[gpu-home]
+host/common/gpu_home.c
 
 [host-gles-core]
 host/gles/host_gles.c

@@ -148,7 +148,8 @@ try {
     imageFd = openSync(file, 'r');
     const stat = fstatSync(imageFd);
     if (!stat.isFile() || !stat.size) throw new Error(`expected a nonempty rootfs pack: ${file}`);
-    vmia.imageSource(name, stat.size, (offset, length, dst) => readRange(imageFd, Number(offset), length, dst));
+    // The other workers of vmia-mt.wasm open the file themselves.
+    vmia.imageSource(name, stat.size, (offset, length, dst) => readRange(imageFd, Number(offset), length, dst), pathToFileURL(file).href);
   }
   if (aot) vmia.aot(readFileSync(aot), name => new Uint8Array(readFileSync(`${aot}.d/${name}.wasm`)));
   if (snapshotIn) {

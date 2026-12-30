@@ -624,9 +624,18 @@ static int cpu_time(KernelTask *task, uint64_t *user_ns, uint64_t *system_ns) {
     return 0;
 }
 
+// HostThread.barrier: by the scheduler of the engine that has one (M:N on Hypervisor.framework),
+// whose slices end by a vCPU's exit. macOS has no membarrier for threads of the guest's own.
+static unsigned barriers(KernelTask *task) { return task->sched ? HOST_BARRIER_PROCESS : 0; }
+
+static int64_t barrier(KernelTask *task, unsigned whose) {
+    (void)whose;
+    return kernel_sched_barrier(task, 0);
+}
+
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
                                        .interrupt = interrupt_task, .start = posix_kernel_thread_start,
-                                       .cpu_time = cpu_time};
+                                       .cpu_time = cpu_time, .barriers = barriers, .barrier = barrier};
 static const HostProc host_proc = {.route_signal = route_signal, .default_action = default_action,
                                    .end_alone = end_alone};
 // The worker's Host: these, with the engine's memory and task tables (DarwinGuestEngine.mem, .task)
