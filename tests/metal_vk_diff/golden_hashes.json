@@ -631,14 +631,14 @@
       "words": 948
     },
     "cs_dual_dyn_tg_w23": {
-      "sha256": "7db33d9bd782d57fe6def62a6e240d46f4f1df094634329edd02119f1758d85b",
+      "sha256": "5eab15d2e48f9b8b3297c71f04e656023e65619a36cb83d776f5babd4491ca14",
       "stage": "comp",
-      "words": 828
+      "words": 868
     },
     "cs_dual_dyn_tg_w28": {
-      "sha256": "ed43cfe015b3f064a70579f9a68fd0715d33d77056d6c9d693d6c0dd4537cb5e",
+      "sha256": "30b127a4067200cb46ca1212b3baf2e9b58c46abe66bd48953d2f54908150d7a",
       "stage": "comp",
-      "words": 722
+      "words": 734
     },
     "cs_dump_r32iu_w46": {
       "sha256": "b888786491e35bd1e0ff5c5e5e18b926c379acb09dc680af9c3b4984fd126a0c",
@@ -646,39 +646,39 @@
       "words": 766
     },
     "cs_dyn_tg2_w49": {
-      "sha256": "a8e611de726b6725a66e51cc39c48045abd1596b1857847fe78e1527c0201e38",
+      "sha256": "e0cab0551d35c5d4bf3532c69db0e0f9ef6c5de864f53c3e537983bdf92585cd",
       "stage": "comp",
-      "words": 723
+      "words": 732
     },
     "cs_dyn_tg_float4_w26": {
-      "sha256": "97fa6a4a88e6f3c7d704b5e36d065ceb096c3bbe0a8b8781bab5e827b19e64ca",
+      "sha256": "ff2822ffe6cd5e68c0fae400c277e56e5faf02773ab5ceb2fb09171b98438dec",
       "stage": "comp",
-      "words": 759
+      "words": 779
     },
     "cs_dyn_tg_mem_w36": {
-      "sha256": "0a1b1cd3687883cbb6e995ee55ddc850361bb6d17ebaabff1bd5d20a66fc8aee",
+      "sha256": "bcc77f08ec3043dfcb508a96d974251a83f62305ae9d89844a87e20f0ba28d23",
       "stage": "comp",
-      "words": 557
+      "words": 577
     },
     "cs_dyn_tg_param_w21": {
-      "sha256": "6462d5876cd73a4e4c4ec01b01fdfe472a117777acc8a62e2ca2af41ef6c3874",
+      "sha256": "9d18db0b885f20ba2b08b9a304f5a4ac64fba930929d540f97b17a3a09b9821e",
       "stage": "comp",
-      "words": 688
+      "words": 708
     },
     "cs_dyn_tg_reduce": {
-      "sha256": "7497ec88352e43cfc15041db71f3409b3d9646d99a67902c90add00b64f53df3",
+      "sha256": "4f5f5a0863cdd5242bc4b6c9f34148f24e325408d3ab5955c307109a54d9d490",
       "stage": "comp",
-      "words": 1100
+      "words": 1035
     },
     "cs_dyn_tg_subword_w49": {
-      "sha256": "e15be0f7a0900b59f0a0b83597c8be2dc6a7169a77d37d9dbccf03e7a05dd2d5",
+      "sha256": "203960ba60abd86517445c5b7fe6e9fd93765ca0161cf4642d7053e85446e040",
       "stage": "comp",
-      "words": 680
+      "words": 696
     },
     "cs_dyn_tgmem_w42": {
-      "sha256": "086811a60ac734447b8b669b5ddde5ce1084141fc6878948dccbd3f25d940cae",
+      "sha256": "7fe2aececbbf78125e24580b41518674ebf870c6cb1d16d886b00c25a4ea3fb0",
       "stage": "comp",
-      "words": 495
+      "words": 515
     },
     "cs_e2e_cull_w26": {
       "sha256": "fd80dd5b87fe366481ea2f207d3f333ede1eb913a68ad440b023ee4c75c01d9b",
@@ -8251,14 +8251,14 @@
       "words": 918
     },
     "cs_two_dyn_tg_bufs_w56": {
-      "sha256": "508c6d13a704e95db41e3b29efbaa9cfee9e67113f0f2ca339b45d920deb5481",
+      "sha256": "81f9556938692d8bce82c1d40f4968dc21455b85dc730abe3289269a25792b41",
       "stage": "comp",
-      "words": 654
+      "words": 668
     },
     "cs_two_dyn_tg_w38": {
-      "sha256": "7a8283f5a58e243e430452a97ee17e2d32a55a32290f932ecf4737f0463f16de",
+      "sha256": "af4bc1818caa08dedddbd7661a6ee0303115f2ff858501586e68693809f0642f",
       "stage": "comp",
-      "words": 625
+      "words": 648
     },
     "cs_u64_mul_hash_w31": {
       "sha256": "342b494f90e365f11e8cf3a716b348cd4b0602f9a15e8026f8cb76791396333a",
@@ -8519,6 +8519,26 @@
       "sha256": "8d75e0a02651ed01bc8c7f6f9691893620b121721170d23a057d18b023c58150",
       "stage": "comp",
       "words": 743
+    },
+    "cs_w112_dyn_tg_reduce": {
+      "sha256": "50cda9eedffb10ee99574b2020e98ab2c39c0d0ae944ad58ea8e4f5a6e09f46b",
+      "stage": "comp",
+      "words": 1062
+    },
+    "cs_w112_dyn_tg_struct_sort": {
+      "sha256": "27bc5b3b8ac6edca0eae14a44961da611de2e525a4b4671f70643cc5a5b79824",
+      "stage": "comp",
+      "words": 1354
+    },
+    "cs_w112_icb_stage1": {
+      "sha256": "4dc3eafadf18bbef8bb171f0555a87e335d30d2c731a603b2ec6260a3e52b84a",
+      "stage": "comp",
+      "words": 389
+    },
+    "cs_w112_icb_stage2": {
+      "sha256": "1549f32fcf3c038bebca872371369a4a8bf7af901aa6de08555c15b7f89a0ecb",
+      "stage": "comp",
+      "words": 441
     },
     "cs_w96_frustum_cull": {
       "sha256": "e8f8b31e8099293d8a3d232c475bf3f7c24df6efab899d6ad721283e09d7a981",

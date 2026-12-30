@@ -3746,8 +3746,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             uint32_t tid_ptr_arr = next_id++;
             uint32_t tid_ptr_elem = next_id++;
             uint32_t vid = next_id++;
+            uint32_t dyn_len = (ek >= SPV_VAL_VEC2 && ek <= SPV_VAL_VEC4) ? 512u : 2048u;
             spv_op(&extra_consts, SPV_OP_CONSTANT, 4);
-            spv_push(&extra_consts, id_u32); spv_push(&extra_consts, cid_len); spv_push(&extra_consts, 1024u);
+            spv_push(&extra_consts, id_u32); spv_push(&extra_consts, cid_len); spv_push(&extra_consts, dyn_len);
             spv_op(&extra_consts, SPV_OP_TYPE_ARRAY, 4);
             spv_push(&extra_consts, tid_arr); spv_push(&extra_consts, ety); spv_push(&extra_consts, cid_len);
             spv_op(&extra_consts, SPV_OP_TYPE_POINTER, 4);

@@ -44504,3 +44504,61 @@ fragment float4 fs_w111_argbuf_t2da(W96VOut in [[stage_in]],
              + a.layers.sample(a.smp, in.uv, 2u).rgb * a.weights.z;
     return float4(saturate(c * (0.25f + 0.75f * ndl)), 1.0f);
 }
+
+// ============================================================================
+// Wave 112: P1 #2 — Indirect Command Buffers (Render & Compute ICB) + Dynamic [[threadgroup(N)]] (+6 tests)
+// ============================================================================
+
+// 04: Compute ICB 2-stage chained dispatch with barrier
+kernel void cs_w112_icb_stage1(const device uint *src [[buffer(0)]],
+                               device uint *mid [[buffer(1)]],
+                               uint lid [[thread_position_in_threadgroup]]) {
+    mid[lid] = src[lid] * 3u + 7u;
+}
+
+kernel void cs_w112_icb_stage2(const device uint *mid [[buffer(0)]],
+                               device uint *dst [[buffer(1)]],
+                               uint lid [[thread_position_in_threadgroup]]) {
+    dst[lid] = mid[lid] + mid[(lid + 1u) & 15u];
+}
+
+// 05: Dynamic [[threadgroup(0)]] float parallel reduction (setThreadgroupMemoryLength:atIndex:)
+kernel void cs_w112_dyn_tg_reduce(const device float *inVals [[buffer(0)]],
+                                  device uint *outSums [[buffer(1)]],
+                                  threadgroup float *sh [[threadgroup(0)]],
+                                  uint lid [[thread_position_in_threadgroup]]) {
+    sh[lid] = inVals[lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 8u; s > 0u; s >>= 1u) {
+        if (lid < s) sh[lid] += sh[lid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lid < 4u) {
+        outSums[lid] = uint(round(sh[lid] * 16.0f));
+    }
+}
+
+// 06: Dynamic [[threadgroup(0)]] struct pointer AoS Bitonic Sort -> 16 translucent 3D cubes
+kernel void cs_w112_dyn_tg_struct_sort(device W108SortItem *items [[buffer(0)]],
+                                       threadgroup W108SortItem *sh [[threadgroup(0)]],
+                                       uint lid [[thread_position_in_threadgroup]]) {
+    sh[lid] = items[lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 2u; k <= 16u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            uint ixj = lid ^ j;
+            if (ixj > lid) {
+                bool asc = ((lid & k) == 0u);
+                float da = sh[lid].pos_dist.w;
+                float db = sh[ixj].pos_dist.w;
+                if (asc ? (da < db) : (da > db)) {
+                    W108SortItem tmp = sh[lid];
+                    sh[lid] = sh[ixj];
+                    sh[ixj] = tmp;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    items[lid] = sh[lid];
+}

@@ -2471,12 +2471,12 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
             for (NSUInteger ti = 0; ti < 8; ++ti) {
                 if (cc->_tgMemMask & (1u << ti)) [self setThreadgroupMemoryLength:cc->_tgMem[ti] atIndex:ti];
             }
+            if (cc->_hasBarrier) [self memoryBarrierWithScope:MTLBarrierScopeBuffers];
             if (cc->_dispatchKind == 1) {
                 [self dispatchThreadgroups:cc->_grid threadsPerThreadgroup:cc->_tptg];
             } else if (cc->_dispatchKind == 2) {
                 [self dispatchThreads:cc->_grid threadsPerThreadgroup:cc->_tptg];
             }
-            if (cc->_hasBarrier) [self memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
         return;
     }

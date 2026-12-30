@@ -908,7 +908,10 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
             if (nv && nv->kind == MD_VAL) (void)bc_const_u32(p, nv->val_id, &b.buffer_size);
         } else if (strcmp(s, "air.address_space") == 0 && i + 1 < node->count) {
             const BcMdSlot *nv = bc_md_get(p, node->elems[i + 1]);
-            if (nv && nv->kind == MD_VAL) (void)bc_const_u32(p, nv->val_id, &b.addr_space);
+            if (nv && nv->kind == MD_VAL) {
+                (void)bc_const_u32(p, nv->val_id, &b.addr_space);
+                if (b.addr_space == 3u && b.kind == AIR_BIND_BUFFER) b.kind = AIR_BIND_THREADGROUP_MEM;
+            }
         } else if (strcmp(s, "air.arg_name") == 0 && i + 1 < node->count) {
             const BcMdSlot *ns = bc_md_get(p, node->elems[i + 1]);
             if (ns && ns->kind == MD_STR && ns->str) {
