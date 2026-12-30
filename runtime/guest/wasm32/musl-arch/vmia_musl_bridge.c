@@ -640,6 +640,33 @@ long __vmia_musl_syscall_noblock(long n, long a0, long a1, long a2, long a3, lon
     return __vmia_musl_syscall(n, a0, a1, a2, a3, a4, a5);
 }
 
+#ifdef __wasm_atomics__
+/* What threads in workers of their own wait and wake each other with, without leaving WebAssembly. The way out is slow and
+ * makes JavaScript objects of the arguments, which WebKit collects late when the memory is large: threads that share a
+ * busy lock left GBs of them. The host still has the rest: a wait with a timeout, one that takes long (the host then
+ * looks whether the program ends or stops), and threads that take turns in one worker, whose waiters only the kernel
+ * knows. Those never wait here: threads wait at the host until a wake here found somebody. From then on the memory knows all
+ * waiters, and a wake that finds none is over too. Not so where other processes may wait: only private futexes are here. */
+static long vmia_futex(long addr, long op, long value, long timeout) {
+    enum { WAIT = 0, WAKE = 1, PRIVATE = 128 };
+    static _Atomic int waiters_are_here;
+    int *word = (int *)(uintptr_t)addr;
+    if ((addr & 3) || (uint64_t)(uint32_t)addr + 4 > (uint64_t)__builtin_wasm_memory_size(0) << 16) return -ENOSYS;
+    if (op == (WAKE | PRIVATE)) {
+        const long woken = __builtin_wasm_memory_atomic_notify(word, value < 0 ? 0 : (unsigned)value);
+        if (woken) waiters_are_here = 1;
+        return waiters_are_here ? woken : -ENOSYS;
+    }
+    if (op == (WAIT | PRIVATE) && !timeout && waiters_are_here) {
+        switch (__builtin_wasm_memory_atomic_wait32(word, (int)value, 20 * 1000000LL)) {
+            case 0: return 0;
+            case 1: return -EAGAIN;
+        }
+    }
+    return -ENOSYS;
+}
+#endif
+
 long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
     switch (n) {
         case VNR_BRK:
@@ -1015,6 +1042,10 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
             return (long)r;
         }
         case VNR_FUTEX: {
+#ifdef __wasm_atomics__
+            const long here = vmia_futex(a0, a1, a2, a3);
+            if (here != -ENOSYS) return here;
+#endif
             int cmd = (int)a1 & 0x7f;
             if ((cmd == 0 /* FUTEX_WAIT */ || cmd == 6 /* FUTEX_LOCK_PI */ ||
                  cmd == 9 /* FUTEX_WAIT_BITSET */ || cmd == 11 /* FUTEX_WAIT_REQUEUE_PI */ ||

@@ -182,12 +182,22 @@ The first public development line. Everything below is new to users of this repo
   descriptor (`runtime/refactor/62-swap-device.md`).
 - `embed/js/swap_http.mjs`, a backend of `/dev/vmia-swap` for pages: their server keeps the data.
 - `embed/js/swap_file.mjs`, one for Node: a file for each area in a directory.
+- A native wasm32 program whose threads want more memory than the host will set aside gets the most it
+  will, rather than not starting (`runtime/refactor/54-native-wasm-guest.md`, section 2.10).
+- What a worker sends to `/dev/vmia-swap` or a host file is let go of at once. WebKit counts a shared memory as
+  each thread's own, so its garbage collection left GBs of such copies when the memory was large.
+- Threads of a native wasm32 program wait for each other and wake each other within WebAssembly. Each such call
+  went out to JavaScript, which was slow and left garbage that WebKit collects late. Programs have to be linked
+  again with the SDK (`runtime/refactor/54-native-wasm-guest.md`, section 2.8).
 - In WebAssembly, a thread of a native wasm32 program can start others (`pthread_create` answered `ENOSYS`
   there), a thread that waits for the one it started no longer hangs in WebKit, and a thread's kernel
   stack is used again when it ends (`runtime/refactor/54-native-wasm-guest.md`, section 2.8).
 - In WebAssembly, the threads of native wasm32 programs reach the files of an embedder's `hostfs` server.
   Every thread can create, remove, rename, look up and list files, and read into memory the program just
   allocated; only the first one could (`runtime/refactor/54-native-wasm-guest.md`, section 2.3).
+- In WebAssembly, threads of a native wasm32 program that allocate memory at once no longer wait for each other: `malloc`
+  and `free` of the wasm32 SDK keep a small cache for each thread, and a futex call no longer takes a lock of the
+  JavaScript engine (`runtime/refactor/54-native-wasm-guest.md`, section 2.10).
 - In WebAssembly, a native wasm32 program ends when it exits or runs out of memory, whatever C++ exceptions it catches.
 - The browser page (<https://play.wisp.me>): an Alpine shell in `vmia.wasm`, with no COOP/COEP
   headers needed; **Download file** saves the session for `vmia restore`, **Share link** uploads it

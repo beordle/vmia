@@ -46,9 +46,9 @@ async function runGuestThread(msg, postMsg) {
   };
 
   const guestSyscall = (nr, a0, a1, a2, a3, a4, a5) => {
-    refreshed(guestMemory);
     const bNr = BigInt(nr), b0 = BigInt(a0), b1 = BigInt(a1), b2 = BigInt(a2),
       b3 = BigInt(a3), b4 = BigInt(a4), b5 = BigInt(a5);
+    if (bNr !== 98n) refreshed(guestMemory); // A futex says itself how far it reads: threads that share a lock call it often.
     // Loop-fuel preemption hook: park cleanly if STW snapshot requested!
     if (Number(bNr) === 0x564d0005 && b1 === 0n && b2 === 0n) {
       if (stw && asyncBase && Atomics.load(stw, 0) === 1) triggerStwUnwind(0n);
