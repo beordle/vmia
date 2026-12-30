@@ -821,13 +821,20 @@ static int always_writable(void *ctx, uint64_t pc, size_t len) {
     return 1;
 }
 
-static int guest_lift(void *ctx, IrBlock *b, uint64_t pc) {
+// A block of the image for a test itself, by the lift the block cache is given.
+static int lift_image(int (*lift)(IrCodeCopy *, IrBlock *, uint64_t), GuestImage *img, IrBlock *b, uint64_t pc) {
+    IrCodeCopy code;
+    ir_code_copy_start(&code, img, guest_read_code, NULL);
+    return lift(&code, b, pc);
+}
+
+static int guest_lift(IrCodeCopy *code, IrBlock *b, uint64_t pc) {
 #if defined(IRJIT_GUEST_AARCH64)
-    AArch64LiftSource src = {.ctx = ctx, .fetch = guest_read_code};
+    AArch64LiftSource src = {.ctx = code, .fetch = ir_code_fetch};
     AArch64LiftOptions opt = {.max_insns = 64, .no_optimize = 0, .superblock = 1, .stop_at_call = 1};
     return aarch64_lift_block(b, pc, &src, &opt);
 #elif defined(IRJIT_GUEST_X86_64)
-    X86LiftSource src = {.ctx = ctx, .fetch = guest_read_code};
+    X86LiftSource src = {.ctx = code, .fetch = ir_code_fetch};
     X86LiftOptions opt = {.max_insns = 64, .no_optimize = 0, .superblock = 1, .inline_float = 1, .stop_at_call = 1};
     return x86_lift_block(b, pc, &src, &opt);
 #endif
@@ -1145,7 +1152,7 @@ static int test_smc_and_fault(void) {
     rst.pc = fault_pc; rst.x[1] = 0x70000000ULL;
     jst = rst;
     IrExit rex = {0}, jex = {0};
-    IrBlock fb; ir_block_init(&fb, guest); guest_lift(&img, &fb, fault_pc);
+    IrBlock fb; ir_block_init(&fb, guest); lift_image(guest_lift, &img, &fb, fault_pc);
     IrInterp inp; ir_interp_init(&inp);
     ir_interp_run(&inp, &fb, &rst, &mem, &rex);
     ir_jit_step(&jit, &host, &jst, &mem, &jex);
@@ -1167,7 +1174,7 @@ static int test_smc_and_fault(void) {
     rst.rip = fault_pc; rst.gpr[X86_RDI] = 0x70000000ULL;
     jst = rst;
     IrExit rex = {0}, jex = {0};
-    IrBlock fb; ir_block_init(&fb, guest); guest_lift(&img, &fb, fault_pc);
+    IrBlock fb; ir_block_init(&fb, guest); lift_image(guest_lift, &img, &fb, fault_pc);
     IrInterp inp; ir_interp_init(&inp);
     ir_interp_run(&inp, &fb, &rst, &mem, &rex);
     ir_jit_step(&jit, &host, &jst, &mem, &jex);
@@ -1279,7 +1286,7 @@ static int test_smc_and_fault(void) {
         uint64_t mval = UINT64_C(0xdeadbeefcafebabe);
         memcpy(img.mem + 0x4000u, &mval, 8);
         IrBlock cb; ir_block_init(&cb, guest);
-        guest_lift(&img, &cb, cold_pc);
+        lift_image(guest_lift, &img, &cb, cold_pc);
         int saw_cold = 0;
         for (uint32_t i = 0; i < cb.nops; ++i) if (cb.ops[i].flags & IR_OP_COLD) saw_cold = 1;
         if (!saw_cold) rc = -20;
@@ -2183,8 +2190,8 @@ static int lp_writable(void *ctx, uint64_t pc, size_t len) {
     return pc >= 0x5000u; // 0x1000..0x4fff RX (!writable); 0x5000+ RWX (SMC!)
 }
 
-static int lp_lift(void *ctx, IrBlock *b, uint64_t pc) {
-    GuestImage *img = (GuestImage *)ctx;
+static int lp_lift(IrCodeCopy *code, IrBlock *b, uint64_t pc) {
+    GuestImage *img = (GuestImage *)code->ctx;
     ir_block_reset(b, pc);
     b->ranges[0].pc = pc;
     b->ranges[0].len = 4;
@@ -2296,7 +2303,7 @@ static int test_self_loop_and_vpins(void) {
     IrInterp inp; ir_interp_init(&inp);
     IrBlock rb; ir_block_init(&rb, &lp_guest);
     for (;;) {
-        if (lp_lift(&img, &rb, ref_st.pc) != 0) return -4;
+        if (lift_image(lp_lift, &img, &rb, ref_st.pc) != 0) return -4;
         IrExit rex = {0};
         if (ir_interp_run(&inp, &rb, &ref_st, &mem, &rex) != 0) return -5;
         if (rex.kind == IR_EXIT_SYSCALL) break;
@@ -2330,7 +2337,7 @@ static int test_self_loop_and_vpins(void) {
     jit_st = ref_st;
     IrExit ref_fex = {0};
     for (;;) {
-        if (lp_lift(&img, &rb, ref_st.pc) != 0) return -12;
+        if (lift_image(lp_lift, &img, &rb, ref_st.pc) != 0) return -12;
         if (ir_interp_run(&inp, &rb, &ref_st, &mem, &ref_fex) != 0) return -13;
         if (ref_fex.kind == IR_EXIT_FAULT) break;
     }
@@ -2873,7 +2880,7 @@ int main(int argc, char **argv) {
 
         IrBlock sb;
         ir_block_init(&sb, &x86_ir_guest);
-        if (guest_lift(&simg, &sb, 0x1000) != 0) { free(simg.mem); return 11; }
+        if (lift_image(guest_lift, &simg, &sb, 0x1000) != 0) { free(simg.mem); return 11; }
         uint8_t *scode = alloc_exec(65536);
         size_t semit = 0;
         host_begin_write(scode, 65536, NULL);
@@ -2955,7 +2962,7 @@ int main(int argc, char **argv) {
 
         IrBlock fb;
         ir_block_init(&fb, &x86_ir_guest);
-        if (guest_lift(&fimg, &fb, 0x1000) != 0) { free(fimg.mem); return 16; }
+        if (lift_image(guest_lift, &fimg, &fb, 0x1000) != 0) { free(fimg.mem); return 16; }
         uint8_t *fcode = alloc_exec(65536);
         size_t femit = 0;
         host_begin_write(fcode, 65536, NULL);

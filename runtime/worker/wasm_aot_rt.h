@@ -11,6 +11,7 @@
 // invoked only on the cold compilation path.
 
 #include "../arch/ir/ir.h"
+#include "../arch/ir/ir_code.h"
 #include "../arch/ir/wasm.h"
 #include "../host/wasm/memory.h"
 
@@ -68,32 +69,6 @@ enum {
     WASM_AOT_SLICE_BLOCKS = 65536,
     WASM_AOT_GLOBAL_MAX_MODS = 128,
 };
-
-// One x86 lift, including a superblock's noncontiguous runs. Never
-// prefetch another page. An instruction straddling the page still uses
-// the original reader, which can return a short executable prefix.
-typedef struct WasmDecodeWindow {
-    void *ctx;
-    size_t (*read)(void *, uint64_t, unsigned char *, size_t);
-    uint64_t start;
-    size_t size;
-    unsigned char code[128];
-} WasmDecodeWindow;
-
-static inline size_t wasm_decode_fetch(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
-    WasmDecodeWindow *w = ctx;
-    uint64_t at = pc - w->start;
-    if (at > w->size || max > w->size - (size_t)at) {
-        size_t left = 4096 - (pc & 4095);
-        if (max > left || max > sizeof w->code) return w->read(w->ctx, pc, out, max);
-        w->start = pc;
-        w->size = w->read(w->ctx, pc, w->code, left < sizeof w->code ? left : sizeof w->code);
-        at = 0;
-        if (max > w->size) max = w->size;
-    }
-    memcpy(out, w->code + (size_t)at, max);
-    return max;
-}
 
 // Only cache misses reach this estimator. Repeated lifts of the same PCs
 // after eviction justify more space. A tag collision can only affect size,
@@ -198,8 +173,11 @@ typedef struct WasmAotLiftOps {
     // The guest process whose code ctx reads, whose address space's lock (KernelLocks.mm) keeps
     // the code as it is while it is read (wasm_aot_reading_begin).
     struct KernelProcess *(*process)(void *ctx);
-    int (*lift)(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts); // cuts: NULL, or where blocks end
+    // cuts: NULL, or where blocks end.
+    int (*lift)(IrCodeCopy *code, IrBlock *b, uint64_t pc, const IrCuts *cuts);
     int (*writable)(void *ctx, uint64_t pc, size_t len);
+    size_t (*read_code)(void *ctx, uint64_t pc, unsigned char *out, size_t max); // what `code` reads by
+    // The same, where processes with the same code share its modules (WasmAotGlobalCache), or NULL.
     size_t (*fetch)(void *ctx, uint64_t pc, unsigned char *out, size_t max);
     uint32_t align_mask; // 3 for AArch64, 1 for ARM, 0 for x86-64
     uint64_t pc_tags;    // as WasmAotJumps.pc_tags
@@ -219,8 +197,12 @@ typedef struct WasmAotCachedMod {
 } WasmAotCachedMod;
 
 // A module of the live JIT in the embedder's table 0: its functions' slots and its encoding's size.
+// One made of code that the guest may write (arch/ir/ir_guard.h) also has the stamp its blocks leave
+// with once that code is another, and where its blocks start.
 typedef struct WasmAotLiveMod {
     uint32_t base, count, bytes, mark;
+    uint64_t stamp; // 0: none of its blocks is guarded
+    uint64_t *pcs;  // `count` with a stamp, else NULL
 } WasmAotLiveMod;
 
 // What the live JIT's code may hold of the embedder (refactor/39-aot.md, section 10.14): every
@@ -232,6 +214,7 @@ typedef struct WasmAotLiveMod {
 // (V8: about 4 KiB of native memory and 3 KiB of JavaScript heap, beside about five bytes of
 // machine code for each byte of the encoding).
 enum { WASM_AOT_LIVE_BUDGET = 64 << 20, WASM_AOT_LIVE_MODULE = 4096 };
+enum { WASM_AOT_CHANGES_SLOTS = 4096, WASM_AOT_CHANGES_MOST = 8 };
 typedef struct WasmAotLiveCode {
     WasmAotJumps *tables;
     WasmAotLiveMod *mods;
@@ -240,6 +223,11 @@ typedef struct WasmAotLiveCode {
     uint64_t wanted; // what a module needed that had no room (wasm_aot_live_room), or 0: worker 0's
     uint64_t made, collected, evicted, reclaims; // modules made, let go of unnamed, evicted named
     void (*released)(uint32_t base, uint32_t functions); // the worker's records of those slots
+    uint64_t stamps; // the last one given (WasmAotLiveMod.stamp)
+    // How often the code of a guarded block was found changed, by its pc (a collision counts for
+    // both), halved every WASM_AOT_CHANGES_SLOTS times: what changes over and over is not compiled.
+    _Atomic uint8_t changes[WASM_AOT_CHANGES_SLOTS];
+    uint32_t changed; // in all
 #ifdef __wasm_atomics__
     KernelMutex lock; // jump tables of other threads' processes (fork, execve, munmap)
     // Worker 0 runs a slice (wasm_aot_live_enter), in which it reads the attached jump tables'
@@ -290,6 +278,12 @@ void wasm_aot_live_sync_mt(WasmAotGlobalCache *gc, uint32_t min_ack);
 void wasm_aot_jumps_name_ahead_mt(WasmAotJumps *j, uint64_t pc, uint32_t function, uint64_t pc_delta,
                                   const _Atomic uint32_t *generation, uint32_t as_of);
 #endif
+
+// A block of table `j`'s process at `pc` left because its code is no longer what module `stamp` was made
+// of (IR_TRAP_CHANGED; the exit's info): the table names none of the module's blocks any more, and what
+// is run of them again is counted, and made of the code as it is then, anew. The others of the module
+// go too: they jump to that block without the table. On any worker, outside compiled code.
+void wasm_aot_code_changed(WasmAotJumps *j, uint64_t pc, uint64_t stamp);
 
 static inline uint32_t wasm_aot_edge_slot(uint64_t from, uint64_t to) {
     uint32_t key = (uint32_t)(from ^ (from >> 17)) * 0x9e3779b9u ^ (uint32_t)(to ^ (to >> 15));
@@ -425,7 +419,9 @@ void wasm_aot_jumps_attach(WasmAotJumps *j, WasmAotGlobalCache *gc);
 // on its stack: the dispatcher, or a synchronous call of the embedder before a step.
 int wasm_aot_live_room(WasmAotGlobalCache *gc, uint64_t bytes);
 void wasm_aot_live_reclaim(WasmAotGlobalCache *gc);
-void wasm_aot_live_add(WasmAotGlobalCache *gc, uint32_t base, uint32_t functions, uint64_t bytes);
+// `pcs` (or NULL): where the `functions` blocks of a module with a stamp start (WasmAotLiveMod).
+void wasm_aot_live_add(WasmAotGlobalCache *gc, uint32_t base, uint32_t functions, uint64_t bytes, uint64_t stamp,
+                       const uint64_t *pcs);
 
 // Worker 0 around each slice it runs: between the two it may read any attached jump table's
 // entries without the lock (wasm_aot_jumps_lookup, the live code through IrWasmContext.jumps). An

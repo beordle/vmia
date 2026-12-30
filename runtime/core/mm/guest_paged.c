@@ -380,6 +380,7 @@ void guest_paged_set_lazy(GuestPaged *window, uint64_t start, uint64_t size, int
     uint64_t limit = window->view.size / PAGE;
     if (end > limit) end = limit;
     int try_dedup = !lazy && window->host->dedup_ro != NULL;
+    kernel_mutex_lock(&window->own_lock); // the pages' other bits change under it (guest_paged_own)
     while (first < end) {
         uint64_t chunk = first / per, stop = (chunk + 1) * per < end ? (chunk + 1) * per : end;
         if (window->slot[chunk]) {
@@ -393,6 +394,7 @@ void guest_paged_set_lazy(GuestPaged *window, uint64_t start, uint64_t size, int
         }
         first = stop;
     }
+    kernel_mutex_unlock(&window->own_lock);
 }
 
 void guest_paged_unmap(GuestPaged *window, uint64_t start, uint64_t size) {

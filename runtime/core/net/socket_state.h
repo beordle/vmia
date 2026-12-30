@@ -172,6 +172,12 @@ void kernel_socket_state_each(struct Instance *instance,
 KernelSocketState *kernel_socket_state_init(struct Instance *instance, KernelObjectId id,
                                             const KernelSocketState *initial);
 KernelSocketState *kernel_socket_state_of(struct Instance *instance, KernelObjectId id);
+// What a snapshot keeps of a TCP socket's state, both ways (core/snapshot/record_walk.h): its names in
+// the guest's terms, its options and what its calls left to say. What belongs to the instance it is in
+// (its name's id, its endpoint, its host addresses, its egress) is made again. *named: it has a name
+// of its own in the loopback table (an accepted connection has its listener's).
+struct SnapshotWalk;
+void kernel_socket_state_walk(KernelSocketState *state, uint8_t *named, struct SnapshotWalk *walk);
 void kernel_udp_ingress_set(struct Instance *instance, KernelObjectId id, KernelNetSockaddr peer, int connected,
                             size_t receive_limit);
 int kernel_udp_loopback_enqueue(struct Instance *instance, KernelObjectId id, KernelSocketPeer sender,

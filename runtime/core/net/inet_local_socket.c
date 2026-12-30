@@ -133,6 +133,8 @@ int64_t kernel_inet_local_file_send(KernelInetLocalFile *file, const KernelInetL
                                     const KernelInetLocalWait *how) {
     int nonblock = how->nonblock || (flags & LINUX_MSG_DONTWAIT);
     Sending sending = {.file = file, .data = data, .flags = flags, .nonblock = nonblock};
+    if (data->memory && guest_memory_vectors_ready(data->memory, data->vectors, data->count, data->total))
+        return -LINUX_EFAULT;
     int64_t redo = kernel_park_may(kernel_current) ? kernel_park_redo(kernel_current) : 0;
     if (redo > 0 && (size_t)redo <= data->total) sending.done = (size_t)redo;
     int64_t result;
@@ -205,6 +207,8 @@ int64_t kernel_inet_local_file_receive(KernelInetLocalFile *file, const KernelIn
     // The urgent byte never waits (tcp_recv_urg).
     int nonblock = how->nonblock || (flags & (LINUX_MSG_DONTWAIT | LINUX_MSG_OOB));
     Receiving receiving = {.file = file, .data = data, .flags = flags, .target = 1};
+    if (data->memory && guest_memory_vectors_ready(data->memory, data->vectors, data->count, data->total))
+        return -LINUX_EFAULT;
     if (!nonblock) {
         size_t target = flags & LINUX_MSG_WAITALL ? data->total
                         : how->low_water > 1 ? (size_t)how->low_water : 1;
@@ -271,7 +275,8 @@ int64_t kernel_inet_local_file_recvmsg(KernelInetLocalFile *file, const struct G
                                 .total = total};
     KernelInetReading metadata = {0};
     data.metadata = &metadata;
-    int64_t result = kernel_inet_local_file_receive(file, &data, flags, how);
+    int64_t result = guest_socket_message_ready(sockets->memory, &message);
+    if (!result) result = kernel_inet_local_file_receive(file, &data, flags, how);
     kernel_call_free(vectors);
     if (result < 0) return result;
     uint32_t out_flags = flags & LINUX_MSG_OOB ? LINUX_MSG_OOB : 0;

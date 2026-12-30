@@ -261,7 +261,7 @@ static void let_go(void) {
 
 static size_t fetch_code(void *ctx, uint64_t pc, unsigned char *out, size_t max);
 static int writable_code(void *ctx, uint64_t pc, size_t len);
-static int lift_a64_cut(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts);
+static int lift_a64_cut(IrCodeCopy *code, IrBlock *b, uint64_t pc, const IrCuts *cuts);
 
 static KernelProcess *live_process(void *ctx);
 
@@ -269,6 +269,7 @@ static const WasmAotLiftOps a64_lift_ops = {
     .guest = &aarch64_ir_guest,
     .process = live_process,
     .lift = lift_a64_cut,
+    .read_code = fetch_code,
     .writable = writable_code,
     .fetch = fetch_code,
     .align_mask = 3u,
@@ -395,6 +396,10 @@ static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *ex
     int used = fuel - t->aot_ctx.fuel;
     *ran = used > 0 ? used : 1;
     ir_wasm_exit(&t->aot_ctx, t->s.pc, exit_out);
+    if (exit_out->kind == IR_EXIT_TRAP && exit_out->trap == IR_TRAP_CHANGED) { // the guest has written the block's code since
+        wasm_aot_code_changed(&self->jumps, t->s.pc, exit_out->info);
+        return -2;
+    }
     if (exit_out->kind == IR_EXIT_FAULT) return -2; // fall back to interpreter for COW/cross-chunk/fault
     return exit_out->kind == IR_EXIT_JUMP ? AARCH64_EXIT_MISS : aarch64_cpu_exit(&t->s, exit_out);
 }
@@ -434,16 +439,16 @@ static void invalidate(void *backend, uint64_t start, size_t size) {
 static void no_op(void *backend) { (void)backend; }
 static const ExecHooks exec_hooks = {.invalidate = invalidate, .host_block = no_op, .host_unblock = no_op};
 
-static int lift_a64_cut(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
-    AArch64LiftSource src = {ctx, fetch_code};
+static int lift_a64_cut(IrCodeCopy *code, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
+    const AArch64LiftSource from = {code, ir_code_fetch};
     AArch64LiftOptions opt = {.superblock = 1, .cuts = cuts};
-    void *held = wasm_memory_hold(&((WasmA64Process *)ctx)->process);
-    int rc = aarch64_lift_block(b, pc, &src, &opt);
+    void *held = wasm_memory_hold(&((WasmA64Process *)code->ctx)->process);
+    int rc = aarch64_lift_block(b, pc, &from, &opt);
     wasm_memory_release(held);
     return rc;
 }
 
-static int lift_a64(void *ctx, IrBlock *b, uint64_t pc) { return lift_a64_cut(ctx, b, pc, NULL); }
+static int lift_a64(IrCodeCopy *code, IrBlock *b, uint64_t pc) { return lift_a64_cut(code, b, pc, NULL); }
 
 // The block cache of the worker this thread runs on now: worker 0's, or a helper worker's own
 // (vmia-mt.wasm), which it has before it runs a guest thread (helper_ready); a thread may run on

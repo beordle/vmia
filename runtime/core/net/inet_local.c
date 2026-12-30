@@ -14,8 +14,10 @@
 #include "inet_local.h"
 #include "../linux_errno.h"
 #include "core/fd/fd_events.h"
+#include "core/snapshot/record_walk.h"
 #include "core/task/clock.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -189,6 +191,30 @@ static void reset(Op *op, Endpoint *self) {
     kernel_transport_signal(op, self, KERNEL_POLL_ERR, 0);
 }
 
+// `client`'s SYN waits on the listener for room.
+static void syn_queue(Op *op, Endpoint *client, Endpoint *listener) {
+    uint32_t index = kernel_transport_index(op, client) + 1;
+    client->state = CONNECTING;
+    client->listener = ref_of(op, listener);
+    client->next_embryo = 0;
+    if (listener->inet.syn_tail) op->area->endpoints[listener->inet.syn_tail - 1].next_embryo = index;
+    else listener->inet.syn_head = index;
+    listener->inet.syn_tail = index;
+    ++listener->inet.syn_count;
+}
+
+// `child`, a connection made, waits on the listener for its accept.
+static void accept_queue(Op *op, Endpoint *child, Endpoint *listener) {
+    uint32_t index = kernel_transport_index(op, child) + 1;
+    child->state = EMBRYO;
+    child->queued = 1;
+    child->listener = ref_of(op, listener);
+    if (listener->accept_tail) op->area->endpoints[listener->accept_tail - 1].next_embryo = index;
+    else listener->accept_head = index;
+    listener->accept_tail = index;
+    ++listener->accept_count;
+}
+
 static void syn_unlink(Op *op, Endpoint *client) {
     Endpoint *listener = live(op, client->listener);
     uint32_t index = kernel_transport_index(op, client) + 1;
@@ -326,9 +352,6 @@ static int establish(Op *op, Endpoint *client, Endpoint *listener) {
     if (!child) return -LINUX_ENOBUFS;
     child->domain = KERNEL_TRANSPORT_INET;
     memset(&child->inet, 0, sizeof(child->inet));
-    child->state = EMBRYO;
-    child->queued = 1;
-    child->listener = ref_of(op, listener);
     child->peer = ref_of(op, client);
     child->inet.local = client->inet.peer;
     child->inet.peer = client->inet.local;
@@ -345,11 +368,7 @@ static int establish(Op *op, Endpoint *client, Endpoint *listener) {
         child->sndbuf = target;
     if (!(client->inet.flags & KERNEL_INET_SNDBUF_LOCK) && client->sndbuf < SNDBUF_ESTABLISHED)
         client->sndbuf = target;
-    uint32_t index = kernel_transport_index(op, child) + 1;
-    if (listener->accept_tail) op->area->endpoints[listener->accept_tail - 1].next_embryo = index;
-    else listener->accept_head = index;
-    listener->accept_tail = index;
-    ++listener->accept_count;
+    accept_queue(op, child, listener);
     client->state = CONNECTED;
     client->peer = ref_of(op, child);
     client->listener = 0;
@@ -428,14 +447,7 @@ int kernel_inet_local_connect(KernelTransport *view, uint32_t ref, uint32_t list
         self->error = 0;
         if (listener->accept_count > listener->backlog || listener->inet.syn_head) {
             // Its SYN waits for room (Linux drops it, and the client sends it again).
-            uint32_t index = kernel_transport_index(&op, self) + 1;
-            self->state = CONNECTING;
-            self->listener = listener_ref;
-            self->next_embryo = 0;
-            if (listener->inet.syn_tail) op.area->endpoints[listener->inet.syn_tail - 1].next_embryo = index;
-            else listener->inet.syn_head = index;
-            listener->inet.syn_tail = index;
-            ++listener->inet.syn_count;
+            syn_queue(&op, self, listener);
             wake_both(&op, self);
             error = -LINUX_EINPROGRESS;
         } else {
@@ -877,6 +889,7 @@ int kernel_inet_local_get(KernelTransport *view, uint32_t ref, KernelInetOption 
             *value = in->urgent != KERNEL_INET_URGENT_NONE && in->urgent_seq == in->copied;
             break;
         case KERNEL_INET_OPTION_STATE: *value = tcp_state(self); break;
+        case KERNEL_INET_OPTION_BACKLOG: *value = self->backlog; break;
         default: error = -LINUX_ENOPROTOOPT; break;
         }
     }
@@ -978,4 +991,219 @@ int kernel_inet_local_info(KernelTransport *view, uint32_t ref, void *out, size_
     if (size > sizeof(info)) size = sizeof(info);
     memcpy(out, info, size);
     return (int)size;
+}
+
+// ---- Snapshots ----------------------------------------------------------------------------------
+
+static void walk_name(SnapshotWalk *walk, KernelNetSockaddr *name) {
+    snapshot_walk_bytes(walk, name->address.bytes, sizeof(name->address.bytes));
+    snapshot_walk_u16(walk, &name->port);
+}
+
+// What an endpoint is by itself, both ways. Not its `restored_with`, which its state decides.
+static void walk_endpoint(SnapshotWalk *walk, Endpoint *endpoint) {
+    Inet *in = &endpoint->inet;
+    snapshot_walk_u8(walk, &endpoint->shutdown);
+    snapshot_walk_i32(walk, &endpoint->error);
+    snapshot_walk_u32(walk, &endpoint->backlog);
+    snapshot_walk_u32(walk, &endpoint->sndbuf);
+    snapshot_walk_u32(walk, &endpoint->rcvbuf);
+    snapshot_walk_i32(walk, &endpoint->receive_low_water);
+    snapshot_walk_i32(walk, &endpoint->linger.enabled);
+    snapshot_walk_i32(walk, &endpoint->linger.seconds);
+    walk_name(walk, &in->local);
+    walk_name(walk, &in->peer);
+    snapshot_walk_u32(walk, &in->flags);
+    snapshot_walk_u8(walk, &in->urgent);
+    snapshot_walk_u8(walk, &in->urgent_byte);
+    snapshot_walk_u32(walk, &in->received);
+    snapshot_walk_u32(walk, &in->visible);
+    snapshot_walk_u32(walk, &in->copied);
+    snapshot_walk_u32(walk, &in->urgent_seq);
+    snapshot_walk_u32(walk, &in->maxseg);
+}
+
+// The bytes its reader has not read, a message at a time with its arrival, then an empty one. After
+// a reset, what was not in its window is no part of the stream (reset).
+static int put_stream(Op *op, const Endpoint *self, SnapshotWriter *out) {
+    uint32_t left = self->inet.received - self->inet.copied;
+    for (uint32_t index = self->head; index && left; index = op->area->messages[index - 1].next) {
+        KernelTransportMessage *message = &op->area->messages[index - 1];
+        uint32_t size = message->length < left ? message->length : left;
+        if (!size) continue;
+        unsigned char *bytes = malloc(size);
+        if (!bytes) return -LINUX_ENOMEM;
+        KernelTransportIovec vector = {bytes, size};
+        KernelTransportCursor cursor = {0, 0};
+        kernel_transport_copy_out(op, message, 0, &vector, 1, &cursor, size, 0);
+        snapshot_put_u32(out, size);
+        snapshot_put_u64(out, (uint64_t)message->stream_arrival_ns);
+        snapshot_put_bytes(out, bytes, size);
+        free(bytes);
+        left -= size;
+    }
+    snapshot_put_u32(out, 0);
+    return out->error;
+}
+
+static int put_endpoint(Op *op, Endpoint *self, SnapshotWriter *out) {
+    const Endpoint *with = self->state == CONNECTING ? live(op, self->listener) : established(self) ? peer_of(op, self) : NULL;
+    snapshot_put_u32(out, ref_of(op, self));
+    snapshot_put_u8(out, self->state);
+    snapshot_put_u32(out, with ? ref_of(op, with) : 0);
+    walk_endpoint(&(SnapshotWalk){.out = out}, self);
+    return put_stream(op, self, out);
+}
+
+int kernel_inet_local_snapshot(KernelTransport *view, uint32_t ref, SnapshotWriter *out) {
+    Op op;
+    kernel_transport_begin(&op, view);
+    Endpoint *self = live(&op, ref);
+    int error = self ? put_endpoint(&op, self, out) : -LINUX_EBADF;
+    if (!error) snapshot_put_u32(out, self->state == LISTENING ? self->accept_count : 0);
+    for (uint32_t child = !error && self->state == LISTENING ? self->accept_head : 0; child && !error;
+         child = op.area->endpoints[child - 1].next_embryo) {
+        kernel_transport_grab(&op, &op.area->endpoints[child - 1]);
+        error = put_endpoint(&op, &op.area->endpoints[child - 1], out);
+    }
+    kernel_transport_end(&op);
+    return error ? error : out->error;
+}
+
+// Joins two restored endpoints that were with each other, when these are.
+static void join(Op *op, Endpoint *a, Endpoint *b) {
+    if (a->inet.restored_with != b->inet.restored) return;
+    if (a->state == CONNECTING && b->state == LISTENING) {
+        syn_queue(op, a, b);
+        a->inet.restored_with = 0;
+    } else if (b->inet.restored_with == a->inet.restored && established(a) && established(b)) {
+        a->peer = ref_of(op, b);
+        b->peer = ref_of(op, a);
+        a->inet.restored_with = b->inet.restored_with = 0;
+    }
+}
+
+static Endpoint *restored_as(Op *op, uint32_t old) {
+    for (uint32_t index = 0; index < op->area->endpoints_used; ++index) {
+        Endpoint *endpoint = &op->area->endpoints[index];
+        if (endpoint->type && endpoint->domain == KERNEL_TRANSPORT_INET && endpoint->state != KERNEL_TRANSPORT_CLOSED &&
+            endpoint->inet.restored == old) return endpoint;
+    }
+    return NULL;
+}
+
+// Joins `self` to whichever restored endpoints it was with, here already.
+static void join_all(Op *op, Endpoint *self) {
+    for (uint32_t index = 0; index < op->area->endpoints_used; ++index) {
+        Endpoint *other = &op->area->endpoints[index];
+        if (other == self || !other->type || other->domain != KERNEL_TRANSPORT_INET ||
+            other->state == KERNEL_TRANSPORT_CLOSED || !other->inet.restored) continue;
+        if (other->inet.restored_with != self->inet.restored && self->inet.restored_with != other->inet.restored) continue;
+        kernel_transport_grab(op, other);
+        if (self->inet.restored_with) join(op, self, other);
+        if (other->inet.restored_with) join(op, other, self);
+    }
+}
+
+// An endpoint's own part of its record, into a fresh one. Its queue is charged to itself: its sender
+// may not be here yet, or never be.
+static int get_endpoint(Op *op, Endpoint *self, SnapshotReader *in, uint32_t old, unsigned state) {
+    self->state = (uint8_t)state;
+    self->inet.restored = old;
+    self->inet.restored_with = snapshot_get_u32(in);
+    walk_endpoint(&(SnapshotWalk){.in = in}, self);
+    if (state != CONNECTING && !established(self)) self->inet.restored_with = 0;
+    uint32_t queued = 0;
+    for (uint32_t size; (size = snapshot_get_u32(in)) != 0; queued += size) {
+        int64_t arrival = (int64_t)snapshot_get_u64(in);
+        const void *bytes = snapshot_get_view(in, size);
+        if (in->error) return in->error;
+        uint32_t index;
+        KernelTransportMessage *message = kernel_transport_new_message(op, self, &index);
+        if (!message) return -LINUX_ENOBUFS;
+        KernelTransportIovec vector = {(void *)bytes, size};
+        KernelTransportCursor cursor = {0, 0};
+        if (kernel_transport_append(op, self, message, &vector, 1, &cursor, size) != size) {
+            kernel_transport_free_message(op, index);
+            return -LINUX_ENOBUFS;
+        }
+        message->stream_arrival_ns = arrival;
+        kernel_transport_enqueue(op, self, index);
+    }
+    const Inet *inet = &self->inet;
+    // The positions say what the queue holds, and in this order.
+    if (queued != inet->received - inet->copied || inet->visible - inet->copied > queued) return -LINUX_EINVAL;
+    return in->error;
+}
+
+int kernel_inet_local_restore(KernelTransport *view, SnapshotReader *in, KernelObjectId *owner, uint32_t *ref) {
+    uint32_t old = snapshot_get_u32(in);
+    unsigned state = snapshot_get_u8(in);
+    if (in->error || !old || (state != UNCONNECTED && state != LISTENING && state != CONNECTED && state != CONNECTING))
+        return -LINUX_EINVAL;
+    Op op;
+    kernel_transport_begin(&op, view);
+    Endpoint *self = restored_as(&op, old);
+    if (self) {
+        *owner = self->owner;
+        *ref = ref_of(&op, self);
+        kernel_transport_end(&op);
+        return 1;
+    }
+    self = kernel_transport_new_endpoint(&op, KERNEL_UNIX_STREAM);
+    int error = self ? kernel_transport_add_hold(&op, self, KERNEL_TRANSPORT_OWNER_PID) : -LINUX_ENOBUFS;
+    if (error) {
+        if (self) kernel_transport_free_endpoint(&op, self);
+        kernel_transport_end(&op);
+        return -LINUX_ENOBUFS;
+    }
+    self->domain = KERNEL_TRANSPORT_INET;
+    memset(&self->inet, 0, sizeof(self->inet));
+    self->owner = *owner;
+    error = get_endpoint(&op, self, in, old, state);
+    uint32_t children = error ? 0 : snapshot_get_u32(in);
+    if (children && state != LISTENING) error = -LINUX_EINVAL;
+    for (; children && !error; --children) {
+        uint32_t child_old = snapshot_get_u32(in);
+        unsigned child_state = snapshot_get_u8(in);
+        if (in->error || !child_old || child_state != EMBRYO) {
+            error = -LINUX_EINVAL;
+            break;
+        }
+        Endpoint *child = kernel_transport_new_endpoint(&op, KERNEL_UNIX_STREAM);
+        if (!child) {
+            error = -LINUX_ENOBUFS;
+            break;
+        }
+        child->domain = KERNEL_TRANSPORT_INET;
+        memset(&child->inet, 0, sizeof(child->inet));
+        accept_queue(&op, child, self); // from here on it goes with its listener
+        error = get_endpoint(&op, child, in, child_old, EMBRYO);
+        if (!error) join_all(&op, child);
+    }
+    if (!error) error = in->error;
+    if (error) kernel_transport_drop_hold(&op, self, KERNEL_TRANSPORT_OWNER_PID, 0);
+    else {
+        join_all(&op, self);
+        *ref = ref_of(&op, self);
+    }
+    kernel_transport_end(&op);
+    return error;
+}
+
+void kernel_inet_local_restored(KernelTransport *view) {
+    Op op;
+    kernel_transport_begin(&op, view);
+    for (uint32_t index = 0; index < op.area->endpoints_used; ++index) {
+        Endpoint *endpoint = &op.area->endpoints[index];
+        if (!endpoint->type || endpoint->domain != KERNEL_TRANSPORT_INET || endpoint->state == KERNEL_TRANSPORT_CLOSED ||
+            !endpoint->inet.restored) continue;
+        kernel_transport_grab(&op, endpoint);
+        uint32_t with = endpoint->inet.restored_with;
+        endpoint->inet.restored = endpoint->inet.restored_with = 0;
+        if (!with) continue;
+        if (endpoint->state == CONNECTING) fail(&op, endpoint, LINUX_ECONNREFUSED);
+        else reset(&op, endpoint);
+    }
+    kernel_transport_end(&op);
 }

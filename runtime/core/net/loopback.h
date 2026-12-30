@@ -79,6 +79,9 @@ typedef enum {
     // name: id and mcast_groups[0] (IPv4 group in network byte order). Adds/removes membership.
     KERNEL_LOOPBACK_MCAST_JOIN,
     KERNEL_LOOPBACK_MCAST_LEAVE,
+    // name: as for BIND, with a port. A name a snapshot had (core/net/socket.c, socket_snapshot_restore):
+    // taken again whatever the names there are, which it shared the table with before.
+    KERNEL_LOOPBACK_REBIND,
 } KernelLoopbackOperation;
 
 enum { KERNEL_LOOPBACK_NAMES = 1024, KERNEL_LOOPBACK_PUBLISHED_PORTS = 32 };

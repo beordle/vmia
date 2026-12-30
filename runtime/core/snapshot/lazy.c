@@ -1111,63 +1111,72 @@ void guest_memory_lazy_rearm_slow(const GuestMemory *memory, uint64_t start, uin
 
 // ---- Shared SnapshotSource block cache ----------------------------------------------------------
 
+// The slot that holds block `index`, or NULL; `victim`, when wanted, is the one to put a block in.
+static SnapshotBlockCacheSlot *block_cache_find(SnapshotBlockCache *cache, uint64_t index,
+                                                SnapshotBlockCacheSlot **victim) {
+    SnapshotBlockCacheSlot *oldest = &cache->slots[0];
+    for (size_t i = 0; i < cache->max_slots; ++i) {
+        SnapshotBlockCacheSlot *slot = &cache->slots[i];
+        if (slot->data && slot->block_idx == index) return slot;
+        if (oldest->data && (!slot->data || slot->stamp < oldest->stamp)) oldest = slot;
+    }
+    if (victim) *victim = oldest;
+    return NULL;
+}
+
+// Copies [offset, offset + length) of block `index` from its slot. Zero: no slot has it.
+static int block_cache_hit(SnapshotBlockCache *cache, uint64_t index, size_t offset, size_t length, void *out) {
+    kernel_mutex_lock(&cache->lock);
+    SnapshotBlockCacheSlot *slot = block_cache_find(cache, index, NULL);
+    if (slot) {
+        ++cache->hits;
+        slot->stamp = ++cache->clock;
+        memcpy(out, slot->data + offset, length);
+    } else {
+        ++cache->misses;
+    }
+    kernel_mutex_unlock(&cache->lock);
+    return slot != NULL;
+}
+
+// Gives the cache a block just read, `data`, which is the cache's from now on.
+static void block_cache_put(SnapshotBlockCache *cache, uint64_t index, unsigned char *data, size_t valid) {
+    kernel_mutex_lock(&cache->lock);
+    SnapshotBlockCacheSlot *slot = NULL;
+    if (!block_cache_find(cache, index, &slot)) { // unless another thread read it meanwhile
+        unsigned char *old = slot->data;
+        *slot = (SnapshotBlockCacheSlot){.block_idx = index, .data = data, .valid = valid, .stamp = ++cache->clock};
+        data = old;
+    }
+    kernel_mutex_unlock(&cache->lock);
+    free(data);
+}
+
 static int block_cache_read(void *context, uint64_t offset, size_t length, void *out) {
     SnapshotBlockCache *cache = context;
     if (!cache || !cache->backing || !cache->backing->read) return -LINUX_EINVAL;
-    if (offset > cache->backing->size || length > cache->backing->size - offset) return -LINUX_EINVAL;
-    if (length > cache->block_size * 2)
-        return cache->backing->read(cache->backing->context, offset, length, out);
+    const SnapshotSource *backing = cache->backing;
+    if (offset > backing->size || length > backing->size - offset) return -LINUX_EINVAL;
+    if (length > cache->block_size * 2) return backing->read(backing->context, offset, length, out);
 
-    unsigned char *dst = (unsigned char *)out;
-    size_t done = 0;
-    while (done < length) {
-        uint64_t pos = offset + done;
-        uint64_t bidx = pos / cache->block_size;
-        size_t boff = (size_t)(pos % cache->block_size);
-        size_t take = cache->block_size - boff;
+    unsigned char *dst = out;
+    for (size_t done = 0; done < length;) {
+        uint64_t pos = offset + done, index = pos / cache->block_size, start = index * cache->block_size;
+        size_t within = (size_t)(pos - start), take = cache->block_size - within;
         if (take > length - done) take = length - done;
-
-        size_t hit = cache->max_slots;
-        size_t victim = 0;
-        uint64_t oldest = UINT64_MAX;
-        for (size_t i = 0; i < cache->max_slots; ++i) {
-            if (cache->slots[i].data && cache->slots[i].block_idx == bidx) {
-                hit = i;
-                break;
+        if (!block_cache_hit(cache, index, within, take, dst + done)) {
+            size_t valid = cache->block_size;
+            if (valid > backing->size - start) valid = (size_t)(backing->size - start);
+            unsigned char *block = malloc(cache->block_size);
+            if (!block) return backing->read(backing->context, pos, length - done, dst + done);
+            int err = backing->read(backing->context, start, valid, block);
+            if (err) {
+                free(block);
+                return err;
             }
-            if (!cache->slots[i].data) {
-                if (oldest != 0) {
-                    oldest = 0;
-                    victim = i;
-                }
-            } else if (cache->slots[i].stamp < oldest) {
-                oldest = cache->slots[i].stamp;
-                victim = i;
-            }
+            memcpy(dst + done, block + within, take);
+            block_cache_put(cache, index, block, valid);
         }
-        if (hit < cache->max_slots) {
-            cache->hits++;
-            cache->slots[hit].stamp = ++cache->clock;
-            memcpy(dst + done, cache->slots[hit].data + boff, take);
-            done += take;
-            continue;
-        }
-        cache->misses++;
-        uint64_t bstart = bidx * cache->block_size;
-        size_t blen = cache->block_size;
-        if (bstart + blen > cache->backing->size) blen = (size_t)(cache->backing->size - bstart);
-        unsigned char *buf = cache->slots[victim].data ? cache->slots[victim].data : malloc(cache->block_size);
-        if (!buf) return cache->backing->read(cache->backing->context, pos, length - done, dst + done);
-        int err = cache->backing->read(cache->backing->context, bstart, blen, buf);
-        if (err) {
-            if (!cache->slots[victim].data) free(buf);
-            return err;
-        }
-        cache->slots[victim].data = buf;
-        cache->slots[victim].block_idx = bidx;
-        cache->slots[victim].valid = blen;
-        cache->slots[victim].stamp = ++cache->clock;
-        memcpy(dst + done, buf + boff, take);
         done += take;
     }
     return 0;
@@ -1182,6 +1191,7 @@ int snapshot_block_cache_init(SnapshotBlockCache *cache, const SnapshotSource *b
     cache->max_slots = max_slots ? max_slots : SNAPSHOT_BLOCK_CACHE_DEFAULT_SLOTS;
     cache->slots = calloc(cache->max_slots, sizeof(*cache->slots));
     if (!cache->slots) return -LINUX_ENOMEM;
+    kernel_mutex_init(&cache->lock);
     cache->source = (SnapshotSource){
         .size = backing->size,
         .read = block_cache_read,
@@ -1195,6 +1205,7 @@ void snapshot_block_cache_destroy(SnapshotBlockCache *cache) {
     if (cache->slots) {
         for (size_t i = 0; i < cache->max_slots; ++i) free(cache->slots[i].data);
         free(cache->slots);
+        kernel_mutex_destroy(&cache->lock);
     }
     memset(cache, 0, sizeof(*cache));
 }

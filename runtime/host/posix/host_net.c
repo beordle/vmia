@@ -395,6 +395,7 @@ static int apply_option(KernelHostSocket socket, const KernelSockApply *apply) {
         option = SO_PRIORITY;
 #endif
         break;
+    case KERNEL_SOCKOPT_APPLY_TCP_NODELAY: level = IPPROTO_TCP, option = TCP_NODELAY; break;
     case KERNEL_SOCKOPT_APPLY_TCP_CORK:
         level = IPPROTO_TCP;
 #if defined(TCP_CORK)

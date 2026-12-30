@@ -16,18 +16,24 @@ static size_t read_span(void *ctx, uint64_t pc, unsigned char *out, size_t max) 
 static void check_decode(void) {
     unsigned char code[4104], bytes[15];
     for (unsigned i = 0; i < sizeof code; ++i) code[i] = (unsigned char)i;
-    WasmDecodeWindow win = {.ctx = code, .read = read_span};
+    IrCodeCopy copy; // a line is read once, and stays as it was read
+    ir_code_copy_start(&copy, code, read_span, NULL);
     for (unsigned i = 0; i < 100; i += 3) {
-        assert(wasm_decode_fetch(&win, i, bytes, 15) == 15);
+        assert(ir_code_fetch(&copy, i, bytes, 15) == 15);
         assert(!memcmp(bytes, code + i, 15));
     }
-    assert(reads == 1);
-    assert(wasm_decode_fetch(&win, 4080, bytes, 15) == 15 && win.size == 16);
-    assert(wasm_decode_fetch(&win, 4094, bytes, 15) == 10);
+    assert(reads == 2);
+    code[32] ^= 0xff;
+    assert(ir_code_fetch(&copy, 32, bytes, 15) == 15 && bytes[0] == 32 && reads == 2);
+    code[32] ^= 0xff;
+    assert(ir_code_fetch(&copy, 4080, bytes, 15) == 15);
+    assert(ir_code_fetch(&copy, 4094, bytes, 15) == 10); // what there is of the next page
     assert(!memcmp(bytes, code + 4094, 10));
-    assert(wasm_decode_fetch(&win, 4096, bytes, 15) == 8);
-    assert(wasm_decode_fetch(&win, 4104, bytes, 15) == 0);
-    assert(wasm_decode_fetch(&win, 32, bytes, 15) == 15 && !memcmp(bytes, code + 32, 15));
+    assert(ir_code_fetch(&copy, 4096, bytes, 15) == 8);
+    assert(ir_code_fetch(&copy, 4104, bytes, 15) == 0);
+    for (unsigned i = 0; copy.count < IR_CODE_LINES; ++i) assert(ir_code_fetch(&copy, i * 64, bytes, 1) == 1);
+    assert(ir_code_fetch(&copy, 8192, bytes, 1) == 0); // no room: as code that is not there
+    assert(ir_code_fetch(&copy, 32, bytes, 15) == 15 && !memcmp(bytes, code + 32, 15));
 
     WasmCachePressure pressure = {0};
     size_t budget = WASM_CACHE_MIN;

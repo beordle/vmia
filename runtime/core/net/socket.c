@@ -3,6 +3,7 @@
 #include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/event/park.h"
+#include "core/fd/fasync.h"
 #include "core/fd/file_io.h"
 #include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
@@ -18,6 +19,7 @@
 #include "core/net/netlink.h"
 #include "core/task/policy.h"
 #include "core/util/debug_options.h"
+#include "core/snapshot/record_walk.h"
 #include "core/snapshot/snapshot.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
@@ -3297,6 +3299,12 @@ static void append_socket_control(const GuestSockets *sockets, GuestSocketContro
     control->available -= used;
 }
 
+int guest_socket_message_ready(const GuestMemory *memory, const GuestSocketMessage *message) {
+    const GuestIOVec outputs[] = {{{message->name}, message->name ? message->name_length : 0},
+                                  {{message->control}, message->control ? message->control_length : 0}};
+    return guest_memory_vectors_ready(memory, outputs, 2, GUEST_STREAM_CHUNK);
+}
+
 void guest_socket_receive_control(const GuestSockets *sockets, GuestSocketMessage *message, uint32_t output_flags,
                                   SocketReceiveTimestamp timestamp, int32_t inq) {
     GuestSocketControl control = {.address = message->control,
@@ -3388,6 +3396,9 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
         size += length;
     }
     if (flags & LINUX_MSG_ERRQUEUE) return -LINUX_EAGAIN; // no Internet error queue
+    if (!writing && (guest_memory_vectors_ready(sockets->memory, vectors, count, size) ||
+                     guest_socket_message_ready(sockets->memory, &message)))
+        return -LINUX_EFAULT;
 
     size_t staging_size = !writing && packet ? GUEST_STREAM_CHUNK : size;
     if (!packet && !writing && (flags & LINUX_MSG_OOB) && !size) staging_size = 1;
@@ -4088,7 +4099,10 @@ static int socket_async_changed(void *obj, const GuestFileAsync *state) {
     return 1;
 }
 
+static int socket_snapshot(void *obj, SnapshotWriter *out);
+
 static const KernelFileOps socket_file_ops = {
+    .snapshot = socket_snapshot,
     .description_created = socket_description_created,
     .async_changed = socket_async_changed,
     .scope = KSCOPE_DESCRIPTION,
@@ -4319,6 +4333,176 @@ static int loopback_bind(SocketObject *socket, Instance *instance, KernelNetSock
     if (name.protocol == KERNEL_LOOPBACK_UDP) udp_update_ingress(socket);
     return 0;
 }
+
+// ---- In a snapshot (refactor/11-snapshot.md, "INET") ----------------------------------------------
+// A TCP socket whose connection, if any, is the instance's own goes on after a restore: its names,
+// its options, its endpoint with the bytes not read yet, and a listener's queues. A connection the
+// host makes does not: its socket is saved closed, and so is a UDP one.
+
+enum { INET_SNAPSHOT_VERSION = 0 };
+
+// What comes first in the record; `async` is read again once the file is there (link).
+typedef struct {
+    uint8_t family, has_async;
+    uint32_t flags; // GUEST_EVENT_NONBLOCK
+    GuestFileAsync async;
+} InetSnapshotHeader;
+
+static int read_inet_header(SnapshotReader *in, InetSnapshotHeader *header) {
+    *header = (InetSnapshotHeader){.family = snapshot_get_u8(in), .flags = snapshot_get_u32(in)};
+    header->has_async = snapshot_get_u8(in);
+    if (header->has_async) {
+        uint8_t record[KERNEL_FASYNC_RECORD];
+        snapshot_get_bytes(in, record, sizeof(record));
+        int error = in->error ? in->error : kernel_fasync_decode(record, 1, &header->async);
+        if (error) return error;
+    }
+    if (header->family != LINUX_AF_INET && header->family != LINUX_AF_INET6) return -LINUX_EINVAL;
+    return in->error;
+}
+
+static int socket_goes_on(const SocketObject *socket) {
+    const KernelSocketState *state = socket->state;
+    if (!socket_is_tcp(socket) || (socket->family != LINUX_AF_INET && socket->family != LINUX_AF_INET6)) return 0;
+    if (atomic_load(&state->lo)) return 1;
+    // Nothing of it is on the host yet.
+    return !socket->egress && !state->listening && !state->connecting && !state->connected_stream &&
+           !state->routed_peer.family && atomic_load(&state->dial.state) == KERNEL_SOCKET_DIAL_NONE;
+}
+
+static int socket_snapshot(void *obj, SnapshotWriter *out) {
+    SocketObject *socket = obj;
+    socket_state_lock(socket);
+    if (!socket_goes_on(socket)) {
+        socket_state_unlock(socket);
+        kernel_snapshot_put_closed_socket(out, (uint32_t)socket_get_flags(socket));
+        return out->error;
+    }
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_INET, INET_SNAPSHOT_VERSION));
+    snapshot_put_u8(out, (uint8_t)socket->family);
+    snapshot_put_u32(out, socket_flags(socket) & GUEST_EVENT_NONBLOCK);
+    const GuestFileAsync *async = socket->file ? guest_file_async(socket->file) : NULL;
+    int has_async = async && kernel_fasync_set_up(async);
+    snapshot_put_u8(out, (uint8_t)has_async);
+    if (has_async) {
+        uint8_t record[KERNEL_FASYNC_RECORD];
+        kernel_fasync_encode(async, record);
+        snapshot_put_bytes(out, record, sizeof(record));
+    }
+    uint8_t named = socket->state->net.id != 0;
+    kernel_socket_state_walk(socket->state, &named, &(SnapshotWalk){.out = out});
+    uint32_t lo = atomic_load(&socket->state->lo);
+    snapshot_put_u8(out, lo != 0);
+    int error = lo ? kernel_inet_local_snapshot(socket_transport(socket), lo, out) : out->error;
+    socket_state_unlock(socket);
+    return error;
+}
+
+// Its name in the loopback table again, and with it, of a published port, its host address.
+static int rename_restored(SocketObject *socket, Instance *instance, uint32_t lo) {
+    KernelSocketState *state = socket->state;
+    KernelLoopbackName name = {.protocol = KERNEL_LOOPBACK_TCP, .flags = state->net.bound_flags, .guest = state->net.local,
+                               .family = (uint8_t)socket->family, .description = socket->description};
+    int error = (int)loopback_call(instance, KERNEL_LOOPBACK_REBIND, &name, NULL);
+    if (error) return error;
+    state->net.id = name.id;
+    state->net.bound_flags = name.flags;
+    state->net.host = name.host;
+    state->net.published = (name.flags & KERNEL_LOOPBACK_PUBLISHED) != 0;
+    if (state->net.published && (error = loopback_bind_transport(socket, &name))) return error;
+    if (!state->listening || !lo) return 0;
+    KernelLoopbackName listening = {.id = name.id, .endpoint = lo};
+    if ((error = (int)loopback_call(instance, KERNEL_LOOPBACK_LISTEN, &listening, NULL))) return error;
+    if (!state->net.published) return 0;
+    state->dual_listener = 1;
+    int64_t backlog;
+    error = kernel_inet_local_get(instance->unix_sockets, lo, KERNEL_INET_OPTION_BACKLOG, &backlog);
+    return error ? error : kernel_host_net.listen(socket->handle, (int)backlog);
+}
+
+static void reapply_option(void *context, const KernelSockApply *apply) {
+    (void)kernel_host_net.apply(((SocketObject *)context)->handle, apply);
+}
+
+// Its host socket is a new one: what the guest set is said to it again, as the socket may connect
+// outside yet.
+static void configure_restored(SocketObject *socket) {
+    const KernelSocketState *state = socket->state;
+    kernel_inet_options_reapply(&state->options, reapply_option, socket);
+    const struct { int level, option, value; } others[] = {
+        {LINUX_SOL_SOCKET, LINUX_SO_SNDBUF, state->sndbuf / 2}, // as asked for: Linux reports twice that
+        {LINUX_SOL_SOCKET, LINUX_SO_RCVBUF, state->rcvbuf / 2},
+        {LINUX_IPV6, LINUX_IPV6_V6ONLY, state->v6only},
+    };
+    for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); ++i)
+        if (others[i].value > 0)
+            (void)kernel_host_net.set_option(socket->handle, others[i].level, others[i].option, others[i].value);
+}
+
+static int inet_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
+                                 GuestFdResource *out) {
+    (void)version; // only version 0 so far
+    Instance *instance = restore->process->instance;
+    if (!instance || !instance->loopback || !instance->unix_sockets) return -LINUX_ENODEV;
+    InetSnapshotHeader header;
+    int error = read_inet_header(in, &header);
+    if (error) return error;
+    const GuestSockets sockets = {.unlock = kernel_block_begin_current, .lock = kernel_block_end_current};
+    NativeSocket handle;
+    if ((error = open_inet_handle(header.family, LINUX_STREAM, &handle))) return error;
+    if ((error = wrap_socket(&sockets, handle, header.flags & GUEST_EVENT_NONBLOCK, header.family, LINUX_STREAM, out)))
+        return error;
+    SocketObject *socket = out->metadata;
+    uint8_t named = 0;
+    kernel_socket_state_walk(&socket->local_state, &named, &(SnapshotWalk){.in = in});
+    int has_endpoint = snapshot_get_u8(in);
+    uint32_t lo = 0;
+    if (!(error = in->error) && (error = publish_socket_state(socket, instance)) >= 0) {
+        KernelObjectId owner = socket->description;
+        error = !error ? -LINUX_ENOBUFS
+                : has_endpoint ? kernel_inet_local_restore(instance->unix_sockets, in, &owner, &lo) : 0;
+        if (error > 0) { // another member of the session has the description: this process opens it too
+            close_guest_socket(*out);
+            *out = (GuestFdResource){0};
+            if ((error = open_inet_handle(header.family, LINUX_STREAM, &handle))) return error;
+            if (!(error = configure_handle(handle)))
+                error = kernel_object_hold(instance->objects, owner, instance->objects->processes->self, 0);
+            if (error) {
+                close_socket(handle);
+                return error;
+            }
+            KernelSocketState *state = kernel_socket_state_of(instance, owner);
+            SocketHandoffState shared = {.description = owner, .inode = state ? state->inode : 0,
+                                         .family = header.family, .type = LINUX_STREAM};
+            error = adopt_socket(&sockets, instance, (uintptr_t)handle, shared, out);
+            if (error) kernel_object_put(instance->objects, owner);
+            return error;
+        }
+    }
+    if (!error) {
+        atomic_store(&socket->state->lo, lo);
+        if (!lo) configure_restored(socket);
+        if (named) error = rename_restored(socket, instance, lo);
+    }
+    if (error) close_guest_socket(*out);
+    return error;
+}
+
+static int inet_snapshot_link(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, int fd) {
+    (void)version;
+    InetSnapshotHeader header;
+    int error = read_inet_header(in, &header);
+    GuestFileDescription *file = guest_fd_file(restore->files->table, fd);
+    if (error || !header.has_async || !file) return error;
+    kernel_fasync_restore_owner(restore->process->instance->processes, &header.async, 0);
+    *guest_file_async(file) = header.async;
+    socket_async_changed(guest_file_resource(file)->metadata, &header.async);
+    return 0;
+}
+
+const KernelSnapshotFileKind kernel_inet_snapshot_kind = {
+    KERNEL_SNAPSHOT_FILE_INET, INET_SNAPSHOT_VERSION, inet_snapshot_restore, inet_snapshot_link,
+};
 
 static int udp_autobind(SocketObject *socket) {
     Instance *instance = loopback_of(socket);
@@ -5327,10 +5511,6 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, Nati
         uint32_t capacity;
         int error = output_capacity(sockets, args[4], sizeof(value), &capacity);
         return error ? error : write_output(sockets, args[3], args[4], capacity, &value, capacity);
-    } else if (args[1] == LINUX_TCP && (args[2] == LINUX_TCP_NODELAY || args[2] == LINUX_TCP_CORK)) {
-        // TCP_CORK is TCP_NOPUSH on BSD and Darwin; where the host has neither, a no-op.
-        level = LINUX_TCP;
-        option = (int)args[2];
     } else if (args[1] == LINUX_TCP && (args[2] == 4 || args[2] == 5 || args[2] == 6)) {
         // TCP_KEEPIDLE / TCP_KEEPINTVL / TCP_KEEPCNT: accept as no-op for Go/Rust/Node tuning
         return reading ? -LINUX_ENOPROTOOPT : 0;
@@ -5353,7 +5533,6 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, Nati
             return error;
         }
         error = kernel_host_net.set_option(handle, level, option, value);
-        if (error == -LINUX_ENOPROTOOPT && level == LINUX_TCP && option == LINUX_TCP_CORK) error = 0;
         if (error) return error;
         // A TCP socket's are the instance's Linux's (the loopback's endpoint takes them over).
         if (args[1] == LINUX_SOL_SOCKET && args[2] == 7)
@@ -5383,8 +5562,7 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, Nati
     }
     if ((error = kernel_host_net.get_option(handle, level, option, &value))) return error;
     // The native provider may return the option's bitmask instead of 0 or 1.
-    if ((level == LINUX_TCP && option == LINUX_TCP_NODELAY) || (level == LINUX_SOL_SOCKET && option == LINUX_SO_KEEPALIVE))
-        value = value != 0;
+    if (level == LINUX_SOL_SOCKET && option == LINUX_SO_KEEPALIVE) value = value != 0;
     // Linux reports twice the buffer size asked for (the bookkeeping it adds).
     if (level == LINUX_SOL_SOCKET && (option == LINUX_SO_SNDBUF || option == LINUX_SO_RCVBUF))
         value = value <= INT_MAX / 2 ? value * 2 : INT_MAX;
@@ -5676,7 +5854,9 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         GuestSocketMessage msg;
         int err = read_value(sockets, args[1], &msg, sizeof(msg));
         if (err) return err;
-        if (!writing && !writable(sockets, args[1], sizeof(msg))) return -LINUX_EFAULT;
+        if (!writing && (!writable(sockets, args[1], sizeof(msg)) ||
+                         guest_socket_message_ready(sockets->memory, &msg)))
+            return -LINUX_EFAULT;
         if (msg.vector_count > 64) return -LINUX_EINVAL;
         GuestIOVec vecs[64];
         if (msg.vector_count) {

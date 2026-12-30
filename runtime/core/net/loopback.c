@@ -125,7 +125,9 @@ static int64_t time_wait(KernelLoopbackTable *table, const KernelLoopbackName *n
     return 0;
 }
 
-static int64_t bind_name(KernelLoopbackTable *table, KernelLoopbackName *name, KernelLoopbackName *other) {
+// `again`: a name of a snapshot's, whose bind Linux's rules let through when it was made.
+static int64_t bind_name(KernelLoopbackTable *table, KernelLoopbackName *name, KernelLoopbackName *other, int again) {
+    if (again && !name->guest.port) return -LINUX_EINVAL;
     if (name->protocol != KERNEL_LOOPBACK_TCP && name->protocol != KERNEL_LOOPBACK_UDP) return -LINUX_EINVAL;
     expire(table);
     name->flags &= KERNEL_LOOPBACK_REUSEADDR | KERNEL_LOOPBACK_REUSEPORT | KERNEL_LOOPBACK_V6ONLY;
@@ -143,7 +145,7 @@ static int64_t bind_name(KernelLoopbackTable *table, KernelLoopbackName *name, K
             if (!slot) slot = held;
             continue;
         }
-        if (held->protocol == name->protocol && held->guest.port == name->guest.port && overlap(held, name) &&
+        if (!again && held->protocol == name->protocol && held->guest.port == name->guest.port && overlap(held, name) &&
             !may_share(held, name)) {
             *other = *held;
             return -LINUX_EADDRINUSE;
@@ -240,7 +242,8 @@ int64_t kernel_loopback_apply(KernelLoopbackTable *table, KernelLoopbackOperatio
                               KernelLoopbackName *other) {
     KernelLoopbackName *slot;
     switch (operation) {
-    case KERNEL_LOOPBACK_BIND: return bind_name(table, name, other);
+    case KERNEL_LOOPBACK_BIND: return bind_name(table, name, other, 0);
+    case KERNEL_LOOPBACK_REBIND: return bind_name(table, name, other, 1);
     case KERNEL_LOOPBACK_LISTEN: return listen_name(table, name, other);
     case KERNEL_LOOPBACK_CONNECT: return connect_name(table, name, other);
     case KERNEL_LOOPBACK_UNBIND:

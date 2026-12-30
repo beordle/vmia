@@ -624,6 +624,7 @@ static int64_t file_vectors(KernelTask *task, GuestFileDescription *file,
     size_t maximum = (size_t)INT32_MAX & ~(memory->page_size - 1);
     if (writing && offset < 0 && target->ops && target->ops->write_each_iovec)
         return write_iovec_elements(task, file, vectors, (size_t)args[2], maximum, flags);
+    if (guest_memory_vectors_ready(memory, vectors, (size_t)args[2], maximum)) return -LINUX_EFAULT;
     size_t remaining = maximum;
     while (count < args[2] && remaining) {
         size_t requested = vectors[count].length > remaining ? remaining : (size_t)vectors[count].length;

@@ -2,44 +2,13 @@
 // Runs in Node worker_threads or browser Web Worker, sharing both vmia-mt.wasm's
 // SharedArrayBuffer memory and the guest's SharedArrayBuffer memory.
 
-const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
+import {workerWasi} from './wasi.mjs';
+
 const monotonicNs = () => BigInt(Math.round(performance.now() * 1e6));
 const realtimeNs = () => BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6));
 
 function makeVmiaStubs(compiled, memory) {
-  const bytes = () => new Uint8Array(memory.buffer);
-  const view = () => new DataView(memory.buffer);
-  const wasi = {
-    fd_write: (fd, iovs, count, written) => {
-      if (fd !== 1 && fd !== 2) return EBADF;
-      let total = 0;
-      for (let i = 0; i < count; ++i) total += view().getUint32(iovs + 8 * i + 4, true);
-      view().setUint32(written, total, true);
-      return ESUCCESS;
-    },
-    fd_close: () => ESUCCESS,
-    fd_seek: () => ESPIPE,
-    fd_fdstat_get: (fd, out) => {
-      if (fd < 0 || fd > 2) return EBADF;
-      bytes().fill(0, out, out + 24);
-      bytes()[out] = 2;
-      return ESUCCESS;
-    },
-    clock_time_get: (id, _prec, out) => {
-      if (id !== 0 && id !== 1) return EINVAL;
-      view().setBigUint64(out, id === 0 ? realtimeNs() : monotonicNs(), true);
-      return ESUCCESS;
-    },
-    random_get: (at, length) => {
-      const tmp = new Uint8Array(length);
-      crypto.getRandomValues(tmp);
-      bytes().set(tmp, at);
-      return ESUCCESS;
-    },
-    environ_sizes_get: (c, s) => { view().setUint32(c, 0, true); view().setUint32(s, 0, true); return ESUCCESS; },
-    environ_get: () => ESUCCESS,
-    proc_exit: () => {},
-  };
+  const wasi = workerWasi(memory, id => id === 0 ? realtimeNs() : monotonicNs());
   const vmia = {};
   const gl = {};
   const vk = {};
@@ -156,7 +125,7 @@ async function runGuestThread(msg, postMsg) {
   if (vx.__stack_pointer) vx.__stack_pointer.value = vmiaStackTop;
   if (vx.__wasm_init_tls && vmiaTlsBase) vx.__wasm_init_tls(vmiaTlsBase);
 
-  const actionPtr = vx.vmia_alloc(4);
+  const actionPtr = vx.vmia_alloc(4) >>> 0;
   const vmiaBytes = () => new Uint8Array(vmiaMemory.buffer);
   const vmiaView = () => new DataView(vmiaMemory.buffer);
 

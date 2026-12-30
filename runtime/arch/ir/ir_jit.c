@@ -135,7 +135,9 @@ int ir_jit_init(IrJit *jit, IrJitEmitFn emit, uint8_t *code_buf, size_t code_cap
     uint32_t count = 1u << slot_bits;
     IrJitSlot *slots = (IrJitSlot *)calloc(count, sizeof(*slots));
     uint64_t *keys = (uint64_t *)calloc(count, sizeof(*keys));
-    if (!slots || !keys || ir_jit_links_alloc(&jit->fast) != 0) {
+    IrCodeCopy *copy = (IrCodeCopy *)malloc(sizeof(*copy));
+    if (!slots || !keys || !copy || ir_jit_links_alloc(&jit->fast) != 0) {
+        free(copy);
         free(slots);
         free(keys);
         return -1;
@@ -148,6 +150,7 @@ int ir_jit_init(IrJit *jit, IrJitEmitFn emit, uint8_t *code_buf, size_t code_cap
     jit->code_used = 0;
     jit->slots = slots;
     jit->slot_keys = keys;
+    jit->code_copy = copy;
     jit->slot_count = count;
     jit->slot_mask = count / IR_JIT_WAYS - 1u; // number of sets minus 1
     jit->link_next = IR_JIT_LINK_OWN_BASE;
@@ -255,6 +258,7 @@ void ir_jit_destroy(IrJit *jit) {
     }
     if (jit->lift.guest) ir_block_destroy(&jit->lift);
     free(jit->lift_code);
+    free(jit->code_copy);
     free(jit->values);
     ir_jit_links_free(&jit->fast);
     ir_jit_share_stage_destroy(&jit->share_stage);
@@ -296,7 +300,7 @@ static int ensure_values(IrJit *jit, uint32_t nops) {
     return 0;
 }
 
-// Reads the guest code the block in jit->lift was lifted from into jit->lift_code: its length in
+// Puts the guest code the block in jit->lift was lifted from into jit->lift_code: its length in
 // *len (0 when some of it cannot be read: such a block runs once and is never kept or chained, as
 // ir_cache_block's, e.g. an x86-64 IR_TRAP_FETCH on an unmapped page or a concurrent munmap), and in
 // *writable whether a store can change it without the generation moving. -1 without memory.
@@ -322,7 +326,7 @@ static int snapshot_guest_code(IrJit *jit, const IrCacheHost *host, size_t *len,
     for (uint32_t i = 0; i < blk->nranges; ++i) {
         uint64_t rpc = blk->ranges[i].pc;
         size_t rlen = blk->ranges[i].len;
-        if (host->read_code(host->ctx, rpc, jit->lift_code + at, rlen) != rlen) return 0;
+        if (ir_code_fetch(jit->code_copy, rpc, jit->lift_code + at, rlen) != rlen) return 0;
         if (host->writable && host->writable(host->ctx, rpc, rlen)) wr = 1;
         at += rlen;
     }
@@ -607,7 +611,8 @@ static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint6
         jit->lift.guest = host->guest;
     }
     ir_block_reset(&jit->lift, pc);
-    if (host->lift(host->ctx, &jit->lift, pc) != 0 || jit->lift.oom) return -1;
+    ir_code_copy_start(jit->code_copy, host->ctx, host->read_code, host->writable);
+    if (host->lift(jit->code_copy, &jit->lift, pc) != 0 || jit->lift.oom) return -1;
     size_t orig_len = 0;
     int writable = 1;
     if (snapshot_guest_code(jit, host, &orig_len, &writable) != 0) return -1;

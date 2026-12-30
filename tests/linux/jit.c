@@ -65,6 +65,11 @@
 //                   map meanwhile without the lock the changes hold (it read the tree of regions
 //                   while another thread rebuilt it, and the host process died of SIGSEGV: npm
 //                   under vmia).
+//   jit hot [N]     a loop in a read-write-execute page that calls one function there and ends in
+//                   another, run until any engine has compiled it, then changed in one place and run
+//                   again, N times (default 200): by a store, by read(2) into the page, and by a
+//                   forked child, whose parent must not see it. In each round another loop there also
+//                   changes the function it calls next, at every turn.
 //
 // The threads beside the main thread in smc, neighbour, forms, dual and remap follow its rounds: a
 // bounded amount of work for each, then a wait on a futex for the next (await_turn), never a spin,
@@ -83,6 +88,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -889,6 +895,75 @@ static int run_remap(long rounds) {
     return 0;
 }
 
+// ---- hot --------------------------------------------------------------------------------------
+
+typedef unsigned (*Loop)(unsigned turns);
+enum { HOT_ADD = 0x03, HOT_CALLED = 0x41, HOT_END = 0x81, HOT_CHANGES = 0xc0, HOT_TURNS = 20000, HOT_OWN_TURNS = 3000 };
+static const struct {
+    unsigned char at, size, bytes[24];
+} hot_code[] = {
+    // 0x00: xor eax, eax; 0x02: add eax, A; call 0x40; dec edi; jnz 0x02; jmp 0x80
+    {0x00, 21, {0x31, 0xc0, 0x05, 0, 0, 0, 0, 0xe8, 0x34, 0, 0, 0, 0xff, 0xcf, 0x75, 0xf2, 0xe9, 0x6b, 0, 0, 0}},
+    {0x40, 6, {0x05, 0, 0, 0, 0, 0xc3}}, // add eax, B; ret
+    {0x80, 6, {0x05, 0, 0, 0, 0, 0xc3}}, // add eax, C; ret
+    // 0xc0: xor eax, eax; 0xc2: inc dword [B]; call 0x40; dec edi; jnz 0xc2; ret
+    {HOT_CHANGES, 18, {0x31, 0xc0, 0xff, 0x05, 0x79, 0xff, 0xff, 0xff, 0xe8, 0x73, 0xff, 0xff, 0xff, 0xff, 0xcf, 0x75, 0xf1, 0xc3}},
+};
+static unsigned char *hot_page;
+
+static unsigned hot_operand(int at) {
+    unsigned v;
+    memcpy(&v, hot_page + at, sizeof v);
+    return v;
+}
+
+static int hot_wrong(long round, const char *after) {
+    unsigned a = hot_operand(HOT_ADD), b = hot_operand(HOT_CALLED), c = hot_operand(HOT_END);
+    unsigned got = ((Loop)(void *)hot_page)(HOT_TURNS), want = HOT_TURNS * (a + b) + c;
+    if (got != want) printf("hot: round %ld, after %s: %u, not %u\n", round, after, got, want);
+    return got != want;
+}
+
+static int run_hot(long rounds) {
+    if (!(hot_page = map_code(PAGE))) return failed("hot", "mmap", 0);
+    for (size_t i = 0; i < sizeof hot_code / sizeof hot_code[0]; ++i)
+        memcpy(hot_page + hot_code[i].at, hot_code[i].bytes, hot_code[i].size);
+    static const int operands[] = {HOT_ADD, HOT_CALLED, HOT_END};
+    int ends[2], wrong = 0;
+    if (pipe(ends)) return failed("hot", "pipe", 0);
+    for (long round = 1; round <= rounds && !wrong; ++round) {
+        unsigned char *operand = hot_page + operands[round % 3];
+        unsigned value = (unsigned)round * 7919u;
+        wrong += hot_wrong(round, "nothing");
+        if (round % 2) {
+            memcpy(operand, &value, sizeof value);
+            wrong += hot_wrong(round, "a store");
+        } else {
+            if (write(ends[1], &value, sizeof value) != sizeof value || read(ends[0], operand, sizeof value) != sizeof value)
+                return failed("hot", "read into the page", round);
+            wrong += hot_wrong(round, "read(2)");
+        }
+        if (round % 32 == 0) {
+            pid_t child = fork();
+            if (child < 0) return failed("hot", "fork", round);
+            if (!child) {
+                memcpy(operand, &round, sizeof value);
+                _exit(hot_wrong(round, "a store of the child") || hot_wrong(round, "a store of the child"));
+            }
+            wrong += hot_wrong(round, "a fork");
+            int status = -1;
+            if (waitpid(child, &status, 0) != child || status) return failed("hot", "the child", status);
+            wrong += hot_wrong(round, "the child's store");
+        }
+        unsigned before = hot_operand(HOT_CALLED), turns = HOT_OWN_TURNS;
+        unsigned got = ((Loop)(void *)(hot_page + HOT_CHANGES))(turns), want = turns * before + turns * (turns + 1) / 2;
+        if (got != want && ++wrong) printf("hot: round %ld: the loop that changes itself: %u, not %u\n", round, got, want);
+    }
+    if (wrong) return failed("hot", "code ran as it was before", wrong);
+    printf("ok hot %ld\n", rounds);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     long count = argc > 2 ? atol(argv[2]) : 20000;
@@ -903,6 +978,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "dual-page")) return run_dual_page(argc > 2 ? count : 2000);
     if (argc >= 2 && !strcmp(argv[1], "grow")) return run_grow(argc > 2 ? count : 200000);
     if (argc >= 2 && !strcmp(argv[1], "remap")) return run_remap(argc > 2 ? count : 100000);
-    fprintf(stderr, "usage: jit churn|kicks|smc|relink|neighbour|forms|burst|dual|dual-page|grow|remap [N]\n");
+    if (argc >= 2 && !strcmp(argv[1], "hot")) return run_hot(argc > 2 ? count : 200);
+    fprintf(stderr, "usage: jit churn|kicks|smc|relink|neighbour|forms|burst|dual|dual-page|grow|remap|hot [N]\n");
     return 2;
 }

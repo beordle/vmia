@@ -107,6 +107,7 @@
 #    (tests/wasm/aot_large_mapping.mjs, tests/wasm/aot_large_mapping.c), direct memory spans
 #    (tests/wasm/direct_span.c), musl fast paths including sscanf, fallback and SSE in both tiers
 #    (tests/wasm/decimal.c, tests/wasm/libc.c, tests/wasm/simd.c), snapshot pack identity (tests/wasm/snapshot_digest.mjs),
+#    the WASI calls of the helper workers above 2 GiB (tests/wasm/worker_wasi.mjs),
 #    47-bit AOT restore (tests/snapshot-lazy/test_wasm_aot_47bit.mjs), the interpreter's links between
 #    blocks with two processes' other code at one address (tests/linux/chain_owner.c),
 #    the sound card as the browser page would hear it (tests/wasm/sound.mjs),

@@ -1,6 +1,7 @@
 // Shared WebAssembly AOT runtime engine (wasm_aot_rt.h).
 
 #include "wasm_aot_rt.h"
+#include "../arch/ir/ir_guard.h"
 #include "../arch/ir/ir_region.h"
 
 #include "../core/event/kernel_lock.h"
@@ -463,6 +464,60 @@ static int entries_name(IrWasmJump *entries, uint32_t mask, IrWasmJump jump) {
 }
 #endif
 
+#ifdef __wasm_atomics__
+// The cell of `entries` that has `pc`'s name, or had it when its block went (names_drop): only a block
+// of the same address may go there while others read the table.
+static IrWasmJump *entries_of(IrWasmJump *entries, uint32_t mask, uint64_t pc) {
+    IrWasmJump *cell = &entries[ir_wasm_jump_slot(pc, mask)];
+    for (unsigned i = 0; pc && i < IR_WASM_JUMP_REACH; ++i, ++cell)
+        if (cell->pc == pc) return cell;
+    return NULL;
+}
+#endif
+
+// Under the lock: `entries` names function base + i at pcs[i] no more, while compiled code may read
+// them: who has read the address finds no function, and goes to the dispatcher. How many went.
+static uint32_t names_drop(IrWasmJump *entries, uint32_t mask, const WasmAotLiveMod *m) {
+    uint32_t dropped = 0;
+    for (uint32_t i = 0; entries && i < m->count; ++i) {
+        IrWasmJump *cell = ir_wasm_jump_find(entries, mask, m->pcs[i]);
+        if (!cell || (cell->reserved & (uint32_t)WASM_JUMP_AHEAD) || cell->function - m->base >= m->count) continue;
+        cell->reserved = WASM_JUMP_CLEARED;
+        __atomic_store_n(&cell->function, 0u, __ATOMIC_RELEASE);
+        ++dropped;
+    }
+    return dropped;
+}
+
+static uint32_t changes_slot(uint64_t pc) {
+    return (uint32_t)((pc * UINT64_C(0x9e3779b97f4a7c15)) >> 32) % WASM_AOT_CHANGES_SLOTS;
+}
+
+void wasm_aot_code_changed(WasmAotJumps *j, uint64_t pc, uint64_t stamp) {
+    WasmAotGlobalCache *gc = j->owner;
+    if (!gc || !stamp) return;
+    WasmAotLiveCode *live = &gc->live;
+    live_lock(gc);
+    const WasmAotLiveMod *m = NULL;
+    for (uint32_t i = live->count; !m && i-- > 0;) // a new one mostly
+        if (live->mods[i].stamp == stamp) m = &live->mods[i];
+    if (m) {
+        uint32_t dropped = names_drop(j->entries, j->mask, m);
+        j->count -= dropped;
+#ifdef __wasm_atomics__
+        dropped += names_drop(j->mt_entries, j->mt_mask, m);
+#endif
+        // Not one that a thread was still in when the module went: its code has been counted.
+        if (dropped) {
+            _Atomic uint8_t *n = &live->changes[changes_slot(pc)];
+            if (*n < UINT8_MAX) ++*n;
+            if (++live->changed % WASM_AOT_CHANGES_SLOTS == 0)
+                for (uint32_t i = 0; i < WASM_AOT_CHANGES_SLOTS; ++i) live->changes[i] = live->changes[i] / 2u;
+        }
+    }
+    live_unlock(gc);
+}
+
 void wasm_aot_jumps_name_ahead(WasmAotJumps *j, uint64_t pc, uint32_t function, uint64_t pc_delta) {
     if (wasm_aot_jumps_lookup(j, pc)) return;
     live_lock(j->owner);
@@ -651,6 +706,7 @@ static void live_reclaim(WasmAotGlobalCache *gc, uint64_t need) {
         if (m.mark == LIVE_EVICTED) ++live->evicted;
         else ++live->collected;
         if (live->released) live->released(m.base, m.count);
+        free(m.pcs);
         wasm_aot_jit_free_import(m.base, m.count);
     }
     live->count = left;
@@ -696,7 +752,7 @@ static void mirror_follow(WasmAotJumps *j, uint32_t min_ack) {
             j->fresh[left++] = pc;
             continue;
         }
-        IrWasmJump *there = ir_wasm_jump_find(j->mt_entries, j->mt_mask, pc);
+        IrWasmJump *there = entries_of(j->mt_entries, j->mt_mask, pc);
         // The same block in another module: only its function is another. An image's stays: its
         // pc_delta goes with it, and it runs as well.
         if (there && !(there->reserved & (uint32_t)WASM_JUMP_AHEAD) && !e->pc_delta) {
@@ -754,7 +810,8 @@ void wasm_aot_live_reclaim(WasmAotGlobalCache *gc) {
 #endif
 }
 
-void wasm_aot_live_add(WasmAotGlobalCache *gc, uint32_t base, uint32_t functions, uint64_t bytes) {
+void wasm_aot_live_add(WasmAotGlobalCache *gc, uint32_t base, uint32_t functions, uint64_t bytes, uint64_t stamp,
+                       const uint64_t *pcs) {
     WasmAotLiveCode *live = &gc->live;
     bytes += WASM_AOT_LIVE_MODULE;
     live_lock(gc);
@@ -769,7 +826,12 @@ void wasm_aot_live_add(WasmAotGlobalCache *gc, uint32_t base, uint32_t functions
         live->mods = mods;
         live->capacity = capacity;
     }
-    live->mods[live->count++] = (WasmAotLiveMod){.base = base, .count = functions, .bytes = (uint32_t)bytes};
+    WasmAotLiveMod *m = &live->mods[live->count++];
+    *m = (WasmAotLiveMod){.base = base, .count = functions, .bytes = (uint32_t)bytes};
+    if (stamp && pcs && (m->pcs = malloc(functions * sizeof *pcs))) {
+        memcpy(m->pcs, pcs, functions * sizeof *pcs);
+        m->stamp = stamp;
+    }
     live->bytes += bytes;
     if (live->bytes > live->peak) live->peak = live->bytes;
     ++live->made;
@@ -900,6 +962,7 @@ static void wasm_aot_global_record(WasmAotGlobalCache *gc, void *ctx, const Wasm
 void wasm_aot_global_destroy(WasmAotGlobalCache *gc) {
     if (!gc) return;
     for (uint32_t i = 0; i < gc->count; ++i) free(gc->mods[i].pcs);
+    for (uint32_t i = 0; i < gc->live.count; ++i) free(gc->live.mods[i].pcs);
     free(gc->live.mods);
 #ifdef __wasm_atomics__
     retired_free(&gc->live);
@@ -963,16 +1026,42 @@ static int install_blocks(WasmAotJumps *jumps, const IrBlock *blocks, size_t nbl
     return installed;
 }
 
+// The code of a module that is being made: what each of its blocks was lifted from, and the stamp of
+// those the guest may write the code of (WasmAotLiveMod.stamp; 0: there are to be none).
+typedef struct ModuleCode {
+    IrCodeCopy copy;
+    const WasmAotLiveCode *live;
+    uint64_t stamp;
+} ModuleCode;
+
 static int read_only(void *ctx, const WasmAotLiftOps *ops, const IrBlock *b) {
     for (uint32_t r = 0; r < b->nranges; ++r)
         if (ops->writable(ctx, b->ranges[r].pc, b->ranges[r].len)) return 0;
     return !b->full || read_only(ctx, ops, b->full);
 }
 
+static int copied_code(void *ctx, uint64_t pc, unsigned char *out, size_t len) {
+    return ir_code_fetch(ctx, pc, out, len) == len ? 0 : -1;
+}
+
+// The block at `pc` for a module: 0, 1 when it is guarded, or -1: none is to be made of it.
+static int lift_block(ModuleCode *code, void *ctx, const WasmAotLiftOps *ops, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
+    char why[128];
+    ir_code_copy_start(&code->copy, ctx, ops->read_code, ops->writable);
+    if (ops->lift(&code->copy, b, pc, cuts) < 0) return -1;
+    int guarded = !read_only(ctx, ops, b);
+    if (guarded) {
+        if (!code->stamp || code->live->changes[changes_slot(pc)] >= WASM_AOT_CHANGES_MOST ||
+            ir_guard_code(b, ops->pc_tags, copied_code, &code->copy, code->stamp))
+            return -1;
+    }
+    return ir_check(b, why, sizeof why) ? -1 : guarded;
+}
+
 // Lifts a module's blocks again, cut where more than one of them ran through the same code
 // (ir_region_cuts), and the blocks that start there with them. *blocks and *ptrs are replaced; as
 // they were when any of it cannot be done.
-static void cut_blocks(void *ctx, const WasmAotLiftOps *ops, IrBlock **blocks, const IrBlock ***ptrs, size_t *nblocks) {
+static void cut_blocks(ModuleCode *code, void *ctx, const WasmAotLiftOps *ops, IrBlock **blocks, const IrBlock ***ptrs, size_t *nblocks) {
     IrCuts cuts;
     size_t made = 0;
     if (*nblocks < 2 || ir_region_cuts(&cuts, *ptrs, *nblocks)) return;
@@ -980,10 +1069,9 @@ static void cut_blocks(void *ctx, const WasmAotLiftOps *ops, IrBlock **blocks, c
     const IrBlock **cut_ptrs = malloc(cuts.count * sizeof *cut_ptrs);
     int ok = cut && cut_ptrs;
     for (size_t i = 0; ok && i < cuts.count; ++i) {
-        char why[128];
         IrBlock *b = &cut[made];
         ir_block_init(b, ops->guest);
-        if (ops->lift(ctx, b, cuts.pc[i], &cuts) < 0 || ir_check(b, why, sizeof why) || !read_only(ctx, ops, b)) {
+        if (lift_block(code, ctx, ops, b, cuts.pc[i], &cuts) < 0) {
             ir_block_destroy(b);
             continue; // a jump there leaves the module, as to any address outside
         }
@@ -1000,10 +1088,13 @@ static void cut_blocks(void *ctx, const WasmAotLiftOps *ops, IrBlock **blocks, c
     *blocks = cut, *ptrs = cut_ptrs, *nblocks = made;
 }
 
+// `stamp`: of a module with guarded blocks, else 0.
 static uint32_t publish_live(WasmAotGlobalCache *gc, void *ctx, const IrBlock *blocks, uint32_t count,
-                             const unsigned char *bytes, uint32_t size) {
+                             const unsigned char *bytes, uint32_t size, uint64_t stamp) {
     if (gc && !wasm_aot_live_room(gc, size)) return 0; // asked for again when it has run more
-    if (gc) {
+    uint64_t *pcs = stamp ? malloc(count * sizeof *pcs) : NULL;
+    for (uint32_t i = 0; pcs && i < count; ++i) pcs[i] = blocks[i].pc;
+    if (gc && !stamp) { // no receipt is made of code that changes
         gc->emitter = ctx;
         gc->emitting = blocks;
         gc->emitting_count = count;
@@ -1013,8 +1104,9 @@ static uint32_t publish_live(WasmAotGlobalCache *gc, void *ctx, const IrBlock *b
         gc->emitter = NULL;
         gc->emitting = NULL;
         gc->emitting_count = 0;
-        if (base) wasm_aot_live_add(gc, base, count, size);
+        if (base) wasm_aot_live_add(gc, base, count, size, stamp, pcs);
     }
+    free(pcs);
     return base;
 }
 
@@ -1035,7 +1127,10 @@ void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
     if (wasm_aot_reading_begin(&reading, jumps, ops->process ? ops->process(ctx) : NULL, NULL)) return;
     IrBlock *blocks = calloc(cap, sizeof(*blocks));
     const IrBlock **ptrs = calloc(cap, sizeof(*ptrs));
-    if (!blocks || !ptrs) {
+    // Of code that does not change only (no stamp): a module this large is not made again for each change.
+    ModuleCode *code = calloc(1, sizeof *code);
+    if (!blocks || !ptrs || !code) {
+        free(code);
         free(blocks);
         free(ptrs);
         wasm_aot_reading_end(&reading);
@@ -1048,18 +1143,14 @@ void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
         if (ops->writable(ctx, pc & ~ops->pc_tags, 4)) continue;
         IrBlock *b = &blocks[nblocks];
         ir_block_init(b, ops->guest);
-        char why_chk[128];
-        if (ops->lift(ctx, b, pc, NULL) < 0 || ir_check(b, why_chk, sizeof why_chk) != 0) {
-            ir_block_destroy(b);
-            continue;
-        }
-        if (!read_only(ctx, ops, b)) {
+        if (lift_block(code, ctx, ops, b, pc, NULL) < 0) {
             ir_block_destroy(b);
             continue;
         }
         ptrs[nblocks++] = b;
     }
-    cut_blocks(ctx, ops, &blocks, &ptrs, &nblocks);
+    cut_blocks(code, ctx, ops, &blocks, &ptrs, &nblocks);
+    free(code);
     for (size_t i = 0; i < nblocks; ++i) ir_optimize(&blocks[i]);
     if (nblocks >= 2) {
         unsigned char *wasm_bytes = NULL;
@@ -1067,7 +1158,7 @@ void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
         const char *why = NULL;
         if (ir_wasm_module_flags(ptrs, nblocks, gcache ? gcache->wasm_flags : 0, &wasm_bytes, &wasm_size, &why) == 0 &&
             wasm_bytes && wasm_size > 0) {
-            uint32_t base = publish_live(gcache, ctx, blocks, (uint32_t)nblocks, wasm_bytes, (uint32_t)wasm_size);
+            uint32_t base = publish_live(gcache, ctx, blocks, (uint32_t)nblocks, wasm_bytes, (uint32_t)wasm_size, 0);
             free(wasm_bytes);
             if (base != 0 && install_blocks(jumps, blocks, nblocks, base)) {
                 wasm_aot_global_record(gcache, ctx, ops, blocks, nblocks, base, 1);
@@ -1098,10 +1189,6 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
     // Read, made and put in with what the address space maps held as it is (section 10.14).
     WasmAotReading reading;
     if (wasm_aot_reading_begin(&reading, jumps, ops->process ? ops->process(ctx) : NULL, NULL)) return;
-    if (ops->writable(ctx, seed_pc & ~ops->pc_tags, 4)) {
-        wasm_aot_reading_end(&reading);
-        return;
-    }
     const uint32_t shift = (uint32_t)__builtin_popcount(ops->align_mask); // as wasm_aot_visit is given it
     if (wasm_aot_global_lookup_and_install(gcache, jumps, ctx, ops, seed_pc)) {
         wasm_aot_reading_end(&reading);
@@ -1112,12 +1199,16 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
     uint32_t limit = wasm_aot_batch_limit(st);
     IrBlock *blocks = calloc(limit, sizeof(*blocks));
     const IrBlock **ptrs = calloc(limit, sizeof(*ptrs));
-    if (!blocks || !ptrs) {
+    ModuleCode *code = calloc(1, sizeof *code);
+    if (!blocks || !ptrs || !code) {
+        free(code);
         free(blocks);
         free(ptrs);
         wasm_aot_reading_end(&reading);
         return;
     }
+    if (gcache) code->live = &gcache->live, code->stamp = ++gcache->live.stamps;
+    int guarded = 0;
     size_t qhead = 0, qtail = 0, nblocks = 0;
     queue[qtail++] = seed_pc;
     // Seed the queue before adding speculative successors so the cap cannot drop a pending seed.
@@ -1132,7 +1223,6 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
         uint64_t pc = queue[qhead++];
         if ((pc & ~ops->pc_tags & ops->align_mask) != 0) continue;
         if (wasm_aot_jumps_lookup(jumps, pc) != 0) continue;
-        if (ops->writable(ctx, pc & ~ops->pc_tags, 4)) continue;
         int dup = 0;
         for (size_t i = 0; i < nblocks; ++i)
             if (blocks[i].pc == pc) {
@@ -1143,15 +1233,12 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
 
         IrBlock *b = &blocks[nblocks];
         ir_block_init(b, ops->guest);
-        if (ops->lift(ctx, b, pc, NULL) < 0) {
+        int made = lift_block(code, ctx, ops, b, pc, NULL);
+        if (made < 0) {
             ir_block_destroy(b);
             continue;
         }
-        char why_chk[128];
-        if (!read_only(ctx, ops, b) || ir_check(b, why_chk, sizeof why_chk) != 0) {
-            ir_block_destroy(b);
-            continue;
-        }
+        guarded |= made;
         ptrs[nblocks++] = b;
 
         for (uint32_t oi = 0; oi < b->nops && qtail < WASM_AOT_BFS_MAX; ++oi) {
@@ -1177,6 +1264,7 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
         for (size_t i = 0; i < nblocks; ++i) ir_block_destroy(&blocks[i]);
         free(blocks);
         free(ptrs);
+        free(code);
         return;
     }
 
@@ -1186,7 +1274,7 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
     if (nblocks > 0) {
         // The lift already optimized the block for interpretation. Only
         // refine the copies that actually reach the Wasm encoder.
-        if (limit != WASM_AOT_BFS_LARGE) cut_blocks(ctx, ops, &blocks, &ptrs, &nblocks);
+        if (limit != WASM_AOT_BFS_LARGE) cut_blocks(code, ctx, ops, &blocks, &ptrs, &nblocks);
         for (size_t i = 0; i < nblocks; ++i) ir_optimize(&blocks[i]);
         unsigned char *wasm_bytes = NULL;
         size_t wasm_size = 0;
@@ -1198,10 +1286,11 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
         IrWasmPaths *paths = gcache && gcache->paths.edges ? &gcache->paths : NULL;
         if (ir_wasm_module_paths(ptrs, nblocks, flags, paths, &wasm_bytes, &wasm_size, &why) == 0 &&
             wasm_bytes && wasm_size > 0) {
-            uint32_t base = publish_live(gcache, ctx, blocks, (uint32_t)nblocks, wasm_bytes, (uint32_t)wasm_size);
+            uint32_t base = publish_live(gcache, ctx, blocks, (uint32_t)nblocks, wasm_bytes, (uint32_t)wasm_size,
+                                         guarded ? code->stamp : 0);
             free(wasm_bytes);
             if (base != 0 && install_blocks(jumps, blocks, nblocks, base)) {
-                wasm_aot_global_record(gcache, ctx, ops, blocks, nblocks, base, 0);
+                if (!guarded) wasm_aot_global_record(gcache, ctx, ops, blocks, nblocks, base, 0);
                 for (size_t i = 0; i < nblocks; ++i) wasm_aot_hit_done(hits, serial, blocks[i].pc, shift);
                 ++st->modules;
                 st->compiled_blocks += nblocks;
@@ -1215,6 +1304,7 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
     }
     wasm_aot_reading_end(&reading);
 
+    free(code);
     for (size_t i = 0; i < nblocks; ++i) ir_block_destroy(&blocks[i]);
     free(blocks);
     free(ptrs);

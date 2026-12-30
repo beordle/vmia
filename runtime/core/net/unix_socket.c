@@ -318,6 +318,9 @@ static size_t send_resumed(void) {
 
 // A send of `transfer`: what it returns, with SIGPIPE for EPIPE unless MSG_NOSIGNAL.
 static int64_t send_transfer(UnixFile *file, Transfer *transfer, int nonblock) {
+    if (transfer->memory &&
+        guest_memory_vectors_ready(transfer->memory, transfer->vectors, transfer->count, transfer->total))
+        return -LINUX_EFAULT;
     if ((transfer->done = send_resumed())) transfer->rights_sent = 1;
     int64_t result = wait_for(file, nonblock, GUEST_EVENT_OUT, try_send, transfer, send_parkable);
     // What went before the error; a parked one carries it to its run again.
@@ -379,6 +382,9 @@ static int receive_parkable(void *context) {
 static int64_t receive_transfer(UnixFile *file, Transfer *transfer, int nonblock, int socket_call) {
     (void)socket_call;
     if (transfer->flags & LINUX_MSG_ERRQUEUE) return -LINUX_EAGAIN; // AF_UNIX has no error queue
+    if (transfer->memory &&
+        guest_memory_vectors_ready(transfer->memory, transfer->vectors, transfer->count, transfer->total))
+        return -LINUX_EFAULT;
     if (file->type == KERNEL_UNIX_STREAM) {
         // Nonblocking: whatever is there. Else all of it (MSG_WAITALL), or (0) the socket's
         // SO_RCVLOWAT, which each try reports as it read (KernelUnixReceived.low_water).
@@ -1294,7 +1300,8 @@ static int64_t receive_message(UnixFile *file, const GuestSockets *sockets, uint
     GuestIOVec stack_vecs[16];
     GuestIOVec *vectors;
     size_t total;
-    int error = read_vectors(sockets, message.vectors, message.vector_count, stack_vecs, 16, &vectors, &total);
+    int error = guest_socket_message_ready(sockets->memory, &message);
+    if (!error) error = read_vectors(sockets, message.vectors, message.vector_count, stack_vecs, 16, &vectors, &total);
     if (error) return error;
     int64_t passcred = 0;
     kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_PASSCRED, &passcred);

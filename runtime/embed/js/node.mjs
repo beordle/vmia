@@ -155,7 +155,8 @@ try {
   if (snapshotIn) {
     snapFd = openSync(snapshotIn, 'r');
     const size = fstatSync(snapFd).size;
-    vmia.snapshotSource(size, (offset, length, dst) => readRange(snapFd, Number(offset), length, dst));
+    vmia.snapshotSource(size, (offset, length, dst) => readRange(snapFd, Number(offset), length, dst),
+                        {readUrl: pathToFileURL(snapshotIn).href});
   }
   const terminal = wantsTerminal(args);
   const raw = terminal && process.stdin.isTTY;

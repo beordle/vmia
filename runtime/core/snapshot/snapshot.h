@@ -267,8 +267,10 @@ typedef struct KernelSnapshotSessionRestoreOps {
 int kernel_snapshot_session_restore(const struct SnapshotSource *source,
                                     const KernelSnapshotSessionRestoreOps *ops, void *host,
                                     char *err_msg, size_t err_cap);
-// The leader drops staging references after every member has imported its tmpfs files and mappings.
-void kernel_snapshot_finish_session_tmpfs(const KernelFiles *files);
+// Once every member of a session has restored, by the leader (`files` its files): drops the staging
+// references of the tmpfs files and mappings they imported, and ends the loopback connections whose
+// other end none of them had.
+void kernel_snapshot_finish_session(struct Instance *instance, const KernelFiles *files);
 void snapshot_get_bytes(SnapshotReader *reader, void *out, size_t size);
 // `size` bytes in place, or NULL past the end.
 const void *snapshot_get_view(SnapshotReader *reader, size_t size);
@@ -327,6 +329,7 @@ enum {
     KERNEL_SNAPSHOT_FILE_GPU = 17,       // a retired GPU render-node descriptor (core/gpu/virtgpu.c)
     KERNEL_SNAPSHOT_FILE_IMAGE = 18, // pinned root image record and open description state
     KERNEL_SNAPSHOT_FILE_SOUND = 19, // a device of the sound card (core/audio/card.h)
+    KERNEL_SNAPSHOT_FILE_INET = 20,  // a TCP socket on the instance's loopback (core/net/socket.c)
     KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on
     KERNEL_SNAPSHOT_FILE_HOST_STREAM = 64, // a standard stream of the worker (host/posix/host_file.c)
     KERNEL_SNAPSHOT_FILE_HOST_PIPE = 65,   // an end of a host pipe, with what it holds
@@ -353,6 +356,9 @@ typedef struct {
     uint32_t uid, gid;
 } KernelSnapshotHostPipe;
 
+// The record of a socket whose connection does not outlive the snapshot, for its KernelFileOps.snapshot:
+// after a restore its calls say ECONNRESET.
+void kernel_snapshot_put_closed_socket(SnapshotWriter *out, uint32_t open_flags);
 void kernel_snapshot_put_host_stream(SnapshotWriter *out, const KernelSnapshotHostStream *stream);
 void kernel_snapshot_put_host_pipe(SnapshotWriter *out, const KernelSnapshotHostPipe *pipe);
 // What the hooks of KERNEL_SNAPSHOT_FILE_HOST_STREAM and _HOST_PIPE read (after the kind id), of

@@ -10,6 +10,7 @@
 #include "core/task/cred.h"
 #include "core/task/sys_cred.h"
 #include "core/linux_errno.h"
+#include "core/snapshot/record_walk.h"
 
 #include <string.h>
 
@@ -223,16 +224,19 @@ static int tcp_level(KernelInetOptions *options, const GuestMemory *memory, int 
         options->linger2 = number < 0 ? -1 : number > TCP_FIN_TIMEOUT_MAX ? TCP_FIN_TIMEOUT_MAX : number;
         *apply = (KernelSockApply){.what = KERNEL_SOCKOPT_APPLY_TCP_LINGER2, .value = options->linger2};
         return 1;
-    case LINUX_TCP_CORK: case LINUX_TCP_QUICKACK: {
-        uint8_t *flag = option == LINUX_TCP_CORK ? &options->cork : &options->quickack;
+    case LINUX_TCP_NODELAY: case LINUX_TCP_CORK: case LINUX_TCP_QUICKACK: {
+        uint8_t *flag = option == LINUX_TCP_NODELAY ? &options->nodelay
+                        : option == LINUX_TCP_CORK  ? &options->cork
+                                                    : &options->quickack;
         if (reading) {
             *result = kernel_sockopt_get_int(memory, value, length, *flag);
             return 1;
         }
         if ((*result = kernel_sockopt_set_int(memory, value, length, &number))) return 1;
-        *flag = option == LINUX_TCP_CORK ? number != 0 : (number & 1) != 0;
-        *apply = (KernelSockApply){.what = option == LINUX_TCP_CORK ? KERNEL_SOCKOPT_APPLY_TCP_CORK
-                                                                    : KERNEL_SOCKOPT_APPLY_TCP_QUICKACK,
+        *flag = option == LINUX_TCP_QUICKACK ? (number & 1) != 0 : number != 0;
+        *apply = (KernelSockApply){.what = option == LINUX_TCP_NODELAY ? KERNEL_SOCKOPT_APPLY_TCP_NODELAY
+                                           : option == LINUX_TCP_CORK  ? KERNEL_SOCKOPT_APPLY_TCP_CORK
+                                                                       : KERNEL_SOCKOPT_APPLY_TCP_QUICKACK,
                                    .value = *flag};
         return 1;
     }
@@ -514,4 +518,72 @@ int kernel_inet_option(KernelInetOptions *options, const GuestMemory *memory, un
     }
     *result = foreign;
     return 1;
+}
+
+// ---- On another host socket ---------------------------------------------------------------------
+
+void kernel_inet_options_reapply(const KernelInetOptions *options, void (*apply)(void *context, const KernelSockApply *apply),
+                                 void *context) {
+    KernelInetOptions fresh;
+    kernel_inet_options_init(&fresh);
+    int on = (options->flags & FLAG(LINUX_SO_LINGER)) != 0;
+    const struct { KernelSockApplyWhat what; int32_t value, usual, value2; } all[] = {
+        {KERNEL_SOCKOPT_APPLY_KEEPALIVE, (options->flags & FLAG(LINUX_SO_KEEPALIVE)) != 0, 0, 0},
+        {KERNEL_SOCKOPT_APPLY_OOBINLINE, (options->flags & FLAG(LINUX_SO_OOBINLINE)) != 0, 0, 0},
+        {KERNEL_SOCKOPT_APPLY_DONTROUTE, (options->flags & FLAG(LINUX_SO_DONTROUTE)) != 0, 0, 0},
+        {KERNEL_SOCKOPT_APPLY_LINGER, on, 0, options->linger},
+        {KERNEL_SOCKOPT_APPLY_RCVLOWAT, options->rcvlowat, fresh.rcvlowat, 0},
+        {KERNEL_SOCKOPT_APPLY_PRIORITY, options->priority, fresh.priority, 0},
+        {KERNEL_SOCKOPT_APPLY_TCP_NODELAY, options->nodelay, fresh.nodelay, 0},
+        {KERNEL_SOCKOPT_APPLY_TCP_CORK, options->cork, fresh.cork, 0},
+        {KERNEL_SOCKOPT_APPLY_TCP_QUICKACK, options->quickack, fresh.quickack, 0},
+        {KERNEL_SOCKOPT_APPLY_TCP_KEEPIDLE, options->keepidle, fresh.keepidle, 0},
+        {KERNEL_SOCKOPT_APPLY_TCP_KEEPINTVL, options->keepintvl, fresh.keepintvl, 0},
+        {KERNEL_SOCKOPT_APPLY_TCP_KEEPCNT, options->keepcnt, fresh.keepcnt, 0},
+        {KERNEL_SOCKOPT_APPLY_TCP_SYNCNT, options->syncnt, fresh.syncnt, 0},
+        {KERNEL_SOCKOPT_APPLY_TCP_LINGER2, options->linger2, fresh.linger2, 0},
+        {KERNEL_SOCKOPT_APPLY_TCP_USER_TIMEOUT, options->user_timeout, fresh.user_timeout, 0},
+        {KERNEL_SOCKOPT_APPLY_IP_TOS, options->tos, fresh.tos, 0},
+        {KERNEL_SOCKOPT_APPLY_IP_TTL, options->ttl, fresh.ttl, 0},
+        {KERNEL_SOCKOPT_APPLY_IPV6_TCLASS, options->tclass, fresh.tclass, 0},
+    };
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); ++i)
+        if (all[i].value != all[i].usual)
+            apply(context, &(KernelSockApply){.what = all[i].what, .value = all[i].value, .value2 = all[i].value2});
+}
+
+// ---- In a snapshot ------------------------------------------------------------------------------
+
+void kernel_inet_options_walk(KernelInetOptions *options, SnapshotWalk *walk) {
+    snapshot_walk_u32(walk, &options->flags);
+    snapshot_walk_i32(walk, &options->linger);
+    snapshot_walk_i32(walk, &options->rcvlowat);
+    snapshot_walk_i32(walk, &options->priority);
+    snapshot_walk_i32(walk, &options->keepidle);
+    snapshot_walk_i32(walk, &options->keepintvl);
+    snapshot_walk_i32(walk, &options->keepcnt);
+    snapshot_walk_i32(walk, &options->syncnt);
+    snapshot_walk_i32(walk, &options->linger2);
+    snapshot_walk_i32(walk, &options->user_timeout);
+    snapshot_walk_u8(walk, &options->nodelay);
+    snapshot_walk_u8(walk, &options->cork);
+    snapshot_walk_u8(walk, &options->quickack);
+    snapshot_walk_u8(walk, &options->tos);
+    snapshot_walk_u8(walk, &options->multicast_loop);
+    snapshot_walk_u8(walk, &options->recverr);
+    snapshot_walk_u8(walk, &options->recverr6);
+    snapshot_walk_i16(walk, &options->ttl);
+    snapshot_walk_i16(walk, &options->multicast_ttl);
+    snapshot_walk_i16(walk, &options->tclass);
+    snapshot_walk_bytes(walk, options->multicast_if, sizeof(options->multicast_if));
+    snapshot_walk_i32(walk, &options->multicast_ifindex);
+    snapshot_walk_u8(walk, &options->group_count);
+    if (options->group_count > KERNEL_SOCKOPT_MAX_GROUPS) { // only a damaged record says more
+        options->group_count = 0;
+        if (walk->in) walk->in->error = -LINUX_EINVAL;
+    }
+    for (unsigned i = 0; i < options->group_count; ++i) {
+        snapshot_walk_bytes(walk, options->groups[i].group, sizeof(options->groups[i].group));
+        snapshot_walk_i32(walk, &options->groups[i].ifindex);
+    }
 }

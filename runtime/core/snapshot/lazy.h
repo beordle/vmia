@@ -13,6 +13,7 @@
 // host supplies only its page-protection and atomic-fill primitives through SnapshotLazyOps.
 
 #include "core/guest.h"
+#include "core/host_sync.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -61,7 +62,10 @@ typedef struct SnapshotBlockCacheSlot {
     uint64_t stamp;
 } SnapshotBlockCacheSlot;
 
+// Any thread may read through it: `lock` guards the slots, and is not held while the backing source is
+// read (two threads that miss the same block each read it).
 typedef struct SnapshotBlockCache {
+    KernelMutex lock;
     const SnapshotSource *backing;
     size_t block_size;
     size_t max_slots;

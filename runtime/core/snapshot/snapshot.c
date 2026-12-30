@@ -23,6 +23,8 @@
 #include "core/fs/kernfs.h"
 #include "core/fs/overlayfs.h"
 #include "core/instance/instance.h"
+#include "core/net/inet_local.h"
+#include "core/net/socket.h"
 #include "core/ipc/mqueue.h"
 #include "core/event/kernel_lock.h"
 #include "core/fs/mount_space.h"
@@ -469,10 +471,14 @@ static int closed_set_flags(void *obj, unsigned open_flags) {
 
 static int closed_describe(void *obj, char *out, size_t cap) { return kernel_file_inode_name(closed_stat, obj, out, cap); }
 
-static int closed_snapshot(void *obj, SnapshotWriter *out) {
+void kernel_snapshot_put_closed_socket(SnapshotWriter *out, uint32_t open_flags) {
     snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_CLOSED);
-    snapshot_put_u32(out, ((ClosedSocket *)obj)->open_flags);
-    return 0;
+    snapshot_put_u32(out, open_flags);
+}
+
+static int closed_snapshot(void *obj, SnapshotWriter *out) {
+    kernel_snapshot_put_closed_socket(out, ((ClosedSocket *)obj)->open_flags);
+    return out->error;
 }
 
 static void closed_close(void *obj) { free(obj); }
@@ -631,7 +637,12 @@ struct KernelTmpFs *kernel_snapshot_tmpfs_named(const KernelFiles *files, const 
     return mount ? tmpfs_of(files, (unsigned)(mount - files->fs->mounts)) : NULL;
 }
 
-void kernel_snapshot_finish_session_tmpfs(const KernelFiles *files) {
+static void finish_connections(Instance *instance) {
+    if (instance && instance->unix_sockets) kernel_inet_local_restored(instance->unix_sockets);
+}
+
+void kernel_snapshot_finish_session(Instance *instance, const KernelFiles *files) {
+    finish_connections(instance);
     for (unsigned index = 0; index < files->fs->mount_count; ++index) {
         KernelTmpFs *fs = tmpfs_of(files, index);
         if (fs && fs->restored_count) kernel_tmpfs_snapshot_finish(fs);
@@ -1915,18 +1926,16 @@ static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t inde
         if (file->ops && file->ops->snapshot) {
             error = file->ops->snapshot(file->metadata, out);
         } else if (is_socket(file)) {
-            snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_CLOSED);
             int64_t flags = file->ops->get_flags ? file->ops->get_flags(file->metadata) : KOPEN_RDWR;
-            snapshot_put_u32(out, flags < 0 ? KOPEN_RDWR : (uint32_t)flags);
+            kernel_snapshot_put_closed_socket(out, flags < 0 ? KOPEN_RDWR : (uint32_t)flags);
             error = 0;
         }
     }
     if (error && loose && !save->message[0]) {
         // Its number stays taken, by a file that is closed: a whole system of daemons can be saved.
         out->used = start;
-        snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_CLOSED);
         int64_t flags = (file->ops && file->ops->get_flags) ? file->ops->get_flags(file->metadata) : KOPEN_RDWR;
-        snapshot_put_u32(out, flags < 0 ? KOPEN_RDWR : (uint32_t)flags);
+        kernel_snapshot_put_closed_socket(out, flags < 0 ? KOPEN_RDWR : (uint32_t)flags);
         error = 0;
     }
     if (error) {
@@ -3206,7 +3215,7 @@ static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *rest
         &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind, &kernel_camera_snapshot_kind,
         &kernel_uevent_snapshot_kind, &kernel_proc_fdinfo_snapshot_kind, &kernel_shared_pipe_snapshot_kind,
         &kernel_pidfd_snapshot_kind, &kernel_pty_snapshot_kind, &kernel_gpu_snapshot_kind,
-        &kernel_sound_snapshot_kind,
+        &kernel_sound_snapshot_kind, &kernel_inet_snapshot_kind,
     };
     for (size_t i = 0; i < sizeof(core_kinds) / sizeof(core_kinds[0]); ++i)
         if (core_kinds[i]->id == id) return core_kinds[i];
@@ -4022,6 +4031,7 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
     // Its memory is back: its System V attaches count again (core/ipc/sysvipc.h).
     if (!error) kernel_sysv_snapshot_attached(restore->process->instance, restore->memory->memory);
     // A later session member may still need an unnamed node that the leader did not open or map.
+    if (!restore->session && !error) finish_connections(restore->process->instance);
     if (!restore->session || error) {
         for (size_t i = 0; i < state.tmpfs_count; ++i) kernel_tmpfs_snapshot_finish(state.tmpfs[i]);
         if (restore->personality && restore->process && restore->memory)
@@ -4342,6 +4352,7 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
     int files_error = finish_files(restore, &state);
     if (!error) error = files_error;
     if (!error) kernel_sysv_snapshot_attached(restore->process->instance, restore->memory->memory);
+    if (!restore->session && !error) finish_connections(restore->process->instance);
     if (!restore->session || error) {
         for (size_t i = 0; i < state.tmpfs_count; ++i) kernel_tmpfs_snapshot_finish(state.tmpfs[i]);
         if (restore->personality && restore->process && restore->memory)

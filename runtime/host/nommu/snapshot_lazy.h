@@ -3,11 +3,12 @@
 
 // WebAssembly host primitives for core/snapshot/lazy.h (refactor/11-snapshot.md, refactor/34-wasm.md).
 //
-// Wasm runs M:1 single-threaded cooperative scheduling over a flat linear guest window with no
-// hardware page protection. Locking and arming are no-ops, fill copies directly into linear
-// memory, and demand interception happens in wasm_x86_64's IrMemory slow path + read_code while
-// snapshot_lazy_active() is nonzero (zero overhead once all chunks are populated).
+// There is no hardware page protection: arming marks the pages in the guest's page table, fill copies
+// into linear memory, and demand interception happens in the workers' memory slow path and read_code
+// while snapshot_lazy_active() is nonzero (zero overhead once all chunks are populated). In
+// vmia-mt.wasm a process's threads fault on several workers at once, so its pager has a lock.
 
+#include "core/host_sync.h"
 #include "core/snapshot/lazy.h"
 
 #include <stddef.h>
@@ -27,6 +28,8 @@ void wasm_snapshot_source_import_init(SnapshotSource *source, WasmSnapshotImport
 
 typedef struct WasmSnapshotLazyHost {
     const GuestMemory *memory;
+    KernelMutex lock;
+    KernelCond filled; // a chunk another thread fetched is there, or could not be had
     int last_fatal;
     char fatal_message[160];
 } WasmSnapshotLazyHost;

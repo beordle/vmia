@@ -99,6 +99,7 @@ for test_name in jit_policy direct_span jump_mirror; do
         "$repo/tests/wasm/$test_name.c" -o "$out/$test_name"
     bounded "$native_limit" "$test_name" "$out/$test_name"
 done
+bounded "$script_limit" worker_wasi.mjs "$node" "$repo/tests/wasm/worker_wasi.mjs"
 bounded "$script_limit" snapshot_digest.mjs "$node" "$repo/tests/wasm/snapshot_digest.mjs" "$out/vmia.wasm" "$out/rootfs.pack"
 bounded "$script_limit" test_wasm_aot_47bit.mjs \
     "$node" "$repo/tests/snapshot-lazy/test_wasm_aot_47bit.mjs" "$out/vmia.wasm" "$out/rootfs.pack"
@@ -352,6 +353,8 @@ mkdir -p "$out/written/tmp" # where it makes its file
     -o "$out/written/remap_file"
 # Snapshots of what a guest holds where vmia.wasm takes them (tests/wasm/snapshot_ready.mjs, below).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/snapshot.c" -o "$out/written/snapshot"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/inet_local.c" -o "$out/written/inet_local"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/jit.c" -o "$out/written/jit"
 # A file it maps, over several chunks and not a whole number of them, in the image (read in place).
 python3 -c 'import random, sys; random.seed(7); open(sys.argv[1], "wb").write(random.randbytes(1048576 + 12345))' "$out/written/big"
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
@@ -476,6 +479,12 @@ mode=aot
 written_check 'code written over' "$out/want" /written
 written_check 'a file mapping grown' "$out/want-remap" /remap_file /big /tmp
 written_others
+# Code written over as a JIT compiler of the guest's writes it (tests/linux/jit.c), here with the live
+# compiler: blocks of memory the guest can write check the bytes they were made of.
+for jit_mode in smc forms dual hot; do
+    printf 'ok %s 100\n' "$jit_mode" >"$out/want-jit"
+    check "a guest's JIT compiler, $jit_mode" 0 "$out/want-jit" /dev/null -- run written /jit "$jit_mode" 100
+done
 # Bytes written into memory that then allows nothing (mprotect PROT_NONE, a terabyte-sized reservation's
 # part that was used) through a snapshot, restored at once and lazily (refactor/34-wasm.md, section
 # 4.0, "快照"): what the native run printed after "ready".
@@ -484,6 +493,13 @@ if bounded "$native_limit" 'native snapshot protnone' "$out/written/snapshot" pr
         "$out/written.pack" "$out/want-protnone" /snapshot protnone @300 || failures=$((failures + 1))
 else
     printf '%s\n' 'wasm: memory that allows nothing, through a snapshot: does not run natively here, skipped'
+fi
+# Three processes' loopback TCP through a snapshot, restored at once and lazily.
+if bounded "$native_limit" 'native inet_local hold' "$out/written/inet_local" hold 1 >"$out/want-inet" 2>&1; then
+    bounded "$script_limit" snapshot_ready.mjs "$node" "$repo/tests/wasm/snapshot_ready.mjs" "$out/vmia.wasm" \
+        "$out/written.pack" "$out/want-inet" /inet_local hold 2 || failures=$((failures + 1))
+else
+    printf '%s\n' 'wasm: loopback connections, through a snapshot: do not run natively here, skipped'
 fi
 
 # Shared mappings (host/wasm/memory.h, "Shared mappings"): a memfd and shared anonymous memory

@@ -679,7 +679,7 @@ int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore 
         }
         // Every member has restored its clock: all take the session's (core/task/clock.h).
         kernel_clock_join(inst->clock);
-        kernel_snapshot_finish_session_tmpfs(restore->files);
+        kernel_snapshot_finish_session(inst, restore->files);
         if (inst->release_handle) {
             for (unsigned i = 1; i <= SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
                 if (coord->shared_files[i].kind == SNAPSHOT_SHARED_HANDLE) {

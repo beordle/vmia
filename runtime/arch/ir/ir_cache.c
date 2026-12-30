@@ -32,7 +32,12 @@ int ir_cache_init(IrCache *cache, unsigned bits, size_t budget) {
     memset(cache, 0, sizeof *cache);
     if (bits < 1) bits = 1; // one set of two
     cache->entries = calloc((size_t)1 << bits, sizeof *cache->entries);
-    if (!cache->entries) return -1;
+    cache->code = malloc(sizeof *cache->code);
+    if (!cache->entries || !cache->code) {
+        free(cache->entries), free(cache->code);
+        cache->entries = NULL, cache->code = NULL;
+        return -1;
+    }
     cache->bits = bits;
     cache->budget = budget;
     return 0;
@@ -62,6 +67,7 @@ static void drop_blocks(IrCache *cache, uint32_t before) {
 void ir_cache_destroy(IrCache *cache) {
     if (cache->entries) drop_blocks(cache, cache->epoch + 1);
     free(cache->entries);
+    free(cache->code);
     memset(cache, 0, sizeof *cache);
 }
 
@@ -180,7 +186,8 @@ const IrInterpCode *ir_cache_block(IrCache *cache, const IrCacheHost *host, uint
     e->generation = generation(host); // before the code is read
     e->owner = host->owner;
     IrBlock *b = &h->block;
-    int failed = host->lift(host->ctx, b, pc) || ir_interp_prepare(&h->prepared, b);
+    ir_code_copy_start(cache->code, host->ctx, host->read_code, host->writable);
+    int failed = host->lift(cache->code, b, pc) || ir_interp_prepare(&h->prepared, b);
     // Made in place of what the entry held, maybe for another asker whose code at `pc` differs, or
     // in memory a freed block held: a stamp no block of this cache had, so that no link made to one
     // before is followed into this one (IrInterpLink).
@@ -199,12 +206,12 @@ const IrInterpCode *ir_cache_block(IrCache *cache, const IrCacheHost *host, uint
     // covers may become executable while they stay the same (an mprotect of the next page), and
     // the instruction is then whole.
     if (b->term.kind == IR_TERM_TRAP && b->term.trap == IR_TRAP_FETCH) return &h->prepared;
-    // The bytes as the block was made from them: one whose bytes cannot be read again runs once
-    // and is not kept.
+    // The bytes the block was made from; one that covers some that could not be read runs once and
+    // is not kept.
     unsigned char *code = h->code;
     for (uint32_t r = 0; r < b->nranges; ++r) {
         uint32_t len = b->ranges[r].len;
-        if (host->read_code(host->ctx, b->ranges[r].pc, code, len) != len) return &h->prepared;
+        if (ir_code_fetch(cache->code, b->ranges[r].pc, code, len) != len) return &h->prepared;
         code += len;
     }
     e->writable = (uint8_t)writable(host, b);

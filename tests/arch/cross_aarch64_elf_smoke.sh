@@ -838,8 +838,8 @@ static size_t rcode(void *ctx, uint64_t pc, unsigned char *o, size_t n) {
     memcpy(o, m->mem + pc, n);
     return n;
 }
-static int lift_a64(void *ctx, IrBlock *b, uint64_t pc) {
-    AArch64LiftSource src = {.ctx = ctx, .fetch = rcode};
+static int lift_a64(IrCodeCopy *code, IrBlock *b, uint64_t pc) {
+    AArch64LiftSource src = {.ctx = code, .fetch = ir_code_fetch};
     AArch64LiftOptions opt = {.max_insns = 64, .superblock = 1};
     return aarch64_lift_block(b, pc, &src, &opt);
 }
@@ -1106,7 +1106,9 @@ int main(int argc, char **argv) {
             memcpy(img.mem + p_pc, code_pair, sizeof(code_pair));
             IrBlock chk_b;
             ir_block_init(&chk_b, &aarch64_ir_guest);
-            lift_a64(&img, &chk_b, p_pc);
+            IrCodeCopy chk_code;
+            ir_code_copy_start(&chk_code, &img, rcode, NULL);
+            lift_a64(&chk_code, &chk_b, p_pc);
             char why[128] = {0};
             if (ir_check(&chk_b, why, sizeof(why)) != 0) {
                 fprintf(stderr, "FAIL: CLREX/LDXP/STXP block failed ir_check: %s\n", why);

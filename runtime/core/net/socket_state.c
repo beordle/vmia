@@ -6,6 +6,7 @@
 #include "core/net/inet_local.h"
 #include "core/net/host_net.h"
 #include "core/net/loopback.h"
+#include "core/snapshot/record_walk.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +55,65 @@ KernelSocketState *kernel_socket_state_init(Instance *instance, KernelObjectId i
     }
     kernel_ptable_unlock_word(&table->udp_lock);
     return state;
+}
+
+// The atomic fields, which no one else changes while a snapshot is taken or restored.
+#define WALK_ATOMIC(walk, kind, type, field) \
+    do { \
+        type value = atomic_load(field); \
+        snapshot_walk_##kind(walk, &value); \
+        atomic_store(field, value); \
+    } while (0)
+
+static void walk_sockaddr(SnapshotWalk *walk, KernelNetSockaddr *address) {
+    snapshot_walk_bytes(walk, address->address.bytes, sizeof(address->address.bytes));
+    snapshot_walk_u16(walk, &address->port);
+}
+
+static void walk_timeval(SnapshotWalk *walk, KernelTimeval *time) {
+    snapshot_walk_i64(walk, &time->sec);
+    snapshot_walk_i64(walk, &time->usec);
+}
+
+void kernel_socket_state_walk(KernelSocketState *state, uint8_t *named, SnapshotWalk *walk) {
+    KernelInetNames *net = &state->net;
+    snapshot_walk_u8(walk, named);
+    snapshot_walk_u8(walk, &net->options);
+    snapshot_walk_u8(walk, &net->bound);
+    snapshot_walk_u8(walk, &net->connected);
+    snapshot_walk_u8(walk, &net->explicit_bind);
+    snapshot_walk_u8(walk, &net->bound_flags);
+    snapshot_walk_u8(walk, &net->bind_locks);
+    snapshot_walk_u8(walk, &net->unhashed);
+    walk_sockaddr(walk, &net->local);
+    walk_sockaddr(walk, &net->peer);
+    WALK_ATOMIC(walk, u32, uint32_t, &state->account.owner);
+    WALK_ATOMIC(walk, u32, uint32_t, &state->account.mark);
+    WALK_ATOMIC(walk, u32, uint32_t, &state->bound_if);
+    WALK_ATOMIC(walk, u32, uint32_t, &state->group);
+    WALK_ATOMIC(walk, i32, int32_t, &state->listening);
+    snapshot_walk_i32(walk, &state->connecting);
+    snapshot_walk_i32(walk, &state->connected_stream);
+    snapshot_walk_i32(walk, &state->reuseport);
+    snapshot_walk_i32(walk, &state->sndbuf);
+    snapshot_walk_i32(walk, &state->rcvbuf);
+    snapshot_walk_i32(walk, &state->v6only);
+    snapshot_walk_u32(walk, &state->tcp_initial_send);
+    snapshot_walk_u32(walk, &state->tcp_initial_receive);
+    snapshot_walk_i32(walk, &state->tcp_maxseg);
+    snapshot_walk_u32(walk, &state->tcp_notsent_lowat);
+    snapshot_walk_i32(walk, &state->linger.enabled);
+    snapshot_walk_i32(walk, &state->linger.seconds);
+    WALK_ATOMIC(walk, i32, int32_t, &state->receive_low_water);
+    snapshot_walk_i32(walk, &state->passcred);
+    snapshot_walk_i32(walk, &state->reported_error);
+    snapshot_walk_i32(walk, &state->pending_error);
+    walk_timeval(walk, &state->receive_timeout);
+    walk_timeval(walk, &state->send_timeout);
+    kernel_inet_options_walk(&state->options, walk);
+    WALK_ATOMIC(walk, u8, uint8_t, &state->tcp_close);
+    snapshot_walk_u8(walk, &state->receive_inq);
+    snapshot_walk_u8(walk, &state->receive_timestamp);
 }
 
 void kernel_udp_ingress_set(Instance *instance, KernelObjectId id, KernelNetSockaddr peer, int connected,

@@ -7,8 +7,8 @@
 
 import {audioImports} from './audio.mjs';
 import {nextTurn, WakeWord} from './turns.mjs';
+import {workerWasi} from './wasi.mjs';
 
-const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
 let mainTimeOrigin = performance.timeOrigin;
 const monotonicNs = () => BigInt(Math.max(0, Math.round((performance.timeOrigin - mainTimeOrigin + performance.now()) * 1e6)));
 const realtimeNs = () => BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6));
@@ -205,57 +205,24 @@ function makeSyncHostFS(config, memory) {
 function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hostfsConfig, nativeWasmHooks, audio, output) {
   const bytes = () => new Uint8Array(memory.buffer);
   const view = () => new DataView(memory.buffer);
-  const wasi = {
-    fd_write: (fd, iovs, count, written) => {
-      if (fd !== 1 && fd !== 2) return EBADF;
-      const parts = Array.from({length: count}, (_, i) => // copies: the memory is shared
-        bytes().slice(view().getUint32(iovs + 8 * i, true), view().getUint32(iovs + 8 * i, true) + view().getUint32(iovs + 8 * i + 4, true)));
-      const all = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
-      let at = 0;
-      for (const part of parts) all.set(part, at), at += part.length;
-      if (at) output(fd, all);
-      view().setUint32(written, at, true);
-      return ESUCCESS;
-    },
-    fd_close: () => ESUCCESS,
-    fd_seek: () => ESPIPE,
-    fd_fdstat_get: (fd, out) => {
-      if (fd < 0 || fd > 2) return EBADF;
-      bytes().fill(0, out, out + 24);
-      bytes()[out] = 2;
-      return ESUCCESS;
-    },
-    clock_time_get: (id, _prec, out) => {
-      if (id !== 0 && id !== 1) return EINVAL;
-      view().setBigUint64(out, id === 0 ? realtimeNs() : monotonicNs(), true);
-      return ESUCCESS;
-    },
-    random_get: (at, length) => {
-      const tmp = new Uint8Array(length);
-      crypto.getRandomValues(tmp);
-      bytes().set(tmp, at);
-      return ESUCCESS;
-    },
-    environ_sizes_get: (c, s) => { view().setUint32(c, 0, true); view().setUint32(s, 0, true); return ESUCCESS; },
-    environ_get: () => ESUCCESS,
-    proc_exit: () => {},
-  };
+  const wasi = workerWasi(memory, id => id === 0 ? realtimeNs() : monotonicNs(), output);
   const vmia = {
     aot_call: aotCall,
     ...audioImports(audio, bytes),
     image_read: (offset, length, dstPtr) => {
       const reader = getImageRead();
-      if (!reader) return -5;
+      if (!reader) return -6; // -ENXIO: the first worker reads it (lazy_read_ended)
       const dst = bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
       return reader(offset, length >>> 0, dst) | 0;
     },
     ...makeSyncHostFS(hostfsConfig, memory),
     snapshot_read: (offset, length, dstPtr) => {
       const reader = getSnapshotRead();
-      if (!reader) return -5;
+      if (!reader) return -6;
       const dst = bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
       return reader(offset, length >>> 0, dst) | 0;
     },
+    snapshot_base_read: () => -6,
     native_wasm_run: (proc, tid) => nativeWasmHooks.run(proc >>> 0, tid >>> 0),
     native_wasm_resume: (proc, tid, ret) => nativeWasmHooks.resume(proc >>> 0, tid >>> 0, ret),
   };
@@ -437,9 +404,9 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
         const entry = {
           proc: msg.proc, mod: msg.mod, memory: msg.memory, asyncGlobal,
           instrumented: !!msg.instrumented,
-          actionPtr: exports.vmia_alloc(4),
-          childPtr: exports.vmia_alloc(4),
-          ctxPtr: exports.vmia_alloc(24),
+          actionPtr: exports.vmia_alloc(4) >>> 0,
+          childPtr: exports.vmia_alloc(4) >>> 0,
+          ctxPtr: exports.vmia_alloc(24) >>> 0,
           threads: new Map(), curThread: null, instance: null,
         };
         const sc = makeHelperSyscall(msg.proc, entry);

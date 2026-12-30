@@ -145,6 +145,8 @@ typedef enum {
                            // do as it now stands (a rare case); another translation of it does
     IR_TRAP_ASSUMED,       // no trap, before anything the block does: what it assumes (IrBlock.full) does not hold.
                            // A back end goes on in `full`; to who runs a block without one it is a RETRY
+    IR_TRAP_CHANGED,       // no trap, before anything the block does: the guest's code is no longer what the block was
+                           // made of; info names the module it is in (ir_guard.h)
     IR_TRAP_COUNT,
 } IrTrapKind;
 

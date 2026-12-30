@@ -10,6 +10,7 @@
 // architecture and no host: the engine lifts and reads code (IrCacheHost).
 
 #include "ir.h"
+#include "ir_code.h"
 #include "ir_interp.h"
 
 #include <stdatomic.h>
@@ -75,8 +76,9 @@ typedef struct IrCacheHost {
     size_t (*read_code)(void *ctx, uint64_t pc, unsigned char *out, size_t max);
     // Whether the `len` bytes of executable guest memory at `pc` are `code`; NULL: read_code's.
     int (*same_code)(void *ctx, uint64_t pc, const unsigned char *code, size_t len);
-    // Lifts the block at `pc` into `b` (reset first): 0, or -1 without memory.
-    int (*lift)(void *ctx, IrBlock *b, uint64_t pc);
+    // Lifts the block at `pc` into `b` (reset first) from `code`, whose ctx, read and writable are these:
+    // 0, or -1 without memory.
+    int (*lift)(IrCodeCopy *code, IrBlock *b, uint64_t pc);
     // Counts the changes of the guest's mappings: a different value whenever what is mapped, or
     // with what permissions, may have changed since (an munmap, mmap, mprotect, mremap, a write
     // of a debugger). NULL: the code is compared every time.
@@ -103,6 +105,7 @@ enum {
 
 typedef struct IrCache {
     IrCacheEntry *entries;
+    IrCodeCopy *code; // of the lift that is going on
     uint32_t bits;  // 2^bits entries, in sets of two by a hash of the address
     size_t budget;  // about the most bytes its blocks hold (0: no limit)
     size_t bytes;   // what its blocks hold now: the blocks, their code and every array of theirs

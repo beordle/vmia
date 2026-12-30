@@ -60,6 +60,11 @@ typedef struct X86LiftOptions {
     // IR_HINT_CALL / pc_false for Return Address Stack prediction and shared callee compilation.
     int stop_at_call;
     const IrCuts *cuts; // where blocks end; NULL: nowhere in particular
+    // Whether the guest may write the code at [pc, pc + len) without a system call (asked with
+    // X86LiftSource.ctx; NULL: it may not). A superblock goes on neither from such code nor into it: a
+    // program that changes its own code sees the change once it has jumped (Intel's manual, volume 3,
+    // "Handling Self- and Cross-Modifying Code"), and an engine looks for one as a block starts.
+    int (*writable)(void *ctx, uint64_t pc, size_t len);
 } X86LiftOptions;
 
 // Lifts the block at `pc` into `b` (whose guest is x86_ir_guest; reset first). 0, or -1 when

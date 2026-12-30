@@ -472,7 +472,7 @@ int x86_cpu_exit(X86CpuState *s, const IrExit *e) {
                 trap(s, SIGSEGV_, SI_KERNEL_, 0, TRAP_GP, 0);
             else trap(s, SIGSEGV_, SEGV_MAPERR_, exit.info, TRAP_PF, PF_USER | PF_INSTR);
             break;
-        case IR_TRAP_RETRY: case IR_TRAP_ASSUMED: s->exit_kind = X86_EXIT_RETRY; break;
+        case IR_TRAP_RETRY: case IR_TRAP_ASSUMED: case IR_TRAP_CHANGED: s->exit_kind = X86_EXIT_RETRY; break;
         case IR_TRAP_FLOAT: trap(s, SIGFPE_, x87_error_code(s), exit.pc, TRAP_MF, 0); break;
         default: trap(s, SIGILL_, ILL_ILLOPN_, exit.pc, TRAP_UD, 0); break; // illegal, unimplemented
         }

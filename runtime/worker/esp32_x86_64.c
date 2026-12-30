@@ -203,10 +203,10 @@ static void no_op_hook(void *backend) { (void)backend; }
 
 static const ExecHooks exec_hooks = {.invalidate = invalidate_code, .host_block = no_op_hook, .host_unblock = no_op_hook};
 
-static int lift_block(void *ctx, IrBlock *b, uint64_t pc) {
+static int lift_block(IrCodeCopy *code, IrBlock *b, uint64_t pc) {
     int64_t t0 = host_clock_monotonic_ns();
     uint64_t http0 = worker.lazy_http.read_ns;
-    X86LiftSource source = {ctx, fetch_code};
+    X86LiftSource source = {code, ir_code_fetch};
     X86LiftOptions options = {.policy = &worker.isa, .superblock = 0};
     int r = x86_lift_block(b, pc, &source, &options) ? -1 : 0;
     uint64_t dt = (uint64_t)(host_clock_monotonic_ns() - t0);

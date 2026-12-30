@@ -144,8 +144,13 @@ static size_t mapped_prefix(const GuestMemory *memory, GuestAddress start, size_
 size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t requested,
                            unsigned required) {
     size_t mapped = mapped_prefix(memory, start, requested, required);
-    if (memory->swap && memory->swap->ready && mapped)
+    // The caller goes on to the memory itself: what is still to be loaded into it is loaded first,
+    // or would later be laid over what the caller wrote there.
+    if (mapped && (required & (GUEST_READ | GUEST_WRITE | GUEST_EXEC))) {
+        if (guest_memory_ready(memory, start.value, mapped) < 0) return 0;
+    } else if (memory->swap && memory->swap->ready && mapped) {
         (void)memory->swap->ready(memory->swap_context, start.value, mapped);
+    }
     if (!(required & GUEST_WRITE) || !memory->paged || !mapped) return mapped;
     return (size_t)guest_paged_own(memory->paged, start.value, mapped);
 }
@@ -163,6 +168,16 @@ static size_t mapped_prefix(const GuestMemory *memory, GuestAddress start, size_
         address += bytes;
     }
     return count;
+}
+
+int guest_memory_vectors_ready(const GuestMemory *memory, const GuestIOVec *vectors, size_t count, size_t total) {
+    if (!memory->lazy && !memory->swap) return 0;
+    for (size_t index = 0; index < count && total; ++index) {
+        size_t length = vectors[index].length < total ? (size_t)vectors[index].length : total;
+        if (guest_memory_ready(memory, vectors[index].base.value, length) < 0) return -LINUX_EFAULT;
+        total -= length;
+    }
+    return 0;
 }
 
 size_t guest_memory_piece_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required) {

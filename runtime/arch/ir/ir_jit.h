@@ -164,6 +164,7 @@ typedef struct IrJit {
     IrBlock lift;
     uint8_t *lift_code;
     size_t lift_code_cap;
+    IrCodeCopy *code_copy; // of the lift that is going on
 } IrJit;
 
 // Gives a context its link slots (IrJitFastCtx.links), empty, and takes them back. ir_jit_init and

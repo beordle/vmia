@@ -1292,6 +1292,9 @@ expect_line "shadow-jit-neighbour" stdout 'ok neighbour 5000'
 # anonymous file mapped twice, beside another file's code.
 expect "shadow-jit-forms" 0 $run --root / "$out/jit" forms 5000
 expect_line "shadow-jit-forms" stdout 'ok forms 5000'
+# Code that runs often enough to be compiled, and is then written over.
+expect "shadow-jit-hot" 0 $run --root / "$out/jit" hot 200
+expect_line "shadow-jit-hot" stdout 'ok hot 200'
 expect "shadow-jit-burst" 0 $run --root / "$out/jit" burst
 expect_line "shadow-jit-burst" stdout 'ok burst 2000'
 expect "shadow-jit-dual" 0 $run --root / "$out/jit" dual 5000
@@ -3677,6 +3680,18 @@ test_name=snapshot-unix
 snapshot_run "$test_name" holding --cpu x86-64-v2 --root / "$out/unix" hold
 expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
 expect_line "$test_name" stdout 'queued kept'
+
+# Three processes' loopback TCP through a snapshot (refactor/11-snapshot.md; tests/linux/inet_local.c,
+# hold): connections with bytes unread, connections waiting to be accepted, listeners, and options,
+# restored at once and lazily (what the kernel writes into memory still to be loaded is kept).
+test_name=snapshot-inet
+expect "$test_name-native" 0 "$out/inet_local_host" hold 1
+expect_line "$test_name-native" stdout done
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/inet_local" hold 20
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout done
+expect "$test_name-lazy" 0 $restore --lazy --root / "$out/$test_name.snap"
+expect_line "$test_name-lazy" stdout done
 
 # A snapshot refuses while a FUSE mount exists (here one whose daemon is gone, in the instance's
 # only process), and the guest goes on.

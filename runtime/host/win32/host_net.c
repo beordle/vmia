@@ -291,6 +291,7 @@ static int apply_option(KernelHostSocket socket, const KernelSockApply *apply) {
         data = &linger;
         size = sizeof(linger);
         break;
+    case KERNEL_SOCKOPT_APPLY_TCP_NODELAY: level = IPPROTO_TCP, option = TCP_NODELAY; break;
     case KERNEL_SOCKOPT_APPLY_TCP_KEEPIDLE:
 #ifdef TCP_KEEPIDLE
         level = IPPROTO_TCP, option = TCP_KEEPIDLE;

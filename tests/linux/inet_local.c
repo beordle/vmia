@@ -18,6 +18,9 @@
 //   inet_local all native  the same, on the host's own kernel: what that kernel may refuse for
 //                          want of room (test_time_wait) is said, not a failure
 //   inet_local only TEST   one of them (the names in `tests`)
+//   inet_local hold SECONDS  processes with listeners and connections in every state between them,
+//                          then "ready" and SECONDS of sleep, then everything goes on from there: a
+//                          snapshot taken at "ready" keeps all of it (refactor/11-snapshot.md)
 //   inet_local bulk MB     MB mebibytes through one connection between two processes; prints
 //                          the time (for the throughput measurement, refactor/38-loopback.md)
 //   inet_local pingpong N  N round trips of a 64-byte UDP datagram between two processes; prints
@@ -1486,6 +1489,179 @@ static const Test tests[] = {
 };
 
 // Every test, or the one named, over IPv4 and IPv6.
+// ---- Through a snapshot ---------------------------------------------------------------------------
+
+enum { HOLD_BYTES = 300000 }; // more than a transport message holds, less than the peers' buffers
+
+static unsigned char hold_byte(size_t at) { return (unsigned char)(at * 7 + (at >> 8)); }
+
+static void hold_send(int fd) {
+    static unsigned char bytes[HOLD_BYTES];
+    for (size_t i = 0; i < sizeof(bytes); ++i) bytes[i] = hold_byte(i);
+    CHECK(send(fd, bytes, sizeof(bytes), 0) == (ssize_t)sizeof(bytes));
+}
+
+static void hold_receive(int fd) {
+    static unsigned char bytes[HOLD_BYTES];
+    CHECK(recv(fd, bytes, sizeof(bytes), MSG_WAITALL) == (ssize_t)sizeof(bytes));
+    size_t wrong = 0;
+    for (size_t i = 0; i < sizeof(bytes); ++i) wrong += bytes[i] != hold_byte(i);
+    CHECK(wrong == 0);
+}
+
+static int says(int fd, const char *want) {
+    char got[64] = "";
+    size_t size = strlen(want);
+    return recv(fd, got, size, MSG_WAITALL) == (ssize_t)size && !memcmp(got, want, size);
+}
+
+// Another process's `fd` closes when the word is given; it waits for that in read.
+static void held(const int word[2]) {
+    char byte;
+    close(word[1]);
+    CHECK(read(word[0], &byte, 1) == 0);
+}
+
+static int hold(unsigned seconds) {
+    int word[2], port, small_port, server_port, plain_port;
+    CHECK(pipe(word) == 0);
+    int listening = listener(8, &port), small = listener(0, &small_port), serving = listener(4, &server_port);
+
+    // Both processes hold both ends of this one.
+    int shared_client = connect_to(port), shared_server = accept(listening, NULL, NULL);
+    CHECK(shared_client >= 0 && shared_server >= 0);
+    // One end in each: much unread both ways.
+    int far = connect_to(port), near = accept(listening, NULL, NULL);
+    // The client has said its last word.
+    int half = connect_to(port), half_server = accept(listening, NULL, NULL);
+    CHECK(send(half, "last words", 10, 0) == 10 && shutdown(half, SHUT_WR) == 0);
+    // The client is gone, what it wrote is not read.
+    int gone = connect_to(port), gone_server = accept(listening, NULL, NULL);
+    CHECK(send(gone, "left behind", 11, 0) == 11 && close(gone) == 0);
+    // Reset, and nobody asked yet.
+    int broken = connect_to(port), broken_server = accept(listening, NULL, NULL);
+    struct linger at_once = {1, 0};
+    CHECK(setsockopt(broken, SOL_SOCKET, SO_LINGER, &at_once, sizeof(at_once)) == 0 && close(broken) == 0);
+
+    // A process that waits in accept, and serves what it gets.
+    pid_t server = fork_child();
+    if (!server) {
+        close(word[0]), close(word[1]), close(listening), close(small);
+        int client = accept(serving, NULL, NULL);
+        CHECK(client >= 0 && says(client, "who is there") && send(client, "a server", 8, 0) == 8);
+        CHECK(says(client, "") && recv(client, word, 1, 0) == 0);
+        _exit(failures != 0);
+    }
+    pid_t child = fork_child();
+    if (!child) {
+        close(listening), close(small), close(serving), close(near), close(half_server), close(gone_server),
+            close(broken_server);
+        hold_send(far);
+        held(word);
+        hold_receive(far);
+        CHECK(send(far, "read it all", 11, 0) == 11);
+        names_match(shared_client, shared_server);
+        CHECK(send(shared_client, "from the child", 14, 0) == 14);
+        CHECK(says(half, "heard you"));
+        char byte;
+        CHECK(recv(half, &byte, 1, 0) == 0);
+        _exit(failures != 0);
+    }
+    close(word[0]), close(far), close(half);
+    hold_send(near);
+
+    // Connected, not accepted; with bytes that came before the accept.
+    int early = connect_to(port);
+    CHECK(send(early, "early", 5, 0) == 5);
+    // A backlog of 0 takes one connection; the next one waits for room.
+    int first = connect_to(small_port), second = tcp();
+    Address small_address = address_of(small_port);
+    CHECK(fcntl(second, F_SETFL, O_NONBLOCK) == 0);
+    CHECK(connect(second, (struct sockaddr *)&small_address.storage, small_address.length) == -1 && errno == EINPROGRESS);
+    CHECK(poll_events(second, POLLOUT) == 0);
+    // Bound and no more, and not even bound; with options.
+    int plain = tcp(), fresh = tcp(), one = 1;
+    Address plain_address = address_of(0);
+    CHECK(bind(plain, (struct sockaddr *)&plain_address.storage, plain_address.length) == 0);
+    socklen_t length = sizeof(plain_address.storage);
+    CHECK(getsockname(plain, (struct sockaddr *)&plain_address.storage, &length) == 0);
+    plain_port = port_of(&plain_address.storage);
+    CHECK(setsockopt(near, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0);
+    CHECK(setsockopt(fresh, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) == 0);
+    struct timeval patience = {.tv_sec = 7};
+    CHECK(setsockopt(near, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience)) == 0);
+    int alias = dup(near), poller = epoll_create1(0);
+    CHECK(epoll_ctl(poller, EPOLL_CTL_ADD, small, &(struct epoll_event){.events = EPOLLIN | EPOLLET, .data.fd = small}) == 0);
+    struct epoll_event event = {0};
+    CHECK(epoll_wait(poller, &event, 1, -1) == 1 && epoll_wait(poller, &event, 1, 0) == 0);
+    wait_asleep(server), wait_asleep(child);
+
+    printf("ready\n");
+    struct timespec until;
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_sec += seconds;
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == EINTR) continue;
+
+    // The names are taken as they were, and no others.
+    int other = tcp();
+    Address taken = address_of(port);
+    CHECK(bind(other, (struct sockaddr *)&taken.storage, taken.length) == -1 && errno == EADDRINUSE);
+    CHECK(bind(other, (struct sockaddr *)&plain_address.storage, plain_address.length) == -1 && errno == EADDRINUSE);
+    CHECK(close(other) == 0);
+    printf("names kept\n");
+
+    CHECK(option(near, IPPROTO_TCP, TCP_NODELAY) == 1 && option(fresh, SOL_SOCKET, SO_KEEPALIVE) == 1);
+    CHECK(option(listening, SOL_SOCKET, SO_ACCEPTCONN) == 1 && option(plain, SOL_SOCKET, SO_ACCEPTCONN) == 0);
+    memset(&patience, 0, sizeof(patience));
+    length = sizeof(patience);
+    CHECK(getsockopt(alias, SOL_SOCKET, SO_RCVTIMEO, &patience, &length) == 0 && patience.tv_sec == 7);
+    CHECK(tcp_state(near) == TCP_ESTABLISHED && tcp_state(half_server) == TCP_CLOSE_WAIT && tcp_state(plain) == TCP_CLOSE);
+    printf("options kept\n");
+
+    close(word[1]); // the child goes on
+    hold_receive(near);
+    CHECK(says(alias, "read it all"));
+    printf("unread bytes kept\n");
+    CHECK(says(shared_server, "from the child"));
+    CHECK(says(half_server, "last words") && recv(half_server, word, 1, 0) == 0);
+    CHECK(send(half_server, "heard you", 9, 0) == 9 && close(half_server) == 0);
+    CHECK(says(gone_server, "left behind") && recv(gone_server, word, 1, 0) == 0);
+    CHECK(recv(broken_server, word, 1, 0) == -1 && errno == ECONNRESET && recv(broken_server, word, 1, 0) == 0);
+    printf("connections kept\n");
+
+    int accepted = accept(listening, NULL, NULL);
+    CHECK(accepted >= 0 && says(accepted, "early"));
+    names_match(early, accepted);
+    CHECK(close(early) == 0 && recv(accepted, word, 1, 0) == 0);
+    int first_server = accept(small, NULL, NULL);
+    names_match(first, first_server);
+    CHECK((wait_for(second, POLLOUT) & (POLLOUT | POLLERR | POLLHUP)) == POLLOUT && socket_error(second) == 0);
+    CHECK(epoll_wait(poller, &event, 1, -1) == 1 && event.data.fd == small);
+    int second_server = accept(small, NULL, NULL);
+    names_match(second, second_server);
+    printf("accept queues kept\n");
+
+    // New connections, to the old listeners and to one made of the socket that was only bound.
+    int client = connect_to(server_port);
+    CHECK(send(client, "who is there", 12, 0) == 12 && says(client, "a server") && close(client) == 0);
+    CHECK(listen(plain, 1) == 0);
+    Address plain_at = address_of(plain_port);
+    CHECK(connect(fresh, (struct sockaddr *)&plain_at.storage, plain_at.length) == 0);
+    int plain_server = accept(plain, NULL, NULL);
+    names_match(fresh, plain_server);
+    CHECK(send(fresh, "x", 1, 0) == 1 && says(plain_server, "x"));
+    CHECK(close(listening) == 0);
+    other = tcp();
+    CHECK(connect(other, (struct sockaddr *)&taken.storage, taken.length) == -1 && errno == ECONNREFUSED);
+    printf("listeners serve\n");
+
+    int status = -1;
+    CHECK(waitpid(server, &status, 0) == server && status == 0);
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    printf(failures ? "%d failures\n" : "done\n", failures);
+    return failures != 0;
+}
+
 static int all(const char *only) {
     for (ipv6 = 0; ipv6 < 2; ++ipv6) {
         int probe = tcp();
@@ -1574,8 +1750,9 @@ int main(int argc, char **argv) {
     native = argc > 2 && !strcmp(argv[1], "all") && !strcmp(argv[2], "native");
     if (argc > 1 && !strcmp(argv[1], "all")) return all(NULL);
     if (argc > 2 && !strcmp(argv[1], "only")) return all(argv[2]);
+    if (argc > 2 && !strcmp(argv[1], "hold")) return hold((unsigned)strtoul(argv[2], NULL, 10));
     if (argc > 2 && !strcmp(argv[1], "bulk")) return bulk((size_t)strtoul(argv[2], NULL, 10));
     if (argc > 2 && !strcmp(argv[1], "pingpong")) return pingpong((unsigned)strtoul(argv[2], NULL, 10));
-    fprintf(stderr, "usage: inet_local all | only TEST | bulk MB | pingpong N\n");
+    fprintf(stderr, "usage: inet_local all | only TEST | hold SECONDS | bulk MB | pingpong N\n");
     return 2;
 }

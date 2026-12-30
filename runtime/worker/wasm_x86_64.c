@@ -2899,10 +2899,15 @@ static int aot_process_forked(WasmProcess *self, const WasmProcess *from) {
 enum { AOT_INTERPRET = -2 };
 
 // Whether the instruction where compiled code left is for the interpreter: it faulted there (which
-// the interpreter finds out for itself), or the code does not do what it needs (IR_TRAP_RETRY).
+// the interpreter finds out for itself), the code does not do what it needs (IR_TRAP_RETRY), or the
+// guest has written it since (IR_TRAP_CHANGED).
 static int aot_leaves_to_interpreter(WasmThread *t, const IrExit *exit) {
     if (exit->kind == IR_EXIT_FAULT) t->aot_ctx_valid = 0;
     if (exit->kind == IR_EXIT_FAULT) return 1;
+    if (exit->kind == IR_EXIT_TRAP && exit->trap == IR_TRAP_CHANGED) {
+        wasm_aot_code_changed(&t->process->code[thread_mode(t)].live_jumps, exit->pc, exit->info);
+        return 1;
+    }
     if (exit->kind != IR_EXIT_TRAP || exit->trap != IR_TRAP_RETRY) return 0;
     if (!is_cross(t->process)) x86_cpu_misfit(&t->s, &t->misfits, t->compiled_blocks);
     return 1;
@@ -3367,7 +3372,7 @@ WASM_EXPORT("vmia_jit_replay") int vmia_jit_replay(const JitReceipt *m, uint32_t
             wasm_aot_live_room(&worker.live_gcache, bytes)) {
             uint32_t base = wasm_aot_jit_import(NULL, 0, functions);
             if (base) {
-                wasm_aot_live_add(&worker.live_gcache, base, functions, bytes);
+                wasm_aot_live_add(&worker.live_gcache, base, functions, bytes, 0, NULL);
                 done = wasm_aot_jumps_install(jumps, pcs, functions, base, &deps);
             }
         }
@@ -3526,18 +3531,18 @@ static const ExecHooks exec_hooks = {.invalidate = invalidate, .code_sync = inva
 // floating point as that tier runs it fastest (X86LiftOptions).
 typedef enum { FOR_INTERPRETER, FOR_COMPILER } LiftTier;
 
-static int lift_code(void *ctx, IrBlock *b, uint64_t pc, int compat, LiftTier tier, const IrCuts *cuts) {
+static int lift_code(IrCodeCopy *code, IrBlock *b, uint64_t pc, int compat, LiftTier tier, const IrCuts *cuts) {
+    WasmProcess *self = code->ctx;
+    const X86LiftSource from = {code, ir_code_fetch};
     int compiled = tier == FOR_COMPILER;
-    WasmDecodeWindow window = {.ctx = ctx, .read = fetch};
-    X86LiftSource source = {&window, wasm_decode_fetch};
-    X86LiftOptions options = {.policy = &worker.isa, .superblock = 1, .compat = compat,
+    X86LiftOptions options = {.policy = &worker.isa, .superblock = 1, .writable = ir_code_writable, .compat = compat,
                               .inline_float = compiled, .may_retry = compiled, .versions = compiled, .cuts = cuts};
-    void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = x86_lift_block(b, pc, &source, &options) || tls_lazy_pending ? -1 : 0;
+    void *held = wasm_memory_hold(&self->process);
+    int rc = x86_lift_block(b, pc, &from, &options) || tls_lazy_pending ? -1 : 0;
     // Keep verified entries visible to the dispatcher even when reached in the
     // middle of an interpreter chain. The compiler's block has them too.
     if (!rc && !compat && live_jit() && tls_worker_id == 0) {
-        b->native_fn = native_entry(ctx, pc);
+        b->native_fn = native_entry(self, pc);
         if (tls_lazy_pending) rc = -1;
     }
     // The profile has where each run of its code starts: where a block of the image (made
@@ -3546,29 +3551,25 @@ static int lift_code(void *ctx, IrBlock *b, uint64_t pc, int compat, LiftTier ti
     // lifter needs them all.
     if (!rc && (compiled ? aot.record != 0 : aot.record == AOT_RECORD_RUN)) {
         aot_mt_lock();
-        for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, compat);
+        for (uint32_t r = 0; r < b->nranges; ++r) profile_block(self, b->ranges[r].pc, compat);
         aot_mt_unlock();
     }
     wasm_memory_release(held);
     return rc;
 }
 
-static int lift(void *ctx, IrBlock *b, uint64_t pc) { return lift_code(ctx, b, pc, CODE_64, FOR_INTERPRETER, NULL); }
-static int lift_compat(void *ctx, IrBlock *b, uint64_t pc) { return lift_code(ctx, b, pc, CODE_32, FOR_INTERPRETER, NULL); }
+static int lift(IrCodeCopy *code, IrBlock *b, uint64_t pc) { return lift_code(code, b, pc, CODE_64, FOR_INTERPRETER, NULL); }
+static int lift_compat(IrCodeCopy *code, IrBlock *b, uint64_t pc) { return lift_code(code, b, pc, CODE_32, FOR_INTERPRETER, NULL); }
 
-static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts);
-static int lift_cross_cut(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
-    void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
-    int rc = lift_cross_held(ctx, b, pc, cuts);
+static int lift_cross_cut(IrCodeCopy *code, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
+    WasmProcess *self = code->ctx;
+    const CrossLift from = {.ctx = code, .fetch = ir_code_fetch, .cuts = cuts};
+    void *held = wasm_memory_hold(&self->process);
+    int rc = process_cross(self)->lift(b, pc, &from) || tls_lazy_pending ? -1 : 0;
     wasm_memory_release(held);
     return rc;
 }
-static int lift_cross(void *ctx, IrBlock *b, uint64_t pc) { return lift_cross_cut(ctx, b, pc, NULL); }
-static int lift_cross_held(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) {
-    const CrossLift from = {.ctx = ctx, .fetch = fetch, .cuts = cuts};
-    if (process_cross(ctx)->lift(b, pc, &from) || tls_lazy_pending) return -1;
-    return 0;
-}
+static int lift_cross(IrCodeCopy *code, IrBlock *b, uint64_t pc) { return lift_cross_cut(code, b, pc, NULL); }
 
 // The block cache of the worker this thread runs on now: worker 0's, or a helper worker's own
 // (vmia-mt.wasm), which it has before it runs a guest thread (helper_ready); a thread may run on
@@ -3975,16 +3976,16 @@ static int safe_point(WasmThread *t, const int fault[2], uint64_t address) {
     return -1;
 }
 
-static int lift_live_64(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) { return lift_code(ctx, b, pc, CODE_64, FOR_COMPILER, cuts); }
-static int lift_live_32(void *ctx, IrBlock *b, uint64_t pc, const IrCuts *cuts) { return lift_code(ctx, b, pc, CODE_32, FOR_COMPILER, cuts); }
+static int lift_live_64(IrCodeCopy *code, IrBlock *b, uint64_t pc, const IrCuts *cuts) { return lift_code(code, b, pc, CODE_64, FOR_COMPILER, cuts); }
+static int lift_live_32(IrCodeCopy *code, IrBlock *b, uint64_t pc, const IrCuts *cuts) { return lift_code(code, b, pc, CODE_32, FOR_COMPILER, cuts); }
 
 static KernelProcess *live_process(void *ctx) { return &((WasmProcess *)ctx)->process; }
 
 static const WasmAotLiftOps x86_live_lift_ops[CODE_MODES] = {
     [CODE_64] = {.guest = &x86_ir_guest, .process = live_process, .lift = lift_live_64, .writable = writable,
-                 .fetch = fetch, .mode = CODE_64},
+                 .read_code = fetch, .fetch = fetch, .mode = CODE_64},
     [CODE_32] = {.guest = &x86_ir_guest, .process = live_process, .lift = lift_live_32, .writable = writable,
-                 .fetch = fetch, .mode = CODE_32},
+                 .read_code = fetch, .fetch = fetch, .mode = CODE_32},
 };
 
 static WasmAotLiftOps cross_live_lift_ops(const CrossGuest *guest) {
@@ -3992,6 +3993,7 @@ static WasmAotLiftOps cross_live_lift_ops(const CrossGuest *guest) {
         .guest = guest->ir,
         .process = live_process,
         .lift = lift_cross_cut,
+        .read_code = fetch,
         .writable = writable,
         .align_mask = (1u << guest->align_shift) - 1u,
         .pc_tags = guest->pc_tags,
@@ -5397,11 +5399,27 @@ WASM_EXPORT("vmia_free") void vmia_free(void *pointer) { free(pointer); }
 WASM_IMPORT("image_sha256") int wasm_image_sha256(const unsigned char *bytes, size_t size, unsigned char digest[32]);
 WASM_IMPORT("image_read") int32_t wasm_image_read_import(uint64_t offset, uint32_t length, void *dst);
 
+// What a read of the embedder's (an image, a snapshot) came to. -EAGAIN: it is being fetched, and the
+// guest thread parks until it is there (vmia_lazy_resume). -ENXIO: this worker has no way to read it
+// (a source that is a function of the first worker's embedder, not a URL): the thread goes there.
+static int lazy_read_ended(int err) {
+#ifdef __wasm_atomics__
+    if (err == -LINUX_ENXIO && tls_worker_id != 0) {
+        KernelTask *task = aot_running_thread ? &aot_running_thread->task : kernel_current;
+        if (!task) return -LINUX_EIO;
+        kernel_sched_pin_until(&thread_of(task)->sched, 0, kernel_clock_monotonic_ns() + HOME_STAY_NS);
+        atomic_fetch_add_explicit(&worker.io_seq, 1, memory_order_release); // nothing to wait for but the move
+        err = -LINUX_EAGAIN;
+    }
+#endif
+    if (err == -LINUX_EAGAIN) tls_lazy_pending = 1;
+    return err;
+}
+
 static int wasm_image_range_read_cb(void *ctx, uint64_t offset, size_t length, void *out) {
     (void)ctx;
     int err = wasm_image_read_import(offset, (uint32_t)length, out);
-    if (err == -LINUX_EAGAIN) tls_lazy_pending = 1;
-    return err;
+    return lazy_read_ended(err);
 }
 
 // Registers a lazy random-access rootfs image (bytes == NULL; fetched on demand via image_read).
@@ -5755,7 +5773,7 @@ static void present_gpu(void *ctx, uint32_t win_id, uint32_t resource, int32_t w
 
 static const char *start_display(WasmProcess *self, const char *gui) {
     static char why[160];
-    RunGui settings = {.wayland = true}; // a restore's display: the compositor its snapshot has
+    RunGui settings = {.wayland = true}; // without --gui: the compositor a restore's snapshot has
     if (gui && run_gui_parse(gui, &settings, why, sizeof(why))) return why;
     if (settings.display[0]) return "--gui: this host has only the embedder's display";
     HostDisplayHal hal = wasm_display_hal();
@@ -5862,8 +5880,7 @@ WASM_IMPORT("snapshot_base_read") int32_t wasm_base_read_import(int32_t handle, 
 static int wasm_snapshot_import_read_cb(void *ctx, uint64_t offset, size_t length, void *out) {
     (void)ctx;
     int err = wasm_snapshot_read_import(offset, (uint32_t)length, out);
-    if (err == -LINUX_EAGAIN) tls_lazy_pending = 1;
-    return err;
+    return lazy_read_ended(err);
 }
 
 typedef struct {
@@ -5873,8 +5890,7 @@ typedef struct {
 static int wasm_base_read_cb(void *ctx, uint64_t offset, size_t length, void *out) {
     WasmBaseHandle *bh = ctx;
     int err = wasm_base_read_import(bh->handle, offset, (uint32_t)length, out);
-    if (err == -LINUX_EAGAIN) tls_lazy_pending = 1;
-    return err;
+    return lazy_read_ended(err);
 }
 
 static void wasm_base_close_cb(void *handle) { free(handle); }
@@ -5909,6 +5925,14 @@ WASM_EXPORT("vmia_lazy_resume") void vmia_lazy_resume(void) {
 #endif
 }
 
+// Fills one more piece of a process's memory, held as it is for a fault of its threads.
+static int lazy_step(WasmProcess *self, SnapshotLazy *lazy) {
+    void *held = wasm_memory_hold(&self->process);
+    int filled = snapshot_lazy_step(lazy);
+    wasm_memory_release(held);
+    return filled;
+}
+
 WASM_EXPORT("vmia_lazy_step") int vmia_lazy_step(void) {
 #ifdef __wasm_atomics__
     if (wasm_memory_quarantine_count() &&
@@ -5919,11 +5943,11 @@ WASM_EXPORT("vmia_lazy_step") int vmia_lazy_step(void) {
     if (!worker.started) return -LINUX_EAGAIN;
     if (worker.finished) return 0;
     if (worker.lazy_active && snapshot_lazy_active(&worker.lazy))
-        return snapshot_lazy_step(&worker.lazy);
+        return lazy_step(worker.first, &worker.lazy);
     for (KernelProcess *kp = worker.inprocess.set.first; kp; kp = kp->set_next) {
         WasmProcess *p = process_of(kp);
         if (p && p->fork_lazy && snapshot_lazy_active(p->fork_lazy))
-            return snapshot_lazy_step(p->fork_lazy);
+            return lazy_step(p, p->fork_lazy);
     }
     return 0;
 }
@@ -6548,11 +6572,22 @@ static int wasm_extra_section_cb(KernelSnapshotRestore *restore, uint32_t type, 
 static int wasm_after_all_cb(void *host, struct KernelSnapshotObject **shared_objects,
                              char *err_msg, size_t err_cap) {
     WasmSessionRestoreHost *h = host;
+    // The display's sockets are nodes of the guest's file systems, which are the snapshot's from now
+    // on: it starts here and not before the restore. One is wanted when the snapshot has a display's
+    // state, or --gui asks for one, the guest having had none until now.
+    int shown = kernel_snapshot_device_inbox_has_type(&h->dev_inbox, "display.wayland") ||
+                kernel_snapshot_device_inbox_has_type(&h->dev_inbox, "display.x11");
+    if (!worker.display && !worker.x11 && (shown || h->spec->gui)) {
+        KernelTask *before = kernel_current;
+        kernel_current = &h->leader->main_thread.task; // whose credentials the nodes are made with
+        const char *why = start_display(h->leader, h->spec->gui);
+        kernel_current = before;
+        if (why) {
+            snprintf(err_msg, err_cap, "%s", why);
+            return -LINUX_ENODEV;
+        }
+    }
     if (!h->dev_inbox.count) return 0;
-    if (!worker.display && !worker.x11 &&
-        (kernel_snapshot_device_inbox_has_type(&h->dev_inbox, "display.wayland") ||
-         kernel_snapshot_device_inbox_has_type(&h->dev_inbox, "display.x11")))
-        (void)start_display(h->leader, NULL);
     KernelSnapshotDevices devs;
     kernel_snapshot_devices_init(&devs);
     int err = 0;
@@ -6696,6 +6731,14 @@ static int wasm_finish_member_cb(void *host, unsigned index, uint32_t pid, int i
     return 0;
 }
 
+// The guest is whole, started or restored: the helper workers may run its threads from now on.
+static void release_helpers(void) {
+    kernel_mutex_lock(&worker.mt_lock);
+    atomic_store_explicit(&worker.mt_ready, 1, memory_order_release);
+    kernel_cond_broadcast(&worker.mt_start_cond);
+    kernel_mutex_unlock(&worker.mt_lock);
+}
+
 static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
     uint64_t snap_size = wasm_snapshot_size_import();
     if (!snap_size) return fail("restore requires vmia.snapshotSource(size, readRange)");
@@ -6745,6 +6788,7 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
         fprintf(stderr, "vmia: restore failed (%d): %s\n", err, err_msg[0] ? err_msg : "error");
         return INSTANCE_FAILED;
     }
+    release_helpers();
     return 0;
 }
 
@@ -6940,10 +6984,7 @@ int instance_start(const RunSpec *spec) {
     if (self->native_wasm || (live_jit() && !aot.image_count))
         kernel_sched_pin(&self->main_thread.sched, 0);
 #endif
-    kernel_mutex_lock(&worker.mt_lock);
-    atomic_store_explicit(&worker.mt_ready, 1, memory_order_release);
-    kernel_cond_broadcast(&worker.mt_start_cond);
-    kernel_mutex_unlock(&worker.mt_lock);
+    release_helpers();
     return 0;
 }
 

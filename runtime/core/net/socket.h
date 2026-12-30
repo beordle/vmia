@@ -43,6 +43,10 @@ typedef struct {
     unsigned option;
 } SocketReceiveTimestamp;
 
+// Loads what is still to be loaded of the memory a receive of `message` writes beside its data (the
+// sender's name, the control messages): 0 or -EFAULT. Before the receive takes anything
+// (guest_memory_vectors_ready).
+int guest_socket_message_ready(const GuestMemory *memory, const GuestSocketMessage *message);
 void guest_socket_receive_control(const GuestSockets *sockets, GuestSocketMessage *message, uint32_t output_flags,
                                   SocketReceiveTimestamp timestamp, int32_t inq);
 
@@ -87,6 +91,8 @@ int guest_socket_import(const GuestSockets *sockets, uintptr_t handle, unsigned 
 int guest_socket_wrap_native(const GuestSockets *sockets, uintptr_t handle, unsigned flags, GuestFdResource *out);
 struct Instance;
 struct SnapshotReader;
+// KERNEL_SNAPSHOT_FILE_INET: a TCP socket whose connection, if any, is the instance's own.
+extern const struct KernelSnapshotFileKind kernel_inet_snapshot_kind;
 // Same-build process handoff. The host transfers the native socket separately.
 int guest_socket_handoff_put(const GuestFdResource *resource, struct SnapshotWriter *out, uintptr_t *handle);
 // Publish the description before fork copies the native socket wrapper.

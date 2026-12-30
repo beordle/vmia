@@ -163,9 +163,9 @@ static int writable(void *ctx, uint64_t pc, size_t len) {
     return result;
 }
 
-static int lift(void *ctx, IrBlock *b, uint64_t pc) {
-    X86LiftSource source = {ctx, fetch};
-    X86LiftOptions options = {.policy = &engine.isa, .superblock = 1};
+static int lift(IrCodeCopy *code, IrBlock *b, uint64_t pc) {
+    X86LiftSource source = {code, ir_code_fetch};
+    X86LiftOptions options = {.policy = &engine.isa, .superblock = 1, .writable = ir_code_writable};
     return x86_lift_block(b, pc, &source, &options);
 }
 

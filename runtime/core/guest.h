@@ -321,7 +321,9 @@ static inline void *guest_memory_data(const GuestMemory *memory, uint64_t addres
 
 // How much of [start, start + size) is mapped with the `required` permissions, from start on. With
 // GUEST_WRITE, that much is made the process's own to write (guest_memory_own): a caller may write
-// there through guest_memory_data too. (Where there is no memory left for that, less.)
+// there through guest_memory_data too. (Where there is no memory left for that, less.) With any of
+// the access permissions, that much is also there: pages of a lazily restored snapshot and pages
+// swapped out are loaded, and it is 0 where they cannot be, or not yet (guest_memory_ready).
 size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required);
 // Ensures lazily-restored snapshot pages in [start, start + size) are present before accessing
 // guest memory from the host. Fast-path inline when no lazy restore is attached.
@@ -353,6 +355,10 @@ static inline void guest_memory_lazy_rearm(const GuestMemory *memory, uint64_t s
 // The same, but no further than [start, start + size) lies on the host in one piece: for a caller
 // that then accesses it through guest_memory_data.
 size_t guest_memory_piece_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required);
+// Loads what is still to be loaded of the first `total` bytes of `vectors`: 0 or -EFAULT. A call that
+// takes what it cannot give back (bytes of a stream, a message) asks this of all its memory first:
+// where a page is not there yet (guest_memory_ready's -EAGAIN), the whole call is made again.
+int guest_memory_vectors_ready(const GuestMemory *memory, const GuestIOVec *vectors, size_t count, size_t total);
 // How much of [address, address + size) lies on the host in one piece from `address` on.
 size_t guest_memory_piece(const GuestMemory *memory, uint64_t address, size_t size);
 // The host address of [address, address + size) where it lies on the host in one piece, else NULL.

@@ -575,7 +575,7 @@ export class Vmia {
   #nativeWasmReadVfsFile(proc, entry, pathStr) {
     if (pathStr === '/proc/self/environ' && typeof this.#exports.vmia_native_wasm_arg_pack === 'function') {
       const cap = 65536;
-      const tmp = this.#exports.vmia_alloc(cap);
+      const tmp = this.#alloc(cap);
       if (tmp) {
         try {
           const n = this.#exports.vmia_native_wasm_arg_pack(proc, 1, tmp, cap);
@@ -1761,7 +1761,7 @@ export class Vmia {
         typeof entry.instance?.exports?.__vmia_thread_entry !== 'function') {
       return -38;
     }
-    const tidPtr = this.#exports.vmia_alloc(4);
+    const tidPtr = this.#alloc(4);
     if (!tidPtr) return -12;
     let threadPtr = 0, tid = 0;
     try {
@@ -1962,7 +1962,7 @@ export class Vmia {
       const gbuf = new Uint8Array(entry.memory.buffer);
       if (!dst || cap === 0 || dst >= gbuf.byteLength) return -14n;
       const take = Math.min(cap, gbuf.byteLength - dst);
-      const tmp = this.#exports.vmia_alloc(take);
+      const tmp = this.#alloc(take);
       if (!tmp) return -12n;
       try {
         const n = this.#exports.vmia_native_wasm_arg_pack(proc, which, tmp, take);
@@ -2189,7 +2189,7 @@ export class Vmia {
   #nativeWasmDeliverSignals(proc, entry, cur) {
     if (!entry || !this.#exports.vmia_native_wasm_pop_signal) return;
     if (!entry.sigBufPtr) {
-      entry.sigBufPtr = this.#exports.vmia_alloc(40);
+      entry.sigBufPtr = this.#alloc(40);
       if (!entry.sigBufPtr) return;
     }
     const table = entry.dylink?.table || entry.instance?.exports?.__indirect_function_table;
@@ -2302,7 +2302,7 @@ export class Vmia {
   // A thread another worker spawned (mt_worker.mjs) runs first here: its context is the kernel's.
   #nativeWasmAdoptThread(proc, entry, tid) {
     if (typeof this.#exports.vmia_native_wasm_get_thread_ctx !== 'function') return null;
-    const ctxPtr = this.#exports.vmia_alloc(24);
+    const ctxPtr = this.#alloc(24);
     if (!ctxPtr) return null;
     try {
       if (this.#exports.vmia_native_wasm_get_thread_ctx(proc, tid, ctxPtr) !== 0) return null;
@@ -2501,8 +2501,8 @@ export class Vmia {
         childDv.setInt32(cur.asyncBase, 2, true); // REWINDING
         childDv.setBigInt64(cur.asyncBase + 8, 0n, true);
         childDv.setInt32(cur.asyncBase + 16, 0, true);
-        const childActionPtr = this.#exports.vmia_alloc(4);
-        const childChildPtr = this.#exports.vmia_alloc(4);
+        const childActionPtr = this.#alloc(4);
+        const childChildPtr = this.#alloc(4);
         const childMain = {
           tid: 0, isMain: true, fn: 0, arg: 0, tp: cur.tp, ctid: 0,
           asyncBase: cur.asyncBase, sp: cur.sp, state: 'RUNNABLE',
@@ -3000,13 +3000,15 @@ export class Vmia {
 
   // Registers a random-access snapshot source (e.g. local file or HTTP/COS Range Fetch Worker)
   // before `vmia.run(['restore', '--lazy', ...])`. Pass `{ url, etag }` to enable zero-drain
-  // incremental snapshots (SNAPSHOT_BASE_REF + SNAPSHOT_PAGE_REF) when snapshotting again.
+  // incremental snapshots (SNAPSHOT_BASE_REF + SNAPSHOT_PAGE_REF) when snapshotting again. The other
+  // workers of vmia-mt.wasm read it from `url` themselves, or from `readUrl`, a place to read that no
+  // snapshot is to refer to (a local file); with neither, what needs it runs on the first worker.
   snapshotSource(size, readRange, options = {}) {
     this.#snapshotSize = BigInt(size);
     this.#snapshotRead = readRange;
     this.#asyncSnapshot = null;
     this.#setPrimaryRef(options);
-    const rangeUrl = options.url || '';
+    const rangeUrl = options.readUrl || options.url || '';
     if (rangeUrl && this.#workers.length) {
       this.#tellHelpers({type: 'snapshot_source', url: rangeUrl, size: Number(size)});
     }
@@ -4509,7 +4511,7 @@ export class Vmia {
   localPorts() {
     if (!this.#exports?.vmia_loopback_ports) return [];
     const cap = 64;
-    const ptr = this.#exports.vmia_alloc(cap * 2);
+    const ptr = this.#alloc(cap * 2);
     if (!ptr) return [];
     try {
       const n = this.#exports.vmia_loopback_ports(ptr, cap) | 0;
@@ -4533,7 +4535,7 @@ export class Vmia {
     this.#poke();
     let closed = false;
     const bufCap = 65536;
-    const ioPtr = this.#exports.vmia_alloc(bufCap);
+    const ioPtr = this.#alloc(bufCap);
     const exports = this.#exports;
     const poke = () => this.#poke();
     const bytes = () => this.#bytes();

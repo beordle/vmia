@@ -192,12 +192,13 @@ static int guest_code_writable(void *ctx, uint64_t pc, size_t len) {
 static const GuestIsaPolicy *darwin_x64_isa_policy(void);
 #endif
 
-static int guest_lift_x64(void *ctx, IrBlock *b, uint64_t pc) {
-    X86LiftSource src = {.ctx = ctx, .fetch = guest_read_code};
+static int guest_lift_x64(IrCodeCopy *code, IrBlock *b, uint64_t pc) {
+    X86LiftSource src = {.ctx = code, .fetch = ir_code_fetch};
     X86LiftOptions opt = {
         .max_insns = 64,
         .no_optimize = 0,
         .superblock = 1,
+        .writable = ir_code_writable,
         .inline_float = 1,
         .stop_at_call = 1,
 #if defined(__APPLE__) && defined(__aarch64__)

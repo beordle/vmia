@@ -17,6 +17,8 @@ enum { BASE = 0x400000, BLOCKS = 4096, STRIDE = 16 };
 
 static unsigned char code[BLOCKS * STRIDE], other[BLOCKS * STRIDE];
 static unsigned lifted; // lifts since the count was last cleared
+static unsigned char *written; // where another thread writes `byte` as soon as its code was read, or NULL
+static unsigned char byte;
 
 static size_t fetch(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
     const unsigned char *bytes = ctx ? ctx : code;
@@ -24,11 +26,12 @@ static size_t fetch(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
     size_t left = (size_t)(BASE + sizeof code - pc);
     size_t n = max < left ? max : left;
     memcpy(out, bytes + (pc - BASE), n);
+    if (written) *written = byte, written = NULL;
     return n;
 }
 
-static int lift(void *ctx, IrBlock *b, uint64_t pc) {
-    X86LiftSource source = {ctx, fetch};
+static int lift(IrCodeCopy *copy, IrBlock *b, uint64_t pc) {
+    X86LiftSource source = {copy, ir_code_fetch};
     X86LiftOptions options = {0};
     ++lifted;
     return x86_lift_block(b, pc, &source, &options);
@@ -52,6 +55,24 @@ int main(void) {
     CHECK_EQ(lifted, 0);
     CHECK_EQ(all.aged, 0);
     ir_cache_destroy(&all);
+
+    // Code another thread writes while its block is lifted: the block is of the code as it was, and
+    // is lifted again the next time, when the code is another. (Compared with the bytes read after the
+    // lift it would be taken for the new code's from then on.)
+    IrCache one;
+    CHECK_EQ(ir_cache_init(&one, 4, 0), 0);
+    unsigned char *at = &code[5 * STRIDE];
+    memcpy(at, "\xb0\x01\xc3", 3); // MOV AL, 1; RET
+    written = at + 1, byte = 2;
+    const IrInterpCode *was = ir_cache_block(&one, &host, block(5));
+    CHECK(was && !written && at[1] == 2);
+    lifted = 0;
+    CHECK(ir_cache_block(&one, &host, block(5)) != NULL);
+    CHECK_EQ(lifted, 1);
+    CHECK(ir_cache_block(&one, &host, block(5)) != NULL);
+    CHECK_EQ(lifted, 1);
+    ir_cache_destroy(&one);
+    memset(at, 0xc3, 3);
 
     // A budget of a quarter of them: what the blocks hold stays near it (a generation's share
     // over), however many come; a hot block used between every other stays, never lifted again.

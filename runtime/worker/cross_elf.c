@@ -429,9 +429,9 @@ static int thread_same_code(void *ctx, uint64_t at, const unsigned char *code, s
 static int thread_writable(void *ctx, uint64_t at, size_t len) {
     return guest_code_writable(((CrossThread *)ctx)->space, at, len);
 }
-static int thread_lift(void *ctx, IrBlock *block, uint64_t pc) {
-    const CrossThread *t = ctx;
-    const CrossLift from = {.ctx = t->memory, .fetch = read_code, .max_insns = 64, .stop_at_call = 1};
+static int thread_lift(IrCodeCopy *code, IrBlock *block, uint64_t pc) {
+    const CrossThread *t = code->ctx;
+    const CrossLift from = {.ctx = code, .fetch = ir_code_fetch, .max_insns = 64, .stop_at_call = 1};
     int error = t->guest->lift(block, pc, &from);
     block->direct = t->direct != 0;
     return error;

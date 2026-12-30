@@ -100,6 +100,11 @@ typedef struct {
     uint32_t urgent_seq; // where the urgent byte is
     uint32_t maxseg;     // TCP_MAXSEG asked for, 0: the default
     uint32_t syn_head, syn_tail, syn_count; // a listener's connecting endpoints (index + 1)
+    // While a snapshot is restored: the reference it had in the instance the snapshot is of, and
+    // that of the endpoint it was with there (its peer, or CONNECTING its listener), until both are
+    // here (kernel_inet_local_restore). The members of a session, each in its own host process,
+    // find each other's endpoints by them.
+    uint32_t restored, restored_with;
 } KernelTransportInet;
 
 // ---- What AF_UNIX's messages carry (core/net/unix.c) ------------------------------------------

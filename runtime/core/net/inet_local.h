@@ -65,6 +65,7 @@ typedef enum {
     KERNEL_INET_OPTION_OUTQ,      // SIOCOUTQ: bytes its peer has not taken in yet
     KERNEL_INET_OPTION_ATMARK,    // SIOCATMARK
     KERNEL_INET_OPTION_STATE,     // Linux's TCP state (TCP_ESTABLISHED 1 .. TCP_CLOSING 11)
+    KERNEL_INET_OPTION_BACKLOG,   // get: what listen(2) asked for, somaxconn at most
     KERNEL_INET_OPTION_LINGER,    // set: SO_LINGER's on (value) with 0 seconds, an abortive close
 } KernelInetOption;
 
@@ -154,6 +155,22 @@ int kernel_inet_local_set(KernelTransport *view, uint32_t ref, KernelInetOption 
 // TCP_INFO: Linux's struct tcp_info, `size` bytes of it at most. Returns how many it wrote.
 enum { KERNEL_INET_TCP_INFO_BYTES = 232 };
 int kernel_inet_local_info(KernelTransport *view, uint32_t ref, void *out, size_t size);
+
+// ---- Snapshots ------------------------------------------------------------------------------------
+
+struct SnapshotWriter;
+struct SnapshotReader;
+// The endpoint in a snapshot: its state, the bytes its reader has not read, and, of a listener, the
+// connections on its accept queue. 0 or the writer's error.
+int kernel_inet_local_snapshot(KernelTransport *view, uint32_t ref, struct SnapshotWriter *out);
+// Makes the endpoint a record is of again, held by open file description `owner`, and joins it to
+// the endpoint it was with (its peer, its listener) as soon as both are here, whoever restores the
+// other. Returns 0, or 1 when another member of the session made it: *owner is then the
+// description that has it. -EINVAL for a damaged record, -ENOBUFS for a transport without room.
+int kernel_inet_local_restore(KernelTransport *view, struct SnapshotReader *in, KernelObjectId *owner, uint32_t *ref);
+// Every process of the snapshot is restored: a connection whose other end is not among them was
+// reset, a connect whose listener is not, refused.
+void kernel_inet_local_restored(KernelTransport *view);
 
 // ---- UDP (core/net/inet_local_udp.c) --------------------------------------------------------------
 

@@ -81,11 +81,27 @@ static void wasm_lazy_fatal(void *ctx, uint64_t address, const char *reason) {
     fprintf(stderr, "vmia: %s\n", host->fatal_message);
 }
 
+static void wasm_lazy_lock(void *ctx) { kernel_mutex_lock(&((WasmSnapshotLazyHost *)ctx)->lock); }
+static void wasm_lazy_unlock(void *ctx) { kernel_mutex_unlock(&((WasmSnapshotLazyHost *)ctx)->lock); }
+
+static void wasm_lazy_wait(void *ctx) {
+    WasmSnapshotLazyHost *host = ctx;
+    (void)kernel_cond_wait(&host->filled, &host->lock);
+}
+
+static void wasm_lazy_wake(void *ctx) { kernel_cond_broadcast(&((WasmSnapshotLazyHost *)ctx)->filled); }
+
 void wasm_snapshot_lazy_host_init(WasmSnapshotLazyHost *host, const GuestMemory *memory,
                                   SnapshotLazyOps *ops) {
     memset(host, 0, sizeof(*host));
     host->memory = memory;
+    kernel_mutex_init(&host->lock);
+    kernel_cond_init(&host->filled);
     memset(ops, 0, sizeof(*ops));
+    ops->lock = wasm_lazy_lock;
+    ops->unlock = wasm_lazy_unlock;
+    ops->wait = wasm_lazy_wait;
+    ops->wake = wasm_lazy_wake;
     ops->arm = wasm_lazy_arm;
     ops->fill = wasm_lazy_fill;
     ops->unarm = wasm_lazy_unarm;

@@ -762,6 +762,7 @@ int kernel_snapshot_session_restore(const SnapshotSource *source,
     }
 
     const KernelFiles *leader_files = NULL;
+    struct Instance *instance = NULL;
     int err = 0;
     for (unsigned i = 0; i < sess_src->session.members; ++i) {
         KernelSnapshotRestore restore = {0};
@@ -776,7 +777,10 @@ int kernel_snapshot_session_restore(const SnapshotSource *source,
         restore.share_file = ops->share_file ? ops->share_file : core_inprocess_share_file;
         restore.required_pid = (int32_t)pid;
         restore.source_base = offset;
-        if (i == 0) leader_files = restore.files;
+        if (i == 0) {
+            leader_files = restore.files;
+            instance = restore.process->instance;
+        }
 
         SnapshotSubSource sub;
         SnapshotSource member_source;
@@ -795,7 +799,7 @@ int kernel_snapshot_session_restore(const SnapshotSource *source,
 
     if (!err) {
         if (ops->after_all) err = ops->after_all(host, &sstate->shared_objects, err_msg, err_cap);
-        if (leader_files) kernel_snapshot_finish_session_tmpfs(leader_files);
+        if (leader_files) kernel_snapshot_finish_session(instance, leader_files);
     }
 
     kernel_snapshot_objects_release(&sstate->shared_objects);
