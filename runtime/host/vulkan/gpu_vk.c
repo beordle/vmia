@@ -3881,9 +3881,10 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                     dvci.subresourceRange.aspectMask = 0x2u; // VK_IMAGE_ASPECT_DEPTH_BIT for SAMPLED_IMAGE
                     (void)c->create_img_view(c->device, &dvci, NULL, &t->depth_sample_view);
                 }
-                if (t->has_storage_usage && (view_type == 3u || t->has_non_ident_swiz)) {
+                if (t->has_storage_usage && (view_type == 3u || view_type == 6u || t->has_non_ident_swiz || vci.subresourceRange.levelCount > 1u)) {
                     VkImageViewCreateInfo svci = vci;
-                    if (view_type == 3u) svci.viewType = 5u;
+                    if (view_type == 3u || view_type == 6u) svci.viewType = 5u;
+                    svci.subresourceRange.levelCount = 1u;
                     memset(svci.components, 0, sizeof(svci.components));
                     (void)c->create_img_view(c->device, &svci, NULL, &t->storage_view);
                 }
@@ -3988,9 +3989,10 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                             dvci.subresourceRange.aspectMask = 0x2u; // VK_IMAGE_ASPECT_DEPTH_BIT for SAMPLED_IMAGE
                             (void)c->create_img_view(c->device, &dvci, NULL, &t->depth_sample_view);
                         }
-                        if (t->has_storage_usage && (view_type == 3u || t->has_non_ident_swiz)) {
+                        if (t->has_storage_usage && (view_type == 3u || view_type == 6u || t->has_non_ident_swiz || vci.subresourceRange.levelCount > 1u)) {
                             VkImageViewCreateInfo svci = vci;
-                            if (view_type == 3u) svci.viewType = 5u; // VK_IMAGE_VIEW_TYPE_2D_ARRAY for cube storage writes
+                            if (view_type == 3u || view_type == 6u) svci.viewType = 5u; // VK_IMAGE_VIEW_TYPE_2D_ARRAY for cube/cube-array storage writes
+                            svci.subresourceRange.levelCount = 1u; // VUID-VkDescriptorImageInfo-imageView-01976: STORAGE_IMAGE requires levelCount == 1
                             memset(svci.components, 0, sizeof(svci.components));
                             (void)c->create_img_view(c->device, &svci, NULL, &t->storage_view);
                         }
