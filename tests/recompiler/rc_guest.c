@@ -29,6 +29,7 @@
 #include "arch/ir/ir_interp.h"
 #include "arch/x86_64/cpu_state.h"
 #include "arch/x86_64/lift.h"
+#include "recompiler/skips.h"
 #include "recompiler/emit_c.h"
 #include "recompiler/emitted.h"
 #include "recompiler/program.h"
@@ -1339,6 +1340,12 @@ static void emit_functions(const char *dir) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "skips")) { // stdin, a function of the reading form, through rc_skips
+        static char text[1 << 16];
+        size_t n = fread(text, 1, sizeof text - 1, stdin);
+        text[n] = 0;
+        return rc_skips(text, stdout) ? 1 : 0;
+    }
     uint32_t compare_runs = 0;
     int first;
     if (argc >= 5 && !strcmp(argv[1], "emit") && argv[2][0] >= '0' && argv[2][0] <= '9' && !argv[2][1]) {

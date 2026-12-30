@@ -1,3 +1,4 @@
+#include "recompiler/skips.h"
 #include "recompiler/tidy.h"
 #include "emit_c.h"
 
@@ -2157,7 +2158,14 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
     }
     int r = function(e, f, values, stack, frames, why, why_size, &alias, &room);
     free(alias), free(room);
-    if (fclose(e->out) || !text || (!r && rc_tidy(text, out))) e->failed = 1;
+    // Conditional jumps that only skip what follows as conditionals (skips.h), then without what is
+    // declared and never used (tidy.h).
+    char *skipped = NULL;
+    size_t skipped_size = 0;
+    FILE *mid = fclose(e->out) || !text ? NULL : open_memstream(&skipped, &skipped_size);
+    if (!mid) e->failed = 1;
+    else if ((!r && rc_skips(text, mid)) | fclose(mid) || !skipped || (!r && rc_tidy(skipped, out))) e->failed = 1;
+    free(skipped);
     e->out = out;
     free(text);
     return r;

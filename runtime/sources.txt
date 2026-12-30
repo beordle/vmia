@@ -586,6 +586,7 @@ recompiler/bits.c
 recompiler/stack.c
 recompiler/frame.c
 recompiler/types.c
+recompiler/skips.c
 recompiler/tidy.c
 recompiler/program.c
 recompiler/emit_c.c

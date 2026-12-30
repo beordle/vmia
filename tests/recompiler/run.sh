@@ -44,6 +44,17 @@ fi
     $(runtime_target_cflags "$runtime" recompiler-tests) "$here/rc_guest.c" \
     $(runtime_target_sources "$runtime" recompiler-tests) -lm -ldl -o "$out/rc_guest"
 
+# A conditional jump that only skips what follows is written as the conditional (skips.h): to the
+# label in its block, and to the one reached when its block ends; not out of a loop, and not where
+# a value declared among the skipped statements is named after them.
+printf '%s\n' 'void f(void) {' '    if (a) { goto L_1; }' '    x = 1;' '    if (b) {' '        if (c) { goto L_2; }' '        y = 2;' '    }' \
+    'L_2:;' '    z = 3;' 'L_1:;' '    for (;;) {' '        if (d) { goto L_3; }' '        w = 4;' '    }' 'L_3:;' \
+    '    if (e) { goto L_4; }' '    const uint64_t v1 = 5;' 'L_4:;' '    u = v1;' '}' | "$out/rc_guest" skips >"$out/skips.out"
+printf '%s\n' 'void f(void) {' '    if (!(a)) {' '        x = 1;' '        if (b) {' '            if (!(c)) {' '                y = 2;' '            }' '        }' \
+    '        z = 3;' '    }' '    for (;;) {' '        if (d) { goto L_3; }' '        w = 4;' '    }' 'L_3:;' \
+    '    if (e) { goto L_4; }' '    const uint64_t v1 = 5;' 'L_4:;' '    u = v1;' '}' | cmp - "$out/skips.out" ||
+    { echo "recompiler: skipping jumps are not written as conditionals as expected" >&2; cat "$out/skips.out" >&2; exit 1; }
+
 "$zig" cc -target x86_64-linux-musl -mcpu=x86_64 -O2 -fno-stack-protector -fno-sanitize=all -fno-builtin \
     -Wall -Wextra -Werror -DROUNDS=60 -nostdlib -static -fno-pie -no-pie -Wl,--image-base=0x1000000 \
     "$here/guest.c" -o "$out/guest"
