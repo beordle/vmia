@@ -68,7 +68,22 @@ void rc_program_destroy(RcProgram *p);
 // The function entered at pc, or RC_NO_FUNC.
 uint32_t rc_program_func(const RcProgram *p, uint64_t entry);
 
-// The program as text: a function a paragraph, its callees and its summary.
-void rc_program_print(const RcProgram *p, FILE *out);
+// What is known of the program besides its code, for whoever reads it or names its functions. Each
+// may be NULL. `read` is of the program's files (what its constants point at); the others are what
+// runs saw, and say nothing of what no run did.
+typedef struct RcFacts {
+    void *ctx;
+    // Up to n bytes of the program's image at addr into buf; how many there are.
+    size_t (*read)(void *ctx, uint64_t addr, unsigned char *buf, size_t n);
+    // How many times the function entered at `entry` was called.
+    uint64_t (*times_called)(void *ctx, uint64_t entry);
+    // The numbers of the system calls the block at pc made.
+    size_t (*syscalls)(void *ctx, uint64_t pc, const uint64_t **numbers);
+} RcFacts;
+
+// The program as text: a function a paragraph: its callers and callees, its summary, and of the
+// facts (NULL: none) the text its constants point at, how often it was called and the system calls
+// it made itself.
+void rc_program_print(const RcProgram *p, const RcFacts *facts, FILE *out);
 
 #endif

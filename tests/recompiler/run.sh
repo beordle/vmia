@@ -78,5 +78,8 @@ for level in 0 1 2; do
     grep -q ' and [1-9][0-9]* direct calls, 0 blocks interpreted; [1-9][0-9]* runs compared ([1-9][0-9]* left by a failed access), 0 differ$' \
         "$out/run.$level.log" ||
         { cat "$out/run.$level.log"; exit 1; }
+    # What is known of each function besides its code (RcFacts): here, the text print() points at and the system calls (write, exit_group).
+    grep -q '^  text: "0123456789abcdef"$' "$dir/program.txt" && grep -q '^  system calls seen: 1 231$' "$dir/program.txt" ||
+        { echo "recompiler: level $level: program.txt lacks the facts" >&2; exit 1; }
     sed -n "s/^rc_guest: /recompiler: level $level: /p" "$out/emit.$level.log" "$out/run.$level.log"
 done

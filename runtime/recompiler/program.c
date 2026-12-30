@@ -274,7 +274,50 @@ static void print_units(const RcProgram *p, const uint64_t *bits, FILE *out) {
     if (!any) fputs(" nothing", out);
 }
 
-void rc_program_print(const RcProgram *p, FILE *out) {
+// The text a constant of the function points at: at least 4 printable characters and their NUL.
+static void print_strings(const RcFunc *f, const RcFacts *facts, FILE *out) {
+    enum { MOST = 16, LONGEST = 60 };
+    uint64_t seen[MOST];
+    size_t nseen = 0;
+    for (size_t k = 0; k < f->nblocks && nseen < MOST; ++k) {
+        const IrBlock *b = f->blocks[k];
+        for (uint32_t o = 0; o < b->nops && nseen < MOST; ++o) {
+            const IrOp *op = &b->ops[o];
+            unsigned char text[LONGEST + 1];
+            if (op->op != IR_CONST || op->imm < 4096) continue;
+            size_t n = facts->read(facts->ctx, op->imm, text, sizeof text), len = 0, dup = 0;
+            while (len < n && text[len] >= 0x20 && text[len] < 0x7f) ++len;
+            if (len < 4 || (len < n && text[len] != 0 && text[len] != '\n') || (len == n && n < sizeof text)) continue;
+            for (size_t i = 0; i < nseen; ++i) dup |= seen[i] == op->imm;
+            if (dup) continue;
+            seen[nseen++] = op->imm;
+            fprintf(out, "%s \"", nseen == 1 ? "\n  text:" : "");
+            for (size_t i = 0; i < len; ++i) {
+                if (text[i] == '"' || text[i] == '\\') fputc('\\', out);
+                fputc(text[i], out);
+            }
+            fputs(len == LONGEST + 1 ? "...\"" : "\"", out);
+        }
+    }
+}
+
+static void print_syscalls(const RcFunc *f, const RcFacts *facts, FILE *out) {
+    int any = 0;
+    for (size_t k = 0; k < f->nblocks; ++k) {
+        const uint64_t *numbers = NULL;
+        size_t n = f->blocks[k]->term.kind == IR_TERM_SYSCALL ? facts->syscalls(facts->ctx, f->blocks[k]->pc, &numbers) : 0;
+        for (size_t i = 0; i < n; ++i) fprintf(out, "%s %" PRIu64, any++ ? "" : "\n  system calls seen:", numbers[i]);
+    }
+}
+
+void rc_program_print(const RcProgram *p, const RcFacts *facts, FILE *out) {
+    // The calls by callee, for each function's callers.
+    uint32_t *callers_of = calloc(p->nfuncs + 2, sizeof *callers_of), *callers = malloc((p->ncalls + 1) * sizeof *callers);
+    if (callers_of && callers) {
+        for (size_t e = 0; e < p->ncalls; ++e) callers_of[p->calls[e].callee + 2]++;
+        for (size_t i = 0; i < p->nfuncs; ++i) callers_of[i + 2] += callers_of[i + 1];
+        for (size_t e = 0; e < p->ncalls; ++e) callers[callers_of[p->calls[e].callee + 1]++] = p->calls[e].caller;
+    }
     static const char *const why[] = {"helper", "syscall", "indirect-call", "open", "unknown-callee", "callee"};
     for (size_t k = 0; k < p->nfuncs; ++k) {
         uint32_t i = p->order[k];
@@ -282,6 +325,17 @@ void rc_program_print(const RcProgram *p, FILE *out) {
         const RcSummary *s = &p->summary[i];
         fprintf(out, "function %" PRIx64 ": component %" PRIu32 ", %zu blocks, %zu edges, %zu calls%s\n", f->entry, p->scc[i],
                 f->nblocks, f->nedges, f->ncalls, f->open ? ", open" : "");
+        if (facts && facts->times_called) fprintf(out, "  called in the runs: %" PRIu64 " times\n", facts->times_called(facts->ctx, f->entry));
+        if (callers_of && callers) {
+            fputs("  called by:", out);
+            uint32_t last = RC_NO_FUNC;
+            for (uint32_t e = callers_of[i]; e < callers_of[i + 1]; ++e) {
+                if (callers[e] != last) fprintf(out, " %" PRIx64, p->funcs[callers[e]]->entry);
+                last = callers[e];
+            }
+            if (callers_of[i] == callers_of[i + 1]) fputs(" nobody seen", out);
+            fputs("\n", out);
+        }
         fputs("  calls:", out);
         for (uint32_t e = p->calls_of[i]; e < p->calls_of[i + 1]; ++e)
             fprintf(out, " %" PRIx64 "%s", p->funcs[p->calls[e].callee]->entry, p->calls[e].seen ? "(seen)" : "");
@@ -295,6 +349,10 @@ void rc_program_print(const RcProgram *p, FILE *out) {
             for (unsigned bit = 0; bit < 6; ++bit)
                 if (s->whole >> bit & 1) fprintf(out, " %s", why[bit]);
         }
+        if (facts && facts->read) print_strings(f, facts, out);
+        if (facts && facts->syscalls) print_syscalls(f, facts, out);
         fputs("\n", out);
     }
+    free(callers_of);
+    free(callers);
 }

@@ -120,6 +120,9 @@ typedef struct Seen {
 
 static Seen jumps; // of a block's indirect jump that is neither a call nor a return
 static Seen calls; // of its indirect call
+static Seen syscalls; // of a block that ends in a system call: the numbers it asked for
+static uint64_t image0, image1; // the file's addresses
+static uint32_t *times;         // by address: calls that entered there
 static Seen flows; // of every block: where it went, with the jump's hint in the top bits
 #define FLOW_HINT 62
 
@@ -408,7 +411,7 @@ static void run(uint32_t compare_runs) {
         uint64_t pc = cpu.rip;
         IrExit exit;
         if (pc < text0 || pc >= text1) die("the guest runs what is not its text", pc);
-        if (after_call) called[pc - text0] = 1;
+        if (after_call) called[pc - text0] = 1, times[pc - text0]++;
         uint32_t fi = owner ? owner[pc - text0] : 0;
         if (fi && !disabled[fi - 1]) {
             const RcEmitted *f = emitted[fi - 1];
@@ -432,6 +435,7 @@ static void run(uint32_t compare_runs) {
             }
         }
         after_call = exit.kind == IR_EXIT_JUMP && exit.hint == IR_HINT_CALL;
+        if (exit.kind == IR_EXIT_SYSCALL && emit_path) saw(&syscalls, pc, cpu.gpr[X86_RAX]);
         if (exit.kind == IR_EXIT_SYSCALL) cpu.gpr[X86_RAX] = system_call();
         else if (exit.kind != IR_EXIT_JUMP) die("the guest trapped or faulted", exit.pc);
     }
@@ -472,6 +476,9 @@ static void load(const char *path, int argc, char **argv) {
     size_t span = (size_t)(text1 - text0);
     blocks = calloc(span, sizeof *blocks);
     called = calloc(span, 1);
+    times = calloc(span, sizeof *times);
+    image0 = lo, image1 = hi;
+    if (!times) die("out of memory", span);
     compared = calloc(span, sizeof *compared);
     interpreted = calloc(span, sizeof *interpreted);
     if (!blocks || !called || !compared || !interpreted) die("out of memory", span);
@@ -546,6 +553,26 @@ static int flow_seen(uint64_t from, uint64_t to) {
     return 0;
 }
 
+// RcFacts: the file's read-only bytes, and what this run saw.
+static size_t fact_read(void *ctx, uint64_t addr, unsigned char *buf, size_t n) {
+    (void)ctx;
+    uint64_t end = data0 > image0 && data0 < image1 ? data0 : image1; // what the run may have written is not the file's
+    if (addr < image0 || addr >= end) return 0;
+    if (n > end - addr) n = (size_t)(end - addr);
+    memcpy(buf, (const void *)(uintptr_t)addr, n);
+    return n;
+}
+
+static uint64_t fact_times(void *ctx, uint64_t entry) {
+    (void)ctx;
+    return entry >= text0 && entry < text1 ? times[entry - text0] : 0;
+}
+
+static size_t fact_syscalls(void *ctx, uint64_t pc, const uint64_t **numbers) {
+    (void)ctx;
+    return seen_targets(&syscalls, pc, numbers);
+}
+
 static void emit_functions(const char *dir) {
     RcSource source = {NULL, lift, jump_targets, call_targets};
     RcProgram p;
@@ -592,7 +619,8 @@ static void emit_functions(const char *dir) {
     snprintf(name, sizeof name, "%s/program.txt", dir);
     FILE *text = fopen(name, "w");
     if (!text) die("cannot write the program", 0);
-    rc_program_print(&p, text);
+    RcFacts facts = {NULL, fact_read, fact_times, fact_syscalls};
+    rc_program_print(&p, &facts, text);
     if (fclose(text)) die("cannot write the program", 0);
 
     snprintf(name, sizeof name, "%s/functions.txt", dir);
