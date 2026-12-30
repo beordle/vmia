@@ -449,39 +449,51 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow {
     [self replaceRegion:region mipmapLevel:level slice:0 withBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:0];
 }
-- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage {
-    (void)bytesPerImage;
-    if (!pixelBytes) return;
-    NSUInteger bpp = 4;
-    switch (_desc.pixelFormat) {
-    case MTLPixelFormatA8Unorm:
-    case MTLPixelFormatR8Unorm:
-    case MTLPixelFormatR8Unorm_sRGB:
-    case MTLPixelFormatR8Snorm:
-    case MTLPixelFormatR8Uint:
-    case MTLPixelFormatR8Sint: bpp = 1; break;
-    case MTLPixelFormatR16Unorm:
-    case MTLPixelFormatR16Snorm:
-    case MTLPixelFormatR16Uint:
-    case MTLPixelFormatR16Sint:
-    case MTLPixelFormatR16Float:
-    case MTLPixelFormatRG8Unorm:
-    case MTLPixelFormatRG8Unorm_sRGB:
-    case MTLPixelFormatRG8Snorm:
-    case MTLPixelFormatRG8Uint:
-    case MTLPixelFormatRG8Sint: bpp = 2; break;
-    case MTLPixelFormatRGBA16Unorm:
-    case MTLPixelFormatRGBA16Snorm:
-    case MTLPixelFormatRGBA16Uint:
-    case MTLPixelFormatRGBA16Sint:
-    case MTLPixelFormatRGBA16Float:
-    case MTLPixelFormatRG32Float: bpp = 8; break;
-    case MTLPixelFormatRGBA32Float:
-    case MTLPixelFormatRGBA32Uint:
-    case MTLPixelFormatRGBA32Sint: bpp = 16; break;
-    default: bpp = 4; break;
+static void vmia_mtl_format_block_info(MTLPixelFormat fmt, NSUInteger *outBw, NSUInteger *outBh, NSUInteger *outBb) {
+    NSUInteger bw = 1, bh = 1, bb = 4;
+    switch ((NSUInteger)fmt) {
+    case 1: case 10: case 11: case 12: case 13: case 14: bb = 1; break;
+    case 20: case 22: case 23: case 24: case 25:
+    case 30: case 31: case 32: case 33: case 34: bb = 2; break;
+    case 103: case 104: case 105:
+    case 110: case 112: case 113: case 114: case 115: bb = 8; break;
+    case 123: case 124: case 125: bb = 16; break;
+    /* BC / EAC / ETC2 (4x4 blocks) */
+    case 130: case 131: case 140: case 141:
+    case 170: case 172: case 180: case 181: case 182: case 183: bw = 4; bh = 4; bb = 8; break;
+    case 132: case 133: case 134: case 135:
+    case 142: case 143: case 150: case 151: case 152: case 153:
+    case 174: case 176: case 178: case 179: bw = 4; bh = 4; bb = 16; break;
+    /* ASTC sRGB & LDR (16B blocks) */
+    case 186: case 204: bw = 4; bh = 4; bb = 16; break;
+    case 187: case 205: bw = 5; bh = 4; bb = 16; break;
+    case 188: case 206: bw = 5; bh = 5; bb = 16; break;
+    case 189: case 207: bw = 6; bh = 5; bb = 16; break;
+    case 190: case 208: bw = 6; bh = 6; bb = 16; break;
+    case 192: case 210: bw = 8; bh = 5; bb = 16; break;
+    case 193: case 211: bw = 8; bh = 6; bb = 16; break;
+    case 194: case 212: bw = 8; bh = 8; bb = 16; break;
+    case 195: case 213: bw = 10; bh = 5; bb = 16; break;
+    case 196: case 214: bw = 10; bh = 6; bb = 16; break;
+    case 197: case 215: bw = 10; bh = 8; bb = 16; break;
+    case 198: case 216: bw = 10; bh = 10; bb = 16; break;
+    case 199: case 217: bw = 12; bh = 10; bb = 16; break;
+    case 200: case 218: bw = 12; bh = 12; bb = 16; break;
+    default: bb = 4; break;
     }
-    NSUInteger effBpr = bytesPerRow ? bytesPerRow : region.size.width * bpp;
+    if (outBw) *outBw = bw;
+    if (outBh) *outBh = bh;
+    if (outBb) *outBb = bb;
+}
+
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage {
+    if (!pixelBytes) return;
+    NSUInteger bw = 1, bh = 1, bb = 4;
+    vmia_mtl_format_block_info(_desc.pixelFormat, &bw, &bh, &bb);
+    NSUInteger bx = (region.size.width + bw - 1) / bw;
+    NSUInteger by = (region.size.height + bh - 1) / bh;
+    NSUInteger tightRowBytes = bx * bb;
+    NSUInteger effBpr = bytesPerRow ? bytesPerRow : tightRowBytes;
     uint8_t *dst = NULL;
     NSUInteger dstBpr = _bytesPerRow;
     if (_surface) {
@@ -492,13 +504,15 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
         dst = (uint8_t *)_pixels;
     }
     if (dst && dstBpr && effBpr && region.size.width && region.size.height && slice == 0 && level == 0) {
-        NSUInteger rowBytes = region.size.width * bpp;
+        NSUInteger rowBytes = tightRowBytes;
         if (rowBytes > effBpr) rowBytes = effBpr;
-        NSUInteger xOff = region.origin.x * bpp;
+        NSUInteger xOff = (region.origin.x / bw) * bb;
+        NSUInteger yOff = region.origin.y / bh;
+        NSUInteger maxBy = (_desc.height + bh - 1) / bh;
         if (xOff < dstBpr) {
             if (xOff + rowBytes > dstBpr) rowBytes = dstBpr - xOff;
-            for (NSUInteger row = 0; row < region.size.height && region.origin.y + row < _desc.height; ++row) {
-                memcpy(dst + (region.origin.y + row) * dstBpr + xOff,
+            for (NSUInteger row = 0; row < by && yOff + row < maxBy; ++row) {
+                memcpy(dst + (yOff + row) * dstBpr + xOff,
                        (const uint8_t *)pixelBytes + row * effBpr, rowBytes);
             }
         }
@@ -506,12 +520,12 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
     if (_surface) IOSurfaceUnlock(_surface, 0, NULL);
     if (!_surface && _handle && _device && _device->_connect && pixelBytes && effBpr && region.size.width && region.size.height) {
         NSUInteger depth = region.size.depth ? region.size.depth : 1;
-        NSUInteger effBpi = bytesPerImage ? bytesPerImage : effBpr * region.size.height;
-        NSUInteger lastRowBytes = region.size.width * bpp;
+        NSUInteger effBpi = bytesPerImage ? bytesPerImage : effBpr * by;
+        NSUInteger lastRowBytes = tightRowBytes;
         if (lastRowBytes > effBpr) lastRowBytes = effBpr;
         uint64_t psize = (depth > 1)
-            ? ((uint64_t)(depth - 1) * (uint64_t)effBpi + (uint64_t)(region.size.height - 1) * (uint64_t)effBpr + (uint64_t)lastRowBytes)
-            : ((uint64_t)(region.size.height - 1) * (uint64_t)effBpr + (uint64_t)lastRowBytes);
+            ? ((uint64_t)(depth - 1) * (uint64_t)effBpi + (uint64_t)(by - 1) * (uint64_t)effBpr + (uint64_t)lastRowBytes)
+            : ((uint64_t)(by - 1) * (uint64_t)effBpr + (uint64_t)lastRowBytes);
         VmiaGpuTexUploadDesc ud = {
             .texture = _handle,
             .x = (uint32_t)region.origin.x,
@@ -631,11 +645,15 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 #endif
 - (void)getBytes:(void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
     if (!pixelBytes || !region.size.width || !region.size.height) return;
+    NSUInteger bw = 1, bh = 1, bb = 4;
+    vmia_mtl_format_block_info(_desc.pixelFormat, &bw, &bh, &bb);
+    NSUInteger bx = (region.size.width + bw - 1) / bw;
+    NSUInteger by = (region.size.height + bh - 1) / bh;
     if (!_surface && _handle && _device && _device->_connect) {
         NSUInteger depth = region.size.depth ? region.size.depth : 1;
-        NSUInteger effBpr = bytesPerRow ? bytesPerRow : region.size.width * 4;
-        NSUInteger effBpi = bytesPerImage ? bytesPerImage : effBpr * region.size.height;
-        uint64_t psize = (depth > 1) ? ((uint64_t)effBpi * (uint64_t)depth) : ((uint64_t)effBpr * (uint64_t)region.size.height);
+        NSUInteger effBpr = bytesPerRow ? bytesPerRow : bx * bb;
+        NSUInteger effBpi = bytesPerImage ? bytesPerImage : effBpr * by;
+        uint64_t psize = (depth > 1) ? ((uint64_t)effBpi * (uint64_t)depth) : ((uint64_t)effBpr * (uint64_t)by);
         VmiaGpuTexUploadDesc ud = {
             .texture = _handle,
             .x = (uint32_t)region.origin.x,
