@@ -69,6 +69,9 @@
 #    IR interpreter and the x86-64 IR JIT (tests/arch/aarch32/test_a32_diff.c), and on both hosts
 #    built for ARM, its interpreter beside the CPU's own run (tests/arch/arm/run.sh); each says that
 #    it was skipped without zig or qemu-arm
+#    The recompiler's lowest level (tests/recompiler/run.sh; refactor/63-recompiler.md): the C of
+#    the functions a guest called, compiled, beside the interpreter from the same registers and
+#    memory, on an x86-64 Linux host; says that it skipped without zig
 # J  static analysis (tools/static_analysis.sh; refactor/55-static-analysis.md): the Clang Static
 #    Analyzer (clang --analyze, with unix.Malloc, security.insecureAPI and alpha checkers) and
 #    clang-tidy (the checks of .clang-tidy) over every unit of the Linux x86-64 worker and of the
@@ -382,6 +385,7 @@ runtime/arch/x86_64/*               CJLRVX
 runtime/arch/emit/*                 AX
 runtime/arch/ir/*                   *J
 runtime/arch/aarch64/*              BDGIJLX
+runtime/recompiler/*                AX
 runtime/arch/aarch32/*              BCDGIJLSVX
 runtime/engine/*.h                  *J
 runtime/engine/shadow/aarch64*      BDGX
@@ -506,6 +510,7 @@ tests/cli/*.c                       EJ
 tests/cli/*                         E
 tests/flaky/*                       ELXU
 tests/arch/*                        X
+tests/recompiler/*                  X
 tests/windows/*                     WS
 tests/linux/inet_local.c            ILK
 tests/linux/net.c                   LN
@@ -1062,6 +1067,15 @@ check_arm_ir() {
     fi
 }
 
+check_recompiler() {
+    if ZIG="$zig" CC="$cc" sh "$runtime/../tests/recompiler/run.sh" "$out/X/recompiler" >"$out/X/recompiler.log" 2>&1; then
+        sed 's/^/    /' "$out/X/recompiler.log"
+    else
+        tail -n 30 "$out/X/recompiler.log" | sed 's/^/    /'
+        return 1
+    fi
+}
+
 check_X() {
     case $(uname -s)-$(uname -m) in
     Linux-x86_64)
@@ -1069,7 +1083,7 @@ check_X() {
             ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64" &&
             ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch32 "$out/X/aarch32" &&
             ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1 &&
-            check_arm_ir; then
+            check_arm_ir && check_recompiler; then
             pass X
         else
             [ -f "$out/X/host_emit.log" ] && tail -n 30 "$out/X/host_emit.log" | sed 's/^/    /'
@@ -1083,7 +1097,7 @@ check_X() {
         echo "    aarch32 front end against qemu-arm: skipped (it runs the x86-64 IR JIT: needs an x86-64 Linux host)"
         if ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64" &&
             ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1 &&
-            check_arm_ir; then
+            check_arm_ir && check_recompiler; then
             pass X
         else
             [ -f "$out/X/host_emit.log" ] && tail -n 30 "$out/X/host_emit.log" | sed 's/^/    /'

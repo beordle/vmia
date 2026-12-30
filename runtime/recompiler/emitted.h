@@ -1,0 +1,146 @@
+#ifndef ELF_RUNTIME_RECOMPILER_EMITTED_H
+#define ELF_RUNTIME_RECOMPILER_EMITTED_H
+
+// What the C that the recompiler emits (emit_c.h) includes, and its contract with whoever runs it
+// (refactor/63-recompiler.md, section 0.3). The operations compute what arch/ir/ir_ops.h says, the
+// same definitions the IR's interpreter runs.
+//
+// An emitted function runs guest code from a block of it until the guest leaves the function, and
+// says how in an IrExit, as the interpreter does for one block (arch/ir/ir_interp.h): the guest
+// goes on at exit.pc (which is not a block of the function), or makes a system call, traps, or
+// an access failed. The guest state's program counter is written whenever it leaves.
+
+#include "../arch/ir/ir_interp.h"
+#include "../arch/ir/ir_ops.h"
+
+#include <stdint.h>
+#include <string.h>
+
+// Where emitted code runs: the guest's state (its front end's structure, IrGuest) and its memory,
+// one linear window: guest address a, below `limit`, is the host byte at a + delta.
+typedef struct RcEnv {
+    unsigned char *state;
+    const IrGuest *guest;
+    uintptr_t delta;
+    uint64_t limit;
+    IrExit exit;
+} RcEnv;
+
+typedef void (*RcCode)(RcEnv *env, uint64_t pc);
+
+// One emitted function: where it is entered by a call, its code, and the addresses of its blocks
+// (sorted): the code may be entered at any of them.
+typedef struct RcEmitted {
+    uint64_t entry;
+    RcCode code;
+    const uint64_t *blocks;
+    uint32_t nblocks;
+} RcEmitted;
+
+// The little-endian value of 1, 2, 4 or 8 bytes at p, as ir_load_le and ir_store_le have it, in
+// a form compilers make one load or store of.
+static inline uint64_t rc_load(const unsigned char *p, unsigned bytes) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint64_t v = 0;
+    switch (bytes) {
+    case 1: return p[0];
+    case 2: memcpy(&v, p, 2); return v;
+    case 4: memcpy(&v, p, 4); return v;
+    case 8: memcpy(&v, p, 8); return v;
+    default: break;
+    }
+#endif
+    return ir_load_le(p, bytes);
+}
+
+static inline void rc_store(unsigned char *p, uint64_t v, unsigned bytes) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    switch (bytes) {
+    case 1: p[0] = (unsigned char)v; return;
+    case 2: memcpy(p, &v, 2); return;
+    case 4: memcpy(p, &v, 4); return;
+    case 8: memcpy(p, &v, 8); return;
+    default: break;
+    }
+#endif
+    ir_store_le(p, v, bytes);
+}
+
+static inline IrV128 rc_load_v128(const unsigned char *p) { return (IrV128){rc_load(p, 8), rc_load(p + 8, 8)}; }
+
+static inline void rc_store_v128(unsigned char *p, IrV128 v) {
+    rc_store(p, v.lo, 8);
+    rc_store(p + 8, v.hi, 8);
+}
+
+// The host bytes of `size` bytes of guest memory at `addr`, or NULL when they are not in the window.
+static inline unsigned char *rc_mem(const RcEnv *env, uint64_t addr, uint64_t size) {
+    if (addr >= env->limit || env->limit - addr < size) return NULL;
+    return (unsigned char *)(uintptr_t)(addr + env->delta);
+}
+
+static inline void rc_leave(RcEnv *env, IrExitKind kind, uint64_t pc) {
+    env->exit.kind = (uint8_t)kind;
+    env->exit.pc = pc;
+    memcpy(env->state + env->guest->pc_offset, &pc, sizeof pc);
+}
+
+static inline void rc_leave_fault(RcEnv *env, int fault, int write, int stack, uint64_t pc, uint64_t addr) {
+    env->exit.fault = (uint8_t)fault;
+    env->exit.write = (uint8_t)write;
+    env->exit.stack = (uint8_t)stack;
+    env->exit.info = addr;
+    rc_leave(env, IR_EXIT_FAULT, pc);
+}
+
+static inline void rc_leave_trap(RcEnv *env, int trap, uint64_t pc, uint64_t info) {
+    env->exit.trap = (uint8_t)trap;
+    env->exit.info = info;
+    rc_leave(env, IR_EXIT_TRAP, pc);
+}
+
+// ATOMIC_RMW and CMPXCHG of 1, 2, 4 or 8 bytes at p, which need not be aligned; the old value.
+static inline uint64_t rc_atomic_rmw(unsigned char *p, IrRmw rmw, uint64_t v, unsigned bytes) {
+#define RC_RMW(T)                                                                                   \
+    do {                                                                                            \
+        T *q = (T *)(void *)p, x = (T)v;                                                            \
+        switch (rmw) {                                                                              \
+        case IR_RMW_XCHG: return __atomic_exchange_n(q, x, __ATOMIC_SEQ_CST);                       \
+        case IR_RMW_ADD: return __atomic_fetch_add(q, x, __ATOMIC_SEQ_CST);                         \
+        case IR_RMW_AND: return __atomic_fetch_and(q, x, __ATOMIC_SEQ_CST);                         \
+        case IR_RMW_OR: return __atomic_fetch_or(q, x, __ATOMIC_SEQ_CST);                           \
+        default: return __atomic_fetch_xor(q, x, __ATOMIC_SEQ_CST);                                 \
+        }                                                                                           \
+    } while (0)
+    typedef uint16_t __attribute__((aligned(1), may_alias)) rc_u16;
+    typedef uint32_t __attribute__((aligned(1), may_alias)) rc_u32;
+    typedef uint64_t __attribute__((aligned(1), may_alias)) rc_u64;
+    switch (bytes) {
+    case 1: RC_RMW(uint8_t);
+    case 2: RC_RMW(rc_u16);
+    case 4: RC_RMW(rc_u32);
+    default: RC_RMW(rc_u64);
+    }
+#undef RC_RMW
+}
+
+static inline uint64_t rc_cmpxchg(unsigned char *p, uint64_t expected, uint64_t replacement, unsigned bytes) {
+#define RC_CAS(T)                                                                                   \
+    do {                                                                                            \
+        T *q = (T *)(void *)p, e = (T)expected;                                                     \
+        __atomic_compare_exchange_n(q, &e, (T)replacement, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);  \
+        return e;                                                                                   \
+    } while (0)
+    typedef uint16_t __attribute__((aligned(1), may_alias)) rc_u16;
+    typedef uint32_t __attribute__((aligned(1), may_alias)) rc_u32;
+    typedef uint64_t __attribute__((aligned(1), may_alias)) rc_u64;
+    switch (bytes) {
+    case 1: RC_CAS(uint8_t);
+    case 2: RC_CAS(rc_u16);
+    case 4: RC_CAS(rc_u32);
+    default: RC_CAS(rc_u64);
+    }
+#undef RC_CAS
+}
+
+#endif

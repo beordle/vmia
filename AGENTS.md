@@ -170,6 +170,7 @@ and H (`tests/website/home.mjs`) do.
 | `personality/` | another system's programs over core's kernel (`personality/darwin/`: Mach, BSD calls, IOKit, the user-space services macOS programs need; `refactor/48-personality.md`) | be included by `core/`, which asks it through `core/personality.h`, `core/policy.h` and `core/snapshot/personality.h`; repeat what `core/` does |
 | `abi/` | guest ABIs (AArch64, x86-64): structures, signal frames, CPU model | |
 | `arch/` | instruction translators | know a host |
+| `recompiler/` | functions out of the IR's blocks and their C, for decompilation first (`refactor/63-recompiler.md`): level 0 so far, each IR operation one statement, checked beside the interpreter (`tests/recompiler/`, check X) | know a front end, an engine, the kernel or a host: code and run-time facts come through `RcSource` |
 | `engine/shadow/` | the shadow translation engines, host primitives behind a table of callbacks | |
 | `host/<os>/` | everything that depends on a host (`posix`, `linux`, `darwin`, `win32`, `wasm`) | hold Linux semantics |
 | `worker/` | one file per host and guest architecture that assembles a guest process from a `RunSpec` | read the command line or the environment |

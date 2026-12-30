@@ -1,0 +1,454 @@
+#include "emit_c.h"
+
+#include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char *type_id(IrType ty) {
+    static const char *const names[IR_TYPE_COUNT] = {"IR_VOID", "IR_I8", "IR_I16", "IR_I32",
+                                                     "IR_I64",  "IR_F32", "IR_F64", "IR_V128"};
+    return (unsigned)ty < IR_TYPE_COUNT ? names[ty] : "IR_VOID";
+}
+
+static uint32_t helper_index(const IrGuest *g, const IrHelper *h) {
+    return h && h->id < g->helper_count && g->helpers[h->id] == h ? h->id : UINT32_MAX;
+}
+
+// Why the function cannot be written, or NULL.
+static const char *refusal(const RcFunc *f) {
+    for (size_t i = 0; i < f->nblocks; ++i) {
+        const IrBlock *b = f->blocks[i];
+        for (uint32_t k = 0; k < b->nops; ++k) {
+            const IrOp *op = &b->ops[k];
+            if (op->op >= IR_OPCODE_COUNT) return "an operation the IR does not have";
+            if (op->op == IR_CMPXCHG && op->ty == IR_V128) return "a 16-byte compare and exchange";
+            if (op->op == IR_ATOMIC_RMW && op->ty == IR_V128) return "a 16-byte atomic operation";
+            if ((op->op == IR_CALL || op->op == IR_CALL_IF) &&
+                helper_index(f->guest, (const IrHelper *)(uintptr_t)op->imm) == UINT32_MAX)
+                return "a helper that is not in its guest's table";
+        }
+        if (b->term.kind == IR_TERM_NONE) return "a block without a terminator";
+    }
+    return NULL;
+}
+
+typedef struct Ctx {
+    FILE *out;
+    const RcFunc *f;
+    const IrBlock *b;
+} Ctx;
+
+// Operand v as an integer (the low lane of a vector), and as a vector.
+static void lo(const Ctx *c, IrValue v) {
+    if (v == IR_NONE) fputs("0", c->out);
+    else fprintf(c->out, ir_value_type(c->b, v) == IR_V128 ? "v%" PRIu32 ".lo" : "v%" PRIu32, v);
+}
+
+static void vec(const Ctx *c, IrValue v) {
+    if (v == IR_NONE) fputs("(IrV128){0, 0}", c->out);
+    else if (ir_value_type(c->b, v) == IR_V128) fprintf(c->out, "v%" PRIu32, v);
+    else fprintf(c->out, "(IrV128){v%" PRIu32 ", 0}", v);
+}
+
+// name(prefix operands...): `spec` says which, a letter an operand: a b c integers, A B C vectors,
+// t the result's type, s the operand type, o the opcode, x 1 << aux, u aux, i the immediate.
+static void call(const Ctx *c, const IrOp *op, const char *name, const char *spec) {
+    fprintf(c->out, "%s(", name);
+    for (const char *p = spec; *p; ++p) {
+        if (p != spec) fputs(", ", c->out);
+        switch (*p) {
+        case 'a': lo(c, op->a); break;
+        case 'b': lo(c, op->b); break;
+        case 'c': lo(c, op->c); break;
+        case 'A': vec(c, op->a); break;
+        case 'B': vec(c, op->b); break;
+        case 'C': vec(c, op->c); break;
+        case 't': fputs(type_id((IrType)op->ty), c->out); break;
+        case 's': fputs(type_id((IrType)op->sty), c->out); break;
+        case 'o': fprintf(c->out, "IR_%s", ir_opcode_name((IrOpcode)op->op)); break;
+        case 'x': fprintf(c->out, "%uu", 1u << op->aux); break;
+        case 'u': fprintf(c->out, "%uu", (unsigned)op->aux); break;
+        default: fprintf(c->out, "UINT64_C(0x%" PRIx64 ")", op->imm); break;
+        }
+    }
+    fputs(")", c->out);
+}
+
+// The expression of a pure operation, as the interpreter's pure_value computes it. 1 when it is a
+// vector whatever the result's type says, 0 an integer still to be masked to the result's type.
+static int pure(const Ctx *c, const IrOp *op) {
+    int v128 = op->ty == IR_V128, sv128 = op->sty == IR_V128;
+    switch ((IrOpcode)op->op) {
+    case IR_CONST: fprintf(c->out, "UINT64_C(0x%" PRIx64 ")", op->imm); return 0;
+    case IR_ADD: call(c, op, "ir_op_add", "tab"); return 0;
+    case IR_SUB: call(c, op, "ir_op_sub", "tab"); return 0;
+    case IR_MUL: call(c, op, "ir_op_mul", "tab"); return 0;
+    case IR_AND: case IR_OR: case IR_XOR: case IR_ANDN:
+        if (v128) return call(c, op, "ir_op_v128_bitwise", "oAB"), 1;
+        call(c, op, op->op == IR_AND ? "ir_op_and" : op->op == IR_OR ? "ir_op_or" : op->op == IR_XOR ? "ir_op_xor"
+                                                                                                    : "ir_op_andn",
+             "tab");
+        return 0;
+    case IR_SHL: call(c, op, "ir_op_shl", "tab"); return 0;
+    case IR_SHR: call(c, op, "ir_op_shr", "tab"); return 0;
+    case IR_SAR: call(c, op, "ir_op_sar", "tab"); return 0;
+    case IR_ROL: call(c, op, "ir_op_rol", "tab"); return 0;
+    case IR_ROR: call(c, op, "ir_op_ror", "tab"); return 0;
+    case IR_NOT:
+        if (v128) return call(c, op, "ir_op_v128_bitwise", "oAA"), 1;
+        call(c, op, "ir_op_not", "ta");
+        return 0;
+    case IR_NEG: call(c, op, "ir_op_neg", "ta"); return 0;
+    case IR_CLZ: call(c, op, "ir_op_clz", "ta"); return 0;
+    case IR_CTZ: call(c, op, "ir_op_ctz", "ta"); return 0;
+    case IR_POPCNT: call(c, op, "ir_op_popcnt", "ta"); return 0;
+    case IR_BSWAP: call(c, op, "ir_op_bswap", "ta"); return 0;
+    case IR_PARITY8: call(c, op, "ir_op_parity8", "a"); return 0;
+    case IR_UMULH: call(c, op, "ir_op_umulh", "ab"); return 0;
+    case IR_SMULH: call(c, op, "ir_op_smulh", "ab"); return 0;
+    case IR_UDIV: call(c, op, "ir_op_udiv", "tab"); return 0;
+    case IR_UREM: call(c, op, "ir_op_urem", "tab"); return 0;
+    case IR_SDIV: call(c, op, "ir_op_sdiv", "tab"); return 0;
+    case IR_SREM: call(c, op, "ir_op_srem", "tab"); return 0;
+    case IR_UDIV2: call(c, op, "ir_op_udiv2", "abc"); return 0;
+    case IR_UREM2: call(c, op, "ir_op_urem2", "abc"); return 0;
+    case IR_SDIV2: call(c, op, "ir_op_sdiv2", "abc"); return 0;
+    case IR_SREM2: call(c, op, "ir_op_srem2", "abc"); return 0;
+    case IR_UDIV2_FAULTS: call(c, op, "ir_op_udiv2_faults", "abc"); return 0;
+    case IR_SDIV2_FAULTS: call(c, op, "ir_op_sdiv2_faults", "abc"); return 0;
+    case IR_EQ: case IR_NE:
+        if (sv128) {
+            fputs(op->op == IR_EQ ? "rc_v128_eq(" : "!rc_v128_eq(", c->out);
+            vec(c, op->a);
+            fputs(", ", c->out);
+            vec(c, op->b);
+            fputs(")", c->out);
+        } else {
+            call(c, op, op->op == IR_EQ ? "ir_op_eq" : "ir_op_ne", "sab");
+        }
+        return 0;
+    case IR_LTU: call(c, op, "ir_op_ltu", "sab"); return 0;
+    case IR_LTS: call(c, op, "ir_op_lts", "sab"); return 0;
+    case IR_LEU: call(c, op, "ir_op_leu", "sab"); return 0;
+    case IR_LES: call(c, op, "ir_op_les", "sab"); return 0;
+    case IR_ADDV: call(c, op, "ir_op_addv", "sab"); return 0;
+    case IR_SUBV: call(c, op, "ir_op_subv", "sab"); return 0;
+    case IR_SELECT:
+        lo(c, op->a);
+        fputs(" ? ", c->out);
+        vec(c, op->b);
+        fputs(" : ", c->out);
+        vec(c, op->c);
+        return 1;
+    case IR_ZEXT:
+        if (sv128) return fputs("(IrV128){0, 0}", c->out), 1; // not well formed (ir_check); as the interpreter has it
+        fputs("(IrV128){", c->out);
+        call(c, op, "ir_op_zext", "sa");
+        fputs(", 0}", c->out);
+        return 1;
+    case IR_SEXT: call(c, op, "ir_op_sext", "sta"); return 0;
+    case IR_TRUNC: call(c, op, "ir_op_trunc", "ta"); return 0;
+    case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ: case IR_VCMPGT:
+    case IR_VMINU: case IR_VMAXU: case IR_VMINS: case IR_VMAXS:
+    case IR_VADDS: case IR_VSUBS: case IR_VADDUS: case IR_VSUBUS:
+        return call(c, op, "ir_op_vlanes", "oxAB"), 1;
+    case IR_VEXTMUL: return call(c, op, "ir_op_vextmul", "uAB"), 1;
+    case IR_VSPLAT: return call(c, op, "ir_op_vsplat", "xa"), 1;
+    case IR_VSHLI: case IR_VSHRI: case IR_VSARI: return call(c, op, "ir_op_vshift", "oxAb"), 1;
+    case IR_VSHLV: case IR_VSHRV: case IR_VSARV: return call(c, op, "ir_op_vshiftv", "oxAB"), 1;
+    case IR_VPACKSS: case IR_VPACKUS: return call(c, op, "ir_op_vpack", "oxAB"), 1;
+    case IR_VPMADDWD: return call(c, op, "ir_op_vpmaddwd", "AB"), 1;
+    case IR_VPSADBW: return call(c, op, "ir_op_vpsadbw", "AB"), 1;
+    case IR_VBSHL: case IR_VBSHR: return call(c, op, "ir_op_vbshift", "oAi"), 1;
+    case IR_VSHUF32: return call(c, op, "ir_op_vshuf32", "Ai"), 1;
+    case IR_VUNPCKL: case IR_VUNPCKH: return call(c, op, "ir_op_vunpack", "oxAB"), 1;
+    case IR_VSWIZZLE: return call(c, op, "ir_op_vswizzle", "AB"), 1;
+    case IR_VMOVMSK8: call(c, op, "ir_op_vmovmsk8", "A"); return 0;
+    case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: call(c, op, "ir_op_farith", "otab"); return 0;
+    case IR_FSQRT: call(c, op, "ir_op_fsqrt", "ta"); return 0;
+    case IR_FEQ: case IR_FLT: case IR_FLE: call(c, op, "ir_op_fcmp", "osab"); return 0;
+    case IR_FTOSI: call(c, op, "ir_op_ftosi", "tsa"); return 0;
+    case IR_SITOF: call(c, op, "ir_op_sitof", "tsa"); return 0;
+    case IR_FCVT: call(c, op, "ir_op_fcvt", "ta"); return 0;
+    default: fputs("0", c->out); return 0;
+    }
+}
+
+// `v<k> = ` for an operation with a result; the caller writes the expression and `;`.
+static void define(const Ctx *c, uint32_t k) {
+    fprintf(c->out, "    const %s v%" PRIu32 " = ", c->b->ops[k].ty == IR_V128 ? "IrV128" : "uint64_t", k);
+}
+
+// The guest goes on at pc: inside the function, or it leaves (with the jump's hint).
+static void go(const Ctx *c, uint64_t pc, unsigned hint) {
+    if (rc_func_block(c->f, pc)) {
+        fprintf(c->out, "goto L_%" PRIx64 ";", pc);
+        return;
+    }
+    fputs("{ ", c->out);
+    if (hint) fprintf(c->out, "env->exit.hint = %u; ", hint);
+    fprintf(c->out, "rc_leave(env, IR_EXIT_JUMP, UINT64_C(0x%" PRIx64 ")); return; }", pc);
+}
+
+// p = the host bytes of the access of operation k, or the function leaves with its fault.
+static void access(const Ctx *c, uint32_t k, unsigned bytes, int write) {
+    const IrOp *op = &c->b->ops[k];
+    uint64_t pc = c->b->insn_pc[op->insn];
+    int stack = (op->aux & IR_MEM_STACK) != 0;
+    fprintf(c->out, "    unsigned char *const p%" PRIu32 " = rc_mem(env, ", k);
+    lo(c, op->a);
+    fprintf(c->out, ", %u);\n", bytes);
+    if (op->aux & IR_MEM_ALIGNED) {
+        fputs("    if (", c->out);
+        lo(c, op->a);
+        fprintf(c->out, " & %uu) { rc_leave_fault(env, IR_FAULT_GENERAL, %d, %d, UINT64_C(0x%" PRIx64 "), ", bytes - 1,
+                write, stack, pc);
+        lo(c, op->a);
+        fputs("); return; }\n", c->out);
+    }
+    fprintf(c->out, "    if (!p%" PRIu32 ") { rc_leave_fault(env, IR_FAULT_MAPERR, %d, %d, UINT64_C(0x%" PRIx64 "), ", k,
+            write, stack, pc);
+    lo(c, op->a);
+    fputs("); return; }\n", c->out);
+}
+
+static void operation(const Ctx *c, uint32_t k) {
+    const IrOp *op = &c->b->ops[k];
+    FILE *out = c->out;
+    IrType ty = (IrType)op->ty, sty = (IrType)op->sty;
+    switch ((IrOpcode)op->op) {
+    case IR_NOP: return;
+    case IR_GET:
+        define(c, k);
+        if (ty == IR_V128) fprintf(out, "rc_load_v128(st + %" PRIu64 ");\n", op->imm);
+        else fprintf(out, "rc_load(st + %" PRIu64 ", %u);\n", op->imm, ir_type_bytes(ty));
+        return;
+    case IR_PUT:
+        if (sty == IR_V128) {
+            fprintf(out, "    rc_store_v128(st + %" PRIu64 ", ", op->imm);
+            vec(c, op->a);
+            fputs(");\n", out);
+        } else {
+            fprintf(out, "    rc_store(st + %" PRIu64 ", ", op->imm);
+            lo(c, op->a);
+            fprintf(out, ", %u);\n", ir_type_bytes(sty));
+        }
+        return;
+    case IR_CALL: case IR_CALL_IF: {
+        uint32_t id = helper_index(c->f->guest, (const IrHelper *)(uintptr_t)op->imm);
+        IrType rty = ty == IR_VOID ? IR_I64 : ty;
+        if (ty != IR_VOID) define(c, k);
+        else fputs("    (void)", out);
+        if (ty == IR_V128) fputs("(IrV128){", out);
+        fputs("(", out);
+        if (op->op == IR_CALL_IF) {
+            lo(c, op->a);
+            fprintf(out, " ? env->guest->helpers[%" PRIu32 "]->fn(st, ", id);
+            lo(c, op->b);
+            fputs(", ", out);
+            lo(c, op->c);
+            fputs(", 0) : 0", out);
+        } else {
+            fprintf(out, "env->guest->helpers[%" PRIu32 "]->fn(st, ", id);
+            lo(c, op->a);
+            fputs(", ", out);
+            lo(c, op->b);
+            fputs(", ", out);
+            lo(c, op->c);
+            fputs(")", out);
+        }
+        fprintf(out, ") & ir_mask(%s)", type_id(rty));
+        fputs(ty == IR_V128 ? ", 0};\n" : ";\n", out);
+        return;
+    }
+    case IR_EXIT_IF: {
+        fputs("    if (", out);
+        lo(c, op->a);
+        fputs(") ", out);
+        if (op->aux == IR_TRAP_NONE) {
+            go(c, op->imm, 0);
+        } else {
+            fprintf(out, "{ rc_leave_trap(env, %u, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64 ")); return; }",
+                    (unsigned)op->aux, c->b->insn_pc[op->insn], op->imm);
+        }
+        fputs("\n", out);
+        return;
+    }
+    case IR_LOAD:
+        access(c, k, ir_type_bytes(ty), 0);
+        define(c, k);
+        if (ty == IR_V128) fprintf(out, "rc_load_v128(p%" PRIu32 ");\n", k);
+        else fprintf(out, "rc_load(p%" PRIu32 ", %u);\n", k, ir_type_bytes(ty));
+        return;
+    case IR_STORE:
+        access(c, k, ir_type_bytes(sty), 1);
+        if (sty == IR_V128) {
+            fprintf(out, "    rc_store_v128(p%" PRIu32 ", ", k);
+            vec(c, op->b);
+            fputs(");\n", out);
+        } else {
+            fprintf(out, "    rc_store(p%" PRIu32 ", ", k);
+            lo(c, op->b);
+            fprintf(out, ", %u);\n", ir_type_bytes(sty));
+        }
+        return;
+    case IR_ATOMIC_RMW:
+        access(c, k, ir_type_bytes(ty), 1);
+        define(c, k);
+        fprintf(out, "rc_atomic_rmw(p%" PRIu32 ", (IrRmw)%" PRIu64 ", ", k, op->imm);
+        lo(c, op->b);
+        fprintf(out, ", %u) & ir_mask(%s);\n", ir_type_bytes(ty), type_id(ty));
+        return;
+    case IR_CMPXCHG:
+        access(c, k, ir_type_bytes(ty), 1);
+        define(c, k);
+        fprintf(out, "rc_cmpxchg(p%" PRIu32 ", ", k);
+        lo(c, op->b);
+        fputs(", ", out);
+        lo(c, op->c);
+        fprintf(out, ", %u) & ir_mask(%s);\n", ir_type_bytes(ty), type_id(ty));
+        return;
+    case IR_LOAD_STATE:
+        access(c, k, ir_state_span_bytes(op->imm), 0);
+        fprintf(out, "    memcpy(st + %" PRIu32 ", p%" PRIu32 ", %" PRIu32 ");\n", ir_state_span_offset(op->imm), k,
+                ir_state_span_bytes(op->imm));
+        return;
+    case IR_STORE_STATE:
+        if (op->b != IR_NONE) {
+            fputs("    if (", out);
+            lo(c, op->b);
+            fputs(") {\n", out);
+        } else {
+            fputs("    {\n", out);
+        }
+        access(c, k, ir_state_span_bytes(op->imm), 1);
+        fprintf(out, "    memcpy(p%" PRIu32 ", st + %" PRIu32 ", %" PRIu32 ");\n    }\n", k, ir_state_span_offset(op->imm),
+                ir_state_span_bytes(op->imm));
+        return;
+    default: break;
+    }
+    if (ty == IR_VOID) return; // a pure operation without a value computes nothing
+    define(c, k);
+    // Whether the expression is an integer or a vector, it becomes the result's kind as the
+    // interpreter's to_v128 makes it: an integer the low lane, a vector its low lane.
+    if (ty == IR_V128) {
+        fputs("rc_as_v128(", out);
+        (void)pure(c, op);
+        fputs(");\n", out);
+    } else {
+        fputs("rc_as_u64(", out);
+        (void)pure(c, op);
+        fprintf(out, ") & ir_mask(%s);\n", type_id(ty));
+    }
+}
+
+static void terminator(const Ctx *c) {
+    const IrTerm *t = &c->b->term;
+    FILE *out = c->out;
+    fputs("    ", out);
+    switch ((IrTermKind)t->kind) {
+    case IR_TERM_BRANCH:
+        fputs("if (", out);
+        lo(c, t->cond);
+        fputs(") ", out);
+        go(c, t->pc, 0);
+        fputs(" else ", out);
+        go(c, t->pc_false, 0);
+        break;
+    case IR_TERM_JUMP_IND:
+        fputs("pc = ", out);
+        lo(c, t->target);
+        fprintf(out, "; hint = %u; goto dispatch;", (unsigned)t->hint);
+        break;
+    case IR_TERM_SYSCALL:
+        fprintf(out, "rc_leave(env, IR_EXIT_SYSCALL, UINT64_C(0x%" PRIx64 ")); return;", t->pc);
+        break;
+    case IR_TERM_TRAP:
+        fprintf(out, "rc_leave_trap(env, %u, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64 ")); return;",
+                (unsigned)t->trap, t->pc, t->info);
+        break;
+    default:
+        go(c, t->pc, t->hint);
+        break;
+    }
+    fputs("\n", out);
+}
+
+void rc_emit_c_begin(RcEmitC *e, FILE *out) {
+    memset(e, 0, sizeof *e);
+    e->out = out;
+    fputs("// Written by the recompiler (runtime/recompiler/emit_c.c): level 0.\n"
+          "#include \"recompiler/emitted.h\"\n\n"
+          "static inline int rc_v128_eq(IrV128 a, IrV128 b) { return a.lo == b.lo && a.hi == b.hi; }\n"
+          "static inline IrV128 rc_v128_of_u64(uint64_t x) { return (IrV128){x, 0}; }\n"
+          "static inline IrV128 rc_v128_of_v128(IrV128 x) { return x; }\n"
+          "static inline uint64_t rc_u64_of_u64(uint64_t x) { return x; }\n"
+          "static inline uint64_t rc_u64_of_v128(IrV128 x) { return x.lo; }\n"
+          "#define rc_as_v128(...) _Generic((__VA_ARGS__), IrV128: rc_v128_of_v128, default: rc_v128_of_u64)((__VA_ARGS__))\n"
+          "#define rc_as_u64(...) _Generic((__VA_ARGS__), IrV128: rc_u64_of_v128, default: rc_u64_of_u64)((__VA_ARGS__))\n\n",
+          out);
+}
+
+int rc_emit_c_function(RcEmitC *e, const RcFunc *f, char *why, size_t why_size) {
+    const char *no = refusal(f);
+    if (no) {
+        snprintf(why, why_size, "%s", no);
+        return -1;
+    }
+    if (e->nentries == e->cap) {
+        size_t cap = e->cap ? e->cap * 2 : 64;
+        uint64_t *p = realloc(e->entries, cap * sizeof *p);
+        if (!p) {
+            e->failed = 1;
+            snprintf(why, why_size, "out of memory");
+            return -1;
+        }
+        e->entries = p;
+        e->cap = cap;
+    }
+    FILE *out = e->out;
+    Ctx c = {out, f, NULL};
+    fprintf(out, "static const uint64_t rc_blocks_%" PRIx64 "[] = {", f->entry);
+    for (size_t i = 0; i < f->nblocks; ++i) fprintf(out, "%sUINT64_C(0x%" PRIx64 ")", i ? ", " : "", f->blocks[i]->pc);
+    fprintf(out, "};\n\nstatic void rc_fn_%" PRIx64 "(RcEnv *env, uint64_t pc) {\n", f->entry);
+    // An indirect jump goes through the switch: to a block of the function, or out with its hint.
+    fputs("    unsigned char *const st = env->state;\n    unsigned hint = 0;\n"
+          "    memset(&env->exit, 0, sizeof env->exit);\ndispatch:\n    switch (pc) {\n", out);
+    for (size_t i = 0; i < f->nblocks; ++i)
+        fprintf(out, "    case UINT64_C(0x%" PRIx64 "): goto L_%" PRIx64 ";\n", f->blocks[i]->pc, f->blocks[i]->pc);
+    fputs("    default: env->exit.hint = (uint8_t)hint; rc_leave(env, IR_EXIT_JUMP, pc); return;\n    }\n", out);
+    for (size_t i = 0; i < f->nblocks; ++i) {
+        c.b = f->blocks[i];
+        fprintf(out, "L_%" PRIx64 ": {\n", c.b->pc);
+        uint32_t insn = UINT32_MAX;
+        for (uint32_t k = 0; k < c.b->nops; ++k) {
+            if (c.b->ops[k].insn != insn && c.b->ops[k].op != IR_NOP) {
+                insn = c.b->ops[k].insn;
+                fprintf(out, "    // %" PRIx64 "\n", c.b->insn_pc[insn]);
+            }
+            operation(&c, k);
+        }
+        terminator(&c);
+        fputs("}\n", out);
+    }
+    fputs("}\n\n", out);
+    e->entries[e->nentries++] = f->entry;
+    if (ferror(out)) e->failed = 1;
+    return 0;
+}
+
+int rc_emit_c_end(RcEmitC *e) {
+    FILE *out = e->out;
+    fputs("const RcEmitted rc_emitted[] = {\n", out);
+    for (size_t i = 0; i < e->nentries; ++i)
+        fprintf(out,
+                "    {UINT64_C(0x%" PRIx64 "), rc_fn_%" PRIx64 ", rc_blocks_%" PRIx64
+                ", sizeof rc_blocks_%" PRIx64 " / sizeof(uint64_t)},\n",
+                e->entries[i], e->entries[i], e->entries[i], e->entries[i]);
+    if (!e->nentries) fputs("    {0, 0, 0, 0},\n", out);
+    fprintf(out, "};\nconst size_t rc_emitted_count = %zu;\n", e->nentries);
+    int failed = e->failed || ferror(out);
+    free(e->entries);
+    memset(e, 0, sizeof *e);
+    return failed ? -1 : 0;
+}

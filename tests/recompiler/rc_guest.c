@@ -1,0 +1,447 @@
+// Runs a static, fixed-address x86-64 Linux program on the IR's interpreter, writes the functions
+// it called as level-0 C (runtime/recompiler), and runs it again with that C compiled, each run of
+// compiled code first checked against the interpreter (refactor/63-recompiler.md, section 0.4).
+//
+//   rc_guest emit OUT.c ELF [ARG...]         run interpreted; write the called functions' C
+//   rc_guest run LIB.so COMPARE ELF [ARG...] run with the compiled functions of LIB.so; compare the
+//                                            first COMPARE runs that start at each block
+//   rc_guest interp ELF [ARG...]             run interpreted
+//
+// The guest's memory is the host's at the same addresses and its system calls are the host's, but
+// for memory, which it gets from regions set aside here. A test's tool: one thread, no signals.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "arch/ir/ir_interp.h"
+#include "arch/x86_64/cpu_state.h"
+#include "arch/x86_64/lift.h"
+#include "recompiler/emit_c.h"
+#include "recompiler/emitted.h"
+
+#include <dlfcn.h>
+#include <elf.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#define STACK UINT64_C(0x20000000)
+#define STACK_SIZE (UINT64_C(8) << 20)
+#define HEAP UINT64_C(0x40000000)
+#define HEAP_SIZE (UINT64_C(64) << 20)
+#define MAPS UINT64_C(0x50000000)
+#define MAPS_SIZE (UINT64_C(256) << 20)
+#define STACK_SLACK (UINT64_C(256) << 10) // how far below the stack pointer a comparison looks
+
+typedef struct Block {
+    IrBlock b;
+    IrInterpCode code;
+} Block;
+
+static X86CpuState cpu;
+static X86CpuEnv cpu_env;
+static IrInterp interp;
+static IrMemory memory;
+static uint64_t text0, text1, data0, data1, brk_top = HEAP, map_top = MAPS;
+static Block **blocks;     // by address in the text
+static uint8_t *called;    // addresses a call went to
+static uint32_t *owner;    // by address: 1 + the emitted function a block there belongs to
+static uint32_t *compared; // by address: comparisons that started there
+static const char *emit_path;
+static uint32_t *interpreted; // by address: times the block there was interpreted
+static const RcEmitted *emitted;
+static size_t emitted_count;
+static uint8_t *disabled;
+static uint64_t n_compiled, n_interpreted, n_compared, n_differ;
+
+static void die(const char *what, uint64_t x) {
+    fprintf(stderr, "rc_guest: %s (%#" PRIx64 ")\n", what, x);
+    _exit(125);
+}
+
+static size_t fetch(void *ctx, uint64_t pc, unsigned char *buf, size_t max) {
+    (void)ctx;
+    if (pc < text0 || pc >= text1) return 0;
+    if (max > text1 - pc) max = (size_t)(text1 - pc);
+    memcpy(buf, (void *)(uintptr_t)pc, max);
+    return max;
+}
+
+static int no_read(void *ctx, uint64_t addr, void *out, size_t size) {
+    (void)ctx, (void)addr, (void)out, (void)size;
+    return IR_FAULT_MAPERR;
+}
+
+static int no_write(void *ctx, uint64_t addr, const void *in, size_t size) {
+    (void)ctx, (void)addr, (void)in, (void)size;
+    return IR_FAULT_MAPERR;
+}
+
+static int lift(void *ctx, IrBlock *b, uint64_t pc) {
+    (void)ctx;
+    X86LiftSource src = {NULL, fetch};
+    X86LiftOptions options = {0};
+    if (pc < text0 || pc >= text1) return -1;
+    return x86_lift_block(b, pc, &src, &options);
+}
+
+// Where each block's indirect jump (not a call, not a return) went: `from` ascending.
+typedef struct Jumps {
+    uint64_t from, *to;
+    size_t n;
+} Jumps;
+static Jumps *jumps;
+static size_t njumps;
+
+static void saw_jump(uint64_t from, uint64_t to) {
+    size_t i = 0;
+    while (i < njumps && jumps[i].from < from) i++;
+    if (i == njumps || jumps[i].from != from) {
+        jumps = realloc(jumps, (njumps + 1) * sizeof *jumps);
+        if (!jumps) _exit(125);
+        memmove(jumps + i + 1, jumps + i, (njumps - i) * sizeof *jumps);
+        jumps[i] = (Jumps){from, NULL, 0};
+        njumps++;
+    }
+    for (size_t k = 0; k < jumps[i].n; ++k)
+        if (jumps[i].to[k] == to) return;
+    jumps[i].to = realloc(jumps[i].to, (jumps[i].n + 1) * sizeof(uint64_t));
+    if (!jumps[i].to) _exit(125);
+    jumps[i].to[jumps[i].n++] = to;
+}
+
+static size_t jump_targets(void *ctx, uint64_t pc, const uint64_t **targets) {
+    (void)ctx;
+    for (size_t i = 0; i < njumps; ++i)
+        if (jumps[i].from == pc) return *targets = jumps[i].to, jumps[i].n;
+    return 0;
+}
+
+static Block *block_at(uint64_t pc) {
+    if (pc < text0 || pc >= text1) die("the guest runs what is not its text", pc);
+    Block **slot = &blocks[pc - text0];
+    if (!*slot) {
+        Block *k = calloc(1, sizeof *k);
+        if (!k) die("out of memory", pc);
+        ir_block_init(&k->b, &x86_ir_guest);
+        if (lift(NULL, &k->b, pc) || ir_interp_prepare(&k->code, &k->b)) die("a block does not lift", pc);
+        *slot = k;
+    }
+    return *slot;
+}
+
+static void emit_functions(const char *path);
+
+static void guest_exit(int status) {
+    fflush(stdout);
+    if (emit_path) emit_functions(emit_path);
+    if (emitted)
+        fprintf(stderr,
+                "rc_guest: %zu functions; %" PRIu64 " runs of compiled code, %" PRIu64 " blocks interpreted; %" PRIu64
+                " runs compared, %" PRIu64 " differ\n",
+                emitted_count, n_compiled, n_interpreted, n_compared, n_differ);
+    for (int top = 0; emitted && top < 5; ++top) { // what was interpreted most: code no function holds
+        uint64_t best = 0;
+        for (uint64_t pc = text0; pc < text1; ++pc)
+            if (interpreted[pc - text0] > interpreted[best ? best - text0 : pc - text0] || (!best && interpreted[pc - text0]))
+                best = pc;
+        if (!best) break;
+        fprintf(stderr, "rc_guest:   interpreted %" PRIu32 " times: %#" PRIx64 "\n", interpreted[best - text0], best);
+        interpreted[best - text0] = 0;
+    }
+    _exit(n_differ ? 70 : status);
+}
+
+static uint64_t system_call(void) {
+    uint64_t n = cpu.gpr[X86_RAX], a = cpu.gpr[X86_RDI], b = cpu.gpr[X86_RSI], c = cpu.gpr[X86_RDX];
+    uint64_t d = cpu.gpr[10], e = cpu.gpr[8], f = cpu.gpr[9];
+    switch (n) {
+    case SYS_brk:
+        if (a >= HEAP && a <= HEAP + HEAP_SIZE) brk_top = a;
+        return brk_top;
+    case SYS_mmap: {
+        if (!(d & MAP_ANONYMOUS)) return (uint64_t)-ENOSYS;
+        uint64_t len = (b + 4095) & ~UINT64_C(4095), at = map_top;
+        if (len > MAPS + MAPS_SIZE - map_top) return (uint64_t)-ENOMEM;
+        map_top += len;
+        return at;
+    }
+    case SYS_mprotect: case SYS_munmap: case SYS_rt_sigaction: case SYS_rt_sigprocmask: case SYS_madvise: return 0;
+    case SYS_mremap: return (uint64_t)-ENOMEM;
+    case SYS_arch_prctl:
+        if (a != 0x1002) return (uint64_t)-EINVAL; // ARCH_SET_FS
+        cpu.fs_base = b;
+        return 0;
+    case SYS_set_tid_address: case SYS_getpid: case SYS_gettid: return 1000;
+    case SYS_exit: case SYS_exit_group: guest_exit((int)a); return 0;
+    default: break;
+    }
+    long r = syscall((long)n, a, b, c, d, e, f);
+    return r < 0 ? (uint64_t)-errno : (uint64_t)r;
+}
+
+// ---- comparing a run of compiled code with the interpreter -------------------------------------
+
+typedef struct Region {
+    uint64_t at, size;
+} Region;
+
+static size_t regions(Region r[4]) {
+    uint64_t sp = cpu.gpr[X86_RSP], low = sp > STACK + STACK_SLACK ? sp - STACK_SLACK : STACK;
+    r[0] = (Region){data0, data1 - data0};
+    r[1] = (Region){HEAP, brk_top - HEAP};
+    r[2] = (Region){MAPS, map_top - MAPS};
+    r[3] = (Region){low, STACK + STACK_SIZE - low};
+    return 4;
+}
+
+static void copy_out(unsigned char *to, const Region *r, size_t n) {
+    for (size_t i = 0; i < n; to += r[i].size, ++i) memcpy(to, (void *)(uintptr_t)r[i].at, r[i].size);
+}
+
+static void copy_in(const unsigned char *from, const Region *r, size_t n) {
+    for (size_t i = 0; i < n; from += r[i].size, ++i) memcpy((void *)(uintptr_t)r[i].at, from, r[i].size);
+}
+
+static int in_function(const RcEmitted *f, uint64_t pc) {
+    size_t lo = 0, hi = f->nblocks;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (f->blocks[mid] < pc) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < f->nblocks && f->blocks[lo] == pc;
+}
+
+// Interprets from the state's pc until the guest leaves the function as its compiled code would.
+static void interpret_run(const RcEmitted *f, IrExit *exit) {
+    for (;;) {
+        Block *k = block_at(cpu.rip);
+        if (ir_interp_exec(&interp, &k->code, &cpu, &memory, exit)) die("the interpreter failed", cpu.rip);
+        if (exit->kind != IR_EXIT_JUMP || !in_function(f, exit->pc)) return;
+    }
+}
+
+static void run_compiled(const RcEmitted *f, RcEnv *env) {
+    env->state = (unsigned char *)&cpu;
+    env->guest = &x86_ir_guest;
+    env->delta = 0;
+    env->limit = UINT64_C(1) << 40;
+    f->code(env, cpu.rip);
+    n_compiled++;
+}
+
+// Runs the function's compiled code from the state's pc, and the interpreter from the same state;
+// 0 when they left the same way with the same state and memory. Either way the guest goes on from
+// the interpreter's.
+static int compare(const RcEmitted *f, IrExit *exit) {
+    Region r[4];
+    size_t n = regions(r), total = 0;
+    for (size_t i = 0; i < n; ++i) total += r[i].size;
+    unsigned char *before = malloc(total), *after = malloc(total);
+    if (!before || !after) die("out of memory", total);
+    X86CpuState cpu0 = cpu, cpu1;
+    uint64_t pc = cpu.rip;
+    RcEnv env;
+    copy_out(before, r, n);
+    run_compiled(f, &env);
+    cpu1 = cpu;
+    copy_out(after, r, n);
+    copy_in(before, r, n);
+    cpu = cpu0;
+    interpret_run(f, exit);
+    const char *what = NULL;
+    size_t where = 0;
+    if (env.exit.kind != exit->kind || env.exit.pc != exit->pc || env.exit.trap != exit->trap ||
+        env.exit.hint != exit->hint) {
+        what = "how it left";
+    } else if (memcmp(&cpu1, &cpu, sizeof cpu)) {
+        what = "the state";
+        while (((const unsigned char *)&cpu1)[where] == ((const unsigned char *)&cpu)[where]) where++;
+    } else {
+        const unsigned char *p = after;
+        for (size_t i = 0; i < n && !what; p += r[i].size, ++i) {
+            if (!memcmp(p, (void *)(uintptr_t)r[i].at, r[i].size)) continue;
+            what = "memory";
+            while (p[where] == ((const unsigned char *)(uintptr_t)r[i].at)[where]) where++;
+            where += r[i].at;
+        }
+    }
+    free(before);
+    free(after);
+    n_compared++;
+    if (!what) return 0;
+    n_differ++;
+    fprintf(stderr, "rc_guest: function %#" PRIx64 " from %#" PRIx64 " differs in %s (%#zx", f->entry, pc, what, where);
+    if (!strcmp(what, "the state") && x86_ir_guest.slot_name && x86_ir_guest.slot_name((uint32_t)where))
+        fprintf(stderr, ", %s", x86_ir_guest.slot_name((uint32_t)where));
+    fprintf(stderr, "): compiled left as %u to %#" PRIx64 ", the interpreter as %u to %#" PRIx64 "\n", env.exit.kind,
+            env.exit.pc, exit->kind, exit->pc);
+    return -1;
+}
+
+// ---- running -----------------------------------------------------------------------------------
+
+static void run(uint32_t compare_runs) {
+    int after_call = 1; // the entry counts as called
+    for (;;) {
+        uint64_t pc = cpu.rip;
+        IrExit exit;
+        if (pc < text0 || pc >= text1) die("the guest runs what is not its text", pc);
+        if (after_call) called[pc - text0] = 1;
+        uint32_t fi = owner ? owner[pc - text0] : 0;
+        if (fi && !disabled[fi - 1]) {
+            const RcEmitted *f = &emitted[fi - 1];
+            if (compared[pc - text0] < compare_runs) {
+                compared[pc - text0]++;
+                if (compare(f, &exit)) disabled[fi - 1] = 1;
+            } else {
+                RcEnv env;
+                run_compiled(f, &env);
+                exit = env.exit;
+            }
+        } else {
+            Block *k = block_at(pc);
+            if (ir_interp_exec(&interp, &k->code, &cpu, &memory, &exit)) die("the interpreter failed", pc);
+            n_interpreted++;
+            interpreted[pc - text0]++;
+            if (emit_path && k->b.term.kind == IR_TERM_JUMP_IND && k->b.term.hint == IR_HINT_NONE &&
+                exit.kind == IR_EXIT_JUMP && exit.pc >= text0 && exit.pc < text1)
+                saw_jump(pc, exit.pc);
+        }
+        after_call = exit.kind == IR_EXIT_JUMP && exit.hint == IR_HINT_CALL;
+        if (exit.kind == IR_EXIT_SYSCALL) cpu.gpr[X86_RAX] = system_call();
+        else if (exit.kind != IR_EXIT_JUMP) die("the guest trapped or faulted", exit.pc);
+    }
+}
+
+static void load(const char *path, int argc, char **argv) {
+    FILE *elf = fopen(path, "rb");
+    Elf64_Ehdr h;
+    Elf64_Phdr ph[32];
+    if (!elf || fread(&h, 1, sizeof h, elf) != sizeof h || h.e_phnum > 32 || h.e_type != ET_EXEC ||
+        fseek(elf, (long)h.e_phoff, SEEK_SET) || fread(ph, sizeof *ph, h.e_phnum, elf) != h.e_phnum)
+        die("not a fixed-address ELF executable", 0);
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (int i = 0; i < h.e_phnum; ++i) {
+        if (ph[i].p_type != PT_LOAD) continue;
+        if (ph[i].p_vaddr < lo) lo = ph[i].p_vaddr;
+        if (ph[i].p_vaddr + ph[i].p_memsz > hi) hi = ph[i].p_vaddr + ph[i].p_memsz;
+    }
+    lo &= ~UINT64_C(4095);
+    hi = (hi + 4095) & ~UINT64_C(4095);
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, rw = PROT_READ | PROT_WRITE;
+    if (mmap((void *)(uintptr_t)lo, hi - lo, rw, flags, -1, 0) != (void *)(uintptr_t)lo ||
+        mmap((void *)(uintptr_t)STACK, STACK_SIZE, rw, flags, -1, 0) != (void *)(uintptr_t)STACK ||
+        mmap((void *)(uintptr_t)HEAP, HEAP_SIZE, rw, flags | MAP_NORESERVE, -1, 0) != (void *)(uintptr_t)HEAP ||
+        mmap((void *)(uintptr_t)MAPS, MAPS_SIZE, rw, flags | MAP_NORESERVE, -1, 0) != (void *)(uintptr_t)MAPS)
+        die("the guest's addresses are taken", lo);
+    for (int i = 0; i < h.e_phnum; ++i) {
+        const Elf64_Phdr *p = &ph[i];
+        if (p->p_type != PT_LOAD) continue;
+        if (fseek(elf, (long)p->p_offset, SEEK_SET) ||
+            fread((void *)(uintptr_t)p->p_vaddr, 1, p->p_filesz, elf) != p->p_filesz)
+            die("the file is short", p->p_offset);
+        if (p->p_flags & PF_X) text0 = p->p_vaddr, text1 = p->p_vaddr + p->p_memsz;
+        if (p->p_flags & PF_W) data0 = p->p_vaddr, data1 = p->p_vaddr + p->p_memsz;
+    }
+    fclose(elf);
+    if (!text1) die("no code", 0);
+    size_t span = (size_t)(text1 - text0);
+    blocks = calloc(span, sizeof *blocks);
+    called = calloc(span, 1);
+    compared = calloc(span, sizeof *compared);
+    interpreted = calloc(span, sizeof *interpreted);
+    if (!blocks || !called || !compared || !interpreted) die("out of memory", span);
+
+    // The initial stack: argc, argv, no environment, the auxiliary vector.
+    uint64_t top = STACK + STACK_SIZE - 4096, strings = top + 64, args[64];
+    int n = 0;
+    for (int i = 0; i < argc && n < 62; ++i) {
+        args[n++] = strings;
+        strcpy((char *)(uintptr_t)strings, argv[i]);
+        strings += strlen(argv[i]) + 1;
+    }
+    uint64_t *sp = (uint64_t *)(uintptr_t)((top - (uint64_t)(n + 20) * 8) & ~UINT64_C(15)), *q = sp;
+    *q++ = (uint64_t)n;
+    for (int i = 0; i < n; ++i) *q++ = args[i];
+    *q++ = 0;
+    *q++ = 0;
+    uint64_t aux[] = {AT_PHDR, lo + h.e_phoff, AT_PHENT, sizeof(Elf64_Phdr), AT_PHNUM, h.e_phnum, AT_PAGESZ, 4096,
+                      AT_RANDOM, top + 16,     AT_ENTRY, h.e_entry,          AT_NULL,  0};
+    memcpy(q, aux, sizeof aux);
+    x86_cpu_state_init(&cpu, &cpu_env);
+    ir_interp_init(&interp);
+    memory = (IrMemory){.limit = UINT64_C(1) << 40, .read = no_read, .write = no_write};
+    cpu.gpr[X86_RSP] = (uint64_t)(uintptr_t)sp;
+    cpu.rip = h.e_entry;
+}
+
+static void emit_functions(const char *path) {
+    FILE *out = fopen(path, "w");
+    RcEmitC e;
+    size_t written = 0, refused = 0, nblocks = 0;
+    RcSource source = {NULL, lift, jump_targets};
+    if (!out) die("cannot write the C", 0);
+    rc_emit_c_begin(&e, out);
+    for (uint64_t pc = text0; pc < text1; ++pc) {
+        if (!called[pc - text0]) continue;
+        RcFunc f;
+        char why[128];
+        if (rc_func_build(&f, &x86_ir_guest, pc, &source, 4096)) {
+            fprintf(stderr, "rc_guest: %#" PRIx64 " does not lift\n", pc);
+            refused++;
+            continue;
+        }
+        if (rc_emit_c_function(&e, &f, why, sizeof why)) {
+            fprintf(stderr, "rc_guest: %#" PRIx64 " not written: %s\n", pc, why);
+            refused++;
+        } else {
+            written++;
+            nblocks += f.nblocks;
+        }
+        rc_func_destroy(&f);
+    }
+    if (rc_emit_c_end(&e) || fclose(out)) die("writing the C failed", 0);
+    fprintf(stderr, "rc_guest: %zu functions written (%zu blocks), %zu not\n", written, nblocks, refused);
+}
+
+int main(int argc, char **argv) {
+    uint32_t compare_runs = 0;
+    int first;
+    if (argc >= 4 && !strcmp(argv[1], "emit")) {
+        emit_path = argv[2];
+        first = 3;
+    } else if (argc >= 5 && !strcmp(argv[1], "run")) {
+        compare_runs = (uint32_t)strtoul(argv[3], NULL, 10);
+        first = 4;
+    } else if (argc >= 3 && !strcmp(argv[1], "interp")) {
+        first = 2;
+    } else {
+        fprintf(stderr, "usage: rc_guest emit OUT.c ELF [ARG...] | run LIB.so COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
+        return 2;
+    }
+    load(argv[first], argc - first, argv + first);
+    if (!strcmp(argv[1], "run")) {
+        void *lib = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
+        const size_t *count = lib ? dlsym(lib, "rc_emitted_count") : NULL;
+        emitted = lib ? dlsym(lib, "rc_emitted") : NULL;
+        if (!emitted || !count) die("the library does not load or has no table", 0);
+        emitted_count = *count;
+        owner = calloc((size_t)(text1 - text0), sizeof *owner);
+        disabled = calloc(emitted_count + 1, 1);
+        if (!owner || !disabled) die("out of memory", 0);
+        for (size_t i = 0; i < emitted_count; ++i)
+            for (uint32_t k = 0; k < emitted[i].nblocks; ++k) {
+                uint64_t pc = emitted[i].blocks[k];
+                // A block of several functions runs in the one it is the entry of, else in the first.
+                if (pc == emitted[i].entry || !owner[pc - text0]) owner[pc - text0] = (uint32_t)i + 1;
+            }
+    }
+    run(compare_runs);
+    return 0;
+}

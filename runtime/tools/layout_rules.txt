@@ -60,6 +60,9 @@ from arch/emit: arch/emit
 # interpreter and back ends access guest memory by the windows' contract (arch/window.h), as every
 # translator does.
 from arch/ir: arch/ir arch/emit arch/window.h
+# The recompiler (refactor/63-recompiler.md) knows the IR alone: no front end, no engine, no kernel.
+# Who knows the program hands it the code and the facts (recompiler/func.h, RcSource).
+from recompiler: recompiler arch/ir
 from arch/x86_64: arch/x86_64 arch/ir arch/*.h abi third_party/softfloat3
 # Vendored code (refactor/37-ir.md, "x87"): each library only includes itself.
 from third_party/softfloat3: third_party/softfloat3
@@ -119,4 +122,4 @@ standard signal.h stdalign.h stdarg.h stdatomic.h stdbool.h stddef.h stdint.h st
 standard stdnoreturn.h string.h threads.h time.h uchar.h wchar.h wctype.h
 standard cpuid.h immintrin.h arm_neon.h
 
-top abi arch cli core display embed engine guest host legacy linux macos personality refactor third_party tools windows worker
+top abi arch cli core display embed engine guest host legacy linux macos personality recompiler refactor third_party tools windows worker

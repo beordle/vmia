@@ -1,0 +1,115 @@
+// The guest of tests/recompiler/run.sh: a freestanding x86-64 Linux program whose functions have
+// loops, a jump table (vm), recursion (insert, walk), structures and byte, word and 64-bit memory
+// accesses. The second half of its rounds calls the same functions with other arguments.
+typedef unsigned char u8;
+typedef unsigned u32;
+typedef unsigned long u64;
+#define NI __attribute__((noinline))
+
+static NI long sys3(long n, long a, long b, long c) {
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return r;
+}
+
+typedef struct Node {
+    struct Node *l, *r;
+    u32 key, hits;
+} Node;
+
+static u8 buf[65536], small[4096];
+static u32 tab[256];
+static Node pool[4096];
+static u32 used;
+
+NI u32 hash(const u8 *p, u64 n) {
+    u32 h = 2166136261u;
+    for (u64 i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+NI void fill(u8 *p, u64 n, u32 s) {
+    for (u64 i = 0; i < n; i++) {
+        s = s * 1664525u + 1013904223u;
+        p[i] = (u8)(s >> 24);
+    }
+}
+
+NI void count(const u8 *p, u64 n) {
+    for (u64 i = 0; i < n; i++) tab[p[i]]++;
+}
+
+static const u8 prog[] = {0, 0, 200, 1, 1, 3, 2, 2, 1, 3, 2, 0, 4, 1, 7, 5, 0, 255, 6, 0, 3, 7, 2, 0};
+
+NI u32 vm(u32 seed) {
+    u32 r[4] = {0, 0, seed, 0};
+    u32 pc = 0;
+    for (;;) {
+        u8 a = prog[pc + 1] & 3, b = prog[pc + 2];
+        switch (prog[pc]) {
+        case 0: r[a] = b; break;
+        case 1: r[a] += b; break;
+        case 2: r[a] ^= r[b & 3]; break;
+        case 3: r[a] *= 33; r[a] += r[b & 3]; break;
+        case 4: r[a] = (r[a] << b) | (r[a] >> (32 - b)); break;
+        case 5: r[a]--; break;
+        case 6:
+            if (r[a]) {
+                pc = b;
+                continue;
+            }
+            break;
+        case 7: return r[a];
+        }
+        pc += 3;
+    }
+}
+
+NI Node *insert(Node *n, u32 k) {
+    if (!n) {
+        n = &pool[used++];
+        n->l = n->r = 0;
+        n->key = k;
+        n->hits = 1;
+        return n;
+    }
+    if (k == n->key) n->hits++;
+    else if (k < n->key) n->l = insert(n->l, k);
+    else n->r = insert(n->r, k);
+    return n;
+}
+
+NI u32 walk(const Node *n) { return n ? walk(n->l) * 3 + n->key * n->hits + walk(n->r) : 1; }
+
+NI u32 round_(u8 *p, u64 n, u32 s) {
+    fill(p, n, s);
+    count(p, n);
+    u32 h = hash(p, n) ^ vm(s);
+    used = 0;
+    Node *t = 0;
+    for (u32 i = 0; i < 300; i++) t = insert(t, (u32)(p[i * 7] << 8 | p[i * 7 + 1]) & 2047);
+    return h + walk(t) + tab[h & 255];
+}
+
+NI void print(u32 k, u32 v) {
+    char b[24];
+    int n = 0;
+    b[n++] = (char)('A' + k / 26 % 26);
+    b[n++] = (char)('a' + k % 26);
+    b[n++] = ' ';
+    for (int i = 28; i >= 0; i -= 4) b[n++] = "0123456789abcdef"[v >> i & 15];
+    b[n++] = '\n';
+    sys3(1, 1, (long)b, n);
+}
+
+__attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
+    u32 s = 1;
+    for (u32 k = 0; k < ROUNDS; k++) {
+        s = k < ROUNDS / 2 ? round_(buf, 65536, s) : round_(small, 2100 + k % 8 * 9, s);
+        print(k, s);
+    }
+    for (;;) sys3(231, 0, 0, 0);
+}
