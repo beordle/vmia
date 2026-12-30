@@ -990,6 +990,19 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     if (permissions) forbidden |= GUEST_NO_ACCESS;
     if (permissions & GUEST_EXEC) forbidden |= GUEST_NO_EXEC;
     if (forbidden && touches(memory, start, size, forbidden)) return -LINUX_EACCES;
+    const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
+    // Fast no-op path: if every overlapping region already has the exact requested
+    // permissions (and any overlapping stack guard matches), skip exec_invalidate,
+    // host mprotect, and VMA record splitting.
+    {
+        uint64_t end = start + size < start ? UINT64_MAX : start + size;
+        int unchanged = !stack || (memory->stack.permissions & access) == permissions;
+        for (const GuestRegion *p = unchanged ? guest_region_overlapping(memory, start, end, NULL) : NULL;
+             p && unchanged; p = guest_region_overlapping(memory, start, end, p)) {
+            if ((p->permissions & access) != permissions) unchanged = 0;
+        }
+        if (unchanged) return 0;
+    }
     if (stack < 0) {
         int error = split_stack(memory);
         if (error) return error;
@@ -998,7 +1011,6 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     exec_invalidate(space->memory, start, (size_t)size);
     int error = space->host->protect(space, start, size, mm_host_access(permissions));
     if (error) return error;
-    const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
     if (stack) memory->stack.permissions = (memory->stack.permissions & ~access) | permissions;
     error = mm_record_protect(memory, start, size, permissions);
     if (!error) guest_memory_lazy_rearm(memory, start, size);

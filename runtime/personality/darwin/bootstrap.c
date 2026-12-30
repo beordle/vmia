@@ -404,7 +404,7 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
     if (xpc_in_len >= 4) memcpy(&req_magic, xpc_in_ptr, 4);
     if (relock) kernel_darwin_abi_unlock(task->process);
     unsigned held = task->locks_held;
-    kernel_lock_acquire(task, KSYS_LOCK_FD);
+    kernel_lock_acquire(task, KSYS_LOCK_PATH);
     size_t xpc_len = handler(task, handler_ctx, variant, home, xpc_in_ptr, xpc_in_len,
                              xpc_out, MACH_INLINE_MAX - sizeof(DarwinMachHeader));
     kernel_lock_narrow(task, held);
@@ -741,7 +741,7 @@ int darwin_dirhelper_rpc(KernelTask *task, uint64_t receive_address,
     if (task && task->process && task->process->files) {
         kernel_darwin_abi_unlock(task->process);
         unsigned held = task->locks_held;
-        kernel_lock_acquire(task, KSYS_LOCK_FD);
+        kernel_lock_acquire(task, KSYS_LOCK_PATH);
         (void)kernel_files_mkdir_path(task->process->files,
                                       "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0", 0700u);
         (void)kernel_files_mkdir_path(task->process->files,
