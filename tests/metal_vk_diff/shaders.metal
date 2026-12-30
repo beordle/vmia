@@ -45064,3 +45064,85 @@ kernel void cs_w117_simd_quad_bitwise(const device uint *src [[buffer(0)]],
     dst[lid] = (qa & 0xFFu) | ((qo & 0xFFu) << 8u) | ((qx & 0xFFu) << 16u) |
                ((qp & 0x3Fu) << 24u) | (allGt0 ? (1u << 30u) : 0u) | (anyGt100 ? (1u << 31u) : 0u);
 }
+
+// ============================================================================
+// Wave 118: P3 #2 — Dual-Sided Stencil, Per-MRT Blend + Const Color, Swizzle Views, Depth-Bias PCF & Reverse-Z (+6 tests)
+// ============================================================================
+
+// 01: Shadow-volume tint overlay where stencil != 0
+fragment float4 fs_w118_shadow_tint(FSIn in [[stage_in]]) {
+    return float4(0.18f, 0.22f, 0.45f, 0.55f);
+}
+
+// 02: 3-MRT writer for independent per-attachment blend + constant blend color
+struct W118Mrt3 {
+    float4 c0 [[color(0)]];
+    float4 c1 [[color(1)]];
+    float4 c2 [[color(2)]];
+};
+
+fragment W118Mrt3 fs_w118_mrt3_blend(W96VOut in [[stage_in]], constant W96MVP &u [[buffer(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.55f, 0.72f, 0.62f))), 0.0f);
+    float3 base = u.color.rgb * (0.28f + 0.72f * ndl);
+    W118Mrt3 o;
+    o.c0 = float4(base, 1.0f);
+    o.c1 = float4(base * 1.15f, 1.0f);
+    o.c2 = float4(base * 0.45f, 1.0f);
+    return o;
+}
+
+fragment float4 fs_w118_mrt3_comp(FSIn in [[stage_in]],
+                                  texture2d<float> t0 [[texture(0)]],
+                                  texture2d<float> t1 [[texture(1)]],
+                                  texture2d<float> t2 [[texture(2)]],
+                                  sampler smp [[sampler(0)]]) {
+    float3 c0 = t0.sample(smp, in.uv).rgb;
+    float3 c1 = t1.sample(smp, in.uv).rgb;
+    float3 c2 = t2.sample(smp, in.uv).rgb;
+    return float4(saturate(c0 * 0.45f + c1 * 0.35f + c2 * 0.30f), 1.0f);
+}
+
+// 04: Shadow map receiver using depth2d::sample_compare + depth2d::gather_compare
+struct W118ShadowUniforms {
+    float4x4 mvp;
+    float4x4 lightVP;
+    float4   color;
+};
+
+struct W118ShadowVOut {
+    float4 pos [[position]];
+    float3 world_nrm;
+    float4 light_clip;
+    float4 color;
+};
+
+vertex W118ShadowVOut vs_w118_shadow_recv(const device W96Vert *verts [[buffer(0)]],
+                                          constant W118ShadowUniforms &u [[buffer(1)]],
+                                          uint vid [[vertex_id]]) {
+    W96Vert v = verts[vid];
+    W118ShadowVOut o;
+    o.pos = u.mvp * float4(v.pos, 1.0f);
+    o.world_nrm = v.nrm;
+    o.light_clip = u.lightVP * float4(v.pos, 1.0f);
+    o.color = u.color;
+    return o;
+}
+
+fragment float4 fs_w118_shadow_recv(W118ShadowVOut in [[stage_in]],
+                                    depth2d<float> smap [[texture(0)]],
+                                    sampler scmp [[sampler(0)]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.55f, 0.85f, 0.45f))), 0.0f);
+    float3 lp = in.light_clip.xyz / max(in.light_clip.w, 1e-5f);
+    float2 suv = float2(lp.x * 0.5f + 0.5f, 0.5f - lp.y * 0.5f);
+    float refz = lp.z;
+    float vis = 1.0f;
+    if (suv.x > 0.02f && suv.x < 0.98f && suv.y > 0.02f && suv.y < 0.98f && refz > 0.0f && refz < 1.0f) {
+        float sc = smap.sample_compare(scmp, suv, refz);
+        float4 gc = smap.gather_compare(scmp, suv, refz);
+        vis = sc * 0.5f + (gc.x + gc.y + gc.z + gc.w) * 0.125f;
+    }
+    float3 c = in.color.rgb * (0.22f + 0.78f * ndl * (0.25f + 0.75f * vis));
+    return float4(saturate(c), 1.0f);
+}
