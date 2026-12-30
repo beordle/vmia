@@ -980,12 +980,16 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     const GuestMemory *memory = engine->host->memory;
     int literal_data;
     int immutable = page_is_immutable(engine, memory, unit, &literal_data);
-    int writable = guest_memory_piece_prefix(memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_WRITE) == FN_CODE_SIZE;
-    if (writable && engine->host->watch) shadow_watch_arm(&engine->watch, unit & ~(uint64_t)(FN_PAGE_SIZE - 1));
-    if (engine->host->protect_shared && engine->host->watch &&
-        guest_memory_piece_prefix(memory, (GuestAddress){unit}, 1, GUEST_SHARED) == 1 &&
-        shadow_watch_arm_shared(&engine->watch, unit))
-        return -1;
+    // An immutable unit already proved !(permissions & GUEST_WRITE) and (with protect_shared)
+    // !(permissions & GUEST_SHARED) across the entire FN_CODE_SIZE range in page_is_immutable().
+    if (!immutable) {
+        int writable = guest_memory_piece_prefix(memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_WRITE) == FN_CODE_SIZE;
+        if (writable && engine->host->watch) shadow_watch_arm(&engine->watch, unit & ~(uint64_t)(FN_PAGE_SIZE - 1));
+        if (engine->host->protect_shared && engine->host->watch &&
+            guest_memory_piece_prefix(memory, (GuestAddress){unit}, 1, GUEST_SHARED) == 1 &&
+            shadow_watch_arm_shared(&engine->watch, unit))
+            return -1;
+    }
 
     // The unit as it was translated before, found again by its source.
     const uint32_t *source = guest_memory_data(memory, unit);
@@ -1005,21 +1009,23 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     int shared = immutable && !gdb_rsp_active() && share_target_locked(engine, unit, &region);
     if (shared && (*out = share_adopt_locked(engine, unit, region, &head))) return 0;
 
-    // What the translation reads: a copy, as guest memory may change once the lock is let go; the
-    // snapshot of a unit the guest can write (AArch64ShadowPage.snapshot).
-    uint32_t *copy = malloc(FN_CODE_SIZE);
-    if (!copy) return -1;
+    // What the translation reads: a copy, as guest memory may change once the lock is let go.
+    // Immutable/shared pages never keep a snapshot, so copy onto the stack instead of malloc/free.
+    uint32_t stack_copy[FN_CODE_WORDS];
+    uint32_t *heap_copy = immutable ? NULL : malloc(FN_CODE_SIZE);
+    if (!immutable && !heap_copy) return -1;
+    uint32_t *copy = heap_copy ? heap_copy : stack_copy;
     memcpy(copy, source, FN_CODE_SIZE);
     ShadowCodeSpace *space = shared ? (state ? &state->shared_space : &engine->own_shared_space)
                                     : code_space_of(engine, state, immutable);
     if (shared && share_reserve_locked(engine, space, *need + SHARE_META_MAX)) {
         // The shared banks are full: the engine translates for itself from now on.
-        free(copy);
+        free(heap_copy);
         share_quit_locked(engine);
         return 1;
     }
     if (!shared && reserve_locked(engine, space, immutable, *need)) {
-        free(copy);
+        free(heap_copy);
         return -1;
     }
     CodeBank *bank = engine->spaces.banks[space->bank].owner;
@@ -1044,6 +1050,13 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     if (req.single_step) {
         req.immutable = 0;
         immutable = 0;
+        if (!heap_copy) {
+            heap_copy = malloc(FN_CODE_SIZE);
+            if (!heap_copy) return -1;
+            memcpy(heap_copy, stack_copy, FN_CODE_SIZE);
+            copy = heap_copy;
+            req.source = copy;
+        }
     }
     ShadowTranslation self;
     shadow_translation_begin(&engine->translations, &self, unit, unit, unit + FN_CODE_SIZE);
@@ -1058,18 +1071,18 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     if (shadow_translation_end(&engine->translations, &self, made <= 0 && shadow_code_space_good(&engine->spaces, space))) {
         if (!made) free_translation(&res);
         if (made > 0) *need = RESERVE_PAGE_BYTES;
-        free(copy);
+        free(heap_copy);
         return 1;
     }
     if (shared) {
-        free(copy);
+        free(heap_copy);
         if (made) return -1;
         return share_publish_locked(engine, space, unit, region, head, &res, digest, out);
     }
     AArch64ShadowPage *page = made ? NULL : shadow_slab_alloc(&engine->page_pool, sizeof(*page));
     if (!page) {
         if (!made) free_translation(&res);
-        free(copy);
+        free(heap_copy);
         return -1;
     }
 
@@ -1083,8 +1096,8 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     free(res.code);
     bank->filled += shadow_bytes;
     if (immutable) {
-        free(copy);
-        copy = NULL;
+        free(heap_copy);
+        heap_copy = NULL;
     }
 
     uint64_t gen = atomic_fetch_add_explicit(&engine->next_gen, 1, memory_order_acq_rel) + 1;
@@ -1092,7 +1105,7 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
         .guest_page = unit, .shadow_base = shadow_base,
         .shadow_bytes = shadow_bytes, .main_code_bytes = res.main_code_bytes,
         .stub_pcs = res.stub_pcs, .stub_pc_count = res.stub_pc_count,
-        .snapshot = copy, .immutable = immutable, .bank = bank,
+        .snapshot = heap_copy, .immutable = immutable, .bank = bank,
         .next_in_bank = atomic_load_explicit(&bank->pages, memory_order_relaxed),
     };
     memcpy(page->digest, digest, sizeof(page->digest));
