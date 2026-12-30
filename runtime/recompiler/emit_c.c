@@ -265,6 +265,32 @@ static uint32_t param_layout(const RcStack *st, const RcTypes *types, const RcRe
     return UINT32_MAX;
 }
 
+// The structure the function's result is declared an address of, or UINT32_MAX: what it returns is
+// an address of that structure wherever it returns something of which a structure is known, and
+// of no other.
+static uint32_t result_layout(const RcStack *st, const RcTypes *types, const RcRecords *records, size_t fi) {
+    const RcFuncStack *fs = &st->funcs[fi];
+    const RcFuncValues *fv = &st->v->funcs[fi];
+    const RcFunc *f = st->v->p->funcs[fi];
+    uint32_t r = UINT32_MAX, found = UINT32_MAX, layout;
+    for (uint32_t o = 0; o / 8 < st->words * 64 && r == UINT32_MAX; o += 8)
+        if (rc_stack_bit(fs->gives, o)) r = o;
+    if (!records || r == UINT32_MAX || (types && r == types->result && rc_types_gives(types, fi).bits != 64)) return UINT32_MAX;
+    size_t at = 0;
+    for (uint32_t bi = 0; bi < f->nblocks; ++bi) {
+        RcLeave leave;
+        if (!rc_stack_leave(st, fi, bi, &at, &leave) || !leave.callers) continue;
+        for (size_t t = 0; t < fv->slots.n; ++t) {
+            if (fv->slots.slots[t].offset != r || fv->slots.slots[t].bytes != 8 || fv->slots.slots[t].v128) continue;
+            RcValue w = fs->pre[(size_t)bi * fv->slots.n + t];
+            if (w == RC_NO_VALUE || !rc_records_value(records, fi, w, &layout)) continue;
+            if (found != UINT32_MAX && found != layout) return UINT32_MAX;
+            found = layout;
+        }
+    }
+    return found;
+}
+
 // ---- The reading form: a register's variables ---------------------------------------------------
 //
 // A register is as many variables as it holds unrelated things: its writers (the PUTs, and the
@@ -1093,7 +1119,10 @@ static void signature(FILE *out, const RcStack *st, const RcTypes *types, const 
     uint32_t r = UINT32_MAX;
     for (uint32_t o = 0; o / 8 < st->words * 64 && r == UINT32_MAX; o += 8)
         if (rc_stack_bit(fs->gives, o)) r = o;
-    fprintf(out, "%s f_%" PRIx64 "(", r == UINT32_MAX ? "void" : vector_at(st, r) ? "IrV128" : types && r == types->result ? rc_type_name(rc_types_gives(types, fi)) : "uint64_t", p->funcs[fi]->entry);
+    uint32_t gives = result_layout(st, types, records, fi);
+    if (gives != UINT32_MAX) fprintf(out, "struct s%" PRIu32 " *f_%" PRIx64 "(", gives, p->funcs[fi]->entry);
+    else
+        fprintf(out, "%s f_%" PRIx64 "(", r == UINT32_MAX ? "void" : vector_at(st, r) ? "IrV128" : types && r == types->result ? rc_type_name(rc_types_gives(types, fi)) : "uint64_t", p->funcs[fi]->entry);
     int n = 0;
     for (size_t at = 0; at < st->norder; ++at) {
         uint32_t o = st->order[at];
@@ -1130,7 +1159,10 @@ void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *ty
 
 static uint32_t result_of(const Ctx *c, const RcFuncStack *fs);
 // What a jump out of the function's result is, when it has one.
-static const char *reading_out(const Ctx *c) { return result_of(c, c->own) == UINT32_MAX ? "" : "return "; }
+static const char *reading_out(const Ctx *c) {
+    if (result_of(c, c->own) == UINT32_MAX) return "";
+    return result_layout(c->stack, c->types, c->records, c->fi) != UINT32_MAX ? "return (void *)" : "return ";
+}
 static int reading_vector(const Ctx *c) { return result_of(c, c->own) != UINT32_MAX && vector_at(c->stack, result_of(c, c->own)); }
 
 // ---- The reading form: arguments on the stack, and calls by address -----------------------------
@@ -1199,13 +1231,15 @@ static uint32_t program_result(const Ctx *c) {
 }
 
 // `x = ` for the register a call's result is left in. 1 when it opened a bracket for the call to close.
-static int call_into(const Ctx *c, const Slot *into) {
+// `gives`: the structure the callee's result is declared an address of, or UINT32_MAX.
+static int call_into(const Ctx *c, const Slot *into, uint32_t gives) {
     RcValue w = after_of(c, into);
     var(c, into, w);
     fputs(" = ", c->out);
-    if (var_layout(c, w) == UINT32_MAX) return 0;
-    fprintf(c->out, "S%" PRIu32 "(", var_layout(c, w));
-    return 1;
+    if (var_layout(c, w) == gives) return 0;
+    if (var_layout(c, w) == UINT32_MAX) fputs("(uint64_t)", c->out);
+    else fprintf(c->out, "S%" PRIu32 "(", var_layout(c, w));
+    return var_layout(c, w) != UINT32_MAX;
 }
 
 static void reading_call_by_address(const Ctx *c, IrValue target) {
@@ -1213,7 +1247,7 @@ static void reading_call_by_address(const Ctx *c, IrValue target) {
     FILE *out = c->out;
     uint32_t r = program_result(c);
     const Slot *into = r == UINT32_MAX || vector_at(st, r) ? NULL : slot_at(c, r);
-    int typed = into && c->call_result && c->call_result[c->bi] && call_into(c, into);
+    int typed = into && c->call_result && c->call_result[c->bi] && call_into(c, into, UINT32_MAX);
     fputs("rc_call(", out);
     lo(c, target);
     const RcSlots *vs = &c->values->slots;
@@ -1241,8 +1275,13 @@ static void reading_call(const Ctx *c, uint64_t target, int tail) {
     uint32_t r = result_of(c, fs);
     const Slot *into = r == UINT32_MAX ? NULL : slot_at(c, r);
     int typed = 0;
-    if (tail) fputs(r == UINT32_MAX ? "" : "return ", out);
-    else if (into) typed = call_into(c, into);
+    if (tail && r != UINT32_MAX) {
+        uint32_t own = result_layout(c->stack, c->types, c->records, c->fi), its = result_layout(c->stack, c->types, c->records, fi);
+        fputs("return ", out);
+        if (own != its && own != UINT32_MAX) fprintf(out, "S%" PRIu32 "(", own), typed = 1;
+        else if (own != its) fputs("(uint64_t)", out);
+    }
+    else if (into) typed = call_into(c, into, result_layout(c->stack, c->types, c->records, fi));
     fprintf(out, "f_%" PRIx64 "(", target);
     int n = 0;
     for (size_t at = 0; at < c->stack->norder; ++at) {
@@ -1279,8 +1318,14 @@ static void reading_return(const Ctx *c) {
     uint32_t r = result_of(c, c->own);
     const Slot *s = r == UINT32_MAX ? NULL : slot_at(c, r);
     if (r == UINT32_MAX) fputs("return;", c->out);
-    else if (s) fputs("return ", c->out), var_number(c, s, end_of(c, s)), fputs(";", c->out);
-    else fprintf(c->out, "return rc_entry%s(%s, %" PRIu32 ");", vector_at(c->stack, r) ? "_vector" : "", register_name(c, r), r);
+    else if (s) {
+        uint32_t gives = result_layout(c->stack, c->types, c->records, c->fi);
+        fputs("return ", c->out);
+        if (gives == UINT32_MAX) var_number(c, s, end_of(c, s));
+        else if (var_layout(c, end_of(c, s)) == gives) var(c, s, end_of(c, s));
+        else fprintf(c->out, "S%" PRIu32 "(", gives), var(c, s, end_of(c, s)), fputs(")", c->out);
+        fputs(";", c->out);
+    } else fprintf(c->out, "return rc_entry%s(%s, %" PRIu32 ");", vector_at(c->stack, r) ? "_vector" : "", register_name(c, r), r);
 }
 
 static void go(const Ctx *c, uint64_t pc, unsigned hint) {
@@ -1909,7 +1954,7 @@ static void terminator(const Ctx *c) {
                     lo(c, t->target);
                     fputs(") {\n    default: ", out);
                 }
-                fprintf(out, "%s%s(", t->hint == IR_HINT_CALL ? "rc_call" : reading_out(c)[0] ? "return rc_jump" : "rc_jump",
+                fprintf(out, "%s%s(", t->hint == IR_HINT_CALL ? "rc_call" : reading_out(c)[0] ? (reading_out(c)[7] ? "return (void *)rc_jump" : "return rc_jump") : "rc_jump",
                         t->hint != IR_HINT_CALL && reading_vector(c) ? "_vector" : "");
                 lo(c, t->target);
                 fputs(cases && !reading_out(c)[0] ? "); return;" : ");", out);
