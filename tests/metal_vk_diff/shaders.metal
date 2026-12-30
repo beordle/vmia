@@ -44172,3 +44172,171 @@ kernel void cs_w108_tg_struct_and_fatomic_cs(const device W108MixRec *src [[buff
     out[lid * 2u + 0u] = sh[lid].u.x ^ (sh[lid].u.y << 8u) ^ (sh[lid].u.z << 16u);
     out[lid * 2u + 1u] = uint(round((sh[lid].f.x + sh[lid].f.y) * 16.0f)) + (sum16 << 16u);
 }
+
+// ============================================================================
+// Wave 109: P0 #2 — 6/8-MRT PBR G-Buffer + Dynamic >16 PSO Variant Cache (+6 tests)
+// ============================================================================
+
+// 01: 6-attachment PBR G-Buffer + Deferred Lighting Composite
+struct W109Gbuf6 {
+    float4 albedo   [[color(0)]];
+    float4 normal   [[color(1)]];
+    float4 worldPos [[color(2)]];
+    float4 rma      [[color(3)]];
+    float4 emissive [[color(4)]];
+    float4 extra    [[color(5)]];
+};
+
+fragment W109Gbuf6 fs_w109_mrt6_gbuf(W96VOut in [[stage_in]]) {
+    float3 N = normalize(in.world_nrm);
+    W109Gbuf6 o;
+    o.albedo   = float4(in.color.rgb, 1.0f);
+    o.normal   = float4(N * 0.5f + 0.5f, 1.0f);
+    o.worldPos = float4(in.world_pos, 1.0f);
+    o.rma      = float4(0.35f, 0.25f + 0.4f * in.uv.x, 0.9f, 1.0f);
+    o.emissive = float4(0.18f * in.uv.x, 0.08f * in.uv.y, 0.28f * (1.0f - in.uv.x), 1.0f);
+    o.extra    = float4(saturate(in.uv.x), saturate(in.uv.y), 0.75f, 1.0f);
+    return o;
+}
+
+fragment float4 fs_w109_mrt6_defer(VOut in [[stage_in]],
+                                   texture2d<float> t0 [[texture(0)]],
+                                   texture2d<float> t1 [[texture(1)]],
+                                   texture2d<float> t2 [[texture(2)]],
+                                   texture2d<float> t3 [[texture(3)]],
+                                   texture2d<float> t4 [[texture(4)]],
+                                   texture2d<float> t5 [[texture(5)]],
+                                   sampler s [[sampler(0)]]) {
+    float4 alb = t0.sample(s, in.uv);
+    float4 nrm = t1.sample(s, in.uv);
+    float4 wpos = t2.sample(s, in.uv);
+    float4 rma = t3.sample(s, in.uv);
+    float4 emi = t4.sample(s, in.uv);
+    float4 ext = t5.sample(s, in.uv);
+    if (ext.z < 0.1f) return float4(0.05f, 0.07f, 0.12f, 1.0f);
+    float3 N = normalize(nrm.xyz * 2.0f - 1.0f);
+    float3 L = normalize(float3(0.55f, 0.78f, 0.45f));
+    float3 V = normalize(float3(2.7f, 2.2f, 3.4f) - wpos.xyz);
+    float3 H = normalize(L + V);
+    float ndl = max(dot(N, L), 0.0f);
+    float spec = pow(max(dot(N, H), 0.0f), mix(8.0f, 48.0f, 1.0f - rma.x)) * (0.25f + 0.5f * rma.y);
+    float3 c = alb.rgb * (0.18f + 0.82f * ndl) * rma.z + float3(spec) + emi.rgb * ext.z;
+    return float4(saturate(c), 1.0f);
+}
+
+// 02 & 03: Full 8-attachment MRT G-Buffer + 4x2 mosaic visualizer
+struct W109Gbuf8 {
+    float4 c0 [[color(0)]];
+    float4 c1 [[color(1)]];
+    float4 c2 [[color(2)]];
+    float4 c3 [[color(3)]];
+    float4 c4 [[color(4)]];
+    float4 c5 [[color(5)]];
+    float4 c6 [[color(6)]];
+    float4 c7 [[color(7)]];
+};
+
+fragment W109Gbuf8 fs_w109_mrt8_gbuf(W96VOut in [[stage_in]]) {
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.5f, 0.8f, 0.4f))), 0.0f);
+    W109Gbuf8 o;
+    o.c0 = float4(0.95f * ndl + 0.1f, 0.25f, 0.20f, 1.0f);
+    o.c1 = float4(N * 0.5f + 0.5f, 1.0f);
+    o.c2 = float4(saturate(in.uv.x), saturate(in.uv.y), 0.0f, 1.0f);
+    o.c3 = float4(saturate(ndl * 0.85f + 0.15f), 0.0f, 0.0f, 1.0f);
+    o.c4 = float4(0.20f, 0.85f * ndl + 0.12f, 0.35f, 1.0f);
+    o.c5 = float4(0.25f, 0.45f, 0.95f * ndl + 0.12f, 1.0f);
+    o.c6 = float4(0.92f * ndl + 0.1f, 0.78f * ndl + 0.1f, 0.18f, 1.0f);
+    o.c7 = float4(0.85f * ndl + 0.1f, 0.25f, 0.90f * ndl + 0.1f, 1.0f);
+    return o;
+}
+
+fragment float4 fs_w109_mrt8_mosaic(VOut in [[stage_in]],
+                                    texture2d<float> t0 [[texture(0)]],
+                                    texture2d<float> t1 [[texture(1)]],
+                                    texture2d<float> t2 [[texture(2)]],
+                                    texture2d<float> t3 [[texture(3)]],
+                                    texture2d<float> t4 [[texture(4)]],
+                                    texture2d<float> t5 [[texture(5)]],
+                                    texture2d<float> t6 [[texture(6)]],
+                                    texture2d<float> t7 [[texture(7)]],
+                                    sampler s [[sampler(0)]]) {
+    int col = clamp(int(floor(in.uv.x * 4.0f)), 0, 3);
+    int row = clamp(int(floor(in.uv.y * 2.0f)), 0, 1);
+    float2 suv = float2(fract(in.uv.x * 4.0f), fract(in.uv.y * 2.0f));
+    int idx = row * 4 + col;
+    if (idx == 0) return float4(saturate(t0.sample(s, suv).rgb), 1.0f);
+    if (idx == 1) return float4(saturate(t1.sample(s, suv).rgb), 1.0f);
+    if (idx == 2) { float2 v = t2.sample(s, suv).rg; return float4(saturate(v.x), saturate(v.y), 0.35f, 1.0f); }
+    if (idx == 3) { float r = t3.sample(s, suv).r; return float4(r, r * 0.8f, 0.4f, 1.0f); }
+    if (idx == 4) return float4(saturate(t4.sample(s, suv).rgb), 1.0f);
+    if (idx == 5) return float4(saturate(t5.sample(s, suv).rgb), 1.0f);
+    if (idx == 6) return float4(saturate(t6.sample(s, suv).rgb), 1.0f);
+    return float4(saturate(t7.sample(s, suv).rgb), 1.0f);
+}
+
+// 04: 6-attachment MRT with uint attachment at color(5) + custom depth(any)
+struct W109Gbuf6Uint {
+    float4 c0 [[color(0)]];
+    float4 c1 [[color(1)]];
+    float4 c2 [[color(2)]];
+    float4 c3 [[color(3)]];
+    float4 c4 [[color(4)]];
+    uint   id [[color(5)]];
+    float  dp [[depth(any)]];
+};
+
+fragment W109Gbuf6Uint fs_w109_mrt6_uint_depth(W96VOut in [[stage_in]],
+                                               constant float4 &tag [[buffer(0)]]) {
+    W109Gbuf6Uint o;
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.5f, 0.8f, 0.45f))), 0.0f);
+    o.c0 = float4(in.color.rgb * (0.25f + 0.75f * ndl), 1.0f);
+    o.c1 = float4(N * 0.5f + 0.5f, 1.0f);
+    o.c2 = float4(in.uv, 0.5f, 1.0f);
+    o.c3 = float4(ndl, 0.5f, 1.0f - ndl, 1.0f);
+    o.c4 = float4(tag.rgb, 1.0f);
+    o.id = uint(tag.w);
+    o.dp = clamp(in.pos.z + 0.02f, 0.0f, 1.0f);
+    return o;
+}
+
+fragment float4 fs_w109_mrt6_uint_vis(VOut in [[stage_in]],
+                                      texture2d<float> c0 [[texture(0)]],
+                                      texture2d<float> c4 [[texture(1)]],
+                                      texture2d<uint>  idTex [[texture(2)]],
+                                      sampler s [[sampler(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 64.0f), 63u), min(uint(in.uv.y * 64.0f), 63u));
+    uint id = idTex.read(p).r;
+    if (id == 0u) return float4(0.05f, 0.07f, 0.12f, 1.0f);
+    float3 a = c0.sample(s, in.uv).rgb;
+    float3 b = c4.sample(s, in.uv).rgb;
+    return float4(saturate(a * 0.6f + b * 0.3f + float3(float(id & 7u) * 0.08f, 0.0f, 0.0f)), 1.0f);
+}
+
+// 05: Dynamic >16 PSO DS-variant stress (quad tiles with distinct DS/cull/stencil states)
+struct W109TileU {
+    float4 rect; // x0, y0, x1, y1
+    float4 col;  // r, g, b, z
+};
+
+vertex float4 vs_w109_tile(constant W109TileU &u [[buffer(0)]], uint vid [[vertex_id]]) {
+    float2 q[6] = {{0,0},{1,0},{0,1},{1,0},{1,1},{0,1}};
+    float x = mix(u.rect.x, u.rect.z, q[vid].x);
+    float y = mix(u.rect.y, u.rect.w, q[vid].y);
+    return float4(x, y, u.col.w, 1.0f);
+}
+
+fragment float4 fs_w109_tile(constant W109TileU &u [[buffer(0)]]) {
+    return float4(u.col.rgb, 1.0f);
+}
+
+// 06: Compute >16 workgroup-size variants on a single PSO
+kernel void cs_w109_wg_variant(device uint *out [[buffer(0)]],
+                               constant uint &slot [[buffer(1)]],
+                               uint lid [[thread_position_in_threadgroup]],
+                               uint tpg [[threads_per_threadgroup]]) {
+    if (lid == 0u) {
+        out[slot] = tpg * 100u + slot;
+    }
+}
