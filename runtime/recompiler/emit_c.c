@@ -32,11 +32,117 @@ static const char *refusal(const RcFunc *f) {
     return NULL;
 }
 
+// ---- Slots --------------------------------------------------------------------------------------
+//
+// A slot is a range of the guest's state that GETs and PUTs of the function name: a register, a
+// flag. At RC_LEVEL_LOCALS a slot is a C variable when every GET and PUT that touches any of its
+// bytes names exactly that range, as one kind (integer or vector), and it is not the program
+// counter (which leaving writes); other ranges stay bytes of the state. The variables hold the
+// state's bytes between RC_IN (reads them all) and RC_OUT (writes back those the function
+// writes): RC_IN where the function is entered, RC_OUT where it leaves, and RC_OUT before and
+// RC_IN after an operation that may read or write the state on its own (CALL, CALL_IF,
+// LOAD_STATE, STORE_STATE).
+
+typedef struct Slot {
+    uint32_t offset, bytes;
+    uint8_t v128, local, written;
+    char name[24];
+} Slot;
+
 typedef struct Ctx {
     FILE *out;
     const RcFunc *f;
     const IrBlock *b;
+    Slot *slots; // sorted by offset, then bytes; NULL at RC_LEVEL_STATE
+    size_t nslots;
 } Ctx;
+
+static Slot *slot_find(const Ctx *c, uint32_t offset, uint32_t bytes) {
+    for (size_t i = 0; i < c->nslots; ++i)
+        if (c->slots[i].offset == offset && c->slots[i].bytes == bytes) return &c->slots[i];
+    return NULL;
+}
+
+// The variable of a GET's or PUT's range, or NULL when it is bytes of the state.
+static const Slot *slot_local(const Ctx *c, const IrOp *op) {
+    IrType ty = (IrType)(op->op == IR_GET ? op->ty : op->sty);
+    Slot *s = c->slots ? slot_find(c, (uint32_t)op->imm, ir_type_bytes(ty)) : NULL;
+    return s && s->local ? s : NULL;
+}
+
+static int is_identifier(const char *s) {
+    if (!s || !*s || (*s >= '0' && *s <= '9')) return 0;
+    for (; *s; ++s)
+        if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || (*s >= '0' && *s <= '9') || *s == '_')) return 0;
+    return 1;
+}
+
+// 0, or -1 without memory.
+static int slots_build(Ctx *c) {
+    const RcFunc *f = c->f;
+    size_t cap = 0;
+    for (size_t i = 0; i < f->nblocks; ++i) {
+        const IrBlock *b = f->blocks[i];
+        for (uint32_t k = 0; k < b->nops; ++k) {
+            const IrOp *op = &b->ops[k];
+            if (op->op != IR_GET && op->op != IR_PUT) continue;
+            IrType ty = (IrType)(op->op == IR_GET ? op->ty : op->sty);
+            uint32_t offset = (uint32_t)op->imm, bytes = ir_type_bytes(ty);
+            Slot *s = slot_find(c, offset, bytes);
+            if (!s) {
+                if (c->nslots == cap) {
+                    cap = cap ? cap * 2 : 32;
+                    Slot *p = realloc(c->slots, cap * sizeof *p);
+                    if (!p) return -1;
+                    c->slots = p;
+                }
+                s = &c->slots[c->nslots++];
+                *s = (Slot){.offset = offset, .bytes = bytes, .v128 = ty == IR_V128, .local = 1};
+            }
+            if (s->v128 != (ty == IR_V128)) s->local = 0;
+            if (op->op == IR_PUT) s->written = 1;
+        }
+    }
+    uint32_t pc = f->guest->pc_offset;
+    for (size_t i = 0; i < c->nslots; ++i) {
+        Slot *s = &c->slots[i];
+        if (s->offset < pc + 8 && pc < s->offset + s->bytes) s->local = 0;
+        for (size_t k = 0; k < c->nslots; ++k) {
+            const Slot *o = &c->slots[k];
+            if (k != i && s->offset < o->offset + o->bytes && o->offset < s->offset + s->bytes) s->local = 0;
+        }
+        // The guest's name for the slot where it has one for exactly this range's start; the same
+        // start with another size cannot be a variable too (they overlap), so names are distinct.
+        const char *name = f->guest->slot_name ? f->guest->slot_name(s->offset) : NULL;
+        if (is_identifier(name) && strlen(name) + 3 < sizeof s->name) snprintf(s->name, sizeof s->name, "r_%s", name);
+        else snprintf(s->name, sizeof s->name, "r_%" PRIu32, s->offset);
+    }
+    return 0;
+}
+
+// The function's variables, RC_IN and RC_OUT.
+static void slots_declare(const Ctx *c) {
+    FILE *out = c->out;
+    for (size_t i = 0; i < c->nslots; ++i)
+        if (c->slots[i].local) fprintf(out, "    %s %s;\n", c->slots[i].v128 ? "IrV128" : "uint64_t", c->slots[i].name);
+    fputs("#define RC_IN() do {", out);
+    for (size_t i = 0; i < c->nslots; ++i) {
+        const Slot *s = &c->slots[i];
+        if (!s->local) continue;
+        if (s->v128) fprintf(out, " %s = rc_load_v128(st + %" PRIu32 ");", s->name, s->offset);
+        else fprintf(out, " %s = rc_load(st + %" PRIu32 ", %" PRIu32 ");", s->name, s->offset, s->bytes);
+    }
+    fputs(" } while (0)\n#define RC_OUT() do {", out);
+    for (size_t i = 0; i < c->nslots; ++i) {
+        const Slot *s = &c->slots[i];
+        if (!s->local || !s->written) continue;
+        if (s->v128) fprintf(out, " rc_store_v128(st + %" PRIu32 ", %s);", s->offset, s->name);
+        else fprintf(out, " rc_store(st + %" PRIu32 ", %s, %" PRIu32 ");", s->offset, s->name, s->bytes);
+    }
+    fputs(" } while (0)\n    RC_IN();\n", out);
+}
+
+static const char *out_(const Ctx *c) { return c->slots ? "RC_OUT(); " : ""; }
 
 // Operand v as an integer (the low lane of a vector), and as a vector.
 static void lo(const Ctx *c, IrValue v) {
@@ -185,7 +291,7 @@ static void go(const Ctx *c, uint64_t pc, unsigned hint) {
         fprintf(c->out, "goto L_%" PRIx64 ";", pc);
         return;
     }
-    fputs("{ ", c->out);
+    fprintf(c->out, "{ %s", out_(c));
     if (hint) fprintf(c->out, "env->exit.hint = %u; ", hint);
     fprintf(c->out, "rc_leave(env, IR_EXIT_JUMP, UINT64_C(0x%" PRIx64 ")); return; }", pc);
 }
@@ -201,13 +307,13 @@ static void access(const Ctx *c, uint32_t k, unsigned bytes, int write) {
     if (op->aux & IR_MEM_ALIGNED) {
         fputs("    if (", c->out);
         lo(c, op->a);
-        fprintf(c->out, " & %uu) { rc_leave_fault(env, IR_FAULT_GENERAL, %d, %d, UINT64_C(0x%" PRIx64 "), ", bytes - 1,
-                write, stack, pc);
+        fprintf(c->out, " & %uu) { %src_leave_fault(env, IR_FAULT_GENERAL, %d, %d, UINT64_C(0x%" PRIx64 "), ", bytes - 1,
+                out_(c), write, stack, pc);
         lo(c, op->a);
         fputs("); return; }\n", c->out);
     }
-    fprintf(c->out, "    if (!p%" PRIu32 ") { rc_leave_fault(env, IR_FAULT_MAPERR, %d, %d, UINT64_C(0x%" PRIx64 "), ", k,
-            write, stack, pc);
+    fprintf(c->out, "    if (!p%" PRIu32 ") { %src_leave_fault(env, IR_FAULT_MAPERR, %d, %d, UINT64_C(0x%" PRIx64 "), ", k,
+            out_(c), write, stack, pc);
     lo(c, op->a);
     fputs("); return; }\n", c->out);
 }
@@ -220,10 +326,25 @@ static void operation(const Ctx *c, uint32_t k) {
     case IR_NOP: return;
     case IR_GET:
         define(c, k);
+        if (slot_local(c, op)) {
+            fprintf(out, "%s;\n", slot_local(c, op)->name);
+            return;
+        }
         if (ty == IR_V128) fprintf(out, "rc_load_v128(st + %" PRIu64 ");\n", op->imm);
         else fprintf(out, "rc_load(st + %" PRIu64 ", %u);\n", op->imm, ir_type_bytes(ty));
         return;
     case IR_PUT:
+        if (slot_local(c, op)) {
+            fprintf(out, "    %s = ", slot_local(c, op)->name);
+            if (sty == IR_V128) {
+                vec(c, op->a);
+                fputs(";\n", out);
+            } else {
+                lo(c, op->a);
+                fprintf(out, " & ir_mask(%s);\n", type_id(sty));
+            }
+            return;
+        }
         if (sty == IR_V128) {
             fprintf(out, "    rc_store_v128(st + %" PRIu64 ", ", op->imm);
             vec(c, op->a);
@@ -237,6 +358,7 @@ static void operation(const Ctx *c, uint32_t k) {
     case IR_CALL: case IR_CALL_IF: {
         uint32_t id = helper_index(c->f->guest, (const IrHelper *)(uintptr_t)op->imm);
         IrType rty = ty == IR_VOID ? IR_I64 : ty;
+        if (c->slots) fputs("    RC_OUT();\n", out);
         if (ty != IR_VOID) define(c, k);
         else fputs("    (void)", out);
         if (ty == IR_V128) fputs("(IrV128){", out);
@@ -259,6 +381,7 @@ static void operation(const Ctx *c, uint32_t k) {
         }
         fprintf(out, ") & ir_mask(%s)", type_id(rty));
         fputs(ty == IR_V128 ? ", 0};\n" : ";\n", out);
+        if (c->slots) fputs("    RC_IN();\n", out);
         return;
     }
     case IR_EXIT_IF: {
@@ -268,8 +391,8 @@ static void operation(const Ctx *c, uint32_t k) {
         if (op->aux == IR_TRAP_NONE) {
             go(c, op->imm, 0);
         } else {
-            fprintf(out, "{ rc_leave_trap(env, %u, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64 ")); return; }",
-                    (unsigned)op->aux, c->b->insn_pc[op->insn], op->imm);
+            fprintf(out, "{ %src_leave_trap(env, %u, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64 ")); return; }",
+                    out_(c), (unsigned)op->aux, c->b->insn_pc[op->insn], op->imm);
         }
         fputs("\n", out);
         return;
@@ -309,11 +432,14 @@ static void operation(const Ctx *c, uint32_t k) {
         fprintf(out, ", %u) & ir_mask(%s);\n", ir_type_bytes(ty), type_id(ty));
         return;
     case IR_LOAD_STATE:
+        if (c->slots) fputs("    RC_OUT();\n", out);
         access(c, k, ir_state_span_bytes(op->imm), 0);
         fprintf(out, "    memcpy(st + %" PRIu32 ", p%" PRIu32 ", %" PRIu32 ");\n", ir_state_span_offset(op->imm), k,
                 ir_state_span_bytes(op->imm));
+        if (c->slots) fputs("    RC_IN();\n", out);
         return;
     case IR_STORE_STATE:
+        if (c->slots) fputs("    RC_OUT();\n", out);
         if (op->b != IR_NONE) {
             fputs("    if (", out);
             lo(c, op->b);
@@ -361,10 +487,10 @@ static void terminator(const Ctx *c) {
         fprintf(out, "; hint = %u; goto dispatch;", (unsigned)t->hint);
         break;
     case IR_TERM_SYSCALL:
-        fprintf(out, "rc_leave(env, IR_EXIT_SYSCALL, UINT64_C(0x%" PRIx64 ")); return;", t->pc);
+        fprintf(out, "%src_leave(env, IR_EXIT_SYSCALL, UINT64_C(0x%" PRIx64 ")); return;", out_(c), t->pc);
         break;
     case IR_TERM_TRAP:
-        fprintf(out, "rc_leave_trap(env, %u, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64 ")); return;",
+        fprintf(out, "%src_leave_trap(env, %u, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64 ")); return;", out_(c),
                 (unsigned)t->trap, t->pc, t->info);
         break;
     default:
@@ -374,10 +500,13 @@ static void terminator(const Ctx *c) {
     fputs("\n", out);
 }
 
-void rc_emit_c_begin(RcEmitC *e, FILE *out) {
+void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level) {
     memset(e, 0, sizeof *e);
     e->out = out;
-    fputs("// Written by the recompiler (runtime/recompiler/emit_c.c): level 0.\n"
+    e->level = level;
+    fprintf(out, "// Written by the recompiler (runtime/recompiler/emit_c.c): %s.\n",
+            level == RC_LEVEL_LOCALS ? "registers in variables" : "registers in the state");
+    fputs(
           "#include \"recompiler/emitted.h\"\n\n"
           "static inline int rc_v128_eq(IrV128 a, IrV128 b) { return a.lo == b.lo && a.hi == b.hi; }\n"
           "static inline IrV128 rc_v128_of_u64(uint64_t x) { return (IrV128){x, 0}; }\n"
@@ -407,16 +536,24 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, char *why, size_t why_size) 
         e->cap = cap;
     }
     FILE *out = e->out;
-    Ctx c = {out, f, NULL};
+    Ctx c = {.out = out, .f = f};
+    if (e->level == RC_LEVEL_LOCALS && slots_build(&c)) {
+        free(c.slots);
+        e->failed = 1;
+        snprintf(why, why_size, "out of memory");
+        return -1;
+    }
     fprintf(out, "static const uint64_t rc_blocks_%" PRIx64 "[] = {", f->entry);
     for (size_t i = 0; i < f->nblocks; ++i) fprintf(out, "%sUINT64_C(0x%" PRIx64 ")", i ? ", " : "", f->blocks[i]->pc);
     fprintf(out, "};\n\nstatic void rc_fn_%" PRIx64 "(RcEnv *env, uint64_t pc) {\n", f->entry);
     // An indirect jump goes through the switch: to a block of the function, or out with its hint.
     fputs("    unsigned char *const st = env->state;\n    unsigned hint = 0;\n"
-          "    memset(&env->exit, 0, sizeof env->exit);\ndispatch:\n    switch (pc) {\n", out);
+          "    memset(&env->exit, 0, sizeof env->exit);\n", out);
+    if (c.slots) slots_declare(&c);
+    fputs("dispatch:\n    switch (pc) {\n", out);
     for (size_t i = 0; i < f->nblocks; ++i)
         fprintf(out, "    case UINT64_C(0x%" PRIx64 "): goto L_%" PRIx64 ";\n", f->blocks[i]->pc, f->blocks[i]->pc);
-    fputs("    default: env->exit.hint = (uint8_t)hint; rc_leave(env, IR_EXIT_JUMP, pc); return;\n    }\n", out);
+    fprintf(out, "    default: %senv->exit.hint = (uint8_t)hint; rc_leave(env, IR_EXIT_JUMP, pc); return;\n    }\n", out_(&c));
     for (size_t i = 0; i < f->nblocks; ++i) {
         c.b = f->blocks[i];
         fprintf(out, "L_%" PRIx64 ": {\n", c.b->pc);
@@ -431,7 +568,8 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, char *why, size_t why_size) 
         terminator(&c);
         fputs("}\n", out);
     }
-    fputs("}\n\n", out);
+    fputs(c.slots ? "#undef RC_IN\n#undef RC_OUT\n}\n\n" : "}\n\n", out);
+    free(c.slots);
     e->entries[e->nentries++] = f->entry;
     if (ferror(out)) e->failed = 1;
     return 0;

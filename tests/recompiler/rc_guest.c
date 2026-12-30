@@ -2,7 +2,8 @@
 // it called as level-0 C (runtime/recompiler), and runs it again with that C compiled, each run of
 // compiled code first checked against the interpreter (refactor/63-recompiler.md, section 0.4).
 //
-//   rc_guest emit OUT.c ELF [ARG...]         run interpreted; write the called functions' C
+//   rc_guest emit LEVEL OUT.c ELF [ARG...]   run interpreted; write the called functions' C at
+//                                            LEVEL: 0 registers in the state, 1 in variables
 //   rc_guest run LIB.so COMPARE ELF [ARG...] run with the compiled functions of LIB.so; compare the
 //                                            first COMPARE runs that start at each block
 //   rc_guest interp ELF [ARG...]             run interpreted
@@ -52,6 +53,7 @@ static uint8_t *called;    // addresses a call went to
 static uint32_t *owner;    // by address: 1 + the emitted function a block there belongs to
 static uint32_t *compared; // by address: comparisons that started there
 static const char *emit_path;
+static RcLevel emit_level;
 static uint32_t *interpreted; // by address: times the block there was interpreted
 static const RcEmitted *emitted;
 static size_t emitted_count;
@@ -387,7 +389,7 @@ static void emit_functions(const char *path) {
     size_t written = 0, refused = 0, nblocks = 0;
     RcSource source = {NULL, lift, jump_targets};
     if (!out) die("cannot write the C", 0);
-    rc_emit_c_begin(&e, out);
+    rc_emit_c_begin(&e, out, emit_level);
     for (uint64_t pc = text0; pc < text1; ++pc) {
         if (!called[pc - text0]) continue;
         RcFunc f;
@@ -413,16 +415,17 @@ static void emit_functions(const char *path) {
 int main(int argc, char **argv) {
     uint32_t compare_runs = 0;
     int first;
-    if (argc >= 4 && !strcmp(argv[1], "emit")) {
-        emit_path = argv[2];
-        first = 3;
+    if (argc >= 5 && !strcmp(argv[1], "emit") && (!strcmp(argv[2], "0") || !strcmp(argv[2], "1"))) {
+        emit_level = argv[2][0] == '1' ? RC_LEVEL_LOCALS : RC_LEVEL_STATE;
+        emit_path = argv[3];
+        first = 4;
     } else if (argc >= 5 && !strcmp(argv[1], "run")) {
         compare_runs = (uint32_t)strtoul(argv[3], NULL, 10);
         first = 4;
     } else if (argc >= 3 && !strcmp(argv[1], "interp")) {
         first = 2;
     } else {
-        fprintf(stderr, "usage: rc_guest emit OUT.c ELF [ARG...] | run LIB.so COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
+        fprintf(stderr, "usage: rc_guest emit 0|1 OUT.c ELF [ARG...] | run LIB.so COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
         return 2;
     }
     load(argv[first], argc - first, argv + first);
