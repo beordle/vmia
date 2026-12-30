@@ -111,6 +111,16 @@ static void darwin_mach_stats_note(KernelTask *task, const uint64_t args[8], int
 
 static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]);
 
+static int darwin_is_mach_vm_rpc_id(uint32_t id) {
+    switch (id) {
+    case 4801: case 4802: case 4803: case 4807: case 4808: case 4809: case 4810: case 4812:
+    case 4815: case 4816: case 4818: case 4820: case 4822: case 4823: case 4826: case 4828:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 int darwin_mach_rpc_try_fast(KernelTask *task, const uint64_t args[8], int *out_ret) {
     if (args[1] & UINT64_C(0x100000000)) return 0; // vector mach_msg2
     const uint32_t options = (uint32_t)args[1];
@@ -146,6 +156,16 @@ int darwin_mach_rpc_try_fast(KernelTask *task, const uint64_t args[8], int *out_
                 if (linux_syscall_stats_period()) darwin_mach_stats_note(task, args, ret, 0xff);
                 return 1;
             }
+        }
+        // Fast path 3: synchronous mach_vm_* MIG RPCs to DARWIN_TASK_SELF (never touch abi_lock state).
+        const uint32_t bits = (uint32_t)args[2] | ((uint32_t)args[5] ? 0x80000000u : 0u);
+        if (darwin_is_mach_vm_rpc_id(id) && local && local == receive &&
+            !(bits & 0x80000000u) && (bits & 255u) == MACH_COPY_SEND &&
+            __atomic_load_n(&state->receive_port_cache[(local >> 2) & 31u], __ATOMIC_ACQUIRE) == local) {
+            int ret = darwin_mach_vm_rpc(task, args[0], args[0], local, id, sent, capacity);
+            *out_ret = ret;
+            if (linux_syscall_stats_period()) darwin_mach_stats_note(task, args, ret, 0xff);
+            return 1;
         }
     }
     return 0;
@@ -957,11 +977,15 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
         return darwin_remap_rpc(task, darwin, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 4817)
         return darwin_make_entry_rpc(task, darwin, send_address, receive_address, local, sent, capacity);
-    if (destination == DARWIN_TASK_SELF && (id == 4801 || id == 4802 || id == 4803 || id == 4807 ||
-                                            id == 4808 || id == 4809 || id == 4810 || id == 4812 ||
-                                            id == 4815 || id == 4816 || id == 4818 || id == 4820 ||
-                                            id == 4822 || id == 4823 || id == 4826 || id == 4828))
-        return darwin_mach_vm_rpc(task, send_address, receive_address, local, id, sent, capacity);
+    if (destination == DARWIN_TASK_SELF && darwin_is_mach_vm_rpc_id(id)) {
+        if (reply && reply->kind == DARWIN_PORT_RECEIVE)
+            __atomic_store_n(&state->receive_port_cache[(local >> 2) & 31u], local, __ATOMIC_RELEASE);
+        int relock = kernel_darwin_thread(task)->abi_lock_held && state->abi_lock_ready;
+        if (relock) kernel_darwin_abi_unlock(task->process);
+        int vm_ret = darwin_mach_vm_rpc(task, send_address, receive_address, local, id, sent, capacity);
+        if (relock) kernel_darwin_abi_lock(task->process);
+        return vm_ret;
+    }
     if (destination == DARWIN_TASK_SELF && (id == 8000 || id == 8001))
         return darwin_restartable_rpc(task, darwin, args[0], local, id, sent, capacity);
     if (destination == DARWIN_HOST_SELF && state->host_refs) {

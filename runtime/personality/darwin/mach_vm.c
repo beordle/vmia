@@ -11,12 +11,19 @@
 
 // The region that holds addr, or the next one above it. The mappings the kernel owns (the
 // commpage) are not in the task's map.
-static int darwin_vm_region_find(const GuestMemory *memory, uint64_t addr, GuestRegion *out) {
+static int darwin_vm_region_find(KernelTask *task, const GuestMemory *memory, uint64_t addr, GuestRegion *out) {
+    unsigned held = task->locks_held;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int found = 0;
     while (mm_region_at_or_after(memory, addr, out)) {
-        if (!(out->permissions & GUEST_PERMANENT)) return 1;
+        if (!(out->permissions & GUEST_PERMANENT)) {
+            found = 1;
+            break;
+        }
         addr = out->start.value + out->size;
     }
-    return 0;
+    kernel_lock_narrow(task, held);
+    return found;
 }
 
 int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
@@ -34,7 +41,7 @@ int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
         memcpy(&flavor, req + 40, 4);
         memcpy(&count, req + 44, 4);
         GuestRegion best;
-        if (!darwin_vm_region_find(memory, addr, &best)) {
+        if (!darwin_vm_region_find(task, memory, addr, &best)) {
             if (capacity < sizeof(DarwinMachStatusReply)) return MACH_RECEIVE_TOO_LARGE;
             DarwinMachStatusReply err = {
                 .header = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
@@ -105,7 +112,7 @@ int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
         memcpy(&depth, req + 40, 4);
         memcpy(&count, req + 44, 4);
         GuestRegion best;
-        if (!darwin_vm_region_find(memory, addr, &best)) {
+        if (!darwin_vm_region_find(task, memory, addr, &best)) {
             if (capacity < sizeof(DarwinMachStatusReply)) return MACH_RECEIVE_TOO_LARGE;
             DarwinMachStatusReply err = {
                 .header = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
