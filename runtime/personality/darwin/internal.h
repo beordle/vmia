@@ -285,6 +285,7 @@ int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[6]);
 // mach.c: the message trap.
 int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]);
 int darwin_mach_rpc_try_fast(KernelTask *task, const uint64_t args[8], int *out_ret);
+int darwin_workqueue_ctl_try_fast(KernelTask *task, const uint64_t args[8], int64_t *out_ret);
 
 static inline void darwin_port_cache_evict(DarwinAbiState *state, uint32_t name) {
     uint32_t idx = (name >> 2) & 31u;

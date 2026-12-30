@@ -1351,6 +1351,14 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
                 darwin_syscall_stats_note(task, number, kernel_clock_monotonic_ns() - stats_began);
             return result;
         }
+    } else if (number == 478) {
+        int64_t fast_ret = 0;
+        if (darwin_workqueue_ctl_try_fast(task, args, &fast_ret)) {
+            result.value = fast_ret;
+            if (stats_began >= 0)
+                darwin_syscall_stats_note(task, number, kernel_clock_monotonic_ns() - stats_began);
+            return result;
+        }
     }
     int locked = darwin_syscall_needs_abi_lock(number);
     int psynch_locked = darwin_syscall_needs_psynch_lock(number);
@@ -1816,9 +1824,9 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.args[4] = (args[4] & (DARWIN_AT_SYMLINK_NOFOLLOW | DARWIN_AT_SYMLINK_NOFOLLOW_ANY)) ? KERNEL_AT_SYMLINK_NOFOLLOW : 0;
         call.number = 54;
         break;
-    case 20: call.number = 172; break;         // getpid
-    case 24: call.number = 174; break;         // getuid
-    case 25: call.number = 175; break;         // geteuid
+    case 20: result.value = kernel_getpid(task); break;                     // getpid
+    case 24: result.value = kernel_sys_getid(task, KERNEL_GETUID); break;   // getuid
+    case 25: result.value = kernel_sys_getid(task, KERNEL_GETEUID); break;  // geteuid
     case 33: { // access
         uint64_t mode = 0;
         int mode_err = darwin_translate_access_mode(task, args[1], 0, &mode);
@@ -1866,7 +1874,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     case 39: call.number = 173; break;         // getppid
     case 41: call.number = 23; break;          // dup
-    case 43: call.number = 177; break;         // getegid
+    case 43: result.value = kernel_sys_getid(task, KERNEL_GETEGID); break;  // getegid
     case 46:
         kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
         result.value = darwin_sigaction(task, args);
@@ -1915,7 +1923,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         result.value = kernel_tkill(task, kernel_gettid(task), (uint64_t)lsig);
         break;
     }
-    case 47: call.number = 176; break;         // getgid
+    case 47: result.value = kernel_sys_getid(task, KERNEL_GETGID); break;   // getgid
     case 49: case 50: { // getlogin, setlogin
         char login[KERNEL_DARWIN_LOGIN_BYTES] = {0};
         int set = number == 50;
@@ -2132,15 +2140,21 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         }
         break;
     case 116: { // gettimeofday(tp, tzp, mach_absolute_time)
-        uint64_t ticks = darwin && darwin->absolute_ticks ? darwin->absolute_ticks() : (uint64_t)kernel_clock_monotonic_ns();
-        int64_t ns = kernel_clock_realtime_ns();
-        struct { int64_t sec; int32_t usec; int32_t pad; } tv = {ns / 1000000000LL, (int32_t)((ns % 1000000000LL) / 1000LL), 0};
-        if (args[0] && guest_copy_out(memory, args[0], &tv, sizeof(tv))) { result.value = -LINUX_EFAULT; break; }
+        if (args[0]) {
+            int64_t ns = kernel_clock_realtime_ns();
+            struct { int64_t sec; int32_t usec; int32_t pad; } tv = {
+                ns / 1000000000LL, (int32_t)((ns % 1000000000LL) / 1000LL), 0,
+            };
+            if (guest_copy_out(memory, args[0], &tv, sizeof(tv))) { result.value = -LINUX_EFAULT; break; }
+        }
         if (args[1]) {
             int32_t tz[2] = {0, 0};
             if (guest_copy_out(memory, args[1], tz, sizeof(tz))) { result.value = -LINUX_EFAULT; break; }
         }
-        if (args[2] && guest_copy_out(memory, args[2], &ticks, sizeof(ticks))) { result.value = -LINUX_EFAULT; break; }
+        if (args[2]) {
+            uint64_t ticks = darwin && darwin->absolute_ticks ? darwin->absolute_ticks() : (uint64_t)kernel_clock_monotonic_ns();
+            if (guest_copy_out(memory, args[2], &ticks, sizeof(ticks))) { result.value = -LINUX_EFAULT; break; }
+        }
         result.value = 0;
         break;
     }

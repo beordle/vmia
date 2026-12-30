@@ -1824,6 +1824,46 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
     return result ? result : changes;
 }
 
+int darwin_workqueue_ctl_try_fast(KernelTask *task, const uint64_t args[8], int64_t *out_ret) {
+    switch (args[0]) {
+    case BSDTHREAD_CTL_SET_QOS:
+        kernel_darwin_thread(task)->priority = (uint32_t)args[1];
+        *out_ret = 0;
+        return 1;
+    case BSDTHREAD_CTL_GET_QOS:
+        *out_ret = (int64_t)kernel_darwin_thread(task)->priority;
+        return 1;
+    case BSDTHREAD_CTL_QOS_OVERRIDE_START:
+    case BSDTHREAD_CTL_QOS_OVERRIDE_END:
+    case BSDTHREAD_CTL_QOS_OVERRIDE_RESET:
+    case BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH:
+    case BSDTHREAD_CTL_QOS_DISPATCH_ASYNC_ADD:
+    case BSDTHREAD_CTL_QOS_DISPATCH_ASYNC_RESET:
+    case WORKQ_ALLOW_KILLSIGS:
+    case BSDTHREAD_CTL_DISPATCH_APPLY_ATTR:
+        *out_ret = 0;
+        return 1;
+    case SET_SELF: {
+        const uint64_t allowed = SET_SELF_QOS | SET_SELF_VOUCHER | SET_SELF_FIXEDPRIORITY |
+                                 SET_SELF_TIMESHARE | SET_SELF_WQ_KEVENT_UNBIND | SET_SELF_WORKQ_COOPERATIVE;
+        if (args[3] & ~allowed) {
+            *out_ret = -LINUX_EOPNOTSUPP;
+            return 1;
+        }
+        if (args[3] & (SET_SELF_VOUCHER | SET_SELF_WQ_KEVENT_UNBIND)) return 0; // needs abi_lock
+        if ((args[3] & SET_SELF_QOS) && !priority_qos((uint32_t)args[1])) {
+            *out_ret = -LINUX_EINVAL;
+            return 1;
+        }
+        if (args[3] & SET_SELF_QOS) kernel_darwin_thread(task)->priority = (uint32_t)args[1];
+        *out_ret = 0;
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
 static int64_t set_thread_self(KernelTask *task, const DarwinHost *darwin, const uint64_t args[6]) {
     switch (args[0]) {
     case BSDTHREAD_CTL_SET_QOS:
