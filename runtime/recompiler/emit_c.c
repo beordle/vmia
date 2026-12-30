@@ -249,6 +249,7 @@ static uint32_t pointer(const Ctx *c, IrValue v) {
 }
 
 static int param_narrowed(const RcStack *st, const RcTypes *types, size_t fi, uint32_t offset);
+static uint32_t program_result(const Ctx *c);
 
 // The structure the function's parameter in the register at `offset` is declared an address of, or UINT32_MAX.
 static uint32_t param_layout(const RcStack *st, const RcTypes *types, const RcRecords *records, size_t fi, uint32_t offset) {
@@ -302,6 +303,7 @@ static int webs_build(Ctx *c) {
     uint32_t nops = ssa->base[c->f->nblocks], n = nops + (uint32_t)ssa->ndefs;
     uint32_t *parent = malloc((n + 1) * sizeof *parent), *id = calloc(n + 1, sizeof *id), *to = malloc((vs->n + 1) * sizeof *to);
     RcValue *before = malloc((ssa->ndefs + 1) * sizeof *before);
+    uint8_t *named = NULL;
     uint8_t *state = calloc(n + 1, 1); // of a root: 1 it has the entry's definition; of a web's number: 2 its writers do not agree
     c->web = calloc(n + 1, sizeof *c->web);
     c->web_count = calloc(c->nslots + 1, sizeof *c->web_count);
@@ -318,9 +320,42 @@ static int webs_build(Ctx *c) {
         const RcDef *d = &ssa->defs[k];
         if (d->kind == RC_DEF_ENTRY) state[web_find(parent, nops + (uint32_t)k)] = 1;
     }
+    // What comes together where paths meet is one variable only where the text names it there: a GET
+    // reads it, a call is given it or the function returns it, or one that is so named is it. A
+    // register that is dead where paths meet stays the variables it was.
+    named = calloc(ssa->ndefs + 1, 1);
+    if (!named) goto done;
+    for (RcValue v = 0; v < nops; ++v)
+        if (ssa->reach[v] != RC_NO_VALUE && ssa->reach[v] >= nops) named[ssa->reach[v] - nops] = 1;
+    size_t at = 0;
+    uint32_t result = program_result(c);
+    for (uint32_t i = 0; i < c->f->nblocks; ++i) {
+        RcLeave leave;
+        if (!rc_stack_leave(c->stack, c->fi, i, &at, &leave)) continue;
+        for (uint32_t t = 0; t < vs->n; ++t) {
+            RcValue w = c->own->pre[(size_t)i * vs->n + t];
+            int given = vs->slots[t].offset == result || rc_stack_bit(c->own->gives, vs->slots[t].offset);
+            for (size_t o = 0; !given && o < c->stack->norder; ++o) given = c->stack->order[o] == vs->slots[t].offset;
+            if (given && w != RC_NO_VALUE && w >= nops) named[w - nops] = 1;
+        }
+    }
+    for (int more = 1; more;) {
+        more = 0;
+        for (size_t k = 0; k < ssa->ndefs; ++k) {
+            const RcDef *d = &ssa->defs[k];
+            if (!named[k]) continue;
+            for (uint32_t a = 0; d->kind == RC_DEF_PHI && a < d->nargs; ++a) {
+                RcValue w = ssa->phi_args[d->args + a];
+                if (w != RC_NO_VALUE && w >= nops && !named[w - nops]) named[w - nops] = 1, more = 1;
+            }
+            RcValue w = d->kind == RC_DEF_AFTER && rc_stack_carried(c->stack, c->fi, d) ? before[k] : RC_NO_VALUE;
+            if (w != RC_NO_VALUE && w >= nops && !named[w - nops]) named[w - nops] = 1, more = 1;
+        }
+    }
     for (size_t k = 0; k < ssa->ndefs; ++k) {
         const RcDef *d = &ssa->defs[k];
         uint32_t x = web_find(parent, nops + (uint32_t)k), y = x;
+        if (!named[k]) continue;
         for (uint32_t a = 0; d->kind == RC_DEF_PHI && a < d->nargs; ++a) {
             if (ssa->phi_args[d->args + a] == RC_NO_VALUE) continue;
             y = web_find(parent, ssa->phi_args[d->args + a]);
@@ -363,8 +398,13 @@ static int webs_build(Ctx *c) {
             if (!w) continue;
             c->web_slot[w] = (uint32_t)(s - c->slots);
             if (c->web_entered[w]) continue;
-            if (!c->records || !rc_records_value(c->records, c->fi, ssa->base[i] + k, &layout)) state[w] = 2;
-            else if (c->web_layout[w] != UINT32_MAX && c->web_layout[w] != layout) state[w] = 2;
+            // A null address is an address of any structure.
+            const IrOp *from = op->a != IR_NONE ? &c->f->blocks[i]->ops[op->a] : NULL;
+            if (from && ((ir_is_plain_const(from) && !from->imm) || rc_is_zero(from))) continue;
+            // A writer of which nothing is known (an address stepped along an array, one only handed on) says
+            // nothing; two that are addresses of different structures leave the variable a number.
+            if (!c->records || !rc_records_value(c->records, c->fi, ssa->base[i] + k, &layout)) continue;
+            if (c->web_layout[w] != UINT32_MAX && c->web_layout[w] != layout) state[w] = 2;
             else c->web_layout[w] = layout;
         }
     for (size_t k = 0; k < ssa->ndefs; ++k) {
@@ -374,8 +414,10 @@ static int webs_build(Ctx *c) {
         if (!w) continue;
         c->web_slot[w] = to[d->slot];
         if (c->web_entered[w] || d->kind != RC_DEF_AFTER || (before[k] != RC_NO_VALUE && rc_stack_carried(c->stack, c->fi, d))) continue;
-        if (!c->records || !rc_records_value(c->records, c->fi, nops + (RcValue)k, &layout)) state[w] = 2;
-        else if (c->web_layout[w] != UINT32_MAX && c->web_layout[w] != layout) state[w] = 2;
+        // What a call leaves in a register that is not its result is nothing anybody reads on purpose.
+        if (vs->slots[d->slot].offset != result) continue;
+        if (!c->records || !rc_records_value(c->records, c->fi, nops + (RcValue)k, &layout)) continue;
+        if (c->web_layout[w] != UINT32_MAX && c->web_layout[w] != layout) state[w] = 2;
         else c->web_layout[w] = layout;
     }
     // The one a parameter is entered with is declared as the signature has it, whatever else is put in it.
@@ -386,7 +428,7 @@ static int webs_build(Ctx *c) {
     c->nwebs = nwebs;
     r = 0;
 done:
-    free(parent), free(id), free(to), free(before), free(state);
+    free(parent), free(id), free(to), free(before), free(state), free(named);
     if (r) webs_destroy(c);
     return r;
 }

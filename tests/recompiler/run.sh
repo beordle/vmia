@@ -132,7 +132,7 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             { echo "recompiler: level $level: types.txt lacks hash(p, n)" >&2; exit 1; }
         # The frame's objects by what they are made of: r[4] of the interpreter an array, indexed;
         # a record's fields by name; a buffer written a byte at a time bytes.
-        grep -q '^    uint32_t frame_[0-9]*\[4\];$' "$dir/reading.c" && grep -q '^ *frame_[0-9]*\[r_[a-z0-9]*\] = ' "$dir/reading.c" ||
+        grep -q '^    uint32_t frame_[0-9]*\[4\];$' "$dir/reading.c" && grep -q '^ *frame_[0-9]*\[r_[a-z0-9_]*\] = ' "$dir/reading.c" ||
             { echo "recompiler: the reading form has no array of the frame indexed by a register" >&2; exit 1; }
         grep -q '^    struct { uint32_t f_0; uint32_t f_4; uint32_t f_8; } __attribute__((packed)) frame_[0-9]*;$' "$dir/reading.c" &&
             grep -q '^ *frame_[0-9]*\.f_4 = ' "$dir/reading.c" || { echo "recompiler: the reading form has no record of the frame with its fields" >&2; exit 1; }
