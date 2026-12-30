@@ -42187,3 +42187,244 @@ fragment float4 fs_w100_grand_tonemap(VOut in [[stage_in]],
     c = (c * (2.51f * c + 0.03f)) / (c * (2.43f * c + 0.59f) + 0.14f);
     return float4(saturate(c), 1.0f);
 }
+
+// ============================================================================
+// Wave 101: Advanced Compute-for-3D & Pipeline Completeness Shaders
+// ============================================================================
+
+// 01: Compute Hi-Z Depth Pyramid (Max Depth Reduction across Mip Levels)
+kernel void cs_w101_hiz_copy(depth2d<float, access::read> src [[texture(0)]],
+                             texture2d<float, access::write> dst [[texture(1)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 64u || gid.y >= 64u) return;
+    float d = src.read(gid);
+    dst.write(float4(d, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void cs_w101_hiz_reduce(texture2d<float, access::read> src [[texture(0)]],
+                               texture2d<float, access::write> dst [[texture(1)]],
+                               constant uint4 &dims [[buffer(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dims.x || gid.y >= dims.y) return;
+    uint2 p = gid * 2u;
+    float d0 = src.read(p + uint2(0u, 0u)).r;
+    float d1 = src.read(p + uint2(1u, 0u)).r;
+    float d2 = src.read(p + uint2(0u, 1u)).r;
+    float d3 = src.read(p + uint2(1u, 1u)).r;
+    dst.write(float4(max(max(d0, d1), max(d2, d3)), 0.0f, 0.0f, 1.0f), gid);
+}
+
+fragment float4 fs_w101_hiz_vis(VOut in [[stage_in]],
+                                texture2d<float> hiz [[texture(0)]],
+                                sampler s [[sampler(0)]]) {
+    float lv = (in.uv.x < 0.34f) ? 0.0f : ((in.uv.x < 0.67f) ? 1.0f : 2.0f);
+    float2 q = float2(fract(in.uv.x * 3.0f), in.uv.y);
+    float d = hiz.sample(s, q, level(lv)).r;
+    float v = saturate((1.0f - d) * 6.0f);
+    return float4(v, v * 0.8f + 0.1f, 0.2f + 0.8f * (1.0f - v), 1.0f);
+}
+
+// 02: Compute Threadgroup Shared-Memory 2-Pass Separable Gaussian Blur
+kernel void cs_w101_blur_h(texture2d<float, access::read> src [[texture(0)]],
+                           texture2d<float, access::write> dst [[texture(1)]],
+                           uint2 gid [[thread_position_in_grid]],
+                           uint2 lid [[thread_position_in_threadgroup]]) {
+    threadgroup float4 tile[16];
+    uint gx = min(gid.x, 63u), gy = min(gid.y, 63u);
+    tile[lid.x] = src.read(uint2(gx, gy));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= 64u || gid.y >= 64u) return;
+    const float w[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
+    float4 acc = float4(0.0f);
+    for (int k = -2; k <= 2; ++k) {
+        int lx = int(lid.x) + k;
+        float4 c = (lx >= 0 && lx < 16) ? tile[lx] : src.read(uint2(uint(clamp(int(gid.x) + k, 0, 63)), gy));
+        acc += c * w[k + 2];
+    }
+    dst.write(float4(saturate(acc.rgb), 1.0f), gid);
+}
+
+kernel void cs_w101_blur_v(texture2d<float, access::read> src [[texture(0)]],
+                           texture2d<float, access::write> dst [[texture(1)]],
+                           uint2 gid [[thread_position_in_grid]],
+                           uint2 lid [[thread_position_in_threadgroup]]) {
+    threadgroup float4 tile[16];
+    uint gx = min(gid.x, 63u), gy = min(gid.y, 63u);
+    tile[lid.y] = src.read(uint2(gx, gy));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= 64u || gid.y >= 64u) return;
+    const float w[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
+    float4 acc = float4(0.0f);
+    for (int k = -2; k <= 2; ++k) {
+        int ly = int(lid.y) + k;
+        float4 c = (ly >= 0 && ly < 16) ? tile[ly] : src.read(uint2(gx, uint(clamp(int(gid.y) + k, 0, 63))));
+        acc += c * w[k + 2];
+    }
+    dst.write(float4(saturate(acc.rgb), 1.0f), gid);
+}
+
+// 03: Compute Bitonic Sort (16 Translucent 3D Quads Back-to-Front)
+struct W101SortQuad {
+    float4 pos_scale; // xyz, scale
+    float4 color;     // rgba
+};
+
+kernel void cs_w101_bitonic_sort(device const W101SortQuad *in_q [[buffer(0)]],
+                                 device W101SortQuad *out_q [[buffer(1)]],
+                                 constant float4 &cam_pos [[buffer(2)]],
+                                 uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup float keys[16];
+    threadgroup uint  vals[16];
+    float3 d = in_q[lid].pos_scale.xyz - cam_pos.xyz;
+    keys[lid] = dot(d, d); // squared distance from camera
+    vals[lid] = lid;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Bitonic sort descending (farthest first -> back-to-front alpha blending)
+    for (uint k = 2u; k <= 16u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            uint ixj = lid ^ j;
+            if (ixj > lid) {
+                bool desc = ((lid & k) == 0u);
+                bool swap_it = desc ? (keys[lid] < keys[ixj]) : (keys[lid] > keys[ixj]);
+                if (swap_it) {
+                    float tk = keys[lid]; keys[lid] = keys[ixj]; keys[ixj] = tk;
+                    uint  tv = vals[lid]; vals[lid] = vals[ixj]; vals[ixj] = tv;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    out_q[lid] = in_q[vals[lid]];
+}
+
+// 04: Compute Luminance Histogram + Auto-Exposure Tone-Mapping
+kernel void cs_w101_histogram(texture2d<float, access::read> hdr [[texture(0)]],
+                              device atomic_uint *bins [[buffer(0)]],
+                              uint2 gid [[thread_position_in_grid]],
+                              uint lidx [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint local_bins[16];
+    if (lidx < 16u) atomic_store_explicit(&local_bins[lidx], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x < 64u && gid.y < 64u) {
+        float3 c = hdr.read(gid).rgb;
+        float luma = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+        uint bin = uint(clamp(luma * 4.0f, 0.0f, 15.0f));
+        atomic_fetch_add_explicit(&local_bins[bin], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lidx < 16u) {
+        uint cnt = atomic_load_explicit(&local_bins[lidx], memory_order_relaxed);
+        if (cnt > 0u) atomic_fetch_add_explicit(&bins[lidx], cnt, memory_order_relaxed);
+    }
+}
+
+fragment float4 fs_w101_auto_expose(VOut in [[stage_in]],
+                                    texture2d<float> hdr [[texture(0)]],
+                                    device const uint *bins [[buffer(0)]],
+                                    sampler s [[sampler(0)]]) {
+    float weighted = 0.0f, total = 0.0f;
+    for (uint i = 0u; i < 16u; ++i) {
+        float cnt = float(bins[i]);
+        weighted += cnt * ((float(i) + 0.5f) / 4.0f);
+        total += cnt;
+    }
+    float avg_luma = max(weighted / max(total, 1.0f), 0.1f);
+    float exposure = clamp(0.45f / avg_luma, 0.25f, 3.0f);
+    float3 c = hdr.sample(s, in.uv).rgb * exposure;
+    c = c / (1.0f + c);
+    return float4(saturate(c), 1.0f);
+}
+
+// 05: Cross-Block SSBO Load + Bitcast + Store Stress Test
+kernel void cs_w101_cross_block_rw(device W98CandInst *insts [[buffer(0)]],
+                                   constant float4 &ctrl [[buffer(1)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    if (gid >= 4u) return;
+    device W98CandInst *ptr = &insts[gid];
+    float shift = 0.0f;
+    if ((gid & 1u) == 0u) {
+        shift = ctrl.x;
+    } else {
+        shift = -ctrl.x;
+    }
+    // Cross-block load from ptr (defined in entry BB, loaded after if/else merge!)
+    float4 ps = ptr->pos_scale;
+    float4 cl = ptr->color;
+    ps.y += shift;
+    if (ps.y > 0.0f) {
+        cl.rgb = cl.rgb * 1.15f;
+    } else {
+        cl.rgb = cl.rgb * 0.85f;
+    }
+    // Cross-block store back to ptr!
+    ptr->pos_scale = ps;
+    ptr->color = cl;
+}
+
+// 08: 3D Gizmo Line Vertex Shader
+struct W101LineV { float4 pos; float4 col; };
+struct W101LineOut { float4 pos [[position]]; float4 col; };
+
+vertex W101LineOut vs_w101_line3d(device const W101LineV *verts [[buffer(0)]],
+                                  constant float4x4 &vp [[buffer(1)]],
+                                  uint vid [[vertex_id]]) {
+    W101LineOut o;
+    o.pos = vp * float4(verts[vid].pos.xyz, 1.0f);
+    o.col = verts[vid].col;
+    return o;
+}
+
+fragment float4 fs_w101_line3d(W101LineOut in [[stage_in]]) { return in.col; }
+
+// 09: Packed HDR RG11B10Float RT + RGB9E5Float Environment Sample
+fragment float4 fs_w101_hdr_env(W96VOut in [[stage_in]],
+                                constant float4 &cam_pos [[buffer(0)]],
+                                texture2d<float> env_e5 [[texture(0)]],
+                                sampler s [[sampler(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(cam_pos.xyz - in.world_pos);
+    float3 R = reflect(-V, N);
+    float2 uv = float2(atan2(R.z, R.x) / 6.2831853f + 0.5f, acos(clamp(R.y, -1.0f, 1.0f)) / 3.14159265f);
+    float3 env = env_e5.sample(s, uv).rgb;
+    float fres = 0.25f + 0.75f * pow(1.0f - max(dot(N, V), 0.0f), 3.0f);
+    return float4(mix(in.color.rgb * 0.4f, env, fres), 1.0f);
+}
+
+// 11: Analytical Normal-Mapped Torus
+fragment float4 fs_w101_torus_nrm(W96VOut in [[stage_in]],
+                                  constant float4 &cam_pos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 T = normalize(in.world_tan - N * dot(in.world_tan, N));
+    float3 B = normalize(cross(N, T));
+    // Procedural tangent-space normal bumps
+    float bx = sin(in.uv.x * 6.2831853f * 10.0f) * 0.32f;
+    float by = cos(in.uv.y * 6.2831853f * 6.0f) * 0.32f;
+    float3 Nw = normalize(T * bx + B * by + N);
+    float3 L = normalize(float3(0.55f, 0.85f, 0.45f));
+    float3 V = normalize(cam_pos.xyz - in.world_pos);
+    float3 H = normalize(L + V);
+    float ndl = max(dot(Nw, L), 0.0f);
+    float spec = pow(max(dot(Nw, H), 0.0f), 36.0f) * 0.55f;
+    float3 base = float3(0.85f, 0.52f, 0.24f);
+    return float4(saturate(base * (0.20f + 0.80f * ndl) + spec), 1.0f);
+}
+
+// 12: Depth-Aware Bilateral Blur over SSAO
+fragment float4 fs_w101_bilateral_ao(VOut in [[stage_in]],
+                                     texture2d<float> ao_tex [[texture(0)]],
+                                     depth2d<float> dep_tex [[texture(1)]],
+                                     sampler s [[sampler(0)]]) {
+    float d0 = dep_tex.sample(s, in.uv);
+    float sum = 0.0f, wsum = 0.0f;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            float2 suv = in.uv + float2(float(dx), float(dy)) / 64.0f;
+            float d = dep_tex.sample(s, suv);
+            float w = exp(-float(dx*dx + dy*dy) * 0.25f) * exp(-abs(d - d0) * 180.0f);
+            sum += ao_tex.sample(s, suv).r * w;
+            wsum += w;
+        }
+    }
+    float ao = sum / max(wsum, 1e-4f);
+    return float4(ao, ao, ao, 1.0f);
+}

@@ -5681,10 +5681,13 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                                             ? id_var_ssbo_slots[bslot] : id_var_ssbo;
                     uint32_t ptr_id = (pv && pv->kind == SPV_VAL_PTR && pv->spv_id &&
                                        (!use_cfg || pv->def_bb == cur_bb_tag)) ? pv->spv_id : 0;
-                    int has_dyn_w = (pv && pv->kind == SPV_VAL_PTR && pv->ptr_word_id && (!use_cfg || pv->def_bb == cur_bb_tag));
+                    uint32_t dyn_w = (pv && pv->kind == SPV_VAL_PTR && (pv->ptr_word_id || pv->fn_var_id))
+                                         ? spv_ptr_word_id(&ctx, stage, pv, cur_bb_tag)
+                                         : 0u;
+                    int has_dyn_w = (dyn_w != 0u);
                     if (!ptr_id) {
                         uint32_t base_off = has_dyn_w
-                                                ? pv->ptr_word_id
+                                                ? dyn_w
                                                 : spv_emit_buf_sub_off(&ctx, stage, (uint32_t)(bslot >= 0 ? bslot : 0));
                         if (!has_dyn_w && pv && pv->kind == SPV_VAL_PTR && pv->has_const_u32 && pv->const_u32 != 0u) {
                             uint32_t c_add = spv_emit_u32_const(&ctx, pv->const_u32);
@@ -5708,7 +5711,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     SpvValKind lk = spv_air_type_to_kind(mod, ins->type_idx);
                     if (lk == SPV_VAL_VEC2 || lk == SPV_VAL_VEC3 || lk == SPV_VAL_VEC4) {
                         uint32_t word_base = has_dyn_w
-                                                 ? pv->ptr_word_id
+                                                 ? dyn_w
                                                  : spv_emit_buf_sub_off(&ctx, stage, (uint32_t)(bslot >= 0 ? bslot : 0));
                         uint32_t const_add = has_dyn_w ? 0u : ((pv && pv->has_const_u32) ? pv->const_u32 : 0u);
                         uint32_t nlanes = (lk == SPV_VAL_VEC2) ? 2u : (lk == SPV_VAL_VEC3 ? 3u : 4u);
@@ -6687,8 +6690,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         ssa_vals[this_val].has_const_u32 = sv->has_const_u32;
                         ssa_vals[this_val].const_u32 = sv->const_u32;
                         ssa_vals[this_val].ptr_byte_rem = sv->ptr_byte_rem;
-                        if (sv->kind == SPV_VAL_PTR && (!use_cfg || sv->def_bb == cur_bb_tag)) {
-                            ssa_vals[this_val].ptr_word_id = sv->ptr_word_id;
+                        if (sv->kind == SPV_VAL_PTR && (sv->ptr_word_id || sv->fn_var_id)) {
+                            ssa_vals[this_val].ptr_word_id = spv_ptr_word_id(&ctx, stage, sv, cur_bb_tag);
                         }
                         spv_store_ptr_fn_var(&ctx, ssa_vals, ssa_cap, this_val, stage, cur_bb_tag);
                     }
