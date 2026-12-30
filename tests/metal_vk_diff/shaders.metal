@@ -44944,3 +44944,123 @@ fragment float4 fs_w116_composite_layers(FSIn in [[stage_in]],
     float2 uv = float2(fract(x), in.uv.y);
     return arr.sample(smp, uv, sl);
 }
+
+// ============================================================================
+// Wave 117: P3 #1 — Packed 3D Vertex Formats + Quad/SIMD Subgroup Operations (+6 tests)
+// ============================================================================
+
+// 01: Packed vertex attributes (Half4 pos, Int1010102Norm nrm, UShort2Norm uv, UChar4Norm col)
+struct W117PackedIn {
+    float4 pos [[attribute(0)]];
+    float4 nrm [[attribute(1)]];
+    float2 uv  [[attribute(2)]];
+    float4 col [[attribute(3)]];
+};
+
+vertex W96VOut vs_w117_packed(W117PackedIn in [[stage_in]],
+                              constant W96MVP &u [[buffer(1)]]) {
+    W96VOut o;
+    float3 wp = in.pos.xyz;
+    o.pos = u.mvp * float4(wp, 1.0f);
+    o.world_pos = wp;
+    o.world_nrm = normalize(in.nrm.xyz);
+    o.world_tan = float3(1, 0, 0);
+    o.tan_sign = 1.0f;
+    o.uv = in.uv;
+    o.color = in.col;
+    return o;
+}
+
+fragment float4 fs_w117_packed_lit(W96VOut in [[stage_in]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.55f, 0.72f, 0.62f))), 0.0f);
+    float ck = (((int(in.uv.x * 4.0f) ^ int(in.uv.y * 4.0f)) & 1) != 0) ? 1.0f : 0.72f;
+    return float4(saturate(in.color.rgb * ck * (0.28f + 0.72f * ndl)), 1.0f);
+}
+
+// 02: Short4Norm pos + UInt1010102Norm biased normal + UChar4Norm_BGRA color
+struct W117PackedIn2 {
+    float4 pos [[attribute(0)]];
+    float4 nrm [[attribute(1)]];
+    float4 col [[attribute(2)]];
+};
+
+vertex W96VOut vs_w117_packed_bgra(W117PackedIn2 in [[stage_in]],
+                                   constant W96MVP &u [[buffer(1)]]) {
+    W96VOut o;
+    float3 wp = in.pos.xyz * 1.4f;
+    o.pos = u.mvp * float4(wp, 1.0f);
+    o.world_pos = wp;
+    o.world_nrm = normalize(in.nrm.xyz * 2.0f - 1.0f);
+    o.world_tan = float3(1, 0, 0);
+    o.tan_sign = 1.0f;
+    o.uv = float2(0.5f, 0.5f);
+    o.color = in.col;
+    return o;
+}
+
+// 03: Multi-stream packed vertices + per-instance stepRate=2
+struct W117MultiStreamIn {
+    float4 pos      [[attribute(0)]];
+    float4 nrm      [[attribute(1)]];
+    float4 instOff  [[attribute(2)]];
+    float4 instCol  [[attribute(3)]];
+};
+
+vertex W96VOut vs_w117_multi_stream(W117MultiStreamIn in [[stage_in]],
+                                    constant W96MVP &u [[buffer(3)]],
+                                    uint iid [[instance_id]]) {
+    W96VOut o;
+    float yShift = ((iid & 1u) != 0u) ? 0.55f : -0.55f;
+    float3 wp = in.pos.xyz * in.instOff.w + in.instOff.xyz + float3(0.0f, yShift, 0.0f);
+    o.pos = u.mvp * float4(wp, 1.0f);
+    o.world_pos = wp;
+    o.world_nrm = normalize(in.nrm.xyz);
+    o.world_tan = float3(1, 0, 0);
+    o.tan_sign = 1.0f;
+    o.uv = float2(0.5f);
+    o.color = in.instCol;
+    return o;
+}
+
+// 04: Quad reductions & prefix scans (4-lane hardware-portable, exact u32)
+kernel void cs_w117_quad_reduce_prefix(const device uint *src [[buffer(0)]],
+                                       device uint *dst [[buffer(1)]],
+                                       uint lid [[thread_position_in_threadgroup]]) {
+    uint v = src[lid];
+    uint qSum = quad_sum(v);
+    uint qMin = quad_min(v);
+    uint qMax = quad_max(v);
+    uint qB0  = quad_broadcast(v, 0u);
+    uint qXor = quad_shuffle_xor(v, 1u);
+    uint qInc = quad_prefix_inclusive_sum(v);
+    uint qExc = quad_prefix_exclusive_sum(v);
+    dst[lid] = (qSum & 0xFFu) | ((qMin & 0xFu) << 8u) | ((qMax & 0xFu) << 12u) |
+               ((qB0 & 0xFu) << 16u) | ((qXor & 0xFu) << 20u) |
+               (((qInc + qExc) & 0xFFu) << 24u);
+}
+
+// 05: Fragment quad_sum + quad_broadcast 2x2 box-filter shading on 3D sphere
+fragment float4 fs_w117_quad_frag_3d(W96VOut in [[stage_in]]) {
+    float3 n = normalize(in.world_nrm);
+    float ndl = max(dot(n, normalize(float3(0.55f, 0.72f, 0.62f))), 0.0f);
+    float3 raw = float3(0.25f + 0.70f * ndl, 0.20f + 0.65f * abs(n.x), 0.30f + 0.65f * abs(n.z));
+    float3 avg = quad_sum(raw) * 0.25f;
+    float3 b0  = quad_broadcast(raw, 0u);
+    return float4(saturate(mix(avg, b0, 0.25f)), 1.0f);
+}
+
+// 06: Uniform simd_any / simd_all + quad_and / quad_or / quad_xor / quad_product (exact u32)
+kernel void cs_w117_simd_quad_bitwise(const device uint *src [[buffer(0)]],
+                                      device uint *dst [[buffer(1)]],
+                                      uint lid [[thread_position_in_threadgroup]]) {
+    uint v = src[lid];
+    uint qa = quad_and(v);
+    uint qo = quad_or(v);
+    uint qx = quad_xor(v);
+    uint qp = quad_product((v & 3u) + 1u);
+    bool allGt0 = simd_all(v > 0u);
+    bool anyGt100 = simd_any(v > 100u);
+    dst[lid] = (qa & 0xFFu) | ((qo & 0xFFu) << 8u) | ((qx & 0xFFu) << 16u) |
+               ((qp & 0x3Fu) << 24u) | (allGt0 ? (1u << 30u) : 0u) | (anyGt100 ? (1u << 31u) : 0u);
+}

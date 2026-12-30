@@ -4169,6 +4169,8 @@ static uint32_t vk_mtl_vertex_format(uint32_t mtl_fmt) {
     case 40: return 65u;                             // MTLVertexFormatInt1010102Normalized -> A2B10G10R10_SNORM_PACK32
     case 41: return 64u;                             // MTLVertexFormatUInt1010102Normalized -> A2B10G10R10_UNORM_PACK32
     case 42: return VK_FORMAT_B8G8R8A8_UNORM;        // MTLVertexFormatUChar4Normalized_BGRA
+    case 43: return 122u;                            // MTLVertexFormatFloatRG11B10 -> B10G11R11_UFLOAT_PACK32
+    case 44: return 123u;                            // MTLVertexFormatFloatRGB9E5 -> E5B9G9R9_UFLOAT_PACK32
     case 45: return 13u;                             // MTLVertexFormatUChar -> R8_UINT
     case 46: return 14u;                             // MTLVertexFormatChar -> R8_SINT
     case 47: return 9u;                              // MTLVertexFormatUCharNormalized -> R8_UNORM
