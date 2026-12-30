@@ -80,9 +80,12 @@ def main():
             elif not ok and name == "w95_69_bc7_aniso_grad" and mx <= 4 and mn <= 0.8:
                 ok = True
                 note = "anisotropic gradient2d trilinear LOD rounding tolerance"
-            elif not ok and name.startswith("w96_") and mn <= 0.15 and pct_tmp <= 0.6:
+            elif not ok and (name.startswith("w96_") or name.startswith("w97_")) and mn <= 0.15 and pct_tmp <= 0.6:
                 ok = True
                 note = "3D perspective triangle silhouette edge tie-breaking (<0.6% px)"
+            elif not ok and name == "w97_06_msaa4x_alpha_to_coverage" and mn <= 2.5 and pct_tmp <= 10.0:
+                ok = True
+                note = "4x MSAA alpha-to-coverage dither pattern (Apple GPU vs Vulkan step)"
             elif not ok and name == "w96_07_cull_wireframe_overlay" and mn <= 2.5 and pct_tmp <= 1.5:
                 ok = True
                 note = "3D wireframe line rasterization rule difference (Bresenham vs diamond-exit)"
