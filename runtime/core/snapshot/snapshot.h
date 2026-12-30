@@ -236,6 +236,15 @@ struct KernelSnapshotObject;
 
 typedef int (*SnapshotColdPoolInternFn)(void *context, const unsigned char *data, uint32_t len, uint64_t *out_off);
 
+// A store outside of this address space for what a save has made and the stream has no place for yet: a host whose
+// memory the guest may fill (4 GiB of WebAssembly) hands one in. Parts are numbered from 0 in the order they are kept.
+typedef struct SnapshotSpool {
+    void *context;
+    int (*keep)(void *context, const void *data, uint32_t size); // 0 or a negative Linux errno, as `read`
+    int (*read)(void *context, uint32_t part, uint32_t offset, void *data, uint32_t size);
+    void (*drop)(void *context, uint32_t part); // not read again
+} SnapshotSpool;
+
 // Unified multi-process snapshot session save (core/snapshot/session_format.c): every host
 // supplies only how it captures one member process into a SnapshotBuffer.
 typedef struct KernelSnapshotSessionSaveOps {
@@ -244,6 +253,7 @@ typedef struct KernelSnapshotSessionSaveOps {
     // Optional: receives the session's shared ColdPool intern callback before capturing members
     // so cold pages stream straight into the chunked ColdPool without buffering SNAPSHOT_COLD_BLOB.
     void (*set_cold_pool)(void *host, SnapshotColdPoolInternFn intern, void *intern_ctx);
+    const SnapshotSpool *spool; // where the cold pool waits; NULL: in memory
 } KernelSnapshotSessionSaveOps;
 
 // Saves 1..SNAPSHOT_SESSION_LIMIT processes (SNAPSHOT_STANDALONE if count == 1, else
@@ -458,6 +468,11 @@ typedef struct KernelSnapshotSave {
     // When nonzero, compress 64 KiB page runs with built-in LZ4 (SNAPSHOT_PAGES_COMPRESSED)
     // whenever compression shrinks the section; falls back to RAW SNAPSHOT_PAGES otherwise.
     int compress_blocks;
+    // The process may hold memory that a lazy restore has not loaded (core/snapshot/lazy.h): what is stored of it
+    // is copied into this snapshot as it is, without loading it. When nonzero, such memory of a source that has an
+    // address (snapshot_lazy_set_primary_ref) is named there instead (SNAPSHOT_BASE_REF, SNAPSHOT_PAGE_REF): the
+    // snapshot is small, and restores only while that source is there, unchanged.
+    int incremental;
     // When nonzero, stream compressed/raw page sections directly to the writer without
     // buffering all Tier-1/2 cold pages in an in-memory SnapshotBuffer (avoids wasm32 OOM).
     int stream_direct;

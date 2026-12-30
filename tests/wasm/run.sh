@@ -504,6 +504,13 @@ if bounded "$native_limit" 'native snapshot protnone' "$out/written/snapshot" pr
 else
     printf '%s\n' 'wasm: memory that allows nothing, through a snapshot: does not run natively here, skipped'
 fi
+# Memory that a lazy restore has not loaded yet, through a second snapshot (tests/wasm/snapshot_again.mjs).
+if bounded "$native_limit" 'native snapshot kept-twice' "$out/written/snapshot" kept-twice @0 >"$out/want-again" 2>&1; then
+    bounded "$script_limit" snapshot_again.mjs "$node" "$repo/tests/wasm/snapshot_again.mjs" "$out/vmia.wasm" \
+        "$out/written.pack" "$out/want-again" /snapshot kept-twice @300 || failures=$((failures + 1))
+else
+    printf '%s\n' 'wasm: memory not loaded yet, through a second snapshot: does not run natively here, skipped'
+fi
 # Three processes' loopback TCP through a snapshot, restored at once and lazily.
 if bounded "$native_limit" 'native inet_local hold' "$out/written/inet_local" hold 1 >"$out/want-inet" 2>&1; then
     bounded "$script_limit" snapshot_ready.mjs "$node" "$repo/tests/wasm/snapshot_ready.mjs" "$out/vmia.wasm" \

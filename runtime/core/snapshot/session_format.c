@@ -61,14 +61,18 @@ typedef struct {
     uint32_t comp_len;
 } ColdPoolSlot;
 
+// What the members' cold pages are stored as, each content once, in chunks. With a spool only the last chunk is in
+// memory; the others are its parts, chunk n part n.
 typedef struct {
-    unsigned char **chunks;
+    unsigned char **chunks; // NULL: in the spool
     uint32_t *chunk_used;
     size_t chunk_count, chunk_cap;
     uint64_t total_size;
     ColdPoolSlot *slots;
     size_t mask;
     size_t count;
+    const SnapshotSpool *spool;
+    unsigned char *back; // a chunk's room, for what is read back
 } ColdPool;
 
 static void cold_pool_destroy(ColdPool *p) {
@@ -77,7 +81,31 @@ static void cold_pool_destroy(ColdPool *p) {
     free(p->chunks);
     free(p->chunk_used);
     free(p->slots);
+    free(p->back);
     *p = (ColdPool){0};
+}
+
+// `size` bytes of chunk `chunk` from `offset`, of a slot or the whole: until the next call. NULL, and why in `*error`.
+static const unsigned char *cold_pool_bytes(ColdPool *p, size_t chunk, uint32_t offset, uint32_t size, int *error) {
+    if (p->chunks[chunk]) return p->chunks[chunk] + offset;
+    if (!p->back && !(p->back = malloc(COLD_POOL_CHUNK_SIZE))) {
+        *error = -LINUX_ENOMEM;
+        return NULL;
+    }
+    *error = p->spool->read(p->spool->context, (uint32_t)chunk, offset, p->back, size);
+    return *error ? NULL : p->back;
+}
+
+// Hands the last chunk to the spool, before another is begun. Its room goes to the next one: NULL without a spool.
+static int cold_pool_spill(ColdPool *p, unsigned char **room) {
+    *room = NULL;
+    if (!p->spool || !p->chunk_count) return 0;
+    size_t last = p->chunk_count - 1;
+    int error = p->spool->keep(p->spool->context, p->chunks[last], p->chunk_used[last]);
+    if (error) return error;
+    *room = p->chunks[last];
+    p->chunks[last] = NULL;
+    return 0;
 }
 
 static uint64_t cold_pool_hash(const unsigned char *data, uint32_t len) {
@@ -114,16 +142,19 @@ static int cold_pool_intern(ColdPool *p, const unsigned char *data, uint32_t len
     uint64_t h = cold_pool_hash(data, len);
     size_t j = (size_t)h & p->mask;
     while (p->slots[j].hash) {
-        if (p->slots[j].hash == h && p->slots[j].comp_len == len &&
-            (len == 0 || !memcmp(p->chunks[p->slots[j].chunk_idx] + p->slots[j].chunk_off, data, len))) {
-            *out_off = p->slots[j].pool_off;
-            return 0;
+        if (p->slots[j].hash == h && p->slots[j].comp_len == len) {
+            int error = 0;
+            const unsigned char *had = len ? cold_pool_bytes(p, p->slots[j].chunk_idx, p->slots[j].chunk_off, len, &error) : NULL;
+            if (error) return error;
+            if (!len || !memcmp(had, data, len)) {
+                *out_off = p->slots[j].pool_off;
+                return 0;
+            }
         }
         j = (j + 1) & p->mask;
     }
-    uint32_t alloc_size = len > COLD_POOL_CHUNK_SIZE ? len : COLD_POOL_CHUNK_SIZE;
-    if (!p->chunk_count || p->chunk_used[p->chunk_count - 1] > COLD_POOL_CHUNK_SIZE ||
-        COLD_POOL_CHUNK_SIZE - p->chunk_used[p->chunk_count - 1] < len) {
+    if (len > COLD_POOL_CHUNK_SIZE) return -LINUX_EINVAL; // a run of pages is 64 KiB
+    if (!p->chunk_count || COLD_POOL_CHUNK_SIZE - p->chunk_used[p->chunk_count - 1] < len) {
         if (p->chunk_count == p->chunk_cap) {
             size_t ncap = p->chunk_cap ? p->chunk_cap * 2 : 64;
             unsigned char **nc = realloc(p->chunks, ncap * sizeof(*nc));
@@ -134,8 +165,10 @@ static int cold_pool_intern(ColdPool *p, const unsigned char *data, uint32_t len
             p->chunk_used = nu;
             p->chunk_cap = ncap;
         }
-        unsigned char *chunk = malloc(alloc_size);
-        if (!chunk) return -LINUX_ENOMEM;
+        unsigned char *chunk;
+        int error = cold_pool_spill(p, &chunk);
+        if (error) return error;
+        if (!chunk && !(chunk = malloc(COLD_POOL_CHUNK_SIZE))) return -LINUX_ENOMEM;
         p->chunks[p->chunk_count] = chunk;
         p->chunk_used[p->chunk_count] = 0;
         p->chunk_count++;
@@ -410,8 +443,12 @@ static int snapshot_session_write_with_pool(SnapshotWriter *writer, const Snapsh
         }
         if (!error && pool->total_size > 0) {
             snapshot_section_header(writer, SNAPSHOT_SESSION_COLD_POOL, SNAPSHOT_REQUIRED, pool->total_size);
-            for (size_t c = 0; c < pool->chunk_count && !writer->error; ++c)
-                snapshot_section_chunk(writer, pool->chunks[c], pool->chunk_used[c]);
+            for (size_t c = 0; c < pool->chunk_count && !writer->error && !error; ++c) {
+                const unsigned char *bytes = cold_pool_bytes(pool, c, 0, pool->chunk_used[c], &error);
+                if (!bytes) break;
+                if (!pool->chunks[c]) pool->spool->drop(pool->spool->context, (uint32_t)c);
+                snapshot_section_chunk(writer, bytes, pool->chunk_used[c]);
+            }
         }
         cold_pool_destroy(&local_pool);
         if (!error) error = snapshot_writer_finish(writer);
@@ -680,7 +717,7 @@ int kernel_snapshot_session_save(int (*emit)(void *context, const void *data, si
 
     SnapshotBuffer member_bufs[SNAPSHOT_SESSION_LIMIT] = {0};
     SnapshotMember members[SNAPSHOT_SESSION_LIMIT] = {0};
-    ColdPool cold_pool = {0};
+    ColdPool cold_pool = {.spool = ops->spool};
     if (ops->set_cold_pool) ops->set_cold_pool(host, cold_pool_intern_cb, &cold_pool);
     int err = 0;
     for (unsigned i = 0; i < count; ++i) {

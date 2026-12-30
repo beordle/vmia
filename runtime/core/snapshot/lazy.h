@@ -156,6 +156,7 @@ typedef struct {
     SnapshotSource source;
     void *handle;
     void (*close)(void *handle);
+    uint8_t local; // no snapshot, but something of this instance's (its root pack): never named in another snapshot
 } SnapshotLazyBaseSource;
 
 typedef struct {
@@ -222,7 +223,7 @@ typedef struct SnapshotLazy {
     int stopped;
     const SnapshotPrefetchPolicy *prefetch; // optional pluggable prefetch policy
     const SnapshotBudgetPolicy *budget;     // optional pluggable RSS/byte budget policy
-    char *primary_url;                      // optional remote URL of source_index 0 (for zero-drain incremental save)
+    char *primary_url;                      // optional remote URL of source_index 0 (for an incremental save)
     char *primary_etag;                     // optional ETag of source_index 0
     SnapshotLazyBaseSource bases[SNAPSHOT_LAZY_MAX_BASES];
     unsigned base_count;
@@ -232,27 +233,36 @@ typedef struct SnapshotLazy {
     SnapshotLazyStats stats;
 } SnapshotLazy;
 
-// Records the remote URL/ETag of primary source (source_index 0) so subsequent snapshots can emit
-// SNAPSHOT_BASE_REF + SNAPSHOT_PAGE_REF instead of draining untouched cold chunks.
+// Records the remote URL/ETag of primary source (source_index 0), by which an incremental snapshot
+// (KernelSnapshotSave.incremental) names what this instance has not loaded (SNAPSHOT_BASE_REF, SNAPSHOT_PAGE_REF).
 int snapshot_lazy_set_primary_ref(SnapshotLazy *lazy, const char *url, const char *etag);
 
 // Adds an external base SnapshotSource (from SNAPSHOT_BASE_REF) and returns its source_index (1..N)
 // or a negative Linux errno. `close(handle)` is called in snapshot_lazy_destroy() when non-NULL.
 int snapshot_lazy_add_base(SnapshotLazy *lazy, const char *url, const char *etag,
                            const SnapshotSource *source, void *handle, void (*close)(void *handle));
+// The same of a source that is no snapshot, but this instance's own, under `name`.
+int snapshot_lazy_add_local(SnapshotLazy *lazy, const char *name, const SnapshotSource *source);
 
 // Registers a guest range backed by a specific source_index (0 = primary, 1..N = base).
 int snapshot_lazy_add_from(SnapshotLazy *lazy, uint8_t source_index, uint64_t start, uint64_t length,
                            uint64_t source_offset, uint64_t stored_length,
                            uint8_t codec, int shared, const uint8_t sha256[32]);
 
-// Looks up whether `vaddr` is currently a MISSING chunk backed by a source with a remote URL.
-// Returns 1 with `*out_chunk`, `*out_url`, `*out_etag` populated, or 0 if not a remote missing chunk.
-int snapshot_lazy_find_missing_ref(SnapshotLazy *lazy, uint64_t vaddr, SnapshotLazyChunk *out_chunk,
-                                   const char **out_url, const char **out_etag);
+// What a save needs of memory that is not here yet: the chunk, where its stored bytes are, and the
+// address and version of that place where a snapshot may name it (else NULL: it has none, or is this
+// instance's own).
+typedef struct {
+    SnapshotLazyChunk chunk;
+    SnapshotSource source;
+    int local;
+    const char *url, *etag;
+} SnapshotLazyMissing;
 
-// Returns 1 if `lazy` has at least one MISSING chunk whose source has a remote URL.
-int snapshot_lazy_has_remote_ref(SnapshotLazy *lazy);
+// Every chunk that has not been loaded, in the order of their addresses (malloc'd; the caller frees it), once
+// those being loaded are there. A service thread may load some of them afterwards: while the guest is held,
+// what they hold is still what is stored.
+int snapshot_lazy_missing(SnapshotLazy *lazy, SnapshotLazyMissing **missing, size_t *count);
 
 // Attaches optional pluggable prefetch and/or budget policies (either may be NULL).
 void snapshot_lazy_set_policies(SnapshotLazy *lazy, const SnapshotPrefetchPolicy *prefetch,

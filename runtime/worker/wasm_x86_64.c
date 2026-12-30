@@ -397,6 +397,7 @@ static struct {
     size_t lazy_head_cap; // optional cap for kernel_snapshot_restore_source offset-0 read (0 = 1 MiB default)
     char lazy_primary_url[1024];
     char lazy_primary_etag[256];
+    int snapshot_incremental; // the snapshots taken now name what is not loaded where it is (vmia_snapshot_incremental)
     char snapshot_error[256]; // why the last vmia_snapshot_take gave nothing (vmia_snapshot_error)
     WasmProcess *stream_procs[SNAPSHOT_SESSION_LIMIT];
     uint32_t stream_pids[SNAPSHOT_SESSION_LIMIT];
@@ -5846,6 +5847,10 @@ WASM_EXPORT("vmia_gpu_wake") void vmia_gpu_wake(void) {
 WASM_IMPORT("snapshot_size") uint64_t wasm_snapshot_size_import(void);
 WASM_IMPORT("snapshot_read") int32_t wasm_snapshot_read_import(uint64_t offset, uint32_t length, void *dst);
 WASM_IMPORT("snapshot_write") int32_t wasm_snapshot_write_import(const void *data, uint32_t length);
+// The embedder's store of what a save has made (SnapshotSpool), in its own memory.
+WASM_IMPORT("snapshot_keep") int32_t wasm_snapshot_keep_import(const void *data, uint32_t size);
+WASM_IMPORT("snapshot_kept") int32_t wasm_snapshot_kept_import(uint32_t part, uint32_t offset, void *data, uint32_t size);
+WASM_IMPORT("snapshot_drop") void wasm_snapshot_drop_import(uint32_t part); // UINT32_MAX: every part there is
 WASM_IMPORT("snapshot_emit") int32_t wasm_snapshot_emit_import(const void *data, uint32_t size);
 WASM_IMPORT("snapshot_base_open") int32_t wasm_base_open_import(const char *url, uint32_t url_len,
                                                                  const char *etag, uint32_t etag_len,
@@ -6059,12 +6064,6 @@ static int save_one_wasm_process_to(WasmProcess *self, SnapshotMemberRole role,
                                     SnapshotColdPoolInternFn cold_pool_intern, void *cold_pool_ctx,
                                     int (*emit)(void *, const void *, size_t), void *emit_ctx,
                                     char *err_msg, size_t err_cap) {
-    if (snapshot_lazy_active(self->space.memory.lazy) && !snapshot_lazy_has_remote_ref(self->space.memory.lazy)) {
-        if (snapshot_lazy_drain(self->space.memory.lazy) < 0) {
-            snprintf(err_msg, err_cap, "cannot drain lazy memory of pid %d", (int)self->process.pid);
-            return -LINUX_EIO;
-        }
-    }
     size_t count = 0;
     for (KernelTask *tk = self->process.tasks; tk; tk = tk->next_task) ++count;
     if (!count) {
@@ -6116,6 +6115,7 @@ static int save_one_wasm_process_to(WasmProcess *self, SnapshotMemberRole role,
         .session_member = role,
         .description_key = desc_key,
         .compress_blocks = 1,
+        .incremental = worker.snapshot_incremental,
         .stream_direct = (emit == wasm_stream_emit || emit == wasm_snapshot_stream_emit) ? 1 : 0,
         .cold_pool_intern = cold_pool_intern,
         .cold_pool_context = cold_pool_ctx,
@@ -6190,6 +6190,9 @@ static void *snapshot_refused(const char *format, ...) {
     va_end(args);
     return NULL;
 }
+
+// Whether the snapshots taken from now on are increments (KernelSnapshotSave.incremental).
+WASM_EXPORT("vmia_snapshot_incremental") void vmia_snapshot_incremental(int on) { worker.snapshot_incremental = on != 0; }
 
 // The reason the last vmia_snapshot_take returned NULL, NUL-terminated in `out` (at most
 // `capacity` bytes): its length, 0 when it was taken.
@@ -6274,6 +6277,20 @@ static int wasm_stream_emit(void *ctx, const void *data, size_t size) {
     return 0;
 }
 
+static int spool_keep(void *context, const void *data, uint32_t size) {
+    (void)context;
+    return wasm_snapshot_keep_import(data, size);
+}
+static int spool_read(void *context, uint32_t part, uint32_t offset, void *data, uint32_t size) {
+    (void)context;
+    return wasm_snapshot_kept_import(part, offset, data, size);
+}
+static void spool_drop(void *context, uint32_t part) {
+    (void)context;
+    wasm_snapshot_drop_import(part);
+}
+static const SnapshotSpool wasm_spool = {.keep = spool_keep, .read = spool_read, .drop = spool_drop};
+
 static int wasm_snapshot_run_stream(int (*emit)(void *, const void *, size_t)) {
     worker.snapshot_error[0] = 0;
     if (!worker.started || worker.finished || !worker.first) {
@@ -6323,9 +6340,11 @@ static int wasm_snapshot_run_stream(int (*emit)(void *, const void *, size_t)) {
         const KernelSnapshotSessionSaveOps ops = {
             .capture_member = wasm_capture_member_cb,
             .set_cold_pool = wasm_set_cold_pool_cb,
+            .spool = &wasm_spool,
         };
         err = kernel_snapshot_session_save(emit, NULL, pids, proc_count, &ops, &ctx,
                                            err_msg, sizeof(err_msg));
+        wasm_snapshot_drop_import(UINT32_MAX);
     }
 #ifdef __wasm_atomics__
     atomic_store_explicit(&worker.mt_pause_req, 0, memory_order_release);

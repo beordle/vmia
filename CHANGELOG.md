@@ -41,6 +41,8 @@ The first public development line. Everything below is new to users of this repo
   own. What it cannot hold yet (queries that run, transform feedback, buffers shared as dma-buf, Vulkan) is
   refused with the reason; it used to restore to an empty context, without a word
   (`runtime/refactor/63-gpu-snapshot.md`).
+- In the browser page, a session with a desktop (`?gui=`) can be saved too, and the saving of a session of several
+  processes takes little of the page's memory.
 - In the browser page, a program that draws with Mesa's virgl driver no longer loses what it draws when another
   one starts and asks what the GPU can do.
 - `vmia run --gpu-caps virgl-es30-bc|virgl-es30|host`: the GPU that virgl drivers are shown, a named
@@ -517,6 +519,13 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- A snapshot of a program that was itself restored lazily holds the memory it has not loaded yet, copied as it is
+  stored, without loading it first. From a session restored from an address (`?restore=`) that memory was left
+  out without a word: the restored programs found zeros. Such a snapshot is complete by itself; one that names the
+  first instead is made on request (`vmia.snapshot({incremental: true})` in JavaScript;
+  `runtime/refactor/11-snapshot.md`, "恢复之后再存").
+- After a restore, a new pipe no longer gets the number of one that was restored: a second snapshot took the
+  two for one.
 - In the browser page with `?gpu=webgl2`, drawing to one slice of a 3D texture arrives; it was lost.
 - WebAssembly code made ahead of time (`--aot`) reads and writes a program's segment registers where they
   are; it was off by four bytes. Images made before must be made again.

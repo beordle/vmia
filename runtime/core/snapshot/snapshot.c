@@ -774,6 +774,82 @@ static void begin_pages(SnapshotWriter *out, uint32_t type, GuestRegion region) 
     snapshot_begin(out, type, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(inaccessible(region) ? PAGES_HIDDEN : 0));
 }
 
+// What a lazy restore had not loaded when this save began (snapshot_lazy_missing), and the places named
+// for it: the one view of it that every pass over the memory goes by.
+typedef struct {
+    SnapshotLazyMissing *chunks; // in the order of their addresses
+    size_t count;
+    SaveBaseRefTable base_refs;
+} UnloadedMemory;
+
+// The first chunk of it that ends after `address`: `count` where there is none.
+static size_t unloaded_after(const UnloadedMemory *unloaded, uint64_t address) {
+    size_t low = 0, high = unloaded->count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        const SnapshotLazyChunk *c = &unloaded->chunks[middle].chunk;
+        if (c->start + c->length <= address) low = middle + 1;
+        else high = middle;
+    }
+    return low;
+}
+
+// Whether what is stored of memory that has not been loaded goes into a snapshot as it is: in one mapping,
+// whole, and in a form that every reader takes. What is not is loaded, and written as any memory: a chunk
+// that mprotect or munmap has cut, one of the instance's own pack, one with a digest, which loading checks,
+// one of a mapping that allows no access, whose memory a restore does not leave for later.
+static int missing_copies(const SnapshotLazyMissing *missing, GuestRegion region) {
+    const SnapshotLazyChunk *c = &missing->chunk;
+    enum { MOST = 65536 }; // stored: a run of pages of a save, so that a cold pool takes it
+    if (missing->local || c->has_sha256 || c->stored_length > MOST || inaccessible(region)) return 0;
+    if (c->codec != SNAPSHOT_LAZY_CODEC_RAW && c->codec != SNAPSHOT_LAZY_CODEC_LZ4 && c->codec != SNAPSHOT_LAZY_CODEC_ZSTD)
+        return 0;
+    return c->start >= region.start.value && c->length <= region.size &&
+           c->start - region.start.value <= region.size - c->length;
+}
+
+// Memory that has not been loaded, one chunk of it: the bytes stored of it, copied, or where they are
+// (KernelSnapshotSave.incremental). A name is a record that every restore reads, so it goes into the
+// stream itself, not among the cold pages, of which a session keeps only the pages.
+static int put_missing(KernelSnapshotSave *save, SnapshotWriter *out, SnapshotWriter *main_stream, GuestRegion region,
+                       const SnapshotLazyMissing *missing, UnloadedMemory *unloaded) {
+    const SnapshotLazyChunk *c = &missing->chunk;
+    if (save->incremental && missing->url && *missing->url) {
+        uint32_t base = 0;
+        int error = save_base_ref_intern(&unloaded->base_refs, main_stream, missing->url, missing->etag ? missing->etag : "", &base);
+        if (error) return error;
+        begin_section(main_stream, SNAPSHOT_PAGE_REF);
+        snapshot_put_u32(main_stream, base);
+        snapshot_put_u64(main_stream, c->start);
+        snapshot_put_u64(main_stream, c->length);
+        snapshot_put_u64(main_stream, c->source_offset);
+        snapshot_put_u64(main_stream, c->stored_length);
+        snapshot_put_u8(main_stream, c->codec);
+        snapshot_put_u8(main_stream, c->shared);
+        snapshot_put_u8(main_stream, 0); // no digest (missing_copies)
+        snapshot_end(main_stream);
+        return main_stream->error;
+    }
+    unsigned char *stored = malloc((size_t)c->stored_length);
+    if (!stored) return -LINUX_ENOMEM;
+    int error = missing->source.read(missing->source.context, c->source_offset, (size_t)c->stored_length, stored);
+    if (!error) {
+        int raw = c->codec == SNAPSHOT_LAZY_CODEC_RAW;
+        begin_pages(out, raw ? SNAPSHOT_PAGES : SNAPSHOT_PAGES_COMPRESSED, region);
+        snapshot_put_u64(out, c->start);
+        if (!raw) {
+            snapshot_put_u32(out, (uint32_t)c->length);
+            snapshot_put_u8(out, c->codec);
+            for (int i = 0; i < 3; ++i) snapshot_put_u8(out, 0);
+        }
+        snapshot_put_bytes(out, stored, (size_t)c->stored_length);
+        snapshot_end(out);
+        error = out->error;
+    }
+    free(stored);
+    return error;
+}
+
 static void put_pack_run(SnapshotWriter *out, GuestRegion region, uint64_t start, uint64_t offset, uint64_t length) {
     begin_pages(out, SNAPSHOT_PACK_PAGES, region);
     snapshot_put_u64(out, start);
@@ -785,10 +861,11 @@ static void put_pack_run(SnapshotWriter *out, GuestRegion region, uint64_t start
 // The contents of one mapping, or of a run of its pages, as runs of pages that are not zero. Pages
 // the host says were never touched are not read at all; an unreadable mapping (the run) is made
 // readable meanwhile. When `filter_tier` >= 0 and `save->heat` is set, only pages whose heat tier
-// equals `filter_tier` are emitted.
+// equals `filter_tier` are emitted. What a lazy restore has not loaded has no tier: it goes out of the
+// one pass over a mapping that has `with_missing` (put_missing).
 static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, SnapshotWriter *main_stream,
-                           GuestRegion region, int filter_tier,
-                           uint64_t *emitted_pages, SaveBaseRefTable *base_refs,
+                           GuestRegion region, int filter_tier, int with_missing,
+                           uint64_t *emitted_pages, UnloadedMemory *unloaded,
                            const KernelSnapshotPiece *piece) {
     unsigned access = region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
     const MmSpace *space = save->memory;
@@ -825,11 +902,13 @@ static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, Snapsh
     const KernelImageFs *image = save->process->instance ? save->process->instance->root_image : NULL;
     uint64_t *origins = NULL;
     if (run_cap_pages && image && image->pinned && image->source.bytes && space->host && space->host->clean_pack &&
-        !piece && !staging && !memory->swap && !base_refs && !(region.permissions & (GUEST_WRITE | GUEST_SHARED)))
+        !piece && !staging && !memory->swap && !(region.permissions & (GUEST_WRITE | GUEST_SHARED)))
         origins = malloc((pages < UNTOUCHED_CHUNK ? pages : UNTOUCHED_CHUNK) * sizeof(*origins));
     uint64_t pack_start = 0, pack_offset = 0, pack_length = 0;
     uint64_t run_start = 0;
     uint64_t run_pages = 0;
+    size_t next_unloaded = unloaded_after(unloaded, region.start.value);
+    uint64_t copied_end = 0; // how far the chunk goes that is copied as it is stored
     for (uint64_t chunk = 0; chunk < pages && !error; chunk += UNTOUCHED_CHUNK) {
         uint64_t count = pages - chunk < UNTOUCHED_CHUNK ? pages - chunk : UNTOUCHED_CHUNK;
         uint64_t chunk_start = region.start.value + chunk * page;
@@ -843,36 +922,21 @@ static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, Snapsh
                                                       : space->host->untouched(space, chunk_start, count * page, untouched));
         for (uint64_t i = 0; i < count && !error; ++i) {
             uint64_t address = chunk_start + i * page;
-            // Zero-drain incremental snapshot: if this page belongs to an untouched MISSING chunk
-            // backed by a remote base snapshot URL, never touch/fault it; emit SNAPSHOT_PAGE_REF once.
-            SnapshotLazyChunk ref_chunk;
-            const char *ref_url = NULL, *ref_etag = NULL;
-            int is_remote_missing = base_refs && memory->lazy &&
-                                    snapshot_lazy_find_missing_ref(memory->lazy, address, &ref_chunk,
-                                                                   &ref_url, &ref_etag);
-            if (is_remote_missing && address == ref_chunk.start && (filter_tier < 0 || filter_tier == 2)) {
-                if (!run_cap_pages && run_pages) {
-                    snapshot_end(out);
-                    run_pages = 0;
-                }
-                uint32_t base_id = 0;
-                error = save_base_ref_intern(base_refs, out, ref_url, ref_etag ? ref_etag : "", &base_id);
-                if (!error) {
-                    begin_section(out, SNAPSHOT_PAGE_REF);
-                    snapshot_put_u32(out, base_id);
-                    snapshot_put_u64(out, ref_chunk.start);
-                    snapshot_put_u64(out, ref_chunk.length);
-                    snapshot_put_u64(out, ref_chunk.source_offset);
-                    snapshot_put_u64(out, ref_chunk.stored_length);
-                    snapshot_put_u8(out, ref_chunk.codec);
-                    snapshot_put_u8(out, ref_chunk.shared);
-                    snapshot_put_u8(out, ref_chunk.has_sha256);
-                    if (ref_chunk.has_sha256) snapshot_put_bytes(out, ref_chunk.sha256, 32);
-                    snapshot_end(out);
-                    if (out->error) error = out->error;
+            if (next_unloaded < unloaded->count && unloaded->chunks[next_unloaded].chunk.start <= address) {
+                const SnapshotLazyMissing *missing = &unloaded->chunks[next_unloaded++];
+                if (!missing_copies(missing, region)) {
+                    error = snapshot_lazy_ready(memory->lazy, missing->chunk.start, missing->chunk.length);
+                } else {
+                    copied_end = missing->chunk.start + missing->chunk.length;
+                    if (with_missing && !run_cap_pages && run_pages) {
+                        snapshot_end(out);
+                        run_pages = 0;
+                    }
+                    if (with_missing) error = put_missing(save, out, main_stream, region, missing, unloaded);
                 }
             }
-            int skip_tier = is_remote_missing;
+            if (error) break;
+            int skip_tier = address < copied_end;
             if (!skip_tier && filter_tier >= 0 && save->heat && save->heat->tier) {
                 uint32_t t = save->heat->tier(save->heat->context, address, &region);
                 if (t > 2) t = 2; // clamp custom policy tiers to [0, 2] so pages are never silently dropped
@@ -1042,21 +1106,24 @@ static int held_run(const KernelSnapshotSave *save, uint64_t start, uint64_t siz
 // only the runs of it that hold bytes (held_run) are, those that a reservation used and then made
 // PROT_NONE again holds, which Linux keeps (and CRIU saves).
 static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, SnapshotWriter *main_stream,
-                                GuestRegion region, int filter_tier,
-                                uint64_t *emitted_pages, SaveBaseRefTable *base_refs,
+                                GuestRegion region, int filter_tier, int with_missing,
+                                uint64_t *emitted_pages, UnloadedMemory *unloaded,
                                 const KernelSnapshotPiece *piece) {
     if (!inaccessible(region))
-        return put_pages_range(save, out, main_stream, region, filter_tier, emitted_pages, base_refs, piece);
+        return put_pages_range(save, out, main_stream, region, filter_tier, with_missing, emitted_pages, unloaded, piece);
     unsigned char *map = malloc(UNTOUCHED_CHUNK);
     if (!map) return -LINUX_ENOMEM;
-    int error = 0;
+    // What is not loaded holds nothing yet, as far as the host can say.
+    size_t next = unloaded_after(unloaded, region.start.value);
+    int error = next < unloaded->count && unloaded->chunks[next].chunk.start < region.start.value + region.size
+                    ? snapshot_lazy_ready(save->memory->memory->lazy, region.start.value, region.size) : 0;
     for (uint64_t at = region.start.value, end = at + region.size; at < end && !error;) {
         uint64_t first, length;
         if ((error = held_run(save, at, end - at, map, &first, &length)) || !length) break;
         GuestRegion run = region;
         run.start.value = first;
         run.size = length;
-        error = put_pages_range(save, out, main_stream, run, filter_tier, emitted_pages, base_refs, piece);
+        error = put_pages_range(save, out, main_stream, run, filter_tier, with_missing, emitted_pages, unloaded, piece);
         at = first + length;
     }
     free(map);
@@ -1367,8 +1434,10 @@ static int put_private_tmpfs_dirty_pages(KernelSnapshotSave *save, SnapshotWrite
     size_t page = memory->page_size;
     unsigned char *file_buf = malloc(page);
     if (!file_buf) return -LINUX_ENOMEM;
-    int unreadable = !(access & GUEST_READ) && !memory->paged, opened = 0, error = 0;
-    if (unreadable && space->host->protect) {
+    // Compared with the file below, page by page, so all of it is needed here.
+    int unreadable = !(access & GUEST_READ) && !memory->paged, opened = 0;
+    int error = memory->lazy ? snapshot_lazy_ready(memory->lazy, region.start.value, region.size) : 0;
+    if (!error && unreadable && space->host->protect) {
         error = space->host->protect(space, region.start.value, region.size, access | GUEST_READ);
         if (!error) opened = 1;
     }
@@ -1392,7 +1461,7 @@ static int put_private_tmpfs_dirty_pages(KernelSnapshotSave *save, SnapshotWrite
 }
 
 static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, const MemoryPlan *plan,
-                              SaveBaseRefTable *base_refs_ptr) {
+                              UnloadedMemory *unloaded) {
     const KernelSnapshotSave *tier_save = &plan->tier_save;
     for (size_t i = 0; i < plan->item_count; ++i) {
         const PlannedRegion *item = &plan->items[i];
@@ -1441,7 +1510,7 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, con
                                    (unsigned long long)region.start.value);
         }
         if (item->has_pages && !tier_save->heat) {
-            int error = put_pages_tier_delta(save, out, out, region, -1, NULL, base_refs_ptr,
+            int error = put_pages_tier_delta(save, out, out, region, -1, 1, NULL, unloaded,
                                              item->kind != REGION_MEMORY && item->piece.kind ? &item->piece : NULL);
             if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx (size=0x%llx perm=0x%x err=%d out=%d)",
                                    (unsigned long long)region.start.value, (unsigned long long)region.size,
@@ -1558,10 +1627,10 @@ static int streaming_cold_emit(void *ctx, const void *data, size_t size) {
 }
 
 static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, MemoryPlan *plan,
-                            SaveBaseRefTable *base_refs_ptr) {
+                            UnloadedMemory *unloaded) {
     KernelSnapshotSave *tier_save = &plan->tier_save;
     if (!tier_save->heat) return 0;
-    int direct_pool = (save->cold_pool_intern != NULL && !base_refs_ptr);
+    int direct_pool = save->cold_pool_intern != NULL;
     SnapshotBuffer cold_buf = {0};
     StreamingColdCollector stream_cold = {
         .memory = save->memory->memory,
@@ -1582,18 +1651,17 @@ static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, Memor
             // What a mapping that allows no access holds is restored at once, never lazily
             // (open_inaccessible): not in the cold blob, whose pages a lazy restore only registers.
             SnapshotWriter *dst = tier == 0 || inaccessible(item->region) ? out : &cold_writer;
-            int filter = tier;
-            // Remote references always travel in tier 2, even for writable
-            // regions. Leave that path and custom heat policies unchanged.
-            if (tier_save->heat == &plan->default_policy && !base_refs_ptr) {
+            int filter = tier, last = 2; // the pass that writes what no tier is known of (put_missing)
+            if (tier_save->heat == &plan->default_policy) {
                 int ordinary = (item->region.permissions & GUEST_WRITE) ? 1 : 2;
                 if (tier && tier != ordinary) continue;
+                last = ordinary;
                 if (!overlaps_hot_range(&plan->default_heat, item->region)) {
                     if (!tier) continue;
                     filter = -1;
                 }
             }
-            error = put_pages_tier_delta(tier_save, dst, out, item->region, filter, &tier_pages, base_refs_ptr,
+            error = put_pages_tier_delta(tier_save, dst, out, item->region, filter, tier == last, &tier_pages, unloaded,
                                          item->kind != REGION_MEMORY && item->piece.kind ? &item->piece : NULL);
             if (error) {
                 FAIL(save, error, "cannot read guest memory at 0x%llx (size=0x%llx perm=0x%x tier=%d err=%d out=%d cold=%d)",
@@ -2081,11 +2149,6 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
         return FAIL(save, -LINUX_ENOTSUP, "this worker cannot save a %s program", process->personality->name);
     if (!process->abi || !process->abi->context_encode)
         return FAIL(save, -LINUX_ENOTSUP, "this worker cannot save a guest's registers");
-    if (save->memory && save->memory->memory && snapshot_lazy_active(save->memory->memory->lazy) &&
-        !snapshot_lazy_has_remote_ref(save->memory->memory->lazy)) {
-        int drain_err = snapshot_lazy_drain(save->memory->memory->lazy);
-        if (drain_err) return FAIL(save, drain_err, "cannot drain lazy snapshot memory before saving");
-    }
     if (process->vfork) return FAIL(save, -LINUX_EBUSY, "a vfork child is running in the process");
     // An IA-32 program's state (its ABI, its threads' TLS descriptors) has no record in the format
     // yet (refactor/57-ia32.md).
@@ -2139,11 +2202,12 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     // Before the mappings of its resources, which find them there.
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER && process->instance->gpu)
         error = kernel_virtgpu_snapshot_save(process->instance->gpu, out, save->message, sizeof(save->message));
-    SaveBaseRefTable base_refs = {0};
-    SaveBaseRefTable *base_refs_ptr = snapshot_lazy_has_remote_ref(save->memory->memory->lazy) ? &base_refs : NULL;
+    UnloadedMemory unloaded = {0};
+    if (!error && save->memory && save->memory->memory)
+        error = snapshot_lazy_missing(save->memory->memory->lazy, &unloaded.chunks, &unloaded.count);
     MemoryPlan memory_plan = {0};
     if (!error) error = memory_plan_build(&memory_plan, save);
-    if (!error) error = put_memory_regions(save, out, &memory_plan, base_refs_ptr);
+    if (!error) error = put_memory_regions(save, out, &memory_plan, &unloaded);
     if (!error) error = put_process(save, out);
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_process_table(save, out);
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_dns_map(save, out);
@@ -2157,7 +2221,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
 #ifdef VMIA_HANDOFF_PROFILE
     long long page_start = host_clock_monotonic_ns();
 #endif
-    if (!error) error = put_memory_pages(save, out, &memory_plan, base_refs_ptr);
+    if (!error) error = put_memory_pages(save, out, &memory_plan, &unloaded);
 #ifdef VMIA_HANDOFF_PROFILE
     const KernelSnapshotSave *metrics = &memory_plan.tier_save;
     fprintf(stderr, "handoff pages %lld %lld\n", page_start, (long long)host_clock_monotonic_ns());
@@ -2166,6 +2230,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     fprintf(stderr, "handoff reused %lld %lld\n", page_start, metrics->reused_bytes);
 #endif
     memory_plan_destroy(&memory_plan);
+    free(unloaded.chunks);
     if (!error) error = snapshot_writer_finish(out);
     if (hold_camera) kernel_camera_checkpoint_end(process->instance);
     if (error && !save->message[0]) FAIL(save, error, "cannot write the snapshot: %s", out->error ? "output failed" : "error");
@@ -3667,17 +3732,13 @@ static int restore_page_ref(KernelSnapshotRestore *restore, RestoreState *state,
     size_t page = restore->memory->memory->page_size;
     if ((start % page) || (length % page))
         return FAIL(restore, -LINUX_EINVAL, "unaligned SNAPSHOT_PAGE_REF range");
-    int found = 0;
-    for (size_t i = 0; i < state->region_count; ++i) {
-        GuestRegion region = state->regions[i];
-        if (region_holds(region, start, length)) {
-            found = 1;
-            break;
-        }
-    }
-    if (!found)
+    const GuestRegion *region = NULL;
+    for (size_t i = 0; i < state->region_count && !region; ++i)
+        if (region_holds(state->regions[i], start, length)) region = &state->regions[i];
+    if (!region)
         return FAIL(restore, -LINUX_EINVAL, "SNAPSHOT_PAGE_REF at 0x%llx outside mappings",
                     (unsigned long long)start);
+    if (region->permissions & GUEST_WIPEONFORK) return 0; // as restore_pages
     if (restore->lazy) {
         uint8_t src_idx = state->base_lazy_index[base_id];
         if (!src_idx) return FAIL(restore, -LINUX_EINVAL, "SNAPSHOT_PAGE_REF names unknown base %u", base_id);
@@ -3710,10 +3771,10 @@ static int restore_page_ref(KernelSnapshotRestore *restore, RestoreState *state,
         sha256(buf, (size_t)length, got);
         if (memcmp(got, digest, 32) != 0) err = -LINUX_EIO;
     }
+    if (!err) err = open_inaccessible(restore, *region, start, length);
     if (!err) {
         forget_origin(restore, start, length);
-        for (uint64_t off = 0; off < length; off += page)
-            memcpy(guest_memory_data(restore->memory->memory, start + off), buf + off, page);
+        guest_memory_write(restore->memory->memory, start, buf, (size_t)length);
     }
     if (buf != raw) free(buf);
     free(raw);
@@ -3781,7 +3842,7 @@ static int restore_lazy_toc(KernelSnapshotRestore *restore, RestoreState *state,
                     .read = root_image_source_read,
                     .context = (void *)root_image,
                 };
-                pack_src_idx = snapshot_lazy_add_base(restore->lazy, "rootfs.pack", "", &pack_src, NULL, NULL);
+                pack_src_idx = snapshot_lazy_add_local(restore->lazy, "rootfs.pack", &pack_src);
                 if (pack_src_idx < 0) {
                     free(entries);
                     return FAIL(restore, pack_src_idx, "cannot register root image source for lazy restore");

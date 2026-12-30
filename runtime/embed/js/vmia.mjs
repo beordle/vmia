@@ -397,6 +397,9 @@ export class Vmia {
       snapshot_size: () => vmia.#snapshotSize,
       snapshot_read: (offset, length, dstPtr) => vmia.#onSnapshotRead(offset, length, dstPtr),
       snapshot_write: (srcPtr, length) => vmia.#onSnapshotWrite(srcPtr, length),
+      snapshot_keep: (ptr, size) => vmia.#onSnapshotKeep(ptr >>> 0, size >>> 0),
+      snapshot_kept: (part, offset, ptr, size) => vmia.#onSnapshotKept(part >>> 0, offset >>> 0, ptr >>> 0, size >>> 0),
+      snapshot_drop: part => { if (part >>> 0 === 0xffffffff) vmia.#snapKept = []; else vmia.#snapKept[part] = null; },
       snapshot_emit: (ptr, length) => vmia.#onSnapshotEmit(ptr, length),
       snapshot_base_open: (urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr) =>
         vmia.#onSnapshotBaseOpen(urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr),
@@ -3015,8 +3018,8 @@ export class Vmia {
   get workers() { return this.#workers.length + 1; }
 
   // Registers a random-access snapshot source (e.g. local file or HTTP/COS Range Fetch Worker)
-  // before `vmia.run(['restore', '--lazy', ...])`. Pass `{ url, etag }` to enable zero-drain
-  // incremental snapshots (SNAPSHOT_BASE_REF + SNAPSHOT_PAGE_REF) when snapshotting again. The other
+  // before `vmia.run(['restore', '--lazy', ...])`. With `{ url, etag }` an incremental snapshot
+  // (`snapshot({incremental: true})`) can name what of it was not loaded. The other
   // workers of vmia-mt.wasm read it from `url` themselves, or from `readUrl`, a place to read that no
   // snapshot is to refer to (a local file); with neither, what needs it runs on the first worker.
   // Without `readRange` the first worker reads `url` as they do, with them through one cache.
@@ -3115,7 +3118,7 @@ export class Vmia {
       const off = Number(offset);
       if (len === 0) return 0;
       if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
-      if (this.#inMain && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
+      if ((this.#inMain || this.#inSave) && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
       const firstBlk = Math.floor(off / s.blockSize);
       const lastBlk = Math.floor((off + len - 1) / s.blockSize);
       s.suspends++;
@@ -3131,13 +3134,22 @@ export class Vmia {
   // that requires NO SharedArrayBuffer / Atomics.wait / COOP-COEP headers. Metadata and section
   // headers are primed asynchronously before vmia_main(); runtime lazy faults cooperatively yield
   // INSTANCE_STEP_WAIT until the async Range fetch resolves, then resume via vmia_lazy_resume().
-  // Pass `{ url, etag }` to enable zero-drain incremental snapshots when snapshotting again.
+  // With `{ url, etag }` an incremental snapshot can name what of it was not loaded, and, where there is
+  // XMLHttpRequest (a browser's worker), a snapshot that is not one reads that at once (#saving).
   snapshotSourceAsync(size, asyncReadRange, options = {}) {
     this.#snapshotSize = BigInt(Number(size));
     this.#snapshotRead = null;
-    this.#asyncSnapshot = this.#createAsyncSource(size, asyncReadRange, options);
+    const s = this.#createAsyncSource(size, asyncReadRange, options);
+    this.#asyncSnapshot = s;
     this.#setPrimaryRef(options);
     const rangeUrl = options.url || '';
+    if (typeof options.syncFallback === 'function') {
+      s.syncFallback = options.syncFallback;
+    } else if (rangeUrl && typeof XMLHttpRequest === 'function') {
+      let read = null; // made when a save needs it, with a few blocks of its own
+      s.syncFallback = (offset, length, dst) =>
+        (read ??= rangeReader(rangeUrl, RangeBlocks.create(s.size, SOURCE_BLOCK_BYTES, 8, false), options.etag))(offset, length, dst);
+    }
     this.#shareSource('snapshot_source', rangeUrl, Number(size), options.etag);
   }
 
@@ -3359,7 +3371,7 @@ export class Vmia {
       const off = Number(offset);
       if (len === 0) return 0;
       if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
-      if (this.#inMain && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
+      if ((this.#inMain || this.#inSave) && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
       const firstBlk = Math.floor(off / s.blockSize);
       const lastBlk = Math.floor((off + len - 1) / s.blockSize);
       s.suspends++;
@@ -3439,7 +3451,7 @@ export class Vmia {
       const off = Number(offset);
       if (s.error) return -5;
       if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
-      if (this.#inMain && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
+      if ((this.#inMain || this.#inSave) && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
       const firstBlk = Math.floor(off / s.blockSize);
       const lastBlk = Math.floor((off + len - 1) / s.blockSize);
       s.suspends++;
@@ -3463,7 +3475,11 @@ export class Vmia {
 
   // Streams a live multi-process session snapshot directly to `onChunk` without buffering
   // the assembled output inside wasm32 linear memory.
-  snapshotStream(onChunk) {
+  snapshotStream(onChunk, {incremental = false} = {}) {
+    return this.#saving(incremental, () => this.#stream(onChunk));
+  }
+
+  #stream(onChunk) {
     this.#snapshotError = '';
     if (!this.#exports.vmia_snapshot_stream) {
       this.#snapshotError = 'vmia_snapshot_stream not exported';
@@ -3512,8 +3528,23 @@ export class Vmia {
     return pids;
   }
 
-  snapshot() {
-    return this.#take(bytes => bytes.slice());
+  // `incremental`: what a lazy restore has not loaded yet is named in the snapshot by the address its source
+  // was given with (snapshotSource's url), not copied into it: small, and good only while that source is there.
+  snapshot({incremental = false} = {}) {
+    return this.#saving(incremental, () => this.#take(bytes => bytes.slice()));
+  }
+
+  // Runs `save`, a snapshot. It cannot wait for the event loop, so what it copies of a source that is read
+  // asynchronously, and is not here yet, is read at once where that can be done (syncFallback).
+  #inSave = false;
+  #saving(incremental, save) {
+    this.#exports.vmia_snapshot_incremental?.(incremental ? 1 : 0);
+    this.#inSave = true;
+    try {
+      return save();
+    } finally {
+      this.#inSave = false;
+    }
   }
 
   // The same as a Blob (where there is one: a browser, Node 18 and later), made from the module's
@@ -3524,6 +3555,26 @@ export class Vmia {
   #snapParts = null;
   #snapBuf = null;
   #snapBufPos = 0;
+
+  // What a save has made and has no place in the stream yet (core's SnapshotSpool), out of the module's memory, which
+  // the guest may have filled.
+  #snapKept = [];
+
+  #onSnapshotKeep(ptr, size) {
+    try {
+      this.#snapKept.push(this.#bytes().slice(ptr, ptr + size));
+      return 0;
+    } catch {
+      return -12; // -ENOMEM
+    }
+  }
+
+  #onSnapshotKept(part, offset, ptr, size) {
+    const bytes = this.#snapKept[part];
+    if (!bytes || offset + size > bytes.length) return -5; // -EIO
+    this.#bytes().set(bytes.subarray(offset, offset + size), ptr);
+    return 0;
+  }
 
   #onSnapshotWrite(srcPtr, length) {
     if (!this.#snapParts) return -5;
@@ -3551,7 +3602,11 @@ export class Vmia {
     return 0;
   }
 
-  snapshotBlob(part = 4 << 20) {
+  snapshotBlob(part = 4 << 20, {incremental = false} = {}) {
+    return this.#saving(incremental, () => this.#blob(part));
+  }
+
+  #blob(part) {
     if (this.#exports.vmia_snapshot_take_stream) {
       this.#snapshotError = '';
       this.#snapParts = [];

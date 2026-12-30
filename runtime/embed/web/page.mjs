@@ -209,9 +209,9 @@ const pushed = () => {
 // and whether a save is out.
 let live = false, saving = false;
 const controls = () => {
-  const can = live && !saving && !gui;
+  const can = live && !saving;
   if (saveBtn) saveBtn.disabled = saveStopBtn.disabled = !can;
-  if (shareBtn) shareBtn.disabled = !can;
+  if (shareBtn) shareBtn.disabled = !can || Boolean(gui); // a link does not say that there is a desktop
   if (loadBtn) loadBtn.disabled = saving || Boolean(gui);
 };
 const SAVED_NAME = 'session.vmia-snap';

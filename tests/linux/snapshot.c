@@ -63,6 +63,9 @@
 //                           then forks a child that waits for GO_FILE and exits 7, and waits for
 //                           it: prints "child 7" and "PASSED". run.sh makes FORK_FILE while a
 //                           snapshot waits before the freeze (`--debug snapshot-hold`)
+//   snapshot kept-twice GO     two processes' memory (compressible, not so, read-only, inaccessible,
+//                           a memfd's, shared and private) kept through two snapshots, at "ready" and at "split" (GO: @MS, the
+//                           time each waits, or a file, GO.1 and GO.2): "memory kept"
 //   snapshot protnone GO_FILE  writes bytes into memory that then allows nothing: a mapping written
 //                           and mprotect'ed PROT_NONE, and part of a 1 GiB PROT_NONE reservation
 //                           made readable and writable, written, and made PROT_NONE again; prints
@@ -814,6 +817,89 @@ static int protnone(const char *go) {
     return !ok;
 }
 
+// Two processes' memory of every kind through two snapshots: "ready" is where the first is taken, "split"
+// where the second is, of a guest that has touched nothing of it in between but a few pages, and has
+// changed what others allow, so that what a lazy restore has not loaded yet lies across mappings.
+enum { KEPT_PAGE = 4096, KEPT_PAGES = 96, KEPT_KINDS = 6 };
+
+static unsigned char kept_byte(int kind, int who, size_t at) {
+    if (kind == 1) { // nothing a compressor finds
+        uint64_t x = ((uint64_t)at / 8 + 1) * UINT64_C(0x9e3779b97f4a7c15) ^ (uint64_t)(who + 1) << 40;
+        x ^= x >> 29, x *= UINT64_C(0xbf58476d1ce4e5b9), x ^= x >> 32;
+        return (unsigned char)(x >> at % 8 * 8);
+    }
+    return (unsigned char)(at / 64 * 5 + (size_t)kind * 17 + (size_t)who * 3 + 1);
+}
+
+static void kept_wait(const char *go, int turn) {
+    if (go[0] == '@') {
+        for (int64_t until = monotonic_ns() + atoll(go + 1) * 1000000; monotonic_ns() < until;) pause_ms(10);
+    } else {
+        char path[512];
+        snprintf(path, sizeof(path), "%s.%d", go, turn);
+        while (access(path, F_OK)) pause_ms(10);
+    }
+}
+
+static int kept_twice(const char *go) {
+    const size_t size = KEPT_PAGES * KEPT_PAGE;
+    unsigned char *kind[KEPT_KINDS];
+    int turns[2];
+    if (pipe(turns)) return 3;
+    int file = memfd_create("kept", 0);
+    if (file < 0 || ftruncate(file, (off_t)size)) return 4;
+    for (int k = 0; k < KEPT_KINDS; ++k) { // 4: a file's bytes, shared; 5: the same, but for pages of its own
+        kind[k] = mmap(NULL, size, PROT_READ | PROT_WRITE, (k == 4 ? MAP_SHARED : MAP_PRIVATE) | (k < 4 ? MAP_ANONYMOUS : 0),
+                       k < 4 ? -1 : file, 0);
+        if (kind[k] == MAP_FAILED) return 4;
+    }
+    for (size_t i = 0; i < size; ++i) kind[4][i] = kept_byte(4, 0, i);
+    pid_t child = fork();
+    if (child < 0) return 5;
+    int who = !child;
+    for (int k = 0; k < 4; ++k)
+        for (size_t i = 0; i < size; ++i) kind[k][i] = kept_byte(k, who, i);
+    for (size_t i = 0; i < size; i += 2 * KEPT_PAGE + 1) kind[5][i] ^= 0x55;
+    if (mprotect(kind[2], size, PROT_READ) || mprotect(kind[3], size, PROT_NONE)) return 6;
+    char byte = 0;
+    if (child) { // both hold all of it by "ready"
+        if (read(turns[0], &byte, 1) != 1) return 7;
+        dprintf(1, "ready\n");
+    } else if (write(turns[1], &byte, 1) != 1) {
+        return 7;
+    }
+    kept_wait(go, 1);
+    // A page in the middle of what was written as one, of another protection, one gone, one written.
+    for (int k = 0; k < 4; ++k)
+        if (mprotect(kind[k] + 21 * KEPT_PAGE, KEPT_PAGE, k == 2 ? PROT_NONE : PROT_READ)) return 8;
+    if (mprotect(kind[0] + 24 * KEPT_PAGE, 40 * KEPT_PAGE, PROT_NONE)) return 8; // much of it, as a whole
+    if (munmap(kind[0] + 70 * KEPT_PAGE, KEPT_PAGE)) return 9;
+    kind[1][50 * KEPT_PAGE + 5] ^= 0xff;
+    if (child) dprintf(1, "split\n");
+    kept_wait(go, 2);
+    int lost = 0;
+    for (int k = 0; k < KEPT_KINDS; ++k) {
+        size_t wrong = 0, first = 0;
+        if (k == 0 || k == 2 || k == 3) {
+            if (mprotect(kind[k], (k ? KEPT_PAGES : 70) * KEPT_PAGE, PROT_READ)) return 10;
+        }
+        for (size_t i = 0; i < size; ++i) {
+            if (k == 0 && i / KEPT_PAGE == 70) continue;
+            unsigned char want = k < 4 ? kept_byte(k, who, i) : kept_byte(4, 0, i);
+            if (k == 5 && i % (2 * KEPT_PAGE + 1) == 0) want ^= 0x55;
+            if (k == 1 && i == 50 * KEPT_PAGE + 5) want ^= 0xff;
+            if (kind[k][i] != want && !wrong++) first = i;
+        }
+        if (wrong) dprintf(1, "process %d, memory %d: %zu bytes wrong from %zu\n", who, k, wrong, first), lost = 1;
+    }
+    if (!child) _exit(lost);
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || status) lost = 1;
+    dprintf(1, "memory %s\n", lost ? "lost" : "kept");
+    dprintf(1, lost ? "FAILED\n" : "PASSED\n");
+    return lost;
+}
+
 static int exit_held(void) {
     pid_t child = fork();
     if (child < 0) return 1;
@@ -1060,6 +1146,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "limits-zero")) return limits_zero(argv[2]);
     if (argc == 5 && !strcmp(argv[1], "listing")) return listing(argv[2], atoi(argv[3]), argv[4]);
     if (argc == 3 && !strcmp(argv[1], "protnone")) return protnone(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "kept-twice")) return kept_twice(argv[2]);
     dprintf(2, "usage: snapshot counter N | snapshot lazy-readers | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"
                " snapshot mapped FILE | snapshot shm GO_FILE | snapshot pipe-capacity GO_FILE SIZE |"
                " snapshot pipe-slots GO_FILE\n");

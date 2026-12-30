@@ -271,7 +271,7 @@ SHA-256 用 core 已有的 `core/sha256.{h,c}`。它是可移植的 C，每秒�
 - 一个填块服务：取块（经 `SnapshotSource.read`，见下）、验证、解压，然后经宿主原语把内容放进 guest 内存、设成映射当前的权限（`MmSpace` 记的，不是快照里的：guest 恢复后可能已经 `mprotect` 过），从表里删掉，叫醒等这一块的线程。取块在服务自己的线程上做，不在缺页的线程上做：缺页的线程可能正持有 core 的锁（在 `guest_copy_out` 里），也可能在信号处理函数或 Windows 的异常处理里，那里不能做网络 I/O 和分配内存。缺页的线程只把请求放进队列，等一个事件。填块服务不取任何 core 的锁（`KSYS_*`），也不碰 guest 内存。
 - 预取：头部读完后，先按 PREFETCH 的次序取那些块，取完才放线程运行；然后（默认）在后台按地址顺序取其余的块，同时几个请求，缺页的请求插到队首。这样进程最终不再依赖存储。只按需取、不在后台取全部，是一个选项（短命的进程）。
 - 写者怎样填 PREFETCH：每个线程的 pc 所在的块、栈指针上下各 64 KiB、TLS 所在的块、vDSO 页、brk 的顶。以后可以加"恢复时记下缺页的次序，下次拍摄时写进 PREFETCH"。
-- 和内存操作的配合（`core/mm/mm.c`）：`munmap`、`mremap`、`madvise(MADV_DONTNEED)` 碰到缺块时，把块从表里删掉（之后那里是零或者不再映射，不能再填旧内容）；`mprotect` 不用管（填块时按当时的权限）。`fork`、`vfork` 之外不共享地址空间的 `clone`、再拍一次快照之前，先把所有缺块取完（1.0 的简单做法；以后再拍时没碰过的块可以照抄源快照里存储的字节，哈希相同）。`execve` 丢掉整张表。
+- 和内存操作的配合（`core/mm/mm.c`）：`munmap`、`mremap`、`madvise(MADV_DONTNEED)` 碰到缺块时，把块从表里删掉（之后那里是零或者不再映射，不能再填旧内容）；`mprotect` 不用管（填块时按当时的权限）。再拍一次快照时缺着的块照抄源快照里存储的字节（下面"恢复之后再存"）。`execve` 丢掉整张表。
 - `KernelSnapshotRestore` 不再接 `(data, size)`，而接一个 `SnapshotSource`：`size`、`read(offset, length, out)`，可选的 `map`（本地文件的 `mmap`）。本地文件、Windows 客户端经管道提供的范围、对象存储（由不在沙箱里的一方实现）都是它的实现。
 
 **Linux。** 首选 `userfaultfd`：恢复时把有缺块的映射登记为 `UFFDIO_REGISTER_MODE_MISSING`，服务线程读 uffd 的事件，用 `UFFDIO_COPY` 一次放进一整块（原子：guest 要么看不到这一块，要么看到完整的）并叫醒等待的线程。它的最大好处是宿主内核自己访问 guest 内存时（`read(fd, guest 的缓冲)`、`futex`、`recv`）也会等待填块，而不是返回 `EFAULT`，所以 core 和 worker 里把 guest 地址交给宿主系统调用的地方一处都不用改。共享映射（memfd）也支持。条件：内核允许非特权的 userfaultfd 处理内核态缺页（`vm.unprivileged_userfaultfd=1`，或者有 `/dev/userfaultfd` 的权限；只有 `UFFD_USER_MODE_ONLY` 时内核态访问不被处理，等于不可用），seccomp 不挡它。
@@ -287,6 +287,33 @@ SHA-256 用 core 已有的 `core/sha256.{h,c}`。它是可移植的 C，每秒�
 - 写监视：引擎把有翻译的可写页设成只读来发现自修改代码。缺块里的页恢复后还没执行过，不会有翻译，所以没有冲突；填块时的权限走 `MmHost.protect`，引擎之后照常加监视。
 
 **急切恢复（后备）。** 不支持惰性的宿主（今天还没接的 worker）、本地文件（默认）、或者恢复的人要求（Linux 的 `ELFRUN_SNAPSHOT_FETCH=eager`、Windows 的 `--snapshot-fetch=eager`）：取全部块、填好，再放线程运行，与今天的行为相同，只是读的方式是范围读，可以并行。
+
+### 恢复之后再存
+
+一个惰性恢复的实例再拍快照时，有的内存还没载入。`kernel_snapshot_save` 不为此先把它们载入（一个网页里的游戏会因此
+从 2.6 GiB 涨到 4.0 GiB）：
+
+- **清单。** 拍摄开始时取下还没载入的块的清单（`snapshot_lazy_missing`；正在载入的先等它）。整次拍摄都以这份清单为准：
+  后台线程之后载入了哪一块都没有关系，guest 停着，那里的内容就是存储的内容。
+- **照抄。** 块整个落在一个映射里、编码是读者都认得的，就把存储的字节原样写成一段
+  （`SNAPSHOT_PAGES_COMPRESSED`，没压缩的写 `SNAPSHOT_PAGES`），和冷页在一起，每块一次。
+- **先载入再写**的是抄不了的：被 `mprotect`、`munmap` 切开的块，不可访问的映射里的（恢复时不留到以后），带摘要的（载入时才
+  核对），本实例自己的根包里的，以及要和文件逐页比较的私有映射（`put_private_tmpfs_dirty_pages`）。
+- **引用只在要求时用。** `KernelSnapshotSave.incremental` 时，有地址的来源（`snapshot_lazy_set_primary_ref`）的块写成
+  `SNAPSHOT_BASE_REF` 和 `SNAPSHOT_PAGE_REF`：快照小，但只在那个来源还在、没变的时候能恢复。它们写进主流，不进冷页：会话的
+  冷页池只收页。默认不用：存下来的文件自己就是全部。JavaScript 里是 `vmia.snapshot({incremental: true})`。
+
+在此之前引用是自动的，而且写在冷页里，被会话的冷页池丢掉：从网址惰性恢复的多进程会话再存一次，没载入的内存都成了零，不报错。
+
+拍摄不能等事件循环，所以网页里异步读取的来源在拍摄时改成当场读（worker 里同步的 `XMLHttpRequest`，`vmia.mjs` 的
+`syncFallback`）；没有办法当场读的（只给了一个异步函数），拍摄失败并说明原因。
+
+页面里会话的冷页先放在 JavaScript 一边（`KernelSnapshotSessionSaveOps.spool`，1 MiB 一块），不占模块的 4 GiB。
+
+**检查 V**：`tests/wasm/snapshot_again.mjs` 用 `tests/linux/snapshot.c` 的 `kept-twice`（两个进程，可压缩的、不可压缩的、只读的、
+不可访问的、memfd 的共享和私有映射；两次快照之间切开和整块改变权限），存两次，第二次分别自包含、按流写、增量，各立即和惰性
+恢复，与原生的输出比较。原生的 Linux worker 用同一个程序手工跑过（来源是文件和 HTTP）：没载入的都在；子进程里不可访问的页仍会丢，
+那是 90-known-defects.md 的 pagemap 一条，与惰性无关。macOS、Windows 只编译或没有编译过。
 
 ### 内容寻址
 

@@ -158,8 +158,8 @@ int snapshot_lazy_set_primary_ref(SnapshotLazy *lazy, const char *url, const cha
     return 0;
 }
 
-int snapshot_lazy_add_base(SnapshotLazy *lazy, const char *url, const char *etag,
-                           const SnapshotSource *source, void *handle, void (*close)(void *handle)) {
+static int add_base(SnapshotLazy *lazy, const char *url, const char *etag, const SnapshotSource *source, void *handle,
+                    void (*close)(void *handle), int local) {
     if (!lazy || !url || !*url || !source || !source->read) return -LINUX_EINVAL;
     lazy_lock(lazy);
     for (unsigned i = 0; i < lazy->base_count; ++i) {
@@ -184,9 +184,18 @@ int snapshot_lazy_add_base(SnapshotLazy *lazy, const char *url, const char *etag
     }
     unsigned idx = lazy->base_count++;
     lazy->bases[idx] = (SnapshotLazyBaseSource){
-        .url = u, .etag = e, .source = *source, .handle = handle, .close = close};
+        .url = u, .etag = e, .source = *source, .handle = handle, .close = close, .local = local != 0};
     lazy_unlock(lazy);
     return (int)(idx + 1);
+}
+
+int snapshot_lazy_add_base(SnapshotLazy *lazy, const char *url, const char *etag,
+                           const SnapshotSource *source, void *handle, void (*close)(void *handle)) {
+    return add_base(lazy, url, etag, source, handle, close, 0);
+}
+
+int snapshot_lazy_add_local(SnapshotLazy *lazy, const char *name, const SnapshotSource *source) {
+    return add_base(lazy, name, "", source, NULL, NULL, 1);
 }
 
 static const SnapshotSource *lazy_chunk_source(const SnapshotLazy *lazy, uint8_t source_index) {
@@ -211,45 +220,40 @@ static void lazy_source_ref(const SnapshotLazy *lazy, uint8_t source_index,
 
 static size_t lower_bound_chunk(const SnapshotLazy *lazy, uint64_t address);
 
-int snapshot_lazy_find_missing_ref(SnapshotLazy *lazy, uint64_t vaddr, SnapshotLazyChunk *out_chunk,
-                                   const char **out_url, const char **out_etag) {
+int snapshot_lazy_missing(SnapshotLazy *lazy, SnapshotLazyMissing **missing, size_t *count) {
+    *missing = NULL, *count = 0;
     if (!lazy || !snapshot_lazy_active(lazy)) return 0;
     lazy_lock(lazy);
-    size_t idx = lower_bound_chunk(lazy, vaddr);
-    int found = 0;
-    if (idx < lazy->count) {
-        const SnapshotLazyChunk *c = &lazy->chunks[idx];
-        if (c->state == SNAPSHOT_CHUNK_MISSING && vaddr >= c->start && vaddr < c->start + c->length) {
-            const char *url = NULL, *etag = NULL;
-            lazy_source_ref(lazy, c->source_index, &url, &etag);
-            if (url && *url) {
-                if (out_chunk) *out_chunk = *c;
-                if (out_url) *out_url = url;
-                if (out_etag) *out_etag = etag;
-                found = 1;
-            }
+    size_t found = 0;
+    for (size_t i = 0; i < lazy->count;) {
+        uint8_t state = lazy->chunks[i].state;
+        if (state == SNAPSHOT_CHUNK_FETCHING) {
+            lazy_wait(lazy);
+            found = i = 0; // the table may have changed meanwhile
+            continue;
         }
+        found += state == SNAPSHOT_CHUNK_MISSING;
+        ++i;
     }
-    lazy_unlock(lazy);
-    return found;
-}
-
-int snapshot_lazy_has_remote_ref(SnapshotLazy *lazy) {
-    if (!lazy || !snapshot_lazy_active(lazy)) return 0;
-    lazy_lock(lazy);
-    int has = 0;
-    for (size_t i = 0; i < lazy->count; ++i) {
+    SnapshotLazyMissing *list = found ? calloc(found, sizeof(*list)) : NULL;
+    int error = found && !list ? -LINUX_ENOMEM : 0;
+    for (size_t i = 0; i < lazy->count && *count < found && !error; ++i) {
         const SnapshotLazyChunk *c = &lazy->chunks[i];
         if (c->state != SNAPSHOT_CHUNK_MISSING) continue;
-        const char *url = NULL, *etag = NULL;
-        lazy_source_ref(lazy, c->source_index, &url, &etag);
-        if (url && *url) {
-            has = 1;
+        const SnapshotSource *source = lazy_chunk_source(lazy, c->source_index);
+        if (!source) {
+            error = -LINUX_EIO;
             break;
         }
+        SnapshotLazyMissing *m = &list[(*count)++];
+        *m = (SnapshotLazyMissing){.chunk = *c, .source = *source};
+        m->local = c->source_index && lazy->bases[c->source_index - 1u].local;
+        if (!m->local) lazy_source_ref(lazy, c->source_index, &m->url, &m->etag);
     }
     lazy_unlock(lazy);
-    return has;
+    if (error) free(list), list = NULL, *count = 0;
+    *missing = list;
+    return error;
 }
 
 void snapshot_lazy_stop(SnapshotLazy *lazy) {

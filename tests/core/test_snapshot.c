@@ -210,6 +210,98 @@ static void check_session_directory(void) {
     free(pieces[1].data);
 }
 
+// A save's pool of cold pages, in memory or in a store of the host's (SnapshotSpool): the same stream.
+enum { POOL_MEMBERS = 3, POOL_RUNS = 60, POOL_RUN = 60000 };
+typedef struct {
+    SnapshotColdPoolInternFn intern;
+    void *context;
+    unsigned char *part[64];
+    uint32_t size[64], parts, reads, held, most;
+    uint32_t full; // the number of parts it takes, 0: all
+} PoolHost;
+
+static void pool_set(void *host, SnapshotColdPoolInternFn intern, void *context) {
+    PoolHost *self = host;
+    self->intern = intern, self->context = context;
+}
+
+// Runs of bytes, half of them those of the member before.
+static int pool_capture(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role, SnapshotBuffer *out, char *message,
+                        size_t capacity) {
+    PoolHost *self = host;
+    (void)role, (void)message, (void)capacity;
+    static unsigned char run[POOL_RUN];
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, snapshot_collect, out);
+    snapshot_begin(&writer, SNAPSHOT_PROCESS, SNAPSHOT_REQUIRED);
+    snapshot_put_u32(&writer, pid);
+    snapshot_end(&writer);
+    snapshot_begin(&writer, SNAPSHOT_LAZY_TOC, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1));
+    int error = 0;
+    for (uint32_t i = 0; i < POOL_RUNS && !error; ++i) {
+        uint32_t number = index * POOL_RUNS / 2 + i, size = POOL_RUN - number % 7;
+        for (uint32_t b = 0; b < size; ++b) run[b] = (unsigned char)(number + (b >> 8) * 31 + b);
+        memcpy(run, &number, sizeof(number));
+        uint64_t offset = 0;
+        error = self->intern(self->context, run, size, &offset);
+        snapshot_put_u64(&writer, offset);
+    }
+    snapshot_end(&writer);
+    if (!error) error = snapshot_writer_finish(&writer);
+    snapshot_writer_release(&writer);
+    return error;
+}
+
+static int pool_keep(void *context, const void *data, uint32_t size) {
+    PoolHost *self = context;
+    if (self->full && self->parts == self->full) return -LINUX_ENOSPC;
+    CHECK(self->parts < 64);
+    self->part[self->parts] = malloc(size);
+    memcpy(self->part[self->parts], data, size);
+    self->size[self->parts++] = size;
+    if (++self->held > self->most) self->most = self->held;
+    return 0;
+}
+static int pool_read(void *context, uint32_t part, uint32_t offset, void *data, uint32_t size) {
+    PoolHost *self = context;
+    CHECK(part < self->parts && self->part[part] && offset + size <= self->size[part]);
+    memcpy(data, self->part[part] + offset, size);
+    ++self->reads;
+    return 0;
+}
+static void pool_drop(void *context, uint32_t part) {
+    PoolHost *self = context;
+    CHECK(self->part[part] != NULL);
+    free(self->part[part]);
+    self->part[part] = NULL, --self->held;
+}
+
+static void check_cold_pool_spool(void) {
+    const uint32_t pids[POOL_MEMBERS] = {1, 2, 3};
+    char message[256];
+    PoolHost here = {0}, there = {0}, full = {.full = 2};
+    KernelSnapshotSessionSaveOps ops = {.capture_member = pool_capture, .set_cold_pool = pool_set};
+    SnapshotBuffer in_memory = {0}, spooled = {0}, none = {0};
+    CHECK_EQ(kernel_snapshot_session_save(snapshot_collect, &in_memory, pids, POOL_MEMBERS, &ops, &here, message, sizeof(message)), 0);
+    const SnapshotSpool spool = {&there, pool_keep, pool_read, pool_drop};
+    ops.spool = &spool;
+    CHECK_EQ(kernel_snapshot_session_save(snapshot_collect, &spooled, pids, POOL_MEMBERS, &ops, &there, message, sizeof(message)), 0);
+    CHECK(there.parts > 5 && there.reads > there.parts); // all but the last chunk, and what the next member had too
+    CHECK_EQ(there.held, 0);
+    CHECK_EQ(in_memory.size, spooled.size);
+    CHECK(!memcmp(in_memory.data, spooled.data, spooled.size));
+    SnapshotSession session;
+    CHECK_EQ(snapshot_session_read(spooled.data, spooled.size, &session), 1);
+    CHECK(session.cold_pool_size > 100 * (POOL_RUN - 7) && session.cold_pool_size < 125 * POOL_RUN); // each once
+    const SnapshotSpool small = {&full, pool_keep, pool_read, pool_drop};
+    ops.spool = &small;
+    CHECK_EQ(kernel_snapshot_session_save(snapshot_collect, &none, pids, POOL_MEMBERS, &ops, &full, message, sizeof(message)), -LINUX_ENOSPC);
+    for (uint32_t i = 0; i < full.parts; ++i) free(full.part[i]);
+    free(in_memory.data);
+    free(spooled.data);
+    free(none.data);
+}
+
 static void check_seccomp_snapshot(void) {
     // Roundtrip a 2-instruction BPF filter (LD_ABS 0 -> RET_K ALLOW) via kernel_seccomp_snapshot_*.
     KernelTask src = {0}, dst = {0};
@@ -367,6 +459,7 @@ int main(void) {
     check_cache_pieces();
     check_records();
     check_session_directory();
+    check_cold_pool_spool();
     check_seccomp_snapshot();
     Stream stream = write_stream(0);
     // The stream's own header, then the first section's, all little-endian.

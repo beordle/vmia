@@ -83,7 +83,7 @@ v.snapshotSource(base.length, (off, len, dst) => {
 }, { url: baseUrl, etag: "" });
 v.run(["restore", "--lazy", "--root", "alpine", "--remap", "/tmp", "/snap"]);
 await new Promise((r) => setTimeout(r, 150));
-const delta = v.snapshot();
+const delta = v.snapshot({incremental: true});
 if (!delta || delta.length >= base.length * 0.5) throw new Error("LM1 delta too large");
 fs.writeFileSync(deltaPath, delta);
 const saved = Math.round((1 - delta.length / base.length) * 100);
