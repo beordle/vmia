@@ -90,8 +90,8 @@ WebGL2 的上下文属于建它的那个 Web Worker，而 guest 的线程跑在�
 - **上限**：等着的提交到 64 个或 8 MB（`host_gpu_home_full`），再提交的线程自己到 0 号 worker 上去做，跑得快的
   程序就这样被拖住。
 - **看画面之前先做完**：窗口上屏（`win_present_gpu`）和快照保存 GPU 状态之前都先 `host_gpu_home_settle`。
-- **快照**：GLES 转发的状态由宿主存（显示的设备节）；带 virgl 或 Vulkan 上下文的文件还存不了，快照说明原因地拒绝。
-  怎样存在 [63-gpu-snapshot.md](63-gpu-snapshot.md)。
+- **快照**：GLES 转发的状态由宿主存（显示的设备节）；virgl 的状态整个设备一起存（[63-gpu-snapshot.md](63-gpu-snapshot.md)）；
+  Vulkan 上下文还存不了，快照说明原因地拒绝。
 
 与单 worker 的一处不同：排队的提交失败时 ioctl 已经返回 0，和 Linux 一样；它的 fence 照样完成，没有人会一直等。
 

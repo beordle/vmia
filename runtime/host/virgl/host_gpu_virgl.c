@@ -95,6 +95,8 @@ static int capset(void *ctx, uint32_t id, uint32_t version, void *out, uint32_t 
     if (!whole || version > highest) return -LINUX_EINVAL;
     unsigned char *caps = calloc(1, whole);
     if (!caps) return -LINUX_ENOMEM;
+    // It tries framebuffers in the context that is current, and leaves none bound: not a program's.
+    virgl_renderer_force_ctx_0();
     virgl_renderer_fill_caps(id, version, caps);
     // virglrenderer offers these buffers where it knows how the GPU maps its memory; here the bytes
     // are the guest's own (HostGlContexts.buffer_memory).

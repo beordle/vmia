@@ -2,9 +2,11 @@
 
 #include "port.h"
 
+#include "core/gpu/virgl_caps.h"
 #include "core/gpu/virgl_wire.h"
 
 #include "pipe/p_state.h"
+#include "virgl_hw.h"
 #include "virgl_protocol.h"
 
 #define SAME(ours, theirs) _Static_assert((uint32_t)(ours) == (uint32_t)(theirs), #ours)
@@ -51,3 +53,4 @@ SAME(VIRGL_SHADER_CONTINUES, VIRGL_OBJ_SHADER_OFFSET_CONT);
 SAME(VIRGL_SHADER_STAGE + 1, VIRGL_OBJ_SHADER_TYPE); SAME(VIRGL_SHADER_LENGTH + 1, VIRGL_OBJ_SHADER_OFFSET);
 SAME(VIRGL_SHADER_TOKENS + 1, VIRGL_OBJ_SHADER_NUM_TOKENS); SAME(VIRGL_SHADER_OUTPUTS + 1, VIRGL_OBJ_SHADER_SO_NUM_OUTPUTS);
 SAME(VIRGL_SHADER_HEAD, VIRGL_OBJ_SHADER_HDR_SIZE(0));
+SAME(VIRGL_CAPS_WORDS, sizeof(struct virgl_caps_v2) / 4); SAME(VIRGL_CAPS_V1_WORDS, sizeof(struct virgl_caps_v1) / 4);

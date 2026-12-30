@@ -51,6 +51,7 @@ typedef struct {
     size_t count;
 } RunStrings;
 
+#define RUN_GPU_CAPS_DEFAULT "virgl-es30-bc"
 enum {
     RUN_GPU_AUTO = 0, // auto-detect host GPU (default)
     RUN_GPU_ON = 1,   // --gpu: require host GPU
@@ -118,6 +119,9 @@ typedef struct {
 
     const char *gui; // NULL without a display; "" or the display's settings with one
     int gpu;         // RUN_GPU_AUTO / RUN_GPU_ON / RUN_GPU_OFF (refactor/41-gpu.md)
+    // What virgl drivers are told the GPU can do: a baseline (core/gpu/virgl_caps.h), "host", or NULL for
+    // RUN_GPU_CAPS_DEFAULT. A snapshot with GPU state goes on with what its programs were told.
+    const char *gpu_caps;
     bool audio;
     RunSerial *serials;
     size_t serial_count;
@@ -180,7 +184,7 @@ typedef struct {
     // --egress ws:// and wss://: connections as streams of a Wisp relay, which the host opens
     // (KernelHostNet.connect_relay; refactor/40-wisp.md).
     bool relay_egress;
-    bool gui, gui_host, gpu, audio, serial, boot_darwin;
+    bool gui, gui_host, gpu, gpu_caps, audio, serial, boot_darwin;
     bool isa_aarch64; // --isa aarch64: the worker has a second executor for AArch64 code
     bool gui_screen; // --gui=screen=WxH: a framebuffer and its touchscreen (core/instance/screen.h)
 } RunHost;

@@ -106,6 +106,10 @@ enum {
     SNAPSHOT_LIMITS = 34,
     // Session-level content-addressed cold-page payload pool referenced by SNAPSHOT_LAZY_TOC v1.
     SNAPSHOT_SESSION_COLD_POOL = 35,
+    // The instance's virtio-gpu, before the memory that maps its resources: what the resources and contexts are,
+    // then what the resources hold, a run of bytes a section (core/gpu/virtgpu_snapshot.c).
+    SNAPSHOT_GPU = 36,
+    SNAPSHOT_GPU_DATA = 37,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,

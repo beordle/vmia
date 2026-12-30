@@ -5799,7 +5799,7 @@ static void gpu_retired(void *context) {
     kernel_gpu_fence_signal(worker.instance.instance.gpu);
 }
 
-static const char *start_gpu(void) {
+static const char *start_gpu(const char *caps) {
     static char why[160];
     const HostGpu *virgl = host_gpu_virgl_start(wasm_gl_contexts(), why, sizeof(why));
     worker.gles = host_gles_new(wasm_gles_api(), virgl);
@@ -5815,6 +5815,11 @@ static const char *start_gpu(void) {
     worker.gpu_home = host_gpu_home_new(gpu, &(HostGpuHomeThread){.at_home = wasm_at_home, .wanted = wasm_home_wanted,
                                                                   .retired = gpu_retired});
     if (worker.gpu_home) worker.instance.instance.gpu = kernel_gpu_new(host_gpu_home_gpu(worker.gpu_home));
+    KernelGpu *made = worker.instance.instance.gpu;
+    if (made && kernel_virtgpu_caps(made, caps ? caps : RUN_GPU_CAPS_DEFAULT)) {
+        kernel_gpu_free(made);
+        worker.instance.instance.gpu = NULL;
+    }
     if (!worker.instance.instance.gpu) {
         host_gpu_home_free(worker.gpu_home);
         worker.gpu_home = NULL;
@@ -6839,7 +6844,7 @@ int instance_start(const RunSpec *spec) {
     if (spec->gpu != RUN_GPU_OFF) {
         int want_force = spec->gpu == RUN_GPU_ON;
         if (want_force || wasm_gl_available() || wasm_vk_available()) {
-            const char *gpu_error = start_gpu();
+            const char *gpu_error = start_gpu(spec->gpu_caps);
             if (gpu_error && want_force) {
                 fprintf(stderr, "vmia: --gpu: %s\n", gpu_error);
                 return INSTANCE_FAILED;
@@ -7241,7 +7246,7 @@ int64_t instance_step(int64_t budget_ns, int *status) {
 // What the WebAssembly host's instances can be started with.
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .images = true, .snapshot = true,
-                               .gui = true, .gui_screen = true, .gpu = true, .audio = true, .relay_egress = true};
+                               .gui = true, .gui_screen = true, .gpu = true, .gpu_caps = true, .audio = true, .relay_egress = true};
 
 static const DebugOptionInfo wasm_debug_options[] = {
     {"aot", "off|stats|check-loops", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each; check-loops: look at each address of the loops made to look at none, and trap where one is wrong"},

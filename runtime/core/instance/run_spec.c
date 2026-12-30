@@ -135,6 +135,8 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
     if (run_gui_parse(spec->gui, &gui, message, capacity)) return -1;
     if (gui.screen_width && !host->gui_screen) return unavailable(message, capacity, "--gui=screen");
     if (spec->gpu && !host->gpu) return unavailable(message, capacity, "--gpu");
+    if (spec->gpu_caps && !host->gpu_caps)
+        return refuse(message, capacity, "--gpu-caps", "only the WebAssembly host has the virgl renderer");
     if (spec->audio && !host->audio) return unavailable(message, capacity, "--audio");
     if (spec->serial_count && !host->serial) return unavailable(message, capacity, "--serial");
     if (spec->boot_darwin && !host->boot_darwin) return unavailable(message, capacity, "boot-darwin");

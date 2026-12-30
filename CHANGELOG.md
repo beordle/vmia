@@ -36,9 +36,16 @@ The first public development line. Everything below is new to users of this repo
   64 KiB copies about 25 times as fast as before. `REP MOVS` and `REP STOS`, in 32-bit and 64-bit code,
   move whole pages at once, wherever source and destination are
   (`runtime/refactor/61-regions.md`, section 10.7).
-- A snapshot of a program with a GPU context whose state it cannot hold yet (OpenGL through Mesa's
-  virgl driver, Vulkan) is refused and says so; it used to restore to an empty context, without a
-  word (`runtime/refactor/63-gpu-snapshot.md`).
+- In the browser page, a snapshot holds the GPU state of programs that draw through Mesa's virgl driver:
+  textures, buffers, shaders and what is bound. They go on drawing in another page, with a renderer of its
+  own. What it cannot hold yet (queries that run, transform feedback, buffers shared as dma-buf, Vulkan) is
+  refused with the reason; it used to restore to an empty context, without a word
+  (`runtime/refactor/63-gpu-snapshot.md`).
+- In the browser page, a program that draws with Mesa's virgl driver no longer loses what it draws when another
+  one starts and asks what the GPU can do.
+- `vmia run --gpu-caps virgl-es30-bc|virgl-es30|host`: the GPU that virgl drivers are shown, a named
+  baseline by default, so that a snapshot restores on another GPU (`runtime/refactor/63-gpu-snapshot.md`,
+  section 8). Only WebAssembly has the virgl renderer.
 - In the browser page, a snapshot or a root file system that is loaded lazily (`?restore=`, `?lazyRoot=1`) is
   read ahead, several blocks at once, where the page has shared memory: a 316 MB session's restore over the
   Internet took 6 seconds instead of 125 (`runtime/refactor/43-lazy-snapshot-cos.md`, section 4.2). A restored

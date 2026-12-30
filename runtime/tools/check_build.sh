@@ -407,6 +407,7 @@ runtime/host/common/handoff.h       ABEGJLRW
 runtime/host/common/*               *J
 runtime/host/gles/*                 *J
 runtime/host/vulkan/*               *J
+runtime/host/virgl/*                EHV
 runtime/host/posix/*                ABEGJLR
 runtime/host/linux/*                AEJLR
 runtime/host/darwin/hv_aarch64*      BGI
@@ -497,6 +498,8 @@ runtime/display/display_wasm.*      BHV
 runtime/display/*                   BJ
 tests/gpu/web.*                     H
 tests/gpu/test_contents.c           H
+tests/gpu/web_restore.*             H
+tests/gpu/guest_stream.c           H
 tests/gpu/*                         E
 tests/core/*.c                      EJX
 tests/core/*.h                      EJX

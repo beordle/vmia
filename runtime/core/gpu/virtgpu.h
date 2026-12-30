@@ -23,6 +23,9 @@ typedef struct KernelGpu KernelGpu;
 // A GPU whose backend is `host` (copied), for one instance: NULL without memory.
 KernelGpu *kernel_gpu_new(const HostGpu *host);
 void kernel_gpu_free(KernelGpu *gpu);
+// Tells virgl drivers no more than the baseline `name` has (virgl_caps.h), so that a snapshot restores on another
+// GPU; "host": all that this one has. Before any program asks. 0 or a negative errno.
+int kernel_virtgpu_caps(KernelGpu *gpu, const char *name);
 // Hot-plug lifecycle: online check, surprise/migration unplug (retires open fds -> -ENODEV,
 // wakes fence waiters, emits DRM uevent), and replug with a fresh host GPU backend.
 int kernel_gpu_online(const KernelGpu *gpu);
@@ -39,6 +42,25 @@ const char *kernel_gpu_snapshot_refusal(const GuestFdResource *file);
 // The memory object behind resource `res_id` of a snapshot, `size` bytes at least, for a mapping of
 // it: the file that has the resource, restored before or after, finds the same one.
 int kernel_gpu_restore_backing(KernelGpu *gpu, uint32_t res_id, uint64_t size, int64_t *handle_out);
+
+// The number of the object behind a mapping of a backing (KernelFileOps.memory_object's inode): its first 16 bits are
+// KERNEL_GPU_BACKING, above every tmpfs device's and below perf's rings (core/perf/perf.c). A resource that a snapshot
+// has is KERNEL_GPU_BACKING_OF its id.
+#define KERNEL_GPU_BACKING UINT64_C(0xfffe)
+#define KERNEL_GPU_BACKING_OF(resource) (KERNEL_GPU_BACKING << 48 | (resource))
+// The resource whose backing object `number` is, or 0: the guest closed it, and only mappings have its bytes.
+uint32_t kernel_gpu_backing_resource(KernelGpu *gpu, uint64_t number);
+
+// The device in a snapshot (virtgpu_snapshot.c). Whether it goes into one whole, by the next three, and not as
+// what each file says of its own; its sections, or a negative errno and why in `message`.
+int kernel_virtgpu_snapshot_whole(KernelGpu *gpu);
+int kernel_virtgpu_snapshot_save(KernelGpu *gpu, SnapshotWriter *out, char *message, size_t capacity);
+// A SNAPSHOT_GPU, into a device that nothing has used, and a SNAPSHOT_GPU_DATA.
+int kernel_virtgpu_restore_state(KernelGpu *gpu, SnapshotReader *in, char *message, size_t capacity);
+int kernel_virtgpu_restore_data(KernelGpu *gpu, SnapshotReader *in);
+// Once every file of the snapshot is back, and before a display shows what the programs drew: their contexts.
+// Where no SNAPSHOT_GPU came, only what mappings alone brought is let go of.
+int kernel_virtgpu_restore_finish(KernelGpu *gpu, char *message, size_t capacity);
 
 // An open file of the render node; stat of the node.
 int kernel_gpu_open(struct Instance *instance, unsigned flags, GuestFdResource *out);

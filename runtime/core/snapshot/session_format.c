@@ -1,4 +1,6 @@
 #include "format.h"
+#include "core/gpu/virtgpu.h"
+#include "core/instance/instance.h"
 #include "core/snapshot/lazy.h"
 #include "core/linux_errno.h"
 #include "core/util/zstd_decompress.h"
@@ -797,6 +799,7 @@ int kernel_snapshot_session_restore(const SnapshotSource *source,
         if (err) break;
     }
 
+    if (!err && instance) err = kernel_virtgpu_restore_finish(instance->gpu, err_msg, err_cap);
     if (!err) {
         if (ops->after_all) err = ops->after_all(host, &sstate->shared_objects, err_msg, err_cap);
         if (leader_files) kernel_snapshot_finish_session(instance, leader_files);

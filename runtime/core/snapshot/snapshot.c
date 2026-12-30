@@ -1249,16 +1249,25 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
         if (!stack && !tmpfs && (region.permissions & GUEST_SHARED) &&
             kernel_object_valid(region.object) && memory->objects &&
             !kernel_object_key(memory->objects, region.object, &obj_key) &&
-            obj_key.kind == KERNEL_OBJECT_TMPFS_NODE && (obj_key.key[0] >> 48) == 0xfffeU) {
-            // Virtio-GPU GEM/dma-buf backing (core/gpu/virtgpu.c BACKING_IDENTITY):
-            // preserve res_id + offset so restore can live-rebind it to the target GPU's resource
+            obj_key.kind == KERNEL_OBJECT_TMPFS_NODE && obj_key.key[0] >> 48 == KERNEL_GPU_BACKING) {
+            uint32_t resource = kernel_gpu_backing_resource(save->process->instance->gpu, obj_key.key[0]);
+            if (!resource) {
+                // A buffer that was closed: nothing but its mappings has the bytes. Each goes on with its own.
+                region.permissions = (region.permissions & ~GUEST_SHARED) | GUEST_ANONYMOUS;
+                region.object = (KernelObjectId){0};
+                PlannedRegion item = {.region = region, .kind = REGION_MEMORY, .has_pages = 1};
+                int err = memory_plan_push(plan, &item);
+                if (err) return FAIL(save, err, "out of memory planning snapshot regions");
+                continue;
+            }
+            // Virtio-GPU GEM/dma-buf backing: preserve res_id + offset so restore can live-rebind it to the target GPU's resource
             // backing (or gracefully fall back to private memory on headless hosts).
             PlannedRegion item = {
                 .region = region,
                 .kind = REGION_GPU_BACKING,
                 .stack = 0,
-                .has_pages = 1,
-                .ino = obj_key.key[0] & 0xffffffffULL,
+                .has_pages = !kernel_virtgpu_snapshot_whole(save->process->instance->gpu), // else SNAPSHOT_GPU_DATA's
+                .ino = resource,
             };
             int err = memory_plan_push(plan, &item);
             if (err) return FAIL(save, err, "out of memory planning snapshot regions");
@@ -2127,6 +2136,9 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
         if (error) FAIL(save, error, "cannot save the System V IPC namespace");
     }
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = personality ? personality->save_objects(save, out) : 0;
+    // Before the mappings of its resources, which find them there.
+    if (!error && save->session_member != SNAPSHOT_SESSION_PEER && process->instance->gpu)
+        error = kernel_virtgpu_snapshot_save(process->instance->gpu, out, save->message, sizeof(save->message));
     SaveBaseRefTable base_refs = {0};
     SaveBaseRefTable *base_refs_ptr = snapshot_lazy_has_remote_ref(save->memory->memory->lazy) ? &base_refs : NULL;
     MemoryPlan memory_plan = {0};
@@ -2586,7 +2598,7 @@ static int restore_gpu_backing_region(KernelSnapshotRestore *restore, RestoreSta
             .host_file = handle,
             .writable = 1,
             .length = offset + region.size,
-            .object = kernel_object_tmpfs_key((UINT64_C(0xfffe) << 48) | res_id),
+            .object = kernel_object_tmpfs_key(KERNEL_GPU_BACKING_OF(res_id)),
         };
         region.offset = offset;
         if (memory->objects) error = kernel_object_get(memory->objects, &source.object, &region.object);
@@ -3582,6 +3594,24 @@ static int restore_sysv(KernelSnapshotRestore *restore, RestoreState *state, uin
     return error ? FAIL(restore, error, "cannot restore the System V IPC namespace") : 0;
 }
 
+// The instance's GPU. Without one here, the programs' files of it are lost ones (virtgpu.c, gpu_file_restore).
+static int restore_gpu(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
+    (void)state, (void)version;
+    KernelGpu *gpu = restore->process->instance->gpu;
+    if (!kernel_gpu_online(gpu)) return 0;
+    int error = kernel_virtgpu_restore_state(gpu, in, restore->message, sizeof(restore->message));
+    if (error && !restore->message[0]) FAIL(restore, error, "the GPU's state in the snapshot is damaged");
+    return error;
+}
+
+static int restore_gpu_data(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
+    (void)state, (void)version;
+    KernelGpu *gpu = restore->process->instance->gpu;
+    if (!kernel_gpu_online(gpu)) return 0;
+    int error = kernel_virtgpu_restore_data(gpu, in);
+    return error ? FAIL(restore, error, "cannot restore what a resource of the GPU holds") : 0;
+}
+
 typedef int (*SectionReader)(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in);
 
 static int restore_base_ref(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
@@ -3947,6 +3977,8 @@ static const struct {
     {SNAPSHOT_PERSONALITY_PROCESS, 6, "personality process", restore_personality_process},
     {SNAPSHOT_CHANNELS, 2, "channels", restore_channels},
     {SNAPSHOT_PERSONALITY_OBJECTS, 1, "personality objects", restore_personality_objects},
+    {SNAPSHOT_GPU, 0, "GPU", restore_gpu},
+    {SNAPSHOT_GPU_DATA, 0, "GPU contents", restore_gpu_data},
 };
 
 static int section_index(uint32_t type) {
@@ -3997,6 +4029,11 @@ int kernel_snapshot_source_machine(const SnapshotSource *source, GuestMachine *m
     return error ? error : kernel_snapshot_machine(head, probe, machine);
 }
 
+// A session's comes after its last member (kernel_snapshot_session_restore).
+static int finish_gpu(KernelSnapshotRestore *restore) {
+    return kernel_virtgpu_restore_finish(restore->process->instance->gpu, restore->message, sizeof(restore->message));
+}
+
 int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, size_t size) {
     restore->message[0] = 0;
     // The directory entry cache is host state no snapshot holds: the restored process starts
@@ -4045,6 +4082,7 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
     if (!error) kernel_process_sigchld_changed(restore->process);
     if (!error) finish_nofile(restore, &state);
     if (!error) finish_personality(restore);
+    if (!error && !restore->session) error = finish_gpu(restore);
     free(state.lazy_toc);
     free(state.tasks);
     free(state.files);
@@ -4189,7 +4227,9 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
         int index = section_index(type);
         uint32_t version = snapshot_version_of(flags);
         if (index < 0) {
-            if (restore->extra_section) {
+            // A device's says itself whether a host without it may go on (core/snapshot/device.h).
+            int device = type == SNAPSHOT_DEVICE || type == SNAPSHOT_WAYLAND;
+            if (restore->extra_section && device) {
                 unsigned char *ebuf = length ? malloc((size_t)length) : NULL;
                 if (length && !ebuf) {
                     error = FAIL(restore, -LINUX_ENOMEM, "out of memory");
@@ -4377,6 +4417,7 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
     if (!error) kernel_process_sigchld_changed(restore->process);
     if (!error) finish_nofile(restore, &state);
     if (!error) finish_personality(restore);
+    if (!error && !restore->session) error = finish_gpu(restore);
     for (unsigned i = 0; i < SNAPSHOT_LAZY_MAX_BASES; ++i)
         if (state.eager_bases[i].active && state.eager_bases[i].close)
             state.eager_bases[i].close(state.eager_bases[i].handle);

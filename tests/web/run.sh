@@ -105,13 +105,16 @@ mkdir -p "$out/root/usr/local/bin"
 "$zig" cc -target x86_64-linux-musl -O1 -static -s "$repo/tests/android/screen.c" -o "$out/root/usr/local/bin/android-screen"
 # A tone, for what the page plays (tests/web/sound.mjs).
 "$zig" cc -target x86_64-linux-musl -O1 -static -s "$repo/tests/linux/sound.c" -o "$out/root/usr/local/bin/sound"
+# Random virgl streams, for a snapshot in the middle of drawing (tests/gpu/web_restore.mjs).
+"$zig" cc -target x86_64-linux-musl -O1 -static -s -I "$repo/runtime" "$repo/tests/gpu/guest_stream.c" -o "$out/root/usr/local/bin/guest_stream"
 ZIG=$zig sh "$repo/runtime/tools/build_web.sh" "$out/root" "$out/site"
 # The native vmia that restores what the page pushes back.
 ZIG=$zig sh "$repo/runtime/tools/build_linux.sh" "$out/native" >"$out/native.log" 2>&1 ||
     { cat "$out/native.log" >&2; exit 1; }
 rm -rf "$out/site/cos" "$out/save"
 case ",$browsers," in
-    *,chromium,*) "$node" "$repo/tests/web/sound.mjs" "$playwright" "$out/site" 'sound tone' 2 440 chromium || exit 1 ;;
-    *) printf '%s\n' 'web: sound: skipped: chromium not installed' ;;
+    *,chromium,*) "$node" "$repo/tests/web/sound.mjs" "$playwright" "$out/site" 'sound tone' 2 440 chromium || exit 1
+        "$node" "$repo/tests/gpu/web_restore.mjs" "$playwright" "$out/site" 3 || exit 1 ;;
+    *) printf '%s\n' 'web: sound, gpu restore: skipped: chromium not installed' ;;
 esac
 "$node" "$repo/tests/web/page.mjs" "$playwright" "$out/site" "$out" "$out/native/vmia"

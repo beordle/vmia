@@ -173,7 +173,9 @@ core/audio/dsp.c
 core/audio/card.c
 core/audio/pcm.c
 core/audio/pcm_params.c
+core/gpu/virgl_caps.c
 core/gpu/virtgpu.c
+core/gpu/virtgpu_snapshot.c
 core/gpu/virgl_ledger.c
 core/fs/sysfs.c
 core/fs/power.c

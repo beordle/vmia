@@ -48,6 +48,7 @@ const char vmia_usage[] =
     "  --dns RULES                 what becomes of the guest's DNS queries\n"
     "  -p [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]\n"
     "  --gui[=SETTINGS], --gpu, --audio, --serial HOST GUEST\n"
+    "  --gpu-caps BASELINE|host    the GPU virgl drivers are shown (virgl-es30-bc, virgl-es30)\n"
     "  --gui=host                  use macOS display services on Apple Silicon (experimental)\n"
     "  --sandbox KIND              the host's sandbox for the instance's processes\n"
     "  --boot                      boot a full Darwin rootfs (/sbin/launchd + WindowServer)\n"
@@ -114,6 +115,7 @@ static const Option options[] = {
     {"--gui", FOR_RUN | FOR_RESTORE, 1, true},
     {"--gpu", FOR_RUN | FOR_RESTORE, 0, false},
     {"--no-gpu", FOR_RUN | FOR_RESTORE, 0, false},
+    {"--gpu-caps", FOR_RUN | FOR_RESTORE, 1, false},
     {"--audio", FOR_RUN | FOR_RESTORE, 0, false},
     {"--serial", FOR_RUN | FOR_RESTORE, 2, false},
     {"--sandbox", FOR_RUN | FOR_RESTORE, 1, false},
@@ -260,6 +262,11 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     else if (!strcmp(name, "--gui")) spec->gui = value ? value : "";
     else if (!strcmp(name, "--gpu")) spec->gpu = RUN_GPU_ON;
     else if (!strcmp(name, "--no-gpu")) spec->gpu = RUN_GPU_OFF;
+    else if (!strcmp(name, "--gpu-caps")) {
+        if (strcmp(value, "virgl-es30") && strcmp(value, "virgl-es30-bc") && strcmp(value, "host"))
+            return wrong(report, "--gpu-caps must be virgl-es30, virgl-es30-bc or host");
+        spec->gpu_caps = value;
+    }
     else if (!strcmp(name, "--audio")) spec->audio = true;
     else if (!strcmp(name, "--serial")) failed = run_spec_add_serial(spec, &(RunSerial){values[0], values[1]});
     else if (!strcmp(name, "--sandbox")) spec->sandbox = value;

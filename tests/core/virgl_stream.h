@@ -65,6 +65,7 @@ enum { RANDOM_TEXTURES = 4, RANDOM_BUFFERS = 4, RANDOM_HANDLES = 24, RANDOM_SUBS
 
 typedef struct {
     uint32_t seed;
+    uint32_t first;     // the resources before the stream's: its textures are first + 1 on
     uint32_t viewports; // the host's: 1 of OpenGL ES 3.0, at most 16
     uint32_t sub;
     uint8_t subs[RANDOM_SUBS];
@@ -126,7 +127,7 @@ static inline void random_create(Random *r, Stream *s) {
     static const uint8_t types[] = {VIRGL_BLEND, VIRGL_RASTERIZER, VIRGL_DSA, VIRGL_SHADER, VIRGL_SHADER, VIRGL_VERTEX_ELEMENTS,
                                     VIRGL_SAMPLER_VIEW, VIRGL_SAMPLER_VIEW, VIRGL_SAMPLER_STATE, VIRGL_SURFACE};
     uint32_t handle = 1 + random_of(r, RANDOM_HANDLES), type = types[random_of(r, sizeof(types))];
-    uint32_t texture = 1 + random_of(r, RANDOM_TEXTURES), level = random_of(r, 4);
+    uint32_t texture = r->first + 1 + random_of(r, RANDOM_TEXTURES), level = random_of(r, 4);
     random_forget(r, handle);
     r->types[r->sub][handle] = (uint8_t)type;
     switch (type) {
@@ -163,7 +164,7 @@ static inline void random_create(Random *r, Stream *s) {
 
 // One more command (or the parts of a shader) that the renderer takes.
 static inline void random_command(Random *r, Stream *s) {
-    uint32_t stage = random_of(r, 2), buffer = random_of(r, 3) ? 1 + RANDOM_TEXTURES + random_of(r, RANDOM_BUFFERS) : 0;
+    uint32_t stage = random_of(r, 2), buffer = random_of(r, 3) ? r->first + 1 + RANDOM_TEXTURES + random_of(r, RANDOM_BUFFERS) : 0;
     uint32_t args[110] = {0}, count, start;
     switch (random_of(r, 34)) {
     default: random_create(r, s); break; // from 22 on
@@ -215,7 +216,7 @@ static inline void random_command(Random *r, Stream *s) {
         count = random_of(r, 5);
         for (uint32_t i = 0; i < count; ++i) {
             args[3 * i] = random_of(r, 5) * 4, args[3 * i + 1] = random_of(r, 9) * 4;
-            args[3 * i + 2] = random_of(r, 4) ? 1 + RANDOM_TEXTURES + random_of(r, RANDOM_BUFFERS) : 0;
+            args[3 * i + 2] = random_of(r, 4) ? r->first + 1 + RANDOM_TEXTURES + random_of(r, RANDOM_BUFFERS) : 0;
         }
         stream_put(s, VIRGL_SET_VERTEX_BUFFERS, 0, args, 3 * count);
         r->vertices[r->sub] = count == 4 && args[2] && args[5] && args[8] && args[11];
@@ -233,7 +234,10 @@ static inline void random_command(Random *r, Stream *s) {
     case 15: case 16:
         args[0] = stage, args[1] = 0, count = random_of(r, 70) + (r->constants[r->sub][stage] ? 0 : 32);
         r->constants[r->sub][stage] = 1;
-        for (uint32_t i = 0; i < count; ++i) args[2 + i] = random_of(r, 1000);
+        for (uint32_t i = 0; i < count; ++i) {
+            float value = (float)random_of(r, 1000) / 250 - 2;
+            memcpy(&args[2 + i], &value, 4);
+        }
         stream_put(s, VIRGL_SET_CONSTANTS, 0, args, 2 + count);
         break;
     case 17: PUT(s, VIRGL_SET_STENCIL, random_of(r, 65536)); break;
@@ -308,13 +312,13 @@ static inline void random_draw(Random *r, Stream *s) {
         r->shaders[r->sub][stage] = 1;
     }
     if (!r->uniforms[r->sub]) {
-        r->uniforms[r->sub] = 1 + RANDOM_TEXTURES + random_of(r, RANDOM_BUFFERS);
+        r->uniforms[r->sub] = r->first + 1 + RANDOM_TEXTURES + random_of(r, RANDOM_BUFFERS);
         PUT(s, VIRGL_SET_UNIFORM_BUFFER, 1, 1, 0, 64, r->uniforms[r->sub]);
     }
     if (!r->views[r->sub][0] || !r->views[r->sub][1]) {
         const uint32_t handles[2] = {RANDOM_OWN + 6, RANDOM_OWN + 7};
         for (uint32_t i = 0; i < 2; ++i)
-            PUT_OBJECT(s, VIRGL_CREATE_OBJECT, VIRGL_SAMPLER_VIEW, handles[i], 1 + random_of(r, RANDOM_TEXTURES), 67 | 2u << 24, 0,
+            PUT_OBJECT(s, VIRGL_CREATE_OBJECT, VIRGL_SAMPLER_VIEW, handles[i], r->first + 1 + random_of(r, RANDOM_TEXTURES), 67 | 2u << 24, 0,
                        3u << 8, 1 << 3 | 2 << 6 | 3 << 9);
         random_slots(r, s, VIRGL_SAMPLER_VIEW, 1, 0, 2, handles);
     }
@@ -345,7 +349,7 @@ static inline void random_draw(Random *r, Stream *s) {
     if (!r->vertices[r->sub]) {
         uint32_t args[12];
         for (uint32_t i = 0; i < 4; ++i)
-            args[3 * i] = random_of(r, 5) * 4, args[3 * i + 1] = i * 4, args[3 * i + 2] = 1 + RANDOM_TEXTURES + random_of(r, RANDOM_BUFFERS);
+            args[3 * i] = random_of(r, 5) * 4, args[3 * i + 1] = i * 4, args[3 * i + 2] = r->first + 1 + RANDOM_TEXTURES + random_of(r, RANDOM_BUFFERS);
         stream_put(s, VIRGL_SET_VERTEX_BUFFERS, 0, args, 12);
         r->vertices[r->sub] = 1;
     }
