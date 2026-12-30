@@ -137,7 +137,7 @@ static size_t declare(RcRecord *rec) {
 
 void rc_records_destroy(RcRecords *r) {
     for (size_t i = 0; r->records && i < r->nrecords + r->nstructs; ++i) free(r->records[i].fields);
-    free(r->layouts), free(r->records), free(r->first), free(r->parent), free(r->delta), free(r->record), free(r->framed);
+    free(r->layouts), free(r->records), free(r->first), free(r->parent), free(r->delta), free(r->record), free(r->framed), free(r->result);
     memset(r, 0, sizeof *r);
 }
 
@@ -222,6 +222,8 @@ static int unreached(const RcStack *st, size_t fi, uint32_t block) {
 }
 
 #define RC_RECORD_FIELDS 512 // a class takes no more from its callees: something went round and round
+
+static int results(RcRecords *r);
 
 int rc_records_build(RcRecords *r, const RcStack *st) {
     const RcProgram *p = st->v->p;
@@ -576,6 +578,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
         r->records[order[k] - r->records].layout = (uint32_t)r->nlayouts - 1;
     }
     free(order);
+    if (results(r)) return rc_records_destroy(r), -1;
     return 0;
 }
 
@@ -679,4 +682,63 @@ void rc_records_print(const RcRecords *r, FILE *out) {
             fprintf(out, "function %" PRIx64 " %s: record %" PRIu32 "\n", p->funcs[i]->entry, slot->name + 2, record);
         }
     }
+}
+
+uint32_t rc_records_result(const RcRecords *r, size_t fi) { return r && r->result ? r->result[fi] : UINT32_MAX; }
+
+// The register a function's result is in, or UINT32_MAX: the first it gives.
+static uint32_t result_register(const RcStack *st, size_t fi) {
+    for (uint32_t o = 0; o / 8 < st->words * 64; o += 8)
+        if (rc_stack_bit(st->funcs[fi].gives, o)) return o;
+    return UINT32_MAX;
+}
+
+// One more structure for something: none yet (UINT32_MAX), that one, or more than one (UINT32_MAX - 1).
+static void say(uint32_t *what, uint32_t layout) {
+    if (*what == UINT32_MAX) *what = layout;
+    else if (*what != layout) *what = UINT32_MAX - 1;
+}
+
+static int results(RcRecords *r) {
+    const RcStack *st = r->s;
+    const RcProgram *p = st->v->p;
+    uint32_t *own = malloc((p->nfuncs + 1) * sizeof *own), *used = malloc((p->nfuncs + 1) * sizeof *used), layout;
+    if (!own || !used) return free(own), free(used), -1;
+    for (size_t i = 0; i < p->nfuncs; ++i) own[i] = used[i] = UINT32_MAX;
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        const RcFuncValues *fv = &st->v->funcs[i];
+        const RcSsa *s = &fv->ssa;
+        const RcFunc *f = s->f;
+        uint32_t nops = s->base[f->nblocks], reg = result_register(st, i);
+        size_t at = 0;
+        for (uint32_t bi = 0; reg != UINT32_MAX && bi < f->nblocks; ++bi) {
+            RcLeave leave;
+            if (!rc_stack_leave(st, i, bi, &at, &leave) || !leave.callers || unreached(st, i, bi)) continue;
+            for (size_t t = 0; t < fv->slots.n; ++t) {
+                const RcSlot *slot = &fv->slots.slots[t];
+                RcValue w = st->funcs[i].pre[(size_t)bi * fv->slots.n + t];
+                if (slot->offset == reg && slot->bytes == 8 && !slot->v128 && w != RC_NO_VALUE && rc_records_value(r, i, w, &layout)) say(&own[i], layout);
+            }
+        }
+        // What this function makes of the results of the functions it calls.
+        uint32_t e = p->calls_of[i];
+        for (size_t site = 0; site < f->ncalls; ++site) {
+            for (; e < p->calls_of[i + 1] && p->calls[e].site < site; ++e) {}
+            if (f->calls[site].indirect || e >= p->calls_of[i + 1] || p->calls[e].site != site || unreached(st, i, f->calls[site].block)) continue;
+            uint32_t callee = p->calls[e].callee, its = result_register(st, callee);
+            for (size_t k = 0; its != UINT32_MAX && k < s->ndefs; ++k) {
+                const RcDef *def = &s->defs[k];
+                const RcSlot *slot = &fv->slots.slots[def->slot];
+                if (def->kind != RC_DEF_AFTER || def->after != RC_AFTER_CALL || def->block != f->calls[site].block) continue;
+                if (slot->offset == its && slot->bytes == 8 && !slot->v128 && rc_records_value(r, i, nops + (RcValue)k, &layout)) say(&used[callee], layout);
+            }
+        }
+    }
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        if (own[i] == UINT32_MAX) own[i] = used[i];
+        if (own[i] == UINT32_MAX - 1) own[i] = UINT32_MAX;
+    }
+    free(used);
+    r->result = own;
+    return 0;
 }

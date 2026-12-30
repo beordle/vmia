@@ -265,30 +265,11 @@ static uint32_t param_layout(const RcStack *st, const RcTypes *types, const RcRe
     return UINT32_MAX;
 }
 
-// The structure the function's result is declared an address of, or UINT32_MAX: what it returns is
-// an address of that structure wherever it returns something of which a structure is known, and
-// of no other.
+// The structure the function's result is declared an address of, or UINT32_MAX (records.h).
 static uint32_t result_layout(const RcStack *st, const RcTypes *types, const RcRecords *records, size_t fi) {
-    const RcFuncStack *fs = &st->funcs[fi];
-    const RcFuncValues *fv = &st->v->funcs[fi];
-    const RcFunc *f = st->v->p->funcs[fi];
-    uint32_t r = UINT32_MAX, found = UINT32_MAX, layout;
-    for (uint32_t o = 0; o / 8 < st->words * 64 && r == UINT32_MAX; o += 8)
-        if (rc_stack_bit(fs->gives, o)) r = o;
-    if (!records || r == UINT32_MAX || (types && r == types->result && rc_types_gives(types, fi).bits != 64)) return UINT32_MAX;
-    size_t at = 0;
-    for (uint32_t bi = 0; bi < f->nblocks; ++bi) {
-        RcLeave leave;
-        if (!rc_stack_leave(st, fi, bi, &at, &leave) || !leave.callers) continue;
-        for (size_t t = 0; t < fv->slots.n; ++t) {
-            if (fv->slots.slots[t].offset != r || fv->slots.slots[t].bytes != 8 || fv->slots.slots[t].v128) continue;
-            RcValue w = fs->pre[(size_t)bi * fv->slots.n + t];
-            if (w == RC_NO_VALUE || !rc_records_value(records, fi, w, &layout)) continue;
-            if (found != UINT32_MAX && found != layout) return UINT32_MAX;
-            found = layout;
-        }
-    }
-    return found;
+    uint32_t r = rc_records_result(records, fi);
+    if (r != UINT32_MAX && types && types->result != UINT32_MAX && rc_stack_bit(st->funcs[fi].gives, types->result) && rc_types_gives(types, fi).bits != 64) return UINT32_MAX;
+    return r;
 }
 
 // ---- The reading form: a register's variables ---------------------------------------------------

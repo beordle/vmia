@@ -52,6 +52,7 @@ typedef struct RcRecords {
     size_t nstructs;   // the structures, records[nrecords ... nrecords + nstructs): see rc_records_field
     uint32_t *layouts; // of each layout, a record that has it
     size_t nlayouts;
+    uint32_t *result;  // of each function: rc_records_result
     size_t accesses, placed; // loads and stores through a value plus a constant; and those in records of two or more fields
 } RcRecords;
 
@@ -88,6 +89,12 @@ int rc_records_pointer(const RcRecords *r, size_t fi, uint32_t block, uint32_t v
 // The same of a value of the function in its SSA numbering (ssa.h: an operation's result, or a
 // definition: a register as entered, after a call, where writers meet).
 int rc_records_value(const RcRecords *r, size_t fi, RcValue v, uint32_t *layout);
+
+// The layout of the structure the function's result is an address of, or UINT32_MAX. It is one where
+// every return of which a structure is known gives an address of that one structure; and, where no
+// return says, where the callers that use the result as a structure's address all use it as that
+// one (a reading: what an allocator returns is what its callers make of it, and they may differ).
+uint32_t rc_records_result(const RcRecords *r, size_t fi);
 
 // The layouts as C: `struct sN { ... }` with a member f_<place in hex> for each field and what lies
 // between them as bytes, and `SN(address)`, the address as one's.
