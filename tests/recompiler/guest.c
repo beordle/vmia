@@ -68,6 +68,8 @@ NI u32 vm(u32 seed) {
     }
 }
 
+NI void bump(u32 *count) { *count += 1; }
+
 NI Node *insert(Node *n, u32 k) {
     if (!n) {
         n = &pool[used++];
@@ -76,7 +78,7 @@ NI Node *insert(Node *n, u32 k) {
         n->hits = 1;
         return n;
     }
-    if (k == n->key) n->hits++;
+    if (k == n->key) bump(&n->hits); // a field's address, handed on
     else if (k < n->key) n->l = insert(n->l, k);
     else n->r = insert(n->r, k);
     return n;

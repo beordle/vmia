@@ -116,7 +116,7 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
     if [ "$level" -ge 7 ]; then
         # The reading form of the same analyses (recompiler/reading.h): every function, C a compiler
         # takes, and what it still holds that nobody would have written. It is not run.
-        grep -q '^rc_guest: reading form: 20 of 20 functions, 18 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+        grep -q '^rc_guest: reading form: 21 of 21 functions, 19 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
         "$cc" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-unused -Wno-type-limits -Wno-maybe-uninitialized -Wno-uninitialized \
             -I "$runtime" -fsyntax-only "$dir/reading.c"
         # Parameters in the order the program's own functions take them (the most taken first), those on
@@ -164,6 +164,9 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
         fi
         if command -v python3 >/dev/null 2>&1; then
             python3 "$here/reading_stats.py" "$dir/reading.c" | sed 's/^/recompiler: /'
+            # Nothing is given a value nobody reads (tidy.c).
+            python3 "$here/reading_stats.py" "$dir/reading.c" | grep -q '^reading: 0 variables given a value nobody reads$' ||
+                { echo "recompiler: the reading form gives a variable a value nobody reads" >&2; exit 1; }
             # The structure (recompiler/structure.h): the blocks are written from the entry down the
             # dominators, so few jumps are left to write; the interpreter's jump by address is a
             # switch of the addresses the run saw; a short block that returns is written again
@@ -190,7 +193,7 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             # is declared with its four fields, and its fields are read and written by name.
             tr -s ' \n' ' ' <"$dir/reading.c" | grep -q 'struct s[0-9]* { uint64_t f_0; uint64_t f_8; uint32_t f_10; uint32_t f_14; } __attribute__((packed));' ||
                 { echo "recompiler: the reading form does not declare the tree's node" >&2; exit 1; }
-            grep -q -- '->f_14 = ' "$dir/reading.c" && grep -q ' = .*->f_8' "$dir/reading.c" ||
+            grep -q -- '->f_8 = ' "$dir/reading.c" && grep -q ' = .*->f_8' "$dir/reading.c" ||
                 { echo "recompiler: the reading form does not read and write the node's fields by name" >&2; exit 1; }
                         # A register is a variable for each unrelated thing it holds; one that holds a structure's address, and a
             # parameter that is one, are declared so and their fields read through them.
@@ -248,7 +251,7 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
         { echo "recompiler: level $level: no function takes the tree's node in rdi"; exit 1; }
     grep -A4 '^record [0-9]*: 4 fields, accessed in 0 functions; s[0-9]*$' "$dir/records.txt" | grep -c "a callee's" | grep -q '^[1-9]' ||
         { echo "recompiler: level $level: no caller's value has the node's fields from its callee"; exit 1; }
-    grep -q ' stack: 18 of 20 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
+    grep -q ' stack: 19 of 21 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     grep -q ' stack: an unknown callee is taken to keep rbx rbp ' "$out/emit.$level.log" ||
         { echo "recompiler: level $level: the registers an unknown callee keeps were not found" >&2; exit 1; }
@@ -258,7 +261,7 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
     # one object, and a callee reaches only an object whose address left (or what it was passed).
     grep -q ' objects: [1-9][0-9]* accesses of known frames in the run ([1-9][0-9]* by callees) against [1-9][0-9]* objects: 0 reach across the end of their object, 0 by a callee where no address led, 0 at no known place; callees reached [1-9][0-9]* of the [1-9][0-9]* objects' \
         "$out/emit.$level.log" || { grep ' objects: ' "$out/emit.$level.log" >&2; echo "recompiler: level $level: the run does not agree with the frames' objects" >&2; exit 1; }
-    grep -q ' frame: 18 of 20 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
+    grep -q ' frame: 19 of 21 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     # lost() reads its frame pointer after a callee that is not known to keep it: its frame is not known whole.
     grep -q '^function [0-9a-f]*: frame not known whole; a register that held an address of it is read after something not known to keep it$' "$dir/frame.txt" ||
@@ -274,7 +277,7 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
     grep -q ' values: [1-9][0-9]* writes of registers and flags, [1-9][0-9]* not needed ([1-9][0-9]* when every leave shows the flags), .* [1-9][0-9]* of [0-9]* calls and the returns of 0 functions show the flags$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     # What passes between functions (recompiler/values.h): insert() reads what its own call returned.
-    grep -q 'to [0-9a-f]* reads: rax ' "$dir/values.txt" || { echo "recompiler: level $level: values.txt lacks a result read" >&2; exit 1; }
+    grep -q 'to [0-9a-f]* reads: \(.* \)\?rax\( \|$\)' "$dir/values.txt" || { echo "recompiler: level $level: values.txt lacks a result read" >&2; exit 1; }
     # What is known of each function besides its code (RcFacts): here, the text print() points at and the system calls (write, exit_group).
     grep -q '^  text: "0123456789abcdef"$' "$dir/program.txt" && grep -q '^  system calls seen: 1 231$' "$dir/program.txt" ||
         { echo "recompiler: level $level: program.txt lacks the facts" >&2; exit 1; }
