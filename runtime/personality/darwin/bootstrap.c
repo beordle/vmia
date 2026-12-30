@@ -1726,16 +1726,23 @@ static int darwin_map_anonymous(KernelTask *task, const DarwinHost *darwin,
         uint64_t map_flags = 2 | LINUX_MAP_ANONYMOUS | (overwrite ? DARWIN_MAP_FIXED : 0);
         const uint64_t slack = align_mask ? request->mask + 1ULL : 0;
         if (size > (uint64_t)INT64_MAX - slack) return DARWIN_KERN_NO_SPACE;
-        GuestSyscall map = {.number = 222, .args = {map_addr, size + slack, request->protection,
-                                    map_flags, UINT64_MAX, 0}};
-        int64_t mapped = kernel_darwin_linux_syscall(task, &map).value;
-        if (mapped < 0) return DARWIN_KERN_NO_SPACE;
-        if (slack) {
-            const uint64_t base = (uint64_t)mapped, aligned = (base + slack - 1ULL) & ~(slack - 1ULL);
-            if (aligned > base) darwin_mach_unmap(task, base, aligned - base);
-            if (base + slack > aligned) darwin_mach_unmap(task, aligned + size, base + slack - aligned);
-            mapped = (int64_t)aligned;
+        int64_t mapped = -LINUX_ENOSYS;
+        if (slack && !overwrite) {
+            const uint64_t map_args[6] = {map_addr, size, request->protection, map_flags, UINT64_MAX, 0};
+            mapped = kernel_mem_map_aligned(task, map_args, slack);
         }
+        if (mapped == -LINUX_ENOSYS) {
+            GuestSyscall map = {.number = 222, .args = {map_addr, size + slack, request->protection,
+                                        map_flags, UINT64_MAX, 0}};
+            mapped = kernel_darwin_linux_syscall(task, &map).value;
+            if (mapped >= 0 && slack) {
+                const uint64_t base = (uint64_t)mapped, aligned = (base + slack - 1ULL) & ~(slack - 1ULL);
+                if (aligned > base) darwin_mach_unmap(task, base, aligned - base);
+                if (base + slack > aligned) darwin_mach_unmap(task, aligned + size, base + slack - aligned);
+                mapped = (int64_t)aligned;
+            }
+        }
+        if (mapped < 0) return DARWIN_KERN_NO_SPACE;
         unsigned restrictions = (request->maximum & 4u) ? 0 : GUEST_NO_EXEC;
         if (!request->maximum) restrictions |= GUEST_NO_ACCESS;
         if (request->inheritance == VM_INHERIT_NONE) {

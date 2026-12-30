@@ -438,6 +438,8 @@ GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall 
 // thread next.
 GuestSyscallResult linux_aarch64_syscall(struct KernelTask *task, const GuestSyscall *call);
 GuestSyscallResult linux_x86_64_syscall(struct KernelTask *task, const GuestSyscall *call);
+// Direct aligned anonymous mmap through HostMem.map_aligned (returns -LINUX_ENOSYS when unsupported).
+int64_t kernel_mem_map_aligned(struct KernelTask *task, const uint64_t args[6], uint64_t alignment);
 // IA-32's int $0x80 in an x86-64 process that runs IA-32 code (GuestSyscall.abi GUEST_I386).
 GuestSyscallResult linux_ia32_syscall(struct KernelTask *task, const GuestSyscall *call);
 // AArch32's svc #0 in an AArch64 process that runs AArch32 code (GuestSyscall.abi GUEST_AARCH32): its number

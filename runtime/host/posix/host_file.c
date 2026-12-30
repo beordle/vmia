@@ -138,8 +138,16 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
     return result;
 }
 
+static int64_t file_pread_raw(HostFile *file, void *buffer, size_t length, int64_t offset) {
+    return result_of(pread(file->fd, buffer, length, (off_t)offset));
+}
+
 static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
-    return result_of(pread(((HostFile *)object)->fd, buffer, length, (off_t)offset));
+    HostFile *file = object;
+    block_begin(file);
+    int64_t result = file_pread_raw(file, buffer, length, offset);
+    block_end(file);
+    return result;
 }
 
 // What the FD is, which never changes: looked at once (one fstat), for every question an open
@@ -212,7 +220,7 @@ static int file_positioned_io(void *object) {
 static int file_read_held(void *object, void *buffer, size_t length, int64_t offset, int64_t *result) {
     HostFile *file = object;
     if (offset >= 0) {
-        *result = file_pread(object, buffer, length, offset);
+        *result = file_pread_raw(file, buffer, length, offset);
         return 1;
     }
     if (file_kind(file) != FILE_REGULAR) return 0;
@@ -239,14 +247,22 @@ static void file_unview(const unsigned char *view, size_t size) {
     munmap((void *)view, size);
 }
 
+static int64_t file_pwrite_raw(HostFile *file, const void *buffer, size_t length, int64_t offset) {
+    return result_of(pwrite(file->fd, buffer, length, (off_t)offset));
+}
+
 static int64_t file_pwrite(void *object, const void *buffer, size_t length, int64_t offset) {
-    return result_of(pwrite(((HostFile *)object)->fd, buffer, length, (off_t)offset));
+    HostFile *file = object;
+    block_begin(file);
+    int64_t result = file_pwrite_raw(file, buffer, length, offset);
+    block_end(file);
+    return result;
 }
 
 static int file_write_held(void *object, const void *buffer, size_t length, int64_t offset, int64_t *result) {
     HostFile *file = object;
     if (offset >= 0) {
-        *result = file_pwrite(object, buffer, length, offset);
+        *result = file_pwrite_raw(file, buffer, length, offset);
         return 1;
     }
     if (file_kind(file) != FILE_REGULAR) return 0;

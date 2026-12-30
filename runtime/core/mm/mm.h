@@ -371,6 +371,8 @@ int mm_mmap_noreplace_collision(const MmSpace *space, const uint64_t args[6]);
 // MAP_ANONYMOUS (NULL: -LINUX_EBADF); it is ignored for anonymous ones. Returns the address or a
 // negative Linux errno.
 int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *source);
+// As mm_map, with an explicit power-of-two virtual address alignment (0: default page/granule).
+int64_t mm_map_aligned(const MmSpace *space, const uint64_t args[6], const MmSource *source, uint64_t alignment);
 int mm_unmap(const MmSpace *space, uint64_t start, uint64_t length);
 int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t protection);
 // mremap(2) with Linux's argument order. Returns the address or a negative Linux errno.

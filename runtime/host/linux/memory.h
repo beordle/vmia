@@ -100,6 +100,8 @@ int linux_memory_try_read_lock(LinuxAddressSpace *space);
 // mmap(2) with the Linux x86-64 argument layout. `source` is the file behind args[4] for a file
 // mapping (its host descriptor and the guest's open file), or NULL.
 int64_t linux_memory_map(LinuxAddressSpace *space, const uint64_t args[6], const MmSource *source);
+int64_t linux_memory_map_aligned(LinuxAddressSpace *space, const uint64_t args[6], const MmSource *source,
+                                 uint64_t alignment);
 int linux_memory_unmap(LinuxAddressSpace *space, uint64_t start, uint64_t size);
 int linux_memory_protect(LinuxAddressSpace *space, uint64_t start, uint64_t size, uint64_t protection);
 int64_t linux_memory_remap(LinuxAddressSpace *space, const uint64_t args[6]);

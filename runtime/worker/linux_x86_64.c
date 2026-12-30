@@ -2314,6 +2314,13 @@ static LinuxAddressSpace *space_of(KernelTask *task) { return &worker_process(ta
 static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
     return map(worker_process(task->process), files_of(task), args);
 }
+static int64_t mem_map_aligned(KernelTask *task, const uint64_t args[6], uint64_t alignment) {
+    WorkerProcess *self = worker_process(task->process);
+    if (!(args[3] & MAP_ANONYMOUS)) return -LINUX_ENOSYS;
+    int64_t result = linux_memory_map_aligned(&self->space, args, NULL, alignment);
+    if (result >= 0 && (args[3] & MAP_TYPE) != MAP_PRIVATE) keep_shared_memory(self);
+    return result;
+}
 static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
     return linux_memory_unmap(space_of(task), address, size);
 }
@@ -2357,7 +2364,8 @@ static void task_thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
 }
 
 static const HostMem host_mem = {
-    .map = mem_map, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap, .advise = mem_advise,
+    .map = mem_map, .map_aligned = mem_map_aligned, .unmap = mem_unmap, .protect = mem_protect,
+    .remap = mem_remap, .advise = mem_advise,
     .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk, .map_file = map_file,
 };
 static const HostTask host_task = {

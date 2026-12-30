@@ -152,6 +152,8 @@ typedef struct HostAsync {
 // the call's class held (core/syscall_table.h). A member left out makes its calls ENOSYS.
 typedef struct HostMem {
     int64_t (*map)(struct KernelTask *task, const uint64_t args[6]);
+    // Optional: anonymous mmap with explicit power-of-two virtual alignment (avoids slack + 2 munmaps).
+    int64_t (*map_aligned)(struct KernelTask *task, const uint64_t args[6], uint64_t alignment);
     int64_t (*unmap)(struct KernelTask *task, uint64_t address, uint64_t size);
     // For a debugger's store into code too (core/task/remote.c): then `task` may be a stand-in of
     // the process that has nothing but `process`, and the worker reads nothing else of it.

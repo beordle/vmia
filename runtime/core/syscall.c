@@ -147,6 +147,16 @@ static int64_t mmap_guest(KernelTask *task, const uint64_t args[6]) {
     return mem->map(task, args);
 }
 
+int64_t kernel_mem_map_aligned(KernelTask *task, const uint64_t args[6], uint64_t alignment) {
+    const HostMem *mem = mem_of(task);
+    if (!mem || !mem->map_aligned || !(args[3] & LINUX_MAP_ANONYMOUS)) return -LINUX_ENOSYS;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_WRITE);
+    int64_t locked = map_lock_check(task, args);
+    int64_t result = locked ? locked : mem->map_aligned(task, args, alignment);
+    kernel_lock_release(task);
+    return result;
+}
+
 static int64_t munmap_guest(KernelTask *task, uint64_t address, uint64_t size) {
     const HostMem *mem = mem_of(task);
     return mem->unmap ? mem->unmap(task, address, size) : -LINUX_ENOSYS;
