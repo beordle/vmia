@@ -11,13 +11,13 @@
 //
 // Code made ahead of time (refactor/39-aot.md, section 10): the image shipped beside the pack
 // (rootfs.aot, its modules in rootfs.aot.d/), whose modules are fetched and compiled, never on the
-// page's main thread, while the pack comes, and kept (store.mjs) so that the next visit neither
-// fetches nor translates them again; the images the page made before of what ran here; and what
+// page's main thread, once the pack is in and while the shell already runs, and kept (store.mjs) so
+// that the next visit neither fetches nor translates them again; the images the page made before of what ran here; and what
 // the interpreter runs now that none of them has, which another worker (translator.mjs) translates
 // a region at a time, and which this instance takes as soon as it comes back. The page's query
 // `?aot=off` runs everything in the interpreter (`--debug aot=off`), to compare; `?preload=off` takes
 // the images but compiles a module only when a block of it is about to run (vmia.mjs, aot), not all
-// of them before the shell starts; `?translate=off` starts no translator.
+// of them as soon as the shell starts; `?translate=off` starts no translator.
 //
 // The modules come by import(), not by static imports: a module that cannot load (a file the site
 // lacks, a syntax error) is then told to the page ('fatal'), which a static import's failure is not
@@ -63,17 +63,48 @@ const TRANSLATOR_POOL_SIZE = Math.min(3, Math.max(1, (navigator.hardwareConcurre
 const TRANSLATOR_IDLE_MS = 10000;
 const TRANSLATOR_MAX_REQS = 16; // also recycle under continuous load so its wasm memory cannot grow unboundedly
 
+// Where the page's root file system is: rootfs.pack, or compressed where the site has it so and says
+// how long it is unpacked (site.json's packed; tools/build_web.sh) and the browser can unpack it. Not
+// for another root (rootfsUrl), nor for one read by ranges (lazyRoot), which need the pack's own bytes.
+async function rootPack(data, label) {
+  const packed = data.rootfsUrl ? null : data.packed;
+  if (packed?.url && packed.size > 0 && typeof DecompressionStream === 'function') {
+    const root = await fetchPack(packed.url, label, packed.size).catch(error => {
+      console.warn(`vmia: ${error.message}: taking rootfs.pack instead`);
+      return null;
+    });
+    if (root) return root;
+  }
+  return fetchPack(data.rootfsUrl || 'rootfs.pack', label);
+}
+
+// The same in one piece of JavaScript's, for an instance that may be made twice (loadSnapshot).
+async function rootPackBytes(data) {
+  const root = await rootPack(data, 'the root file system');
+  if (root.size === null) return root.bytes;
+  const bytes = new Uint8Array(root.size);
+  let at = 0;
+  for await (const chunk of root.chunks) {
+    if (at + chunk.length > bytes.length) throw new Error(`the root file system is longer than ${root.size} bytes`);
+    bytes.set(chunk, at);
+    at += chunk.length;
+  }
+  if (at !== bytes.length) throw new Error(`the root file system ended after ${at} of ${root.size} bytes`);
+  return bytes;
+}
+
 // The root file system, read as it comes from the start (so the download never waits for
 // vmia.wasm) and given to the instance chunk by chunk once it is there (Vmia.imageFrom): no copy
 // of the whole pack is made in JavaScript, where it would wait for the collector, the worker being
 // idle, as long as the shell runs. {size, chunks}: size null where the server gives no
-// Content-Length, and then the bytes instead.
-async function fetchPack(name, label) {
+// Content-Length, and then the bytes instead. With `unpacked`, the file is gzip's and that long
+// unpacked: the browser unpacks it as it comes.
+async function fetchPack(name, label, unpacked = 0) {
   const response = await fetch(new URL(name, import.meta.url));
   if (!response.ok) throw new Error(`${name}: ${response.status} ${response.statusText}`);
-  const size = Number(response.headers.get('content-length')) || 0;
+  const size = unpacked || Number(response.headers.get('content-length')) || 0;
   if (!response.body || !size) return {size: null, bytes: new Uint8Array(await response.arrayBuffer())};
-  const reader = response.body.getReader();
+  const reader = (unpacked ? response.body.pipeThrough(new DecompressionStream('gzip')) : response.body).getReader();
   const queue = [];
   let ended = false, failed = null, wake = null, came = 0, shown = -1;
   (async () => {
@@ -126,7 +157,8 @@ const aot = {
   made: {loaded: 0, built: 0, blocks: 0, failed: 0, translateMs: 0},
   pending: false, // a request is with the translator
   startMs: 0, // from the worker's start to the shell's start
-  takeMs: 0, // of that, from vmia.wasm's instance to every module compiled (the pack comes meanwhile)
+  taken: false, // every module that is compiled ahead of its use is: in the background, the shell running
+  takeMs: 0, // from vmia.wasm's instance to that
   counts: null, // Vmia.aotCounts
 };
 
@@ -380,9 +412,7 @@ async function loadSnapshot(data, wasm, output, settings) {
     throw new Error(`${data.loadName || 'the file'} is not a vmia snapshot`);
   if (magic8 === 'VMIAWASM') {
     postMessage({type: 'status', text: `Loading VMIAWASM snapshot ${data.loadName} (${(file.size / 1024).toFixed(1)} KiB)…`});
-    const response = await fetch(new URL(data.rootfsUrl || 'rootfs.pack', import.meta.url));
-    if (!response.ok) throw new Error(`rootfs.pack: ${response.status} ${response.statusText}`);
-    const pack = new Uint8Array(await response.arrayBuffer());
+    const pack = await rootPackBytes(data);
     const bytes = new Uint8Array(await file.arrayBuffer());
     const began = performance.now();
     const instance = await Vmia.load(wasm, output);
@@ -396,9 +426,7 @@ async function loadSnapshot(data, wasm, output, settings) {
     return;
   }
   postMessage({type: 'status', text: `Loading ${data.loadName} (${(file.size / 1048576).toFixed(1)} MiB)…`});
-  const response = await fetch(new URL(data.rootfsUrl || 'rootfs.pack', import.meta.url));
-  if (!response.ok) throw new Error(`rootfs.pack: ${response.status} ${response.statusText}`);
-  const pack = new Uint8Array(await response.arrayBuffer());
+  const pack = await rootPackBytes(data);
   let read = fileSource(file);
   if (!read) {
     const bytes = new Uint8Array(await file.arrayBuffer());
@@ -468,10 +496,10 @@ onmessage = async ({data}) => {
     aot.enabled = data.aot !== 'off';
     aot.preload = data.preload !== 'off';
     aot.translate = data.translate !== 'off';
-    // The pack comes while vmia.wasm is compiled and the code made ahead of time is taken.
+    // The pack comes while vmia.wasm is compiled and the images made ahead of time are taken.
     const rootfsPath = data.rootfsUrl || 'rootfs.pack';
     const useLazyRoot = Boolean(data.restore || data.lazyRoot === '1' || data.lazyRoot === true) && data.lazyRoot !== 'off';
-    const pack = useLazyRoot || data.load ? null : fetchPack(rootfsPath, 'the root file system');
+    const pack = useLazyRoot || data.load ? null : rootPack(data, 'the root file system');
     const canMt = data.mt !== '0' && data.mt !== 'off' && data.mt !== 'false' &&
       typeof SharedArrayBuffer !== 'undefined' &&
       (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated);
@@ -593,8 +621,10 @@ onmessage = async ({data}) => {
     } else {
       await takeRoot(pack);
     }
+    // The images' indexes are in before the shell starts, so that nothing they have is translated
+    // again; their modules come from here on, after what the prompt waits for, while the shell runs.
     const images = await taking;
-    if (aot.enabled && !data.restore && !data.postcopy) trail(`code made ahead of time taken: ${aot.modules.fromStore + aot.modules.fetched} modules, ${aot.modules.failed} failed`);
+    images?.loadModules();
     let size = {cols: data.cols, rows: data.rows};
     for (const message of early.splice(0)) {
       if (isDesktop) desktop.input(message);
@@ -824,9 +854,10 @@ async function shippedIndex(store, manifest) {
   return new Uint8Array(await blob.arrayBuffer());
 }
 
-// The shipped image and the ones the page made, handed to the instance with their modules compiled
-// before it starts. What translateMore needs: vmia.wasm compiled, for the translator worker it starts
-// when it has a request, and each region's image's number.
+// The indexes of the shipped image and of the ones the page made, handed to the instance before it
+// starts. Their modules come with loadModules(), which nothing waits for: until a module is there its
+// blocks run as those no image has (vmia.mjs, aot). And what translateMore needs: vmia.wasm compiled,
+// for the translator worker it starts when it has a request, and each region's image's number.
 async function takeImages(wasm, manifest) {
   const began = performance.now();
   const store = await AotStore.open(vmia.translator());
@@ -849,21 +880,20 @@ async function takeImages(wasm, manifest) {
     }
   };
   const load = moduleLoader(store, name => new URL(`${modDir}/${name}.wasm`, import.meta.url), recordHotShard);
-  const modules = [];
-  const bgPreload = [];
+  const wanted = []; // the modules compiled ahead of their use, in this order
   const index = await shippedIndex(store, resolvedManifest);
   if (index) {
     const number = vmia.aot(index, load);
     const names = number >= 0 ? vmia.aotModules(number).map(module => module.name) : [];
     for (const name of names) shippedSet.add(name);
     if (aot.preload) {
-      for (const name of names) modules.push(load(name, true));
+      wanted.push(...names);
     } else if (manifestSha && names.length) {
       const hot = await store?.hotModules(manifestSha).catch(() => []) ?? [];
       for (const name of hot) {
         if (shippedSet.has(name)) {
           usedShards.add(name);
-          bgPreload.push(name);
+          wanted.push(name);
         }
       }
     }
@@ -875,31 +905,26 @@ async function takeImages(wasm, manifest) {
     if (number < 0) continue;
     regions.set(image.region, number);
     ++aot.made.loaded;
-    for (const {name} of vmia.aotModules(number)) {
-      if (aot.preload) modules.push(load(name, true));
-      else bgPreload.push(name);
-    }
+    for (const {name} of vmia.aotModules(number)) wanted.push(name);
   }
-  await Promise.allSettled(modules);
-  if (bgPreload.length) {
-    // Non-blocking working-set precompile (bounded concurrency = 6) so Instant-Boot is not delayed
-    // while hot shipped shards + OPFS runtime-JIT modules are ready before the first UI interaction.
-    const queue = bgPreload.slice(0, HOT_PRELOAD_LIMIT + 32);
-    trail(`AOT working-set preload: ${queue.length} hot modules in background`);
-    const workers = Math.min(6, queue.length);
-    for (let w = 0; w < workers; ++w) {
-      (async () => {
-        while (queue.length) {
-          const name = queue.shift();
-          try { await load(name, true); } catch {}
-        }
-      })();
-    }
-  }
-  aot.takeMs = performance.now() - began;
+  // Bounded concurrency, so that what the guest asks for meanwhile is not behind all of it.
+  const loadModules = async () => {
+    const queue = aot.preload ? wanted : wanted.slice(0, HOT_PRELOAD_LIMIT + 32);
+    if (queue.length) trail(`code made ahead of time: ${queue.length} modules in the background`);
+    await Promise.all(Array.from({length: Math.min(6, queue.length)}, async () => {
+      while (queue.length) {
+        try {
+          await load(queue.shift(), true); // the module itself where a block already asked for it
+        } catch {} // counted (aot.modules.failed): its blocks go on as those no image has
+      }
+    }));
+    aot.takeMs = performance.now() - began;
+    aot.taken = true;
+    trail(`code made ahead of time taken: ${aot.modules.fromStore + aot.modules.fetched} modules, ${aot.modules.failed} failed`);
+  };
   vmia.aotRecord();
   return {
-    wasm, regions, tier2: new AotTier2Scheduler(),
+    loadModules, wasm, regions, tier2: new AotTier2Scheduler(),
     pool: [], inFlight: new Set(), deferred: [],
   };
 }
