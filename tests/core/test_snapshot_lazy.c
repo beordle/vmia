@@ -693,7 +693,49 @@ static void test_lazy_fork_zero_pull_and_unarm_on_drop(void) {
     snapshot_lazy_destroy(&plazy);
 }
 
+// What the host knows to be loaded is answered without the pager's lock, but only once the chunks are
+// armed (before, the host has no marks to go by); "not known" has the chunks looked at.
+static int asked_locks, asked_loaded, answer_loaded;
+static void count_lock(void *ctx) { (void)ctx, ++asked_locks; }
+static void count_unlock(void *ctx) { (void)ctx; }
+static int say_loaded(void *ctx, uint64_t start, size_t length) {
+    (void)ctx, (void)start, (void)length;
+    ++asked_loaded;
+    return answer_loaded;
+}
+
+static void test_ready_asks_the_host_first(void) {
+    enum { PAGE = 4096 };
+    static unsigned char data[2 * PAGE], ram[2 * PAGE];
+    fill_pattern(data, sizeof data, 9);
+    CountingSource cs = {.data = data, .size = sizeof data};
+    SnapshotSource src = {.size = sizeof data, .read = counting_read, .context = &cs};
+    MockHost host = {.ram = ram, .base = 0x40000000, .size = sizeof ram};
+    SnapshotLazyOps ops = {.lock = count_lock, .unlock = count_unlock, .arm = mock_arm, .fill = mock_fill,
+                           .loaded = say_loaded};
+    SnapshotLazy lazy;
+    snapshot_lazy_init(&lazy, NULL, &src, &ops, &host, PAGE);
+    CHECK_EQ(snapshot_lazy_add(&lazy, 0x40000000, sizeof data, 0, sizeof data, SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    answer_loaded = 1;
+    CHECK_EQ(snapshot_lazy_ready(&lazy, 0x40000000, 8), 0); // not armed: loaded, whatever the host says
+    CHECK_EQ(asked_loaded, 0);
+    CHECK_EQ(cs.read_calls, 1);
+    CHECK_EQ(memcmp(ram, data, PAGE), 0);
+    CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
+    int locks = asked_locks;
+    CHECK_EQ(snapshot_lazy_ready(&lazy, 0x40000000, 8), 0);
+    CHECK_EQ(asked_loaded, 1);
+    CHECK_EQ(asked_locks, locks);
+    answer_loaded = 0;
+    CHECK_EQ(snapshot_lazy_ready(&lazy, 0x40000000 + PAGE - 4, 8), 0);
+    CHECK(asked_locks > locks);
+    CHECK_EQ(cs.read_calls, 2);
+    CHECK_EQ(memcmp(ram, data, sizeof data), 0);
+    snapshot_lazy_destroy(&lazy);
+}
+
 int main(void) {
+    test_ready_asks_the_host_first();
     test_core_lazy_lifecycle();
     test_sha256_verify();
     test_drop_and_split();

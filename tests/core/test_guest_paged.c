@@ -157,11 +157,40 @@ static void check_extents(const GuestWindow *w, uint32_t reach) {
         }
 }
 
+// guest_paged_loaded: pages marked lazy, and pages not mapped, are not; one that allows nothing is.
+static void check_loaded(void) {
+    const unsigned RW = GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE;
+    enum { PAGE = 1 << GUEST_WINDOW_PAGE_SHIFT };
+    Space s;
+    space_init(&s, CHUNK, 2 * CHUNK);
+    GuestPaged *paged = &s.paged;
+    CHECK_EQ(guest_paged_loaded(paged, CHUNK, 1), 0);
+    CHECK_EQ(guest_paged_map(paged, CHUNK, 2 * CHUNK, RW), 0);
+    CHECK_EQ(guest_paged_loaded(paged, CHUNK, 2 * CHUNK), 1);
+    CHECK_EQ(guest_paged_loaded(paged, CHUNK, 2 * CHUNK + 1), 0);
+    guest_paged_set_lazy(paged, 2 * CHUNK, PAGE, 1);
+    CHECK_EQ(guest_paged_loaded(paged, CHUNK, CHUNK), 1);
+    CHECK_EQ(guest_paged_loaded(paged, 2 * CHUNK - 4, 4), 1);
+    CHECK_EQ(guest_paged_loaded(paged, 2 * CHUNK - 4, 5), 0);
+    CHECK_EQ(guest_paged_loaded(paged, 2 * CHUNK + PAGE - 1, 1), 0);
+    CHECK_EQ(guest_paged_loaded(paged, 2 * CHUNK + PAGE, CHUNK - PAGE), 1);
+    guest_paged_protect(paged, 2 * CHUNK, 2 * PAGE, 0); // keeps the mark, and is itself no mark
+    CHECK_EQ(guest_paged_loaded(paged, 2 * CHUNK, 1), 0);
+    CHECK_EQ(guest_paged_loaded(paged, 2 * CHUNK + PAGE, PAGE), 1);
+    guest_paged_set_lazy(paged, 2 * CHUNK, PAGE, 0);
+    CHECK_EQ(guest_paged_loaded(paged, CHUNK, 2 * CHUNK), 1);
+    CHECK_EQ(guest_paged_loaded(paged, SPACE - 1, 2), 0); // beyond the window
+    guest_paged_unmap(paged, CHUNK, 2 * CHUNK);
+    guest_paged_destroy(paged);
+    free(s.tables);
+}
+
 int main(void) {
     pool = aligned_alloc(CHUNK, (size_t)POOL * CHUNK);
     zero = aligned_alloc(CHUNK, CHUNK);
     memset(zero, 0, CHUNK);
     host.zero = (uintptr_t)zero;
+    check_loaded();
     const unsigned RW = GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE;
     Space a;
     space_init(&a, 2 * CHUNK, 3 * CHUNK);

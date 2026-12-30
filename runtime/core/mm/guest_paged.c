@@ -386,8 +386,9 @@ void guest_paged_set_lazy(GuestPaged *window, uint64_t start, uint64_t size, int
         if (window->slot[chunk]) {
             for (uint64_t page = first; page < stop; ++page) {
                 if (!window->pages[page]) continue;
-                if (lazy) window->pages[page] |= LAZY;
-                else window->pages[page] &= (uint8_t)~LAZY;
+                // Released: guest_paged_loaded reads it with no lock, and then the page.
+                uint8_t bits = (uint8_t)(lazy ? window->pages[page] | LAZY : window->pages[page] & ~LAZY);
+                __atomic_store_n(&window->pages[page], bits, __ATOMIC_RELEASE);
             }
             if (try_dedup) maybe_dedup_ro(window, chunk);
             settle(window, chunk);
@@ -395,6 +396,24 @@ void guest_paged_set_lazy(GuestPaged *window, uint64_t start, uint64_t size, int
         first = stop;
     }
     kernel_mutex_unlock(&window->own_lock);
+}
+
+int guest_paged_loaded(const GuestPaged *window, uint64_t start, uint64_t size) {
+    while (size) {
+        const GuestPaged *in = window;
+        uint64_t base = 0;
+        if (start >= window->view.size) {
+            in = window->high_paged ? window->high_paged((GuestPaged *)window, start, &base) : NULL;
+            if (!in) return 0;
+        }
+        uint64_t at = start - base, piece = in->view.size - at < size ? in->view.size - at : size;
+        for (uint64_t page = at / PAGE; page <= (at + piece - 1) / PAGE; ++page) {
+            unsigned bits = __atomic_load_n(&in->pages[page], __ATOMIC_ACQUIRE);
+            if (!bits || bits & LAZY) return 0;
+        }
+        start += piece, size -= piece;
+    }
+    return 1;
 }
 
 void guest_paged_unmap(GuestPaged *window, uint64_t start, uint64_t size) {

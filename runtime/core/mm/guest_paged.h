@@ -134,6 +134,9 @@ void guest_paged_protect(GuestPaged *window, uint64_t start, uint64_t size, unsi
 // updating each chunk's direct load/store fast-path entries so filled chunks stay at full speed while
 // lazy chunks trap into the host fault handler. Dispatches across high_paged for >= 4 GiB addresses.
 void guest_paged_set_lazy(GuestPaged *window, uint64_t start, uint64_t size, int lazy);
+// Whether every page of [start, start + size) is mapped and none of them is marked as lazy: whoever
+// sees it sees the bytes that were put there before the mark was cleared. Takes no lock.
+int guest_paged_loaded(const GuestPaged *window, uint64_t start, uint64_t size);
 // [start, start + size) is not mapped from now on: each chunk with no page mapped left goes back.
 void guest_paged_unmap(GuestPaged *window, uint64_t start, uint64_t size);
 // The mapped pages of [start, start + size) read as zeroes from now on (MADV_DONTNEED). 0 or

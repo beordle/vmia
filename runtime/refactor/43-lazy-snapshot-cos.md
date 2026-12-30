@@ -155,6 +155,20 @@ worker 同时读要都放得下）。它在一个 `SharedArrayBuffer` 里，辅�
 - 已拉回的 chunk 指向真实内存，AOT `.wasm` 直接查表零开销读写；
 - 碰到未拉回 chunk 时，AOT `.wasm` 查表得 `0` → 走现成 `IR_EXIT_FAULT` 慢路径退回主模块 → 触发 COS Range 拉页填表 → 下一条指令继续全速跑。
 
+**还有没载入的内存时，已载入的那些不付代价。** 恢复之后很长时间里都有没人碰过的块，这段时间里每个慢路径访存
+（`wasm_aot_access_common`、解释器的 `memory_read/write`、系统调用的 `guest_memory_ready`）原来都要拿分页器的锁，
+再在块表里二分查找，循环的整段检查（`ir_wasm_extent`）则一律拒绝。现在：
+
+- 窗口的页表是答案：每页有没有载入就是 `GUEST_WINDOW_PAGE_LAZY`。`guest_paged_loaded` 不加锁地读它（标记在页的内容写好
+  之后以 release 清掉，这里以 acquire 读），没映射的页不算已载入，因为没进表的不可访问保留区可能还有没载入的块。
+- 分页器通过 `SnapshotLazyOps.loaded` 先问宿主，只在全部块布防（`armed`）之后问；答 0 只表示不知道，照旧拿锁看块表。
+  宿主没有这样的表（Linux、macOS、Windows 由硬件缺页）就不提供它。
+- 翻译代码的慢路径先访问，被页表拒绝了才去等载入；整段检查和帧跨度本来就不越过带标记的页，不再另外拒绝。
+
+实测（4 核 Xeon 2.1 GHz、无 GPU 的虚拟机，同一份 582 MB 的地图快照，新旧交替各两轮，关掉绘制，每轮 4 次 12 秒）：
+18.9 到 22.7 帧/秒（平均 20.6）变成 35.7 到 45.3（平均 40.3）；不经快照启动的同一个场景是 34.7 到 44.6。
+检查：`tests/core/test_snapshot_lazy.c`（`test_ready_asks_the_host_first`）、`tests/core/test_guest_paged.c`（`check_loaded`）。
+
 ---
 
 ## 5. 毫秒级冷启动与预取机制

@@ -847,18 +847,18 @@ void wasm_aot_ctx_prepare(IrWasmContext *ctx, const WasmSpace *space, uint32_t p
 }
 
 uint32_t wasm_aot_access_common(IrWasmContext *wasm, const WasmSpace *space, uint64_t address, uint32_t size) {
-    if (size & IR_WASM_ACCESS_EXTENT) {
-        // Pages still to come from a snapshot are asked for one access at a time.
-        if (space && snapshot_lazy_active(space->memory.lazy)) return 0;
-        return ir_wasm_extent(wasm, address, size);
-    }
-    size_t bytes = size & (((uint32_t)1 << IR_WASM_ACCESS_SPAN_SHIFT) - 1);
-    if (space && snapshot_lazy_active(space->memory.lazy)) {
+    // The window's tables refuse a page still to come from a snapshot (GUEST_WINDOW_PAGE_LAZY), and an
+    // extent ends before one: only an access that they refuse has anything to wait for, and what lies
+    // around it is asked for by the accesses that go there.
+    if (size & IR_WASM_ACCESS_EXTENT) return ir_wasm_extent(wasm, address, size);
+    int span = (size & IR_WASM_ACCESS_SPAN) != 0;
+    uint32_t host = span ? ir_wasm_span(wasm, address, size) : ir_wasm_access(wasm, address, size);
+    if (!host && space && snapshot_lazy_active(space->memory.lazy)) {
+        size_t bytes = size & (((uint32_t)1 << IR_WASM_ACCESS_SPAN_SHIFT) - 1);
         if (guest_memory_ready(&space->memory, address, bytes) < 0) return 0;
+        host = span ? ir_wasm_span(wasm, address, size) : ir_wasm_access(wasm, address, size);
     }
-    if (size & IR_WASM_ACCESS_SPAN) return ir_wasm_span(wasm, address, size);
-    uint32_t host = ir_wasm_access(wasm, address, size);
-    if (host) ir_wasm_tlb_fill(wasm, address, host);
+    if (host && !span) ir_wasm_tlb_fill(wasm, address, host);
     return host;
 }
 

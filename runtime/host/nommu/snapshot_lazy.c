@@ -41,6 +41,11 @@ static void wasm_lazy_unarm(void *ctx, uint64_t start, size_t length, unsigned p
         guest_paged_set_lazy(host->memory->paged, start, length, 0);
 }
 
+static int wasm_lazy_loaded(void *ctx, uint64_t start, size_t length) {
+    const WasmSnapshotLazyHost *host = ctx;
+    return host->memory && host->memory->paged && guest_paged_loaded(host->memory->paged, start, length);
+}
+
 static int wasm_lazy_fill(void *ctx, uint64_t start, size_t length, const void *data,
                           unsigned perms, int shared) {
     (void)perms;
@@ -105,5 +110,6 @@ void wasm_snapshot_lazy_host_init(WasmSnapshotLazyHost *host, const GuestMemory 
     ops->arm = wasm_lazy_arm;
     ops->fill = wasm_lazy_fill;
     ops->unarm = wasm_lazy_unarm;
+    ops->loaded = wasm_lazy_loaded;
     ops->fatal = wasm_lazy_fatal;
 }

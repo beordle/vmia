@@ -656,6 +656,7 @@ int snapshot_lazy_fault(SnapshotLazy *lazy, uint64_t address) {
 
 int snapshot_lazy_ready(SnapshotLazy *lazy, uint64_t start, size_t size) {
     if (!size || !snapshot_lazy_active(lazy)) return 0;
+    if (lazy->ops && lazy->ops->loaded && lazy->armed && lazy->ops->loaded(lazy->host, start, size)) return 0;
     uint64_t end = (start > UINT64_MAX - size) ? UINT64_MAX : start + size;
     lazy_lock(lazy);
     int err = 0;

@@ -116,6 +116,9 @@ typedef struct SnapshotLazyOps {
     // protection to `perms` (GUEST_READ | GUEST_WRITE | GUEST_EXEC).
     // Returns 0 or a negative Linux errno.
     int (*fill)(void *host, uint64_t start, size_t length, const void *data, unsigned perms, int shared);
+    // Optional: whether all of [start, start + length) is known to be there, asked without the lock
+    // once the chunks are armed. 0 is no answer: the chunks are looked at then.
+    int (*loaded)(void *host, uint64_t start, size_t length);
     // Optional: restores permissions when a missing chunk is dropped without being filled.
     void (*unarm)(void *host, uint64_t start, size_t length, unsigned perms, int shared);
     // Optional: called when a chunk cannot be fetched or fails integrity checks after retries
