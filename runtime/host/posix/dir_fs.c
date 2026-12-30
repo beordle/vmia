@@ -782,7 +782,7 @@ static int fs_stat_whole(void *opaque, KernelFsNode dir, const char *path, int n
             return KERNEL_FS_LINK;
         }
         host_stat_to_kernel(&status, out);
-        if (status.st_uid == getuid() && (S_ISREG(status.st_mode) || S_ISDIR(status.st_mode))) {
+        if (status.st_uid == cached_host_uid() && (S_ISREG(status.st_mode) || S_ISDIR(status.st_mode))) {
             KernelOwner owner;
             if (owner_len > 0 && !kernel_owner_decode(owner_buf, owner_len, &owner))
                 kernel_owner_apply(out, &owner);

@@ -2303,37 +2303,63 @@ static int bio_lookup_dir_fd(int32_t handle) {
     return atomic_load_explicit(&broker.dir_fds[handle], memory_order_acquire);
 }
 
+#if defined(SYS_openat2) && !defined(__ANDROID__)
 static _Atomic int broker_no_openat2 = 0;
+#endif
+
+// In-broker component-by-component walk with O_NOFOLLOW | O_DIRECTORY for platforms without
+// SYS_openat2 (Android seccomp, Linux < 5.6). Callers already validate `path` with
+// valid_whole_path() (no leading/trailing '/', no empty components, no '.' or '..'), so walking
+// from `dir` with O_NOFOLLOW enforces RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS in a single RPC.
+static int broker_walk_openat(int dir, const char *path, int flags) {
+    int cur = dir;
+    const char *p = path;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        if (!slash) {
+            int fd = openat(cur, p, flags | O_NOFOLLOW | O_CLOEXEC, 0);
+            int saved = errno;
+            if (cur != dir) close(cur);
+            errno = saved;
+            return fd;
+        }
+        size_t clen = (size_t)(slash - p);
+        if (clen == 0 || clen >= 256) {
+            if (cur != dir) close(cur);
+            errno = EINVAL;
+            return -1;
+        }
+        char comp[256];
+        memcpy(comp, p, clen);
+        comp[clen] = '\0';
+        int next = openat(cur, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int saved = errno;
+        if (cur != dir) close(cur);
+        if (next < 0) {
+            errno = saved;
+            return -1;
+        }
+        cur = next;
+        p = slash + 1;
+    }
+}
 
 static int broker_openat2(int dir, const char *path, int flags) {
-#ifdef SYS_openat2
-    if (atomic_load_explicit(&broker_no_openat2, memory_order_relaxed)) {
-        errno = ENOSYS;
-        return -1;
+#if defined(SYS_openat2) && !defined(__ANDROID__)
+    if (!atomic_load_explicit(&broker_no_openat2, memory_order_relaxed)) {
+        struct {
+            uint64_t flags, mode, resolve;
+        } how = {
+            .flags = (uint64_t)(unsigned)flags,
+            .mode = 0,
+            .resolve = 0x08 /* RESOLVE_BENEATH */ | 0x04 /* RESOLVE_NO_SYMLINKS */ | 0x02 /* RESOLVE_NO_MAGICLINKS */,
+        };
+        int fd = (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
+        if (fd >= 0 || errno != ENOSYS) return fd;
+        atomic_store_explicit(&broker_no_openat2, 1, memory_order_relaxed);
     }
-    struct {
-        uint64_t flags, mode, resolve;
-    } how = {
-        .flags = (uint64_t)(unsigned)flags,
-        .mode = 0,
-        .resolve = 0x08 /* RESOLVE_BENEATH */ | 0x04 /* RESOLVE_NO_SYMLINKS */ | 0x02 /* RESOLVE_NO_MAGICLINKS */,
-    };
-#ifdef __ANDROID__
-    (void)dir; (void)path; (void)flags; (void)how;
-    errno = ENOSYS;
-    return -1;
-#else
-    int fd = (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
-    if (fd < 0 && errno == ENOSYS) atomic_store_explicit(&broker_no_openat2, 1, memory_order_relaxed);
-    return fd;
 #endif
-#else
-    (void)dir;
-    (void)path;
-    (void)flags;
-    errno = ENOSYS;
-    return -1;
-#endif
+    return broker_walk_openat(dir, path, flags);
 }
 
 static int32_t serve_stat_whole(int dir_fd, const char *raw_path, size_t len, int nofollow,
