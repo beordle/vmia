@@ -63,6 +63,8 @@ typedef struct DarwinMachPacket {
     KernelChannelObjects objects;
     KernelObjectId *ext_objects;
     uint32_t ext_obj_count;
+    uint32_t ool_inline_offset;
+    uint32_t ool_inline_size;
     unsigned char body[];
 } DarwinMachPacket;
 
