@@ -53,6 +53,7 @@ typedef struct RcRecords {
     uint32_t *layouts; // of each layout, a record that has it
     size_t nlayouts;
     uint32_t *result;  // of each function: rc_records_result
+    uint8_t *read;     // of each node that is a definition: bit 0, somebody reads it (the function, a callee it is handed to, a caller it is returned to); bit 1, the function or a callee does
     size_t accesses, placed; // loads and stores through a value plus a constant; and those in records of two or more fields
 } RcRecords;
 
@@ -94,6 +95,7 @@ int rc_records_value(const RcRecords *r, size_t fi, RcValue v, uint32_t *layout)
 // every return of which a structure is known gives an address of that one structure; and, where no
 // return says, where the callers that use the result as a structure's address all use it as that
 // one (a reading: what an allocator returns is what its callers make of it, and they may differ).
+// Never where no caller reads the result: what is left in the register is then no result.
 uint32_t rc_records_result(const RcRecords *r, size_t fi);
 
 // The layouts as C: `struct sN { ... }` with a member f_<place in hex> for each field and what lies

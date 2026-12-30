@@ -137,7 +137,7 @@ static size_t declare(RcRecord *rec) {
 
 void rc_records_destroy(RcRecords *r) {
     for (size_t i = 0; r->records && i < r->nrecords + r->nstructs; ++i) free(r->records[i].fields);
-    free(r->layouts), free(r->records), free(r->first), free(r->parent), free(r->delta), free(r->record), free(r->framed), free(r->result);
+    free(r->layouts), free(r->records), free(r->first), free(r->parent), free(r->delta), free(r->record), free(r->framed), free(r->result), free(r->read);
     memset(r, 0, sizeof *r);
 }
 
@@ -225,6 +225,23 @@ static int unreached(const RcStack *st, size_t fi, uint32_t block) {
 
 static int results(RcRecords *r);
 
+enum { RC_READ = 1, RC_READ_HERE = 2 };
+
+// Whether something looks at what the GET `k` of the block reads: any use of it but being put away in
+// the function's own frame (a register saved there, or pushed only to keep the stack aligned).
+static int looked_at(const RcStack *st, size_t fi, uint32_t block, uint32_t k) {
+    const RcSsa *s = &st->v->funcs[fi].ssa;
+    const IrBlock *b = s->f->blocks[block];
+    const IrGuest *g = s->f->guest;
+    for (uint32_t u = k + 1; u < b->nops; ++u) {
+        const IrOp *op = &b->ops[u];
+        RcSp at = op->a != IR_NONE ? st->funcs[fi].of[s->base[block] + op->a] : (RcSp){RC_SP_NOT, 0, 0};
+        int saved = op->op == IR_STORE && at.kind == RC_SP_PLUS && g->stack_offset_count && at.base == g->stack_offsets[0];
+        if (op->a == k || op->c == k || (op->b == k && !saved)) return 1;
+    }
+    return b->term.cond == k || b->term.target == k;
+}
+
 int rc_records_build(RcRecords *r, const RcStack *st) {
     const RcProgram *p = st->v->p;
     Build b = {0};
@@ -243,7 +260,8 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
     r->delta = calloc(n ? n : 1, sizeof *r->delta);
     r->record = malloc((n ? n : 1) * sizeof *r->record);
     r->framed = calloc(n ? n : 1, 1);
-    if (!r->parent || !r->delta || !r->record || !r->framed) return rc_records_destroy(r), -1;
+    r->read = calloc(n ? n : 1, 1);
+    if (!r->parent || !r->delta || !r->record || !r->framed || !r->read) return rc_records_destroy(r), -1;
     for (uint32_t x = 0; x < n; ++x) r->parent[x] = x, r->record[x] = UINT32_MAX;
 
     // Inside each function: every value with what it is a copy of or a sum with; a PHI with what
@@ -287,6 +305,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
         }
         // What comes together where paths meet is one thing only where somebody reads it there: a
         // register that held one thing on one path and another on the other, and is dead, is not.
+        // (RC_READ_HERE: the function itself or a callee, not only a caller it is returned to.)
         // read[k]: the function reads the definition k, hands it to a callee or returns it; or
         // one that is read is it (where paths meet, or kept through a call).
         const RcFuncStack *fs = &st->funcs[i];
@@ -295,12 +314,12 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
         if (!read) return free(before), rc_records_destroy(r), -1;
         for (uint32_t bi = 0; bi < f->nblocks; ++bi)
             for (RcValue v = s->base[bi]; !unreached(st, i, bi) && v < s->base[bi] + f->blocks[bi]->nops; ++v)
-                if (s->reach[v] != RC_NO_VALUE && s->reach[v] >= nops) read[s->reach[v] - nops] = 1;
+                if (s->reach[v] != RC_NO_VALUE && s->reach[v] >= nops) read[s->reach[v] - nops] |= looked_at(st, i, bi, v - s->base[bi]) ? RC_READ | RC_READ_HERE : RC_READ;
         for (uint32_t e = p->calls_of[i]; e < p->calls_of[i + 1]; ++e) {
             const RcValue *pre = fs->pre + (size_t)f->calls[p->calls[e].site].block * fv->slots.n;
             if (unreached(st, i, f->calls[p->calls[e].site].block)) continue;
             for (size_t t = 0; t < fv->slots.n; ++t)
-                if (pre[t] != RC_NO_VALUE && pre[t] >= nops && rc_stack_bit(st->funcs[p->calls[e].callee].takes, fv->slots.slots[t].offset)) read[pre[t] - nops] = 1;
+                if (pre[t] != RC_NO_VALUE && pre[t] >= nops && rc_stack_bit(st->funcs[p->calls[e].callee].takes, fv->slots.slots[t].offset)) read[pre[t] - nops] = RC_READ | RC_READ_HERE;
         }
         size_t at = 0;
         for (uint32_t bi = 0; bi < f->nblocks; ++bi) {
@@ -308,7 +327,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
             if (!rc_stack_leave(st, i, bi, &at, &leave) || !leave.callers) continue;
             for (size_t t = 0; t < fv->slots.n; ++t) {
                 RcValue w = fs->pre[(size_t)bi * fv->slots.n + t];
-                if (w != RC_NO_VALUE && w >= nops && rc_stack_bit(fs->gives, fv->slots.slots[t].offset)) read[w - nops] = 1;
+                if (w != RC_NO_VALUE && w >= nops && rc_stack_bit(fs->gives, fv->slots.slots[t].offset)) read[w - nops] |= RC_READ;
             }
         }
         for (int more = 1; more;) {
@@ -318,10 +337,10 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                 if (!read[k]) continue;
                 for (uint32_t a = 0; def->kind == RC_DEF_PHI && a < def->nargs; ++a) {
                     RcValue w = s->phi_args[def->args + a];
-                    if (w != RC_NO_VALUE && w >= nops && !read[w - nops]) read[w - nops] = 1, more = 1;
+                    if (w != RC_NO_VALUE && w >= nops && (read[w - nops] | read[k]) != read[w - nops]) read[w - nops] |= read[k], more = 1;
                 }
                 RcValue w = def->kind == RC_DEF_AFTER && rc_stack_carried(st, i, def) ? before[k] : RC_NO_VALUE;
-                if (w != RC_NO_VALUE && w >= nops && !read[w - nops]) read[w - nops] = 1, more = 1;
+                if (w != RC_NO_VALUE && w >= nops && (read[w - nops] | read[k]) != read[w - nops]) read[w - nops] |= read[k], more = 1;
             }
         }
         // A definition that is always one and the same value, whichever path leads to it: what is kept
@@ -376,6 +395,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                 if (o != RC_NO_VALUE && !d) join(r, nops + (uint32_t)k + r->first[i], r->first[i] + o, 0);
             }
         }
+        for (size_t k = 0; k < s->ndefs; ++k) r->read[r->first[i] + nops + k] = read[k];
         free(read), free(is);
     }
     // The accesses: each a field of its class, at its place from the class's root.
@@ -703,7 +723,8 @@ static int results(RcRecords *r) {
     const RcStack *st = r->s;
     const RcProgram *p = st->v->p;
     uint32_t *own = malloc((p->nfuncs + 1) * sizeof *own), *used = malloc((p->nfuncs + 1) * sizeof *used), layout;
-    if (!own || !used) return free(own), free(used), -1;
+    uint8_t *wanted = calloc(p->nfuncs + 1, 1); // some caller reads the result
+    if (!own || !used || !wanted) return free(own), free(used), free(wanted), -1;
     for (size_t i = 0; i < p->nfuncs; ++i) own[i] = used[i] = UINT32_MAX;
     for (size_t i = 0; i < p->nfuncs; ++i) {
         const RcFuncValues *fv = &st->v->funcs[i];
@@ -730,15 +751,20 @@ static int results(RcRecords *r) {
                 const RcDef *def = &s->defs[k];
                 const RcSlot *slot = &fv->slots.slots[def->slot];
                 if (def->kind != RC_DEF_AFTER || def->after != RC_AFTER_CALL || def->block != f->calls[site].block) continue;
-                if (slot->offset == its && slot->bytes == 8 && !slot->v128 && rc_records_value(r, i, nops + (RcValue)k, &layout)) say(&used[callee], layout);
+                // Only where the caller reads it: what a callee leaves in the register and nobody looks
+                // at is no result, whatever the callee's own record of it says. (Handing it on to
+                // its own caller unread is not reading it: every function would then read what its callees leave.)
+                if (slot->offset != its || slot->bytes != 8 || slot->v128 || !(r->read[r->first[i] + nops + k] & RC_READ_HERE)) continue;
+                wanted[callee] = 1;
+                if (rc_records_value(r, i, nops + (RcValue)k, &layout)) say(&used[callee], layout);
             }
         }
     }
     for (size_t i = 0; i < p->nfuncs; ++i) {
         if (own[i] == UINT32_MAX) own[i] = used[i];
-        if (own[i] == UINT32_MAX - 1) own[i] = UINT32_MAX;
+        if (own[i] == UINT32_MAX - 1 || !wanted[i]) own[i] = UINT32_MAX;
     }
-    free(used);
+    free(used), free(wanted);
     r->result = own;
     return 0;
 }
