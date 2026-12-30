@@ -372,6 +372,10 @@ static MmSpace guest_space(void) { return darwin_x86_memory_view(&worker.space);
 static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
     return darwin_x86_map(&worker.space, kernel_task_files(task)->table, args);
 }
+static int64_t mem_map_aligned(KernelTask *task, const uint64_t args[6], uint64_t alignment) {
+    (void)task;
+    return darwin_x86_map_aligned(&worker.space, args, alignment);
+}
 static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
     (void)task;
     MmSpace space = guest_space();
@@ -422,9 +426,10 @@ static void task_thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
 }
 
 static const HostMem host_mem = {
-    .map = mem_map, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap, .advise = mem_advise,
-    .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk, .noreplace_collision = mem_noreplace_collision,
-    .map_file = darwin_guest_map_file, .memfd_create = darwin_guest_memfd_create,
+    .map = mem_map, .map_aligned = mem_map_aligned, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap,
+    .advise = mem_advise, .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk,
+    .noreplace_collision = mem_noreplace_collision, .map_file = darwin_guest_map_file,
+    .memfd_create = darwin_guest_memfd_create,
 };
 static const HostTask host_task = {
     .clone_thread = clone_thread, .fork = darwin_guest_fork, .execve = darwin_guest_execve,

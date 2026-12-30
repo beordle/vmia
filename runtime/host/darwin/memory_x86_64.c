@@ -543,6 +543,30 @@ int64_t darwin_x86_map(DarwinX86Memory *address_space, const GuestFdTable *files
     return map_guest(space, files, args);
 }
 
+int64_t darwin_x86_map_aligned(DarwinX86Memory *address_space, const uint64_t args[6], uint64_t alignment) {
+    if (!(args[3] & LINUX_MAP_ANONYMOUS)) return -LINUX_ENOSYS;
+    const MmSpace *space = &address_space->space;
+    MmSpace full = guest_address_window(address_space);
+    enum { MAP_FIXED_LINUX = 0x10, MAP_32BIT_LINUX = 0x40 };
+    if (args[3] & (MAP_FIXED_LINUX | LINUX_MAP_FIXED_NOREPLACE)) return mm_map_aligned(&full, args, NULL, alignment);
+    if (args[3] & MAP_32BIT_LINUX) {
+        MmSpace low = full;
+        low.low = UINT64_C(0x40000000);
+        low.high = low.map_32bit_limit;
+        return mm_map_aligned(&low, args, NULL, alignment);
+    }
+#ifdef VMIA_X86_COMPAT_UNICORN
+    if (!args[0]) {
+        MmSpace low = full;
+        low.low = UINT64_C(0x10000000);
+        low.high = low.map_32bit_limit;
+        int64_t result = mm_map_aligned(&low, args, NULL, alignment);
+        if (result != -LINUX_ENOMEM) return result;
+    }
+#endif
+    return mm_map_aligned(space, args, NULL, alignment);
+}
+
 int64_t darwin_x86_remap(DarwinX86Memory *address_space, const uint64_t args[6]) {
     MmSpace full = guest_address_window(address_space);
     enum { MREMAP_FIXED_LINUX = 2 };

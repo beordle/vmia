@@ -2842,6 +2842,13 @@ static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
     return result;
 }
 
+static int64_t mem_map_aligned(KernelTask *task, const uint64_t args[6], uint64_t alignment) {
+    (void)task;
+    if (!(args[3] & LINUX_MAP_ANONYMOUS) || !memory_managed()) return -LINUX_ENOSYS;
+    MmSpace space = memory_space();
+    return mm_map_aligned(&space, args, NULL, alignment);
+}
+
 static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
     (void)task;
     if (!memory_managed()) return change_guest_memory(address, size, 0, MEMORY_UNMAP, NULL);
@@ -2975,9 +2982,9 @@ int64_t darwin_guest_map_file(KernelTask *caller, const GuestFdResource *file, c
 }
 
 const HostMem darwin_guest_mem = {
-    .map = mem_map, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap, .advise = mem_advise,
-    .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk, .map_file = darwin_guest_map_file,
-    .memfd_create = darwin_guest_memfd_create,
+    .map = mem_map, .map_aligned = mem_map_aligned, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap,
+    .advise = mem_advise, .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk,
+    .map_file = darwin_guest_map_file, .memfd_create = darwin_guest_memfd_create,
 };
 const HostTask darwin_guest_task = {
     .fork = darwin_guest_fork, .execve = darwin_guest_execve, .futex = task_futex,
