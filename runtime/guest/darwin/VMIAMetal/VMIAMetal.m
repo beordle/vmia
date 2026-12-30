@@ -3869,6 +3869,67 @@ static int32_t vmia_stitch_serialize_node(id node, NSMapTable *nodeMap, NSMutabl
 - (NSUInteger)linearTextureAlignmentBytes { return 64; }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 - (NSUInteger)maxArgumentBufferSamplerCount { return 16; }
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
+    if (!arguments || arguments.count == 0) return nil;
+    NSArray<MTLArgumentDescriptor *> *sorted = [arguments sortedArrayUsingComparator:^NSComparisonResult(MTLArgumentDescriptor *a, MTLArgumentDescriptor *b) {
+        if (a.index < b.index) return NSOrderedAscending;
+        if (a.index > b.index) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    VmiaGpuArgBufLayout lay;
+    memset(&lay, 0, sizeof(lay));
+    uint32_t off = 0u, maxAl = 16u;
+    for (MTLArgumentDescriptor *d in sorted) {
+        uint32_t sz = 4u, al = 4u, kind = 0u;
+        switch (d.dataType) {
+        case MTLDataTypeTexture: sz = 8u; al = 8u; kind = 2u; break;
+        case MTLDataTypeSampler: sz = 8u; al = 8u; kind = 3u; break;
+        case MTLDataTypePointer:
+        case MTLDataTypeRenderPipeline:
+        case MTLDataTypeComputePipeline:
+        case MTLDataTypeIndirectCommandBuffer:
+            sz = 8u; al = 8u; kind = 1u; break;
+        case MTLDataTypeFloat4: case MTLDataTypeInt4: case MTLDataTypeUInt4:
+        case MTLDataTypeFloat3: case MTLDataTypeInt3: case MTLDataTypeUInt3:
+            sz = 16u; al = 16u; break;
+        case MTLDataTypeFloat2: case MTLDataTypeInt2: case MTLDataTypeUInt2:
+        case MTLDataTypeHalf4: case MTLDataTypeShort4: case MTLDataTypeUShort4:
+        case MTLDataTypeHalf3: case MTLDataTypeShort3: case MTLDataTypeUShort3:
+            sz = 8u; al = 8u; break;
+        case MTLDataTypeFloat: case MTLDataTypeInt: case MTLDataTypeUInt:
+        case MTLDataTypeHalf2: case MTLDataTypeShort2: case MTLDataTypeUShort2:
+        case MTLDataTypeChar4: case MTLDataTypeUChar4: case MTLDataTypeChar3: case MTLDataTypeUChar3:
+            sz = 4u; al = 4u; break;
+        case MTLDataTypeHalf: case MTLDataTypeShort: case MTLDataTypeUShort:
+        case MTLDataTypeChar2: case MTLDataTypeUChar2:
+            sz = 2u; al = 2u; break;
+        case MTLDataTypeBool: case MTLDataTypeChar: case MTLDataTypeUChar:
+            sz = 1u; al = 1u; break;
+        case MTLDataTypeFloat4x4: sz = 64u; al = 16u; break;
+        case MTLDataTypeFloat3x3: sz = 48u; al = 16u; break;
+        case MTLDataTypeFloat2x2: sz = 16u; al = 8u; break;
+        default: sz = 16u; al = 16u; break;
+        }
+        if (al > maxAl) maxAl = al;
+        NSUInteger cnt = d.arrayLength ? d.arrayLength : 1;
+        for (NSUInteger ai = 0; ai < cnt && lay.field_count < 32u; ++ai) {
+            off = (off + al - 1u) & ~(al - 1u);
+            VmiaGpuArgBufField *f = &lay.fields[lay.field_count++];
+            f->field_id = (uint32_t)(d.index + ai);
+            f->byte_offset = off;
+            f->byte_size = sz;
+            f->kind = kind;
+            off += sz;
+        }
+    }
+    lay.encoded_length = (off + maxAl - 1u) & ~(maxAl - 1u);
+    if (lay.encoded_length == 0u) lay.encoded_length = 16u;
+    lay.alignment = maxAl;
+    VMIAMetalArgumentEncoder *enc = [VMIAMetalArgumentEncoder new];
+    enc->_device = self;
+    enc->_layout = lay;
+    return enc;
+}
 - (NSUInteger)currentAllocatedSize { return 0; }
 - (uint64_t)sharedMemorySize { return [self recommendedMaxWorkingSetSize]; }
 - (uint64_t)dedicatedMemorySize { return 0; }

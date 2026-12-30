@@ -44436,3 +44436,71 @@ kernel void cs_w110_argbuf_stimg(constant W110StImgArgs &sa [[buffer(0)]],
     float3 c = sa.palette[idx].rgb * sa.params.x + float3(uv.x * sa.params.y, uv.y * sa.params.z, 0.1f);
     sa.outTex.write(float4(saturate(c), 1.0f), gid);
 }
+
+// ============================================================================
+// Wave 111: P1 #1 — MTLArgumentDescriptor + Argument Buffer Resource Arrays (TexArray, BufArray, Cube, 2DArray) (+6 tests)
+// ============================================================================
+
+// 02 & 03: array<texture2d<float>, 4> inside an Argument Buffer
+struct W111TexArr4Args {
+    array<texture2d<float>, 4> texs    [[id(0)]];
+    sampler                    smp     [[id(4)]];
+    float4                     weights [[id(5)]];
+};
+
+fragment float4 fs_w111_argbuf_texarr4(W96VOut in [[stage_in]],
+                                       constant W111TexArr4Args &a [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.55f, 0.78f, 0.45f))), 0.0f);
+    float3 c = a.texs[0].sample(a.smp, in.uv).rgb * a.weights.x
+             + a.texs[1].sample(a.smp, in.uv).rgb * a.weights.y
+             + a.texs[2].sample(a.smp, in.uv).rgb * a.weights.z
+             + a.texs[3].sample(a.smp, in.uv).rgb * a.weights.w;
+    return float4(saturate(c * (0.25f + 0.75f * ndl)), 1.0f);
+}
+
+// 04: array<const device float *, 3> inside a Compute Argument Buffer (exact u32)
+struct W111BufArr3Args {
+    array<const device float *, 3> srcs [[id(0)]];
+    device uint                   *dst  [[id(3)]];
+    float4                         coef [[id(4)]];
+};
+
+kernel void cs_w111_argbuf_bufarr3(constant W111BufArr3Args &a [[buffer(0)]],
+                                   uint lid [[thread_position_in_threadgroup]]) {
+    float v = a.srcs[0][lid] * a.coef.x + a.srcs[1][lid] * a.coef.y + a.srcs[2][lid] * a.coef.z + a.coef.w;
+    a.dst[lid] = uint(round(v * 16.0f));
+}
+
+// 05: texturecube<float> inside an Argument Buffer (3D IBL reflection)
+struct W111CubeArgs {
+    texturecube<float> envMap [[id(0)]];
+    sampler            smp    [[id(1)]];
+    float4             tint   [[id(2)]];
+};
+
+fragment float4 fs_w111_argbuf_cube(W96VOut in [[stage_in]],
+                                    constant W111CubeArgs &a [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(float3(2.7f, 2.2f, 3.4f) - in.world_pos);
+    float3 R = reflect(-V, N);
+    float3 c = a.envMap.sample(a.smp, R).rgb * a.tint.rgb;
+    return float4(saturate(c), 1.0f);
+}
+
+// 06: texture2d_array<float> inside an Argument Buffer
+struct W111Tex2DArrArgs {
+    texture2d_array<float> layers  [[id(0)]];
+    sampler                smp     [[id(1)]];
+    float4                 weights [[id(2)]];
+};
+
+fragment float4 fs_w111_argbuf_t2da(W96VOut in [[stage_in]],
+                                    constant W111Tex2DArrArgs &a [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.5f, 0.8f, 0.45f))), 0.0f);
+    float3 c = a.layers.sample(a.smp, in.uv, 0u).rgb * a.weights.x
+             + a.layers.sample(a.smp, in.uv, 1u).rgb * a.weights.y
+             + a.layers.sample(a.smp, in.uv, 2u).rgb * a.weights.z;
+    return float4(saturate(c * (0.25f + 0.75f * ndl)), 1.0f);
+}
