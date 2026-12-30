@@ -143,15 +143,7 @@ elif "${NODE:-node}" --version >/dev/null 2>&1; then
             { cat "$out/.build/aot.log" >&2; exit 1; }
     fi
     tail -n 1 "$out/.build/aot.log"
-    # The manifest the page reads first: the digests of the index and of each module, so that what
-    # it kept of them needs no fetch (embed/web/worker.mjs).
-    python3 -c 'import hashlib, json, os, sys
-out = sys.argv[1]
-digest = lambda path: hashlib.sha256(open(path, "rb").read()).hexdigest()
-modules = sorted(name[:-5] for name in os.listdir(os.path.join(out, "rootfs.aot.d")) if name.endswith(".wasm"))
-json.dump({"index": "rootfs.aot", "sha256": digest(os.path.join(out, "rootfs.aot")),
-           "bytes": os.path.getsize(os.path.join(out, "rootfs.aot")), "modules": modules},
-          open(os.path.join(out, "rootfs.aot.json"), "w"), indent=1)' "$out"
+    python3 "$runtime/tools/aot_manifest.py" "$out/rootfs.aot"
 else
     printf '%s\n' 'build_web: no Node (NODE): no code made ahead of time, the page interprets everything'
 fi

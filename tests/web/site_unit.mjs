@@ -76,7 +76,8 @@ class Cache {
   const bucket = new Bucket();
   const pack = `rootfs-${'c'.repeat(64)}.pack`;
   for (const [key, text] of [['index.html', '<!DOCTYPE html>'], ['page.mjs', 'export {};'], ['vmia.wasm', 'wasm'], [pack, 'PACK'],
-                             [`rootfs.aot.d/${'d'.repeat(64)}.wasm`, 'aot'], ['vendor/xterm/xterm.mjs', 'xterm'], ['rootfs.pack', 'PACK']])
+                             [`rootfs.aot.d/${'d'.repeat(64)}.wasm`, 'aot'],
+                             [`rootfs-mt.aot.d/${'e'.repeat(64)}.wasm`, 'aot of threads'], ['vendor/xterm/xterm.mjs', 'xterm'], ['rootfs.pack', 'PACK']])
     bucket.put(key, text);
   const cache = new Cache();
   const pending = [];
@@ -95,6 +96,8 @@ class Cache {
   await Promise.all(pending);
   check('files: a content-addressed pack, immutable', packAnswer.headers.get('cache-control') === 'public, max-age=31536000, immutable');
   const module = await get(`/rootfs.aot.d/${'d'.repeat(64)}.wasm`);
+  const threads = await get(`/rootfs-mt.aot.d/${'e'.repeat(64)}.wasm`);
+  check('files: a module for vmia-mt.wasm, immutable', /immutable/.test(threads.headers.get('cache-control')));
   check('files: a content-addressed module, immutable', /immutable/.test(module.headers.get('cache-control')) &&
         module.headers.get('content-type') === 'application/wasm');
   for (const path of ['/page.mjs', '/vmia.wasm', '/vendor/xterm/xterm.mjs', '/rootfs.pack'])

@@ -70,7 +70,7 @@
 import {audioImports} from './audio.mjs';
 import {httpHostfsConfig, httpHostfsImports} from './hostfs_http.mjs';
 import {netImports} from './net.mjs';
-import {nextTurn, WakeWord} from './turns.mjs';
+import {nextTurn, WakeWord, WEBKIT} from './turns.mjs';
 import {emulateFpCasts} from './wasm_fpcast_emu.mjs';
 import {
   instrumentNativeWasm, readVmiaMeta, VMIA_META_PRE_INSTRUMENTED, VMIA_META_HAS_FPCAST_EMU,
@@ -435,9 +435,7 @@ export class Vmia {
     if (!instance.exports.vmia_jit_record || !instance.exports.vmia_jit_replay) vmia.#jitCache = undefined;
     // Cross-instance return_call_indirect crashes iOS WebKit/JSC (refactor/39-aot.md §10.7);
     // enable on V8 (Node/Chrome/Edge) and SpiderMonkey (Firefox).
-    const ua = globalThis.navigator?.userAgent ?? '';
-    const isWebKit = /AppleWebKit\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|OPR\/|Firefox\/|FxiOS\//.test(ua);
-    vmia.#exports.vmia_aot_set_cross_tail?.(isWebKit ? 0 : 1);
+    vmia.#exports.vmia_aot_set_cross_tail?.(WEBKIT ? 0 : 1);
     if (output.jitEdgeRegisters) {
       vmia.#exports.vmia_jit_set_codegen(+!!output.jitEdgeRegisters);
     }
@@ -3274,6 +3272,30 @@ export class Vmia {
     const text = new TextDecoder().decode(this.#bytes().slice(at, at + size));
     this.#exports.vmia_free(at);
     return text;
+  }
+
+  // What vmia-aot-build makes an image of what ran here from: aotProfile(), and the bytes of the
+  // regions it names, each once, by their SHA-256 (hex) as the profile has it. A region that is a part
+  // of a file is not among them: the builder takes it from the file. Takes nothing from aotPending.
+  async aotTraining() {
+    const profile = this.aotProfile();
+    const named = new Set(profile.split('\n').filter(line => line.startsWith('region ')).map(line => line.split(' ')[1]));
+    const regions = new Map();
+    const out = this.#alloc(12);
+    try {
+      for (let i = 0; this.#exports.vmia_aot_region?.(i, out); ++i) { // not every guest's worker has it
+        const view = this.#view();
+        const [from, there, size] = [0, 4, 8].map(at => view.getUint32(out + at, true));
+        if (!size) continue;
+        const bytes = new Uint8Array(size);
+        bytes.set(this.#bytes().subarray(from, from + Math.min(there, size)));
+        const digest = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+        if (named.has(digest)) regions.set(digest, bytes);
+      }
+    } finally {
+      this.#exports.vmia_free(out);
+    }
+    return {profile, regions};
   }
 
   // Keeps a region's bytes cached in this translator instance's Wasm linear memory (LRU up to

@@ -19,6 +19,9 @@ The first public development line. Everything below is new to users of this repo
 - Snapshots carry the TCP sockets of the instance's own loopback: a listener keeps its port and the
   connections waiting for it, and a connection between two of its programs goes on with the bytes not
   read yet. A connection to the outside is still reset.
+- A site can ship the compiled code of the program its page restores, made from what ran in the page
+  (`?aot=train`, `vmiaAotTraining()`, `runtime/tools/aot_page_image.sh`), so that a first visit does not
+  wait for it to be compiled (`runtime/refactor/39-aot.md`, section 10.23).
 - 32-bit Windows programs under Wine on WebAssembly (Node; the browser page runs the same module): its
   engine runs 32-bit code in 64-bit processes now, as the native one does (`runtime/refactor/37-ir.md`,
   section 6.1), and makes WebAssembly of it, while it runs or ahead of time, as of 64-bit code: about six
@@ -553,6 +556,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- In Safari the page's programs no longer stop when they wait for one another on several cores: its
+  `Atomics.waitAsync` does not wake a worker that has nothing else to do.
+- A key held down reaches a graphical program once, not again at each repeat of the browser's or macOS's, and
+  is let go of when the page's desktop loses the keyboard: a character no longer walks on by itself.
 - A snapshot of a program that was itself restored lazily holds the memory it has not loaded yet, copied as it is
   stored, without loading it first. From a session restored from an address (`?restore=`) that memory was left
   out without a word: the restored programs found zeros. Such a snapshot is complete by itself; one that names the

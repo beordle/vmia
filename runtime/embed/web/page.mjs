@@ -657,6 +657,10 @@ function fromWorker({data}) {
     globalThis.vmiaAot = data.aot;
     updateAotPill(data.aot);
     break;
+  case 'aot-training':
+    aotTraining?.[data.error ? 'reject' : 'resolve'](data.error ? new Error(data.error) : data.training);
+    aotTraining = null;
+    break;
   case 'install_state':
     installState = {...installState, available: Boolean(data.available), installed: Boolean(data.installed), size: data.size || 0};
     globalThis.vmiaInstallState = data;
@@ -999,6 +1003,7 @@ function startDesktop() {
   };
   element.addEventListener('keydown', key(true));
   element.addEventListener('keyup', key(false));
+  element.addEventListener('blur', () => worker.postMessage({type: 'keys_up'})); // no keyup comes from here on
   element.focus();
 }
 function screenSize() {
@@ -1026,6 +1031,15 @@ function newCanvas() {
 // For the test only (tests/web/page.mjs): loses the desktop's screen as a browser would (screen.mjs,
 // `lose`), to see it go on with the next way of drawing.
 globalThis.vmiaLoseScreen = () => worker.postMessage({type: 'lose-screen'});
+
+// For whoever makes a site: what the code made ahead of time that it ships is made from, of what ran
+// here (vmia.mjs, aotTraining; tools/aot_page_image.sh). All of it with ?aot=train; else without what
+// the images the page took hold.
+let aotTraining = null;
+globalThis.vmiaAotTraining = () => new Promise((resolve, reject) => {
+  aotTraining = {resolve, reject};
+  worker.postMessage({type: 'aot-training'});
+});
 
 // For the test (tests/web): the terminal's text, as a person reads it; and vmiaAot, what became of
 // the code made ahead of time (worker.mjs).

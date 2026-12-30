@@ -1,7 +1,7 @@
 // Profile and replay the same snapshot. A second snapshot changes one
 // window at the same address, so only its unchanged neighbour can load.
 import assert from 'node:assert/strict';
-import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -83,6 +83,33 @@ try {
     assert.equal(bytes.length, size);
     assert.equal(bytes[offset ? size - 4096 + 2 : 2], offset ? 2 : 1);
   }
+  // What a page hands over (aotTraining) is the same, takes no work from the live translators, and
+  // makes the image its site ships: every window's code comes from it, and nothing is made again.
+  const trained = (await restore(original, 600000, [], 'aot-profile-hot')).vm;
+  const {profile: heat, regions} = await trained.aotTraining();
+  for (const [offset, size] of windows) {
+    const start = (original.start + offset).toString(16);
+    const key = heat.split('\n').find(l => l.startsWith('region ') && l.split(' ')[4] === start);
+    assert.equal(regions.get(key.split(' ')[1])?.length, size);
+  }
+  const training = join(dir, 'training'), site = join(dir, 'site');
+  mkdirSync(training), mkdirSync(site);
+  writeFileSync(join(training, 'profile'), heat);
+  for (const [digest, bytes] of regions) writeFileSync(join(training, digest), bytes);
+  const tool = fileURLToPath(new URL('../../runtime/tools/aot_page_image.sh', import.meta.url));
+  execFileSync('sh', [tool, site, training], {stdio: ['ignore', 'ignore', 'inherit']});
+  const manifest = JSON.parse(readFileSync(join(site, 'rootfs.aot.json'), 'utf8'));
+  assert.ok(manifest);
+  const made = new Set();
+  const shipped = {index: readFileSync(join(site, 'rootfs.aot')), modules: {
+    find: test => {
+      const name = readdirSync(join(site, 'rootfs.aot.d')).map(f => f.replace(/\.wasm$/, '')).find(n => test({name: n}));
+      made.add(name);
+      return {bytes: readFileSync(join(site, 'rootfs.aot.d', `${name}.wasm`))};
+    }}};
+  const page = await restore(original, 600000, [shipped]);
+  assert.ok(made.size > 0);
+  assert.ok(page.vm.aotCounts().aot > 100 * page.vm.aotCounts().interpreted, JSON.stringify(page.vm.aotCounts(), (k, v) => typeof v === 'bigint' ? Number(v) : v));
 } finally {
   rmSync(dir, {recursive: true, force: true});
 }

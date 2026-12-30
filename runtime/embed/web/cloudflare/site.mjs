@@ -5,7 +5,7 @@
 // security headers (headers.mjs: the content security policy, framing by this site alone).
 //
 // Caching (section 6.3, "缓存"):
-//   - a file whose name is its content's digest (rootfs-SHA256.pack, rootfs.aot.d/SHA256.wasm) is
+//   - a file whose name is its content's digest (rootfs-SHA256.pack, rootfs[-mt].aot.d/SHA256.wasm) is
 //     immutable: browsers keep it a year without asking again;
 //   - every other file (index.html, page.mjs, vmia.wasm, ...; their names do not change when they
 //     do) is revalidated on each load (no-cache, its R2 ETag: an unchanged file is a 304);
@@ -40,7 +40,7 @@ const TYPES = {
     ps1: 'text/plain; charset=utf-8',
 };
 // Names that are their content's digest.
-export const IMMUTABLE = /^(rootfs-[0-9a-f]{64}\.pack|rootfs\.aot\.d\/[0-9a-f]{64}\.wasm)$/;
+export const IMMUTABLE = /^(rootfs-[0-9a-f]{64}\.pack|rootfs(?:-mt)?\.aot\.d\/[0-9a-f]{64}\.wasm)$/;
 const YEAR = 'public, max-age=31536000, immutable';
 
 // GET /ticket (refactor/40-wisp.md, section 7.2): {ticket, expires}, a ticket of the Wisp relay for

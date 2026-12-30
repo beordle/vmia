@@ -333,6 +333,21 @@ async function aheadOfTime(browser, url) {
     state = await aotState(interpreted.page);
     if (state.counts.aot === 0) ok('aot: ?aot=off ran nothing ahead of time');
     else failed('aot: ?aot=off', JSON.stringify(state.counts));
+    // ?aot=train takes no image and gives what ran: code of the root's files by their name, any other region
+    // with its bytes (tools/aot_page_image.sh; tests/wasm/aot_large_mapping.mjs makes an image of such ones).
+    const recording = await openShell(browser, `${url}?aot=train`, 'aot: training', context);
+    if (!recording) return;
+    const training = await recording.page.evaluate(async () => {
+      const {profile, regions} = await globalThis.vmiaAotTraining();
+      const hex = async bytes => [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))]
+        .map(b => b.toString(16).padStart(2, '0')).join('');
+      const right = await Promise.all([...regions].map(async ([digest, bytes]) => digest === await hex(bytes.slice())));
+      return {lines: profile.split('\n').length, regions: regions.size, right: right.every(Boolean),
+              shipped: globalThis.vmiaAot?.shipped ?? 0};
+    });
+    if (training.lines > 100 && training.right && !training.shipped)
+      ok(`aot: ?aot=train gave ${training.lines} lines and ${training.regions} regions' bytes`);
+    else failed('aot: ?aot=train', JSON.stringify(training));
     note(`aot: workload ${firstMs} ms on the first visit, ${secondMs} ms on the second, ` +
       `${interpretedMs} ms interpreted (${(interpretedMs / secondMs).toFixed(1)}x)`);
   } finally {
@@ -392,6 +407,16 @@ async function desktop(browser, url, kind) {
     await page.keyboard.press('a');
     await waitFor(page, text => text.includes('wl_window: key 30'), 30000, 'wl_window: key 30');
     ok(`${name}: key`);
+    // A key held down: the browser repeats its press, which the guest is told of once; and it is let
+    // go of when the keyboard leaves the desktop, whose keyup goes elsewhere.
+    for (let press = 0; press < 4; ++press) await page.keyboard.down('b');
+    await page.evaluate(() => document.getElementById('screen').blur());
+    await waitFor(page, text => text.includes('wl_window: released 48'), 30000, 'wl_window: released 48');
+    const presses = (await screen(page)).match(/wl_window: key 48/g)?.length;
+    if (presses === 1) ok(`${name}: a held key`);
+    else failed(`${name}: a held key`, `pressed ${presses} times`);
+    await page.keyboard.up('b');
+    await page.evaluate(() => document.getElementById('screen').focus());
     await page.screenshot({path: join(out, `${prefix()}desktop-${kind}.png`)});
     await page.keyboard.press('Escape');
     await waitFor(page, text => text.includes('wl_window: done'), 30000, 'wl_window: done');
@@ -419,7 +444,8 @@ async function instanceScreen(browser, url) {
     await watchPolicy(page);
     await page.goto(`${url}?gui=${encodeURIComponent(`/usr/local/bin/android-screen ${args}`)}${settings}`);
     const box = await page.locator('#screen').boundingBox();
-    const at = (x, y) => ({x: box.x + WINDOW.x + x, y: box.y + WINDOW.y + y});
+    // A whole pixel of the page: Firefox and WebKit cut a click's coordinates to one.
+    const at = (x, y) => ({x: Math.ceil(box.x) + WINDOW.x + x, y: Math.ceil(box.y) + WINDOW.y + y});
     let left, right;
     for (const until = Date.now() + 120000; Date.now() < until; await page.waitForTimeout(200)) {
       const message = await workerFailed(page);

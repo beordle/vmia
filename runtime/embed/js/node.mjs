@@ -19,7 +19,6 @@
 // Exits with the instance's status, as `vmia run` does; 125 when vmia itself fails. `run --egress
 // ws://RELAY/` (or wss://) sends the guest's TCP connections through that Wisp relay, over Node's
 // WebSocket (refactor/40-wisp.md; runtime/embed/wisp/server.mjs is one).
-import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
 import {closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync} from 'node:fs';
@@ -189,19 +188,13 @@ try {
   const status = await vmia.run(args, options);
   if (raw) process.stdin.setRawMode(false);
   if (aotRegions) {
-    // File-backed entries may describe a segment of a larger executable.
-    // Only a complete content match can serve as input to the offline builder.
     mkdirSync(aotRegions, {recursive: true, mode: 0o700});
-    const seen = new Set();
-    for (let req; (req = vmia.aotPending(1));) {
-      const digest = createHash('sha256').update(req.bytes).digest('hex');
-      if (digest !== req.region.split(' ')[1] || seen.has(digest)) continue;
-      seen.add(digest);
+    for (const [digest, bytes] of (await vmia.aotTraining()).regions) {
       const file = join(aotRegions, digest);
       try {
-        writeFileSync(file, req.bytes, {flag: 'wx', mode: 0o600});
+        writeFileSync(file, bytes, {flag: 'wx', mode: 0o600});
       } catch (error) {
-        if (error.code !== 'EEXIST' || !readFileSync(file).equals(req.bytes)) throw error;
+        if (error.code !== 'EEXIST' || !readFileSync(file).equals(bytes)) throw error;
       }
     }
   }

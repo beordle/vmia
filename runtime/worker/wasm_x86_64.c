@@ -2039,6 +2039,21 @@ WASM_EXPORT("vmia_aot_profile") size_t vmia_aot_profile(char *out, size_t size) 
     return length;
 }
 
+// The bytes of the `at`th region the profile names, into `out` (3 words): where they are, how many
+// (zeros follow to its end), the region's size; 0s where they are not known. 0: there are no more.
+WASM_EXPORT("vmia_aot_region") int vmia_aot_region(uint32_t at, uint32_t *out) {
+    aot_mt_lock();
+    const int there = at < aot.region_count;
+    if (there) {
+        const AotProfileRegion *region = &aot.regions[at];
+        out[0] = (uint32_t)(uintptr_t)region->source;
+        out[1] = region->source ? (uint32_t)region->source_size : 0;
+        out[2] = region->source ? (uint32_t)(region->key.end - region->key.start) : 0;
+    }
+    aot_mt_unlock();
+    return there;
+}
+
 // What the embedder has translated next (section 10): of the region with the most blocks the
 // interpreter ran that were not handed over yet, if it has `at_least` of them and its bytes are
 // known, into `out` (6 words): the profile of those blocks (text, malloc'ed: the embedder frees it),

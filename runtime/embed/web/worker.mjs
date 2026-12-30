@@ -17,7 +17,8 @@
 // a region at a time, and which this instance takes as soon as it comes back. The page's query
 // `?aot=off` runs everything in the interpreter (`--debug aot=off`), to compare; `?preload=off` takes
 // the images but compiles a module only when a block of it is about to run (vmia.mjs, aot), not all
-// of them as soon as the shell starts; `?translate=off` starts no translator.
+// of them as soon as the shell starts; `?translate=off` starts no translator; `?aot=train` takes no
+// image and makes none, so that what runs is recorded whole (page.mjs, vmiaAotTraining).
 //
 // The modules come by import(), not by static imports: a module that cannot load (a file the site
 // lacks, a syntax error) is then told to the page ('fatal'), which a static import's failure is not
@@ -479,7 +480,8 @@ onmessage = async ({data}) => {
     const began = performance.now();
     aot.enabled = data.aot !== 'off';
     aot.preload = data.preload !== 'off';
-    aot.translate = data.translate !== 'off';
+    aot.train = data.aot === 'train';
+    aot.translate = data.translate !== 'off' && !aot.train;
     // The pack comes while vmia.wasm is compiled and the images made ahead of time are taken.
     const rootfsPath = data.rootfsUrl || 'rootfs.pack';
     const useLazyRoot = Boolean(data.restore || data.lazyRoot === '1' || data.lazyRoot === true) && data.lazyRoot !== 'off';
@@ -491,7 +493,7 @@ onmessage = async ({data}) => {
     const wasm = canMt
       ? await compileRuntime({threads: true}).then(m => { isMt = true; return m; }).catch(() => compileRuntime())
       : await compileRuntime();
-    const manifest = aot.enabled && !data.load
+    const manifest = aot.enabled && !aot.train && !data.load
       ? fetchJson(isMt ? 'rootfs-mt.aot.json' : 'rootfs.aot.json').catch(() => null) // each build runs its own only
       : null;
     trail(isMt ? 'vmia-mt.wasm compiled' : 'vmia.wasm compiled');
@@ -831,7 +833,7 @@ async function shippedIndex(store, manifest) {
 // for the translator worker it starts when it has a request, and each region's image's number.
 async function takeImages(wasm, manifest) {
   const began = performance.now();
-  const store = await AotStore.open(vmia.translator());
+  const store = aot.train ? null : await AotStore.open(vmia.translator());
   if (store) trail(`AOT cache: ${store.backend}`);
   const resolvedManifest = await manifest;
   const manifestSha = resolvedManifest?.sha256 || '';
@@ -1209,6 +1211,11 @@ function apply(message) {
   }
   if (message.type === 'save') {
     saveSnapshot(message.stop);
+    return;
+  }
+  if (message.type === 'aot-training') { // page.mjs's vmiaAotTraining
+    vmia.aotTraining().then(training => postMessage({type: 'aot-training', training}),
+      error => postMessage({type: 'aot-training', error: String(error)}));
     return;
   }
   if (message.type === 'lose-screen') { // for the test only: page.mjs's vmiaLoseScreen
