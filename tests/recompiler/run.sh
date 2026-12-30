@@ -186,6 +186,12 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
                 { echo "recompiler: the reading form is not indented, or its values are not numbered from 1" >&2; exit 1; }
             grep -q ' = mem[0-9]*(.*) [-+&|^] \|(mem[0-9]*(' "$dir/reading.c" ||
                 { echo "recompiler: the reading form has no load written where it is read" >&2; exit 1; }
+            # A load or a store through an address of a record is the field (records.h): the tree's node
+            # is declared with its four fields, and its fields are read and written by name.
+            tr -s ' \n' ' ' <"$dir/reading.c" | grep -q 'struct s[0-9]* { uint64_t f_0; uint64_t f_8; uint32_t f_10; uint32_t f_14; } __attribute__((packed));' ||
+                { echo "recompiler: the reading form does not declare the tree's node" >&2; exit 1; }
+            grep -q 'S[0-9]*([a-z_0-9]*)->f_14 = ' "$dir/reading.c" && grep -q ' = .*S[0-9]*([a-z_0-9]*)->f_8' "$dir/reading.c" ||
+                { echo "recompiler: the reading form does not read and write the node's fields by name" >&2; exit 1; }
         else
             echo "recompiler: the reading form's numbers skipped: no python3"
         fi

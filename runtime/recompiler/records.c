@@ -102,9 +102,19 @@ static int by_place(const void *a, const void *b) {
     return x->at != y->at ? (x->at < y->at ? -1 : 1) : x->bytes != y->bytes ? (x->bytes < y->bytes ? -1 : 1) : 0;
 }
 
+static int by_layout(const void *a, const void *b) {
+    const RcRecord *x = *(const RcRecord *const *)a, *y = *(const RcRecord *const *)b;
+    if (x->nfields != y->nfields) return x->nfields < y->nfields ? -1 : 1;
+    for (size_t k = 0; k < x->nfields; ++k) {
+        int c = by_place(&x->fields[k], &y->fields[k]);
+        if (c) return c;
+    }
+    return 0;
+}
+
 void rc_records_destroy(RcRecords *r) {
     for (size_t i = 0; i < r->nrecords; ++i) free(r->records[i].fields);
-    free(r->records), free(r->first), free(r->parent), free(r->delta), free(r->record);
+    free(r->layouts), free(r->records), free(r->first), free(r->parent), free(r->delta), free(r->record);
     memset(r, 0, sizeof *r);
 }
 
@@ -321,7 +331,50 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
         if (rec->nfields >= 2) r->placed += own;
     }
     build_free(&b);
+    // The layouts: the records in the order of their fields, the same ones next to each other.
+    const RcRecord **order = malloc((r->nrecords ? r->nrecords : 1) * sizeof *order);
+    r->layouts = malloc((r->nrecords ? r->nrecords : 1) * sizeof *r->layouts);
+    if (!order || !r->layouts) return free(order), rc_records_destroy(r), -1;
+    size_t n_declared = 0;
+    for (size_t x = 0; x < r->nrecords; ++x) {
+        const RcRecord *rec = &r->records[x];
+        r->records[x].layout = UINT32_MAX;
+        if (rec->nfields >= 2 && !rec->mixed && rec->fields[0].at >= 0) order[n_declared++] = rec;
+    }
+    qsort(order, n_declared, sizeof *order, by_layout);
+    for (size_t k = 0; k < n_declared; ++k) {
+        if (!k || by_layout(&order[k - 1], &order[k])) r->layouts[r->nlayouts++] = (uint32_t)(order[k] - r->records);
+        r->records[order[k] - r->records].layout = (uint32_t)r->nlayouts - 1;
+    }
+    free(order);
     return 0;
+}
+
+int rc_records_field(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, uint32_t *layout, int64_t *at) {
+    uint32_t record;
+    if (!rc_records_of(r, fi, block, k, &record, at) || r->records[record].layout == UINT32_MAX) return 0;
+    const RcRecord *rec = &r->records[record];
+    const IrOp *op = &r->s->v->p->funcs[fi]->blocks[block]->ops[k];
+    uint32_t bytes = ir_type_bytes((IrType)(op->op == IR_LOAD ? op->ty : op->sty));
+    for (size_t f = 0; f < rec->nfields; ++f)
+        if (rec->fields[f].at == *at && rec->fields[f].bytes == bytes) return *layout = rec->layout, 1;
+    return 0;
+}
+
+void rc_records_declare(const RcRecords *r, FILE *out) {
+    for (size_t l = 0; l < r->nlayouts; ++l) {
+        const RcRecord *rec = &r->records[r->layouts[l]];
+        int64_t end = 0;
+        fprintf(out, "struct s%zu {\n", l);
+        for (size_t f = 0; f < rec->nfields; ++f) {
+            const RcField *x = &rec->fields[f];
+            if (x->at > end) fprintf(out, "    unsigned char at_%" PRIx64 "[%" PRId64 "];\n", (uint64_t)end, x->at - end);
+            if (x->bytes == 16) fprintf(out, "    IrV128 f_%" PRIx64 ";\n", (uint64_t)x->at);
+            else fprintf(out, "    uint%u_t f_%" PRIx64 ";\n", 8 * x->bytes, (uint64_t)x->at);
+            end = x->at + x->bytes;
+        }
+        fprintf(out, "} __attribute__((packed));\n#define S%zu(address) ((struct s%zu *)(uintptr_t)(address))\n\n", l, l);
+    }
 }
 
 int rc_records_of(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, uint32_t *record, int64_t *at) {

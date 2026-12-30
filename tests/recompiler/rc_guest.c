@@ -1067,6 +1067,8 @@ static void emit_functions(const char *dir) {
     if (rc_frames_build(&frames, &stack)) die("out of memory", 0);
     RcTypes types;
     if (rc_types_build(&types, &stack, &(RcSource){.not_address = not_address})) die("out of memory", 0);
+    RcRecords records;
+    if (rc_records_build(&records, &stack)) die("out of memory", 0);
     for (size_t i = 0; i < p.nfuncs; ++i) {
         const RcFunc *f = p.funcs[i];
         RcEmitC e;
@@ -1098,7 +1100,7 @@ static void emit_functions(const char *dir) {
         FILE *out = fopen(name, "w");
         if (!out) die("cannot write the reading form", 0);
         rc_emit_c_begin(&e, out, emit_level);
-        rc_emit_c_reading_begin(&e, &stack, &types);
+        rc_emit_c_reading_begin(&e, &stack, &types, &records);
         for (size_t i = 0; i < p.nfuncs; ++i) {
             if (!rc_emit_c_function(&e, p.funcs[i], &values.funcs[i], &stack, &frames, why, sizeof why)) read++;
             else fprintf(out, "// %" PRIx64 " is not written: %s\n\n", p.funcs[i]->entry, why);
@@ -1283,8 +1285,6 @@ static void emit_functions(const char *dir) {
     }
     free(where), free(object_reached), free(object_base);
     {
-        RcRecords records;
-        if (rc_records_build(&records, &stack)) die("out of memory", 0);
         snprintf(name, sizeof name, "%s/records.txt", dir);
         FILE *rtext = fopen(name, "w");
         if (!rtext) die("cannot write the records", 0);
@@ -1298,7 +1298,6 @@ static void emit_functions(const char *dir) {
         fprintf(stderr, "rc_guest: records: %zu loads and stores through a value plus a constant, %zu of them in the %zu records of two or "
                         "more fields (%zu with fields that overlap; the most fields: %zu); %zu records in all\n",
                 records.accesses, records.placed, some, mixed, most, records.nrecords);
-        rc_records_destroy(&records);
     }
     snprintf(name, sizeof name, "%s/types.txt", dir);
     FILE *ttext = fopen(name, "w");
@@ -1336,6 +1335,7 @@ static void emit_functions(const char *dir) {
                 addresses, params, narrow, is_signed, unread, result_addresses, results, result_narrow, seen, seen_zero, seen_mapped,
                 seen - seen_zero - seen_mapped, result_seen, result_seen - result_fine, refuted, result_refuted, missed);
     }
+    rc_records_destroy(&records);
     rc_types_destroy(&types);
     snprintf(name, sizeof name, "%s/frame.txt", dir);
     FILE *ftext = fopen(name, "w");

@@ -1,3 +1,4 @@
+#include "recompiler/records.h"
 #include "recompiler/skips.h"
 #include "recompiler/tidy.h"
 #include "emit_c.h"
@@ -79,6 +80,7 @@ typedef struct Ctx {
     uint32_t most;        // the most operations a block of the function has
     const RcStack *stack;     // RC_LEVEL_CHECKED: what calls and returns are taken to do
     const RcTypes *types;     // the reading form: what parameters and results are, or NULL
+    const RcRecords *records; // the reading form: the records reached through addresses, or NULL
     const RcFuncStack *own;
     const RcFrames *frames;   // RC_LEVEL_FRAME, in the copy entered at the entry: the cells held in variables
     size_t fi;
@@ -834,10 +836,12 @@ static void signature(FILE *out, const RcStack *st, const RcTypes *types, size_t
     fputs(n ? ")" : "void)", out);
 }
 
-void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *types) {
+void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *types, const RcRecords *records) {
     e->reading = 1;
     e->types = types;
+    e->records = records;
     fputs("#include \"recompiler/reading.h\"\n\n", e->out);
+    if (records) rc_records_declare(records, e->out);
     for (size_t i = 0; i < stack->v->p->nfuncs; ++i) {
         signature(e->out, stack, e->types, i);
         fputs(";\n", e->out);
@@ -1151,6 +1155,27 @@ static void access(const Ctx *c, uint32_t k, unsigned bytes, int write, int writ
 
 // The reading form: what the load at k reads, as an expression: an argument on the stack, an
 // object of the frame, a cell held in a variable, or memory.
+// In the reading form, the load or store k as a field of the record its address is in: `SN(p)->f_18`,
+// where the address is the value p plus the field's place in this block. 0 when it is not written so.
+static int field_name(const Ctx *c, uint32_t k) {
+    uint32_t layout;
+    int64_t at, sum = 0;
+    if (!c->records || !rc_records_field(c->records, c->fi, c->bi, k, &layout, &at)) return 0;
+    IrValue v = c->b->ops[k].a;
+    for (;;) {
+        const IrOp *op = &c->b->ops[v];
+        if (op->ty != IR_I64 || (op->op != IR_ADD && op->op != IR_SUB)) break;
+        if (ir_is_plain_const(&c->b->ops[op->b])) sum += op->op == IR_ADD ? (int64_t)c->b->ops[op->b].imm : -(int64_t)c->b->ops[op->b].imm, v = op->a;
+        else if (op->op == IR_ADD && ir_is_plain_const(&c->b->ops[op->a])) sum += (int64_t)c->b->ops[op->a].imm, v = op->b;
+        else break;
+    }
+    if (sum != at) return 0; // the address the record is counted from is not a value of this block
+    fprintf(c->out, "S%" PRIu32 "(", layout);
+    lo(c, v);
+    fprintf(c->out, ")->f_%" PRIx64, (uint64_t)at);
+    return 1;
+}
+
 static void load_reading(const Ctx *c, uint32_t k) {
     const IrOp *op = &c->b->ops[k];
     FILE *out = c->out;
@@ -1167,7 +1192,7 @@ static void load_reading(const Ctx *c, uint32_t k) {
         fprintf(out, "local_%u", bit);
     } else if (held(c, op, &bit)) {
         fprintf(out, "saved_%u", bit);
-    } else {
+    } else if (!field_name(c, k)) {
         fprintf(out, "mem%u(", 8 * ir_type_bytes(ty));
         lo(c, op->a);
         fputs(")", out);
@@ -1339,9 +1364,13 @@ static void operation(const Ctx *c, uint32_t k) {
                 fputs(";\n", out);
                 return;
             }
-            fprintf(out, "    mem%u(", 8 * ir_type_bytes(sty));
-            lo(c, op->a);
-            fputs(") = ", out);
+            fputs("    ", out);
+            if (!field_name(c, k)) {
+                fprintf(out, "mem%u(", 8 * ir_type_bytes(sty));
+                lo(c, op->a);
+                fputs(")", out);
+            }
+            fputs(" = ", out);
             if (sty == IR_V128) vec(c, op->b);
             else lo(c, op->b);
             fputs(";\n", out);
@@ -1831,7 +1860,7 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
     FILE *out = e->out;
     Prelude pre = {NULL, NULL, 0};
     IrFlagsPlan plan;
-    Ctx c = {.out = out, .f = f, .pre = &pre, .types = e->reading ? e->types : NULL};
+    Ctx c = {.out = out, .f = f, .pre = &pre, .types = e->reading ? e->types : NULL, .records = e->reading ? e->records : NULL};
     RcSlots slots = {0};
     // The slots are the values' where there are values: the function's own and the ones carried through it.
     if (e->level >= RC_LEVEL_LOCALS && rc_slots_build(&slots, f, values ? &values->slots : NULL)) {

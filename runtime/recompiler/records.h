@@ -35,6 +35,8 @@ typedef struct RcRecord {
     size_t nfields;
     uint32_t funcs;  // 1 where the function of its values accesses it itself, else 0
     uint8_t mixed;   // two fields overlap and are not the same
+    uint32_t layout; // the records with the same fields have the same; UINT32_MAX: none is declared (one field, fields
+                     // that overlap, a negative place)
 } RcRecord;
 
 typedef struct RcRecords {
@@ -45,6 +47,8 @@ typedef struct RcRecords {
     uint32_t *record; // of each node that is a root some access or call names: its record (which may have no field), else UINT32_MAX
     RcRecord *records;
     size_t nrecords;
+    uint32_t *layouts; // of each layout, a record that has it
+    size_t nlayouts;
     size_t accesses, placed; // loads and stores through a value plus a constant; and those in records of two or more fields
 } RcRecords;
 
@@ -59,6 +63,14 @@ int rc_records_of(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, uin
 
 // The same of the register at state `offset` as the function `fi` is entered with it.
 int rc_records_parameter(const RcRecords *r, size_t fi, uint32_t offset, uint32_t *record, int64_t *at);
+
+// Of that access: the layout of its record and the place, when the access is all of one field of a
+// declared layout; else 0.
+int rc_records_field(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, uint32_t *layout, int64_t *at);
+
+// The layouts as C: `struct sN { ... }` with a member f_<place in hex> for each field and what lies
+// between them as bytes, and `SN(address)`, the address as one's.
+void rc_records_declare(const RcRecords *r, FILE *out);
 
 // As text, a record a paragraph, then a line for each register a function takes that is an address
 // of one.
