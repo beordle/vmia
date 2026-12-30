@@ -231,7 +231,8 @@ static void time32(void) {
     int32_t now;
     check(SYS(NR_gettimeofday, (long)&tv, 0) == 0 && tv.sec > 1600000000 && tv.usec < 1000000, "gettimeofday");
     long r = SYS(NR_time, (long)&now);
-    check(r == now && now >= tv.sec, "time");
+    // Of the second the last tick was in: for up to a tick after a second begins, the one before.
+    check(r == now && now >= (int32_t)tv.sec - 1, "time");
     ts32 sleep = {0, 20000000}, remain = {9, 9};
     check(SYS(NR_nanosleep, (long)&sleep, (long)&remain) == 0, "nanosleep");
     int32_t ticks[4];
