@@ -1213,6 +1213,7 @@ tasks:
       node tests/wasm/native_wasm_thread_spawn.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-threads"
       node tests/wasm/native_wasm_thread_files.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-thread-files"
       node tests/wasm/native_wasm_thread_alloc.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-thread-alloc"
+      node tests/wasm/native_wasm_thread_futex.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-thread-futex"
       node tests/wasm/native_wasm_exit.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-exit"
       node tests/wasm/native_wasm_swap.mjs "$WASM_MT" "$SDK" "$VMIA_MOON_OUT/wasm32-swap"
       node tests/wasm/native_wasm_sjlj_signal.mjs "$WASM_ST" "$SDK" "$VMIA_MOON_OUT/wasm32-sjlj"
@@ -1250,6 +1251,8 @@ tasks:
       - 'tests/wasm/thread_files.c'
       - 'tests/wasm/native_wasm_thread_alloc.mjs'
       - 'tests/wasm/thread_alloc.c'
+      - 'tests/wasm/native_wasm_thread_futex.mjs'
+      - 'tests/wasm/thread_futex.c'
       - 'tests/wasm/swap_file_backend.mjs'
       - 'tests/wasm/native_wasm_sjlj_signal.mjs'
       - 'tests/wasm/native_wasm_apk_overlay.mjs'
