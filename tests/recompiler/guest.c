@@ -130,6 +130,21 @@ NI u32 spread(u32 h, u32 s) {
     return r + pick[h & 1](s) + lost(r);
 }
 
+// What the front end leaves to its helpers (x87's arithmetic, a string comparison with explicit
+// lengths, which reads RAX and RDX): what a helper says it touches of the state is tested at each
+// call (rc_guest.c).
+NI u32 real(u32 h, u32 s) {
+    volatile long double a = (long double)(h & 0xfffff) + 0.5L, b = (long double)((s & 0xfff) | 1);
+    long double q = a / b + a * b;
+    u64 r = (u64)(long long)(q * 1024);
+    u32 at;
+    __asm__("movq %[x], %%xmm0\n movq %[y], %%xmm1\n pcmpestri $0x18, %%xmm1, %%xmm0"
+            : "=c"(at)
+            : [x] "r"((u64)(h & 255) * 0x0101010101010101ull), [y] "r"((u64)(s & 255) * 0x0001010101010101ull), "a"(8), "d"((h & 7) + 1)
+            : "xmm0", "xmm1", "cc");
+    return (u32)r ^ (u32)(r >> 32) ^ at;
+}
+
 NI u32 round_(u8 *p, u64 n, u32 s) {
     fill(p, n, s);
     count(p, n);
@@ -137,7 +152,7 @@ NI u32 round_(u8 *p, u64 n, u32 s) {
     used = 0;
     Node *t = 0;
     for (u32 i = 0; i < 300; i++) t = insert(t, (u32)(p[i * 7] << 8 | p[i * 7 + 1]) & 2047);
-    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h) + spread(h, s);
+    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h) + spread(h, s) + real(h, s);
 }
 
 NI void print(u32 k, u32 v) {

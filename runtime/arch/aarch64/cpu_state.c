@@ -131,19 +131,19 @@ static uint64_t helper_amx(void *state, uint64_t insn, uint64_t b, uint64_t c) {
     return aarch64_amx_exec(s->amx, (uint32_t)insn, s->x, amx_scratch_read, amx_scratch_write, &memory) != 0;
 }
 
-static const IrHelper helper_mrs_def = {"aarch64_mrs", helper_mrs, IR_HELPER_READS_STATE, AARCH64_HELPER_MRS, 1};
+static const IrHelper helper_mrs_def = {"aarch64_mrs", helper_mrs, IR_HELPER_READS_STATE, AARCH64_HELPER_MRS, 1, NULL, NULL};
 const IrHelper aarch64_helper_fp_op = {"aarch64_fp_op", helper_fp_op, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
-                                       AARCH64_HELPER_FP_OP, 2};
+                                       AARCH64_HELPER_FP_OP, 2, NULL, NULL};
 const IrHelper aarch64_helper_simd_op = {"aarch64_simd_op", helper_simd_op,
-                                         IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, AARCH64_HELPER_SIMD_OP, 2};
+                                         IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, AARCH64_HELPER_SIMD_OP, 2, NULL, NULL};
 
-const IrHelper aarch64_helper_crc32 = {"aarch64_crc32", helper_crc32, 0, AARCH64_HELPER_CRC32, 1};
+const IrHelper aarch64_helper_crc32 = {"aarch64_crc32", helper_crc32, 0, AARCH64_HELPER_CRC32, 1, NULL, NULL};
 
 static const IrHelper helper_amx_def = {"aarch64_amx", helper_amx, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
-                                        AARCH64_HELPER_AMX, 1};
+                                        AARCH64_HELPER_AMX, 1, NULL, NULL};
 static const IrHelper helper_amx_store_def = {"aarch64_amx_store", helper_amx,
                                               IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH,
-                                              AARCH64_HELPER_AMX_STORE, 1};
+                                              AARCH64_HELPER_AMX_STORE, 1, NULL, NULL};
 
 const IrHelper *const aarch64_ir_helpers[AARCH64_HELPER_COUNT] = {
     [AARCH64_HELPER_MRS] = &helper_mrs_def,

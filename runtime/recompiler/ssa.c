@@ -36,6 +36,16 @@ static int is_barrier(const IrOp *op) {
     return op->op == IR_CALL || op->op == IR_CALL_IF || op->op == IR_LOAD_STATE || op->op == IR_STORE_STATE;
 }
 
+// The definitions made after the operation k of the block i (one for each slot it may write: none,
+// where it writes none) follow one another, and those of all such operations are in the order of
+// the blocks and of their operations, before any other: the first of (i, k)'s at or after `from`,
+// or where they would be.
+static int is_after(const RcDef *d, uint32_t i, uint32_t k) { return d->kind == RC_DEF_AFTER && d->block == i && d->op == k; }
+static size_t afters(const RcSsa *s, size_t from, uint32_t i, uint32_t k) {
+    while (from < s->ndefs && s->defs[from].kind == RC_DEF_AFTER && (s->defs[from].block < i || (s->defs[from].block == i && s->defs[from].op < k))) ++from;
+    return from;
+}
+
 // Whether the block's end defines every slot anew, and why.
 static int ends_anew(const IrBlock *b, RcAfter *why) {
     const IrTerm *t = &b->term;
@@ -163,7 +173,7 @@ int rc_ssa_build(RcSsa *s, const RcFunc *f, const RcSlots *slots) {
             if (slot) out[slot - slots->slots] = s->base[i] + k;
             if (!is_barrier(op)) continue;
             for (uint32_t t = 0; t < slots->n; ++t)
-                if (slots->slots[t].local)
+                if (slots->slots[t].local && rc_slot_written_by(&slots->slots[t], op))
                     out[t] = def_new(s, (RcDef){.kind = RC_DEF_AFTER, .after = RC_AFTER_HELPER, .slot = t, .block = i, .op = k});
         }
         if (!ends_anew(b, &why)) continue;
@@ -187,15 +197,8 @@ int rc_ssa_build(RcSsa *s, const RcFunc *f, const RcSlots *slots) {
             if (slot && op->op == IR_GET) s->reach[s->base[i] + k] = cur[slot - slots->slots];
             if (slot && op->op == IR_PUT) cur[slot - slots->slots] = s->base[i] + k;
             if (!is_barrier(op)) continue;
-            for (; after < s->ndefs; ++after) {
-                const RcDef *d = &s->defs[after];
-                if (d->kind == RC_DEF_AFTER && d->block == i && d->op == k) break;
-            }
-            for (; after < s->ndefs; ++after) {
-                const RcDef *d = &s->defs[after];
-                if (d->kind != RC_DEF_AFTER || d->block != i || d->op != k) break;
-                cur[d->slot] = nops + (uint32_t)after;
-            }
+            for (after = afters(s, after, i, k); after < s->ndefs && is_after(&s->defs[after], i, k); ++after)
+                cur[s->defs[after].slot] = nops + (uint32_t)after;
         }
         free(cur);
     }
@@ -267,11 +270,11 @@ int rc_ssa_live(RcSsa *s, const RcSees *sees) {
                 break;
             case IR_CALL: case IR_CALL_IF: case IR_LOAD_STATE: case IR_STORE_STATE:
                 need(&m, base + k);
-                shows(&m, cur, 1);
-                for (; after < s->ndefs; ++after)
-                    if (s->defs[after].kind == RC_DEF_AFTER && s->defs[after].block == i && s->defs[after].op == k) break;
-                for (; after < s->ndefs && s->defs[after].kind == RC_DEF_AFTER && s->defs[after].block == i &&
-                       s->defs[after].op == k; ++after)
+                // It shows what it may read, and what it may write: it may write a part, or not.
+                for (uint32_t t = 0; t < slots->n; ++t)
+                    if (slots->slots[t].local && (rc_slot_read_by(&slots->slots[t], op) || rc_slot_written_by(&slots->slots[t], op)))
+                        need(&m, cur[t]);
+                for (after = afters(s, after, i, k); after < s->ndefs && is_after(&s->defs[after], i, k); ++after)
                     cur[s->defs[after].slot] = nops + (uint32_t)after;
                 break;
             case IR_PUT: {

@@ -1248,13 +1248,13 @@ static void operation(const Ctx *c, uint32_t k) {
             else lo(c, op->c), fputs(")", out);
         } else if (op->op == IR_CALL_IF) {
             lo(c, op->a);
-            fprintf(out, " ? env->guest->helpers[%" PRIu32 "]->fn(st, ", id);
+            fprintf(out, " ? rc_helper_call(env, %" PRIu32 ", ", id);
             lo(c, op->b);
             fputs(", ", out);
             lo(c, op->c);
             fputs(", 0) : 0", out);
         } else {
-            fprintf(out, "env->guest->helpers[%" PRIu32 "]->fn(st, ", id);
+            fprintf(out, "rc_helper_call(env, %" PRIu32 ", ", id);
             lo(c, op->a);
             fputs(", ", out);
             lo(c, op->b);
@@ -1691,8 +1691,9 @@ static void reading_block(Ctx *c, size_t i, uint8_t *live, uint8_t *used, uint8_
                 used_by(used, op->b, k);
             }
             break;
-        case IR_CALL: case IR_CALL_IF: case IR_LOAD_STATE: case IR_STORE_STATE: // they see the state: every variable is written first
-            for (size_t x = 0; x < c->nslots; ++x) live[x] |= c->slots[x].local;
+        case IR_CALL: case IR_CALL_IF: case IR_LOAD_STATE: case IR_STORE_STATE: // they see the state: what they may touch is written first
+            for (size_t x = 0; x < c->nslots; ++x)
+                live[x] |= c->slots[x].local && (rc_slot_read_by(&c->slots[x], op) || rc_slot_written_by(&c->slots[x], op));
             used_by(used, op->a, k), used_by(used, op->b, k), used_by(used, op->c, k);
             break;
         case IR_EXIT_IF: {
@@ -1786,7 +1787,6 @@ static void reading_head(const Ctx *c, unsigned nheld) {
         }
         fputs(";\n", out);
     }
-    slots_macros(c);
     cells_declare(c, nheld);
     for (size_t i = 0; c->framed && i < c->frames->funcs[c->fi].nobjects; ++i) {
         const RcObject *o = &c->frames->funcs[c->fi].objects[i];
@@ -1832,7 +1832,8 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
     IrFlagsPlan plan;
     Ctx c = {.out = out, .f = f, .pre = &pre, .types = e->reading ? e->types : NULL};
     RcSlots slots = {0};
-    if (e->level >= RC_LEVEL_LOCALS && rc_slots_build(&slots, f)) {
+    // The slots are the values' where there are values: the function's own and the ones carried through it.
+    if (e->level >= RC_LEVEL_LOCALS && rc_slots_build(&slots, f, values ? &values->slots : NULL)) {
         e->failed = 1;
         snprintf(why, why_size, "out of memory");
         return -1;
@@ -2042,7 +2043,7 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
             }
         }
         if (c.reading) {
-            fputs("#undef RC_IN\n#undef RC_OUT\n}\n", out);
+            fputs("}\n", out);
             if (fclose(out) || tidy_reading(draft, e->out)) e->failed = 1;
             free(draft);
             out = c.out = e->out;

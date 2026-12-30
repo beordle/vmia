@@ -15,6 +15,7 @@ void rc_values_destroy(RcValues *v) {
         free(f->after_flags);
     }
     free(v->funcs);
+    rc_slots_destroy(&v->carried);
     memset(v, 0, sizeof *v);
 }
 
@@ -37,16 +38,41 @@ static void flags_from_outside(RcFuncValues *f, const RcFunc *fn) {
     }
 }
 
+// The flags the program's functions name, each once, where every function that names it agrees on it.
+static int carried_flags(RcSlots *out, const RcProgram *p) {
+    size_t cap = 0;
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        RcSlots own;
+        if (rc_slots_build(&own, p->funcs[i], NULL)) return -1;
+        for (size_t t = 0; t < own.n; ++t) {
+            const RcSlot *slot = &own.slots[t];
+            int have = 0;
+            for (size_t k = 0; k < out->n; ++k) have |= out->slots[k].offset == slot->offset && out->slots[k].bytes == slot->bytes;
+            if (!slot->flag || !slot->local || have) continue;
+            if (out->n == cap) {
+                cap = cap ? cap * 2 : 8;
+                RcSlot *q = realloc(out->slots, cap * sizeof *q);
+                if (!q) return rc_slots_destroy(&own), -1;
+                out->slots = q;
+            }
+            out->slots[out->n++] = *slot;
+        }
+        rc_slots_destroy(&own);
+    }
+    return 0;
+}
+
 int rc_values_build(RcValues *v, const RcProgram *p, int flags_at_fault) {
     memset(v, 0, sizeof *v);
     v->p = p;
     v->flags_at_fault = flags_at_fault != 0;
     v->funcs = calloc(p->nfuncs ? p->nfuncs : 1, sizeof *v->funcs);
     if (!v->funcs) return -1;
+    if (carried_flags(&v->carried, p)) return rc_values_destroy(v), -1;
     for (size_t i = 0; i < p->nfuncs; ++i) {
         RcFuncValues *f = &v->funcs[i];
         const RcFunc *fn = p->funcs[i];
-        if (rc_slots_build(&f->slots, fn) || rc_ssa_build(&f->ssa, fn, &f->slots)) return rc_values_destroy(v), -1;
+        if (rc_slots_build(&f->slots, fn, &v->carried) || rc_ssa_build(&f->ssa, fn, &f->slots)) return rc_values_destroy(v), -1;
         size_t words = rc_ssa_words(&f->ssa), calls = fn->ncalls ? fn->ncalls : 1;
         f->entry_reads = calloc(words, sizeof *f->entry_reads);
         f->after_reads = calloc(calls * words, sizeof *f->after_reads);

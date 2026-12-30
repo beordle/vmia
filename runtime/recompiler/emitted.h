@@ -48,7 +48,15 @@ struct RcEnv {
     // value in a variable and nobody else can see the cell (frame.h). NULL: nobody asks.
     void (*elided)(RcEnv *env, uint64_t addr, uint64_t value, unsigned bytes);
     uint64_t poison, poisoned; // RC_LEVEL_SIGNATURES: the value, and how many registers were given it
+    // Calls a helper of the guest's front end for the code, where somebody wants to see each call
+    // (a test of what the helper says it touches of the state). NULL: the code calls it itself.
+    uint64_t (*helper)(RcEnv *env, const IrHelper *helper, uint64_t a, uint64_t b, uint64_t c);
 };
+
+static inline uint64_t rc_helper_call(RcEnv *env, uint32_t id, uint64_t a, uint64_t b, uint64_t c) {
+    const IrHelper *helper = env->guest->helpers[id];
+    return env->helper ? env->helper(env, helper, a, b, c) : helper->fn(env->state, a, b, c);
+}
 
 // RC_LEVEL_SIGNATURES: what a register is made to hold when the analysis says nobody will read it
 // (stack.h: not what the callee takes, not what it gives) is RcEnv.poison, whatever the environment

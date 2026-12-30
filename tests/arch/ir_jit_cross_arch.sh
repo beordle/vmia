@@ -2136,7 +2136,7 @@ static uint64_t lp_clobber_vregs_fn(void *st_ptr, uint64_t tag, uint64_t b, uint
 }
 
 static const IrHelper lp_clobber_helper_def = {
-    "lp_clobber_vregs", lp_clobber_vregs_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, 0, 1
+    "lp_clobber_vregs", lp_clobber_vregs_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, 0, 1, NULL, NULL
 };
 static const IrHelper *const lp_helpers[1] = {&lp_clobber_helper_def};
 

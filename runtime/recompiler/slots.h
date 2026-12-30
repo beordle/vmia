@@ -22,10 +22,18 @@ typedef struct RcSlots {
 } RcSlots;
 
 // 0, or -1 without memory (nothing is then held).
-int rc_slots_build(RcSlots *s, const RcFunc *f);
+// `carried` (or NULL): slots the function has whether it names them or not, because what they
+// hold goes through it from its caller to its callees and back (the flags: values.h).
+int rc_slots_build(RcSlots *s, const RcFunc *f, const RcSlots *carried);
 void rc_slots_destroy(RcSlots *s);
 
 // The local slot of a GET's or PUT's range, or NULL when it is bytes of the state.
 const RcSlot *rc_slots_of(const RcSlots *s, const IrOp *op);
+
+// Of an operation that reads or writes the state on its own (a helper's call, a span of the state
+// moved to memory or from it): whether it may read the slot, and whether it may write it. A helper
+// says which of the state it touches, or not (IrHelper.reads, IrHelper.writes): then any of it.
+int rc_slot_read_by(const RcSlot *slot, const IrOp *op);
+int rc_slot_written_by(const RcSlot *slot, const IrOp *op);
 
 #endif

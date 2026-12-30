@@ -1691,6 +1691,9 @@ static uint64_t execute(void *state, uint64_t a, uint64_t addr, uint64_t value, 
 static uint64_t helper(void *state, uint64_t a, uint64_t b, uint64_t c) { return execute(state, a, b, c, 1); }
 static uint64_t store_helper(void *state, uint64_t a, uint64_t b, uint64_t c) { return execute(state, a, b, c, 0); }
 
-const IrHelper x86_x87_helper = {"x87", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_X87, 1};
+static const uint64_t x86_helper_fp[] = {X86_HELPER_FP_SPAN, 0};
+// And whether the guest is a 32-bit one (the segments FXSAVE notes).
+static const uint64_t x86_helper_x87_reads[] = {X86_HELPER_FP_SPAN, IR_STATE_SPAN(offsetof(X86CpuState, compat), sizeof(uint32_t)), 0};
+const IrHelper x86_x87_helper = {"x87", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_X87, 1, x86_helper_x87_reads, x86_helper_fp};
 const IrHelper x86_x87_store_helper = {"x87_store", store_helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH,
-                                      X86_HELPER_X87_STORE, 1};
+                                      X86_HELPER_X87_STORE, 1, x86_helper_x87_reads, x86_helper_fp};

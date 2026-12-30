@@ -112,9 +112,7 @@ static int carried(const RcStack *s, size_t fi, const RcDef *d) {
         const IrOp *op = &f->blocks[d->block]->ops[d->op];
         const IrHelper *helper = op->op == IR_CALL || op->op == IR_CALL_IF ? (const IrHelper *)(uintptr_t)op->imm : NULL;
         if (helper && !(helper->effects & IR_HELPER_WRITES_STATE)) return 1;
-        if (op->op == IR_STORE_STATE) return 1;
-        return op->op == IR_LOAD_STATE && (slot->offset + slot->bytes <= ir_state_span_offset(op->imm) ||
-                                           ir_state_span_offset(op->imm) + ir_state_span_bytes(op->imm) <= slot->offset);
+        return !rc_slot_written_by(slot, op);
     }
     if (d->after == RC_AFTER_CALL)
         for (size_t site = 0; site < f->ncalls; ++site)

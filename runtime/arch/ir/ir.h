@@ -169,7 +169,26 @@ typedef struct IrHelper {
     // made ahead of time calls a helper by number (refactor/39-aot.md, section 5), so a helper
     // keeps its number, and its version changes when its results do.
     uint16_t id, version;
+    // Which of the state it may touch, where its front end says: spans (IR_STATE_SPAN), the last
+    // one 0. It reads no slot outside `reads` and writes none outside `writes`. NULL: not said,
+    // any slot `effects` lets it. What says less than `effects` is for those who look at one slot
+    // at a time (recompiler/); the tiers go by `effects`.
+    const uint64_t *reads, *writes;
 } IrHelper;
+
+static inline int ir_helper_spans_touch(const uint64_t *spans, uint32_t offset, uint32_t bytes) {
+    if (!spans) return 1;
+    for (; *spans; ++spans)
+        if (offset < ir_state_span_offset(*spans) + ir_state_span_bytes(*spans) && ir_state_span_offset(*spans) < offset + bytes) return 1;
+    return 0;
+}
+// Whether the helper may read, and may write, the `bytes` of the state at `offset`.
+static inline int ir_helper_reads(const IrHelper *h, uint32_t offset, uint32_t bytes) {
+    return !h || ((h->effects & IR_HELPER_READS_STATE) && ir_helper_spans_touch(h->reads, offset, bytes));
+}
+static inline int ir_helper_writes(const IrHelper *h, uint32_t offset, uint32_t bytes) {
+    return !h || ((h->effects & (IR_HELPER_WRITES_STATE | IR_HELPER_WRITES_SCRATCH)) && ir_helper_spans_touch(h->writes, offset, bytes));
+}
 
 typedef struct IrOp {
     uint8_t op;   // IrOpcode

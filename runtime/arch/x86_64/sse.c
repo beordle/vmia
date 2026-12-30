@@ -1105,7 +1105,11 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
     return ret;
 }
 
-const IrHelper x86_sse_helper = {"sse", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_SSE, 3};
+static const uint64_t x86_helper_fp[] = {X86_HELPER_FP_SPAN, 0};
+// And RAX and RDX: the lengths of PCMPESTRI's and PCMPESTRM's strings.
+static const uint64_t x86_helper_sse_reads[] = {X86_HELPER_FP_SPAN, IR_STATE_SPAN(offsetof(X86CpuState, gpr) + 8 * X86_RAX, 8),
+                                                IR_STATE_SPAN(offsetof(X86CpuState, gpr) + 8 * X86_RDX, 8), 0};
+const IrHelper x86_sse_helper = {"sse", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_SSE, 3, x86_helper_sse_reads, x86_helper_fp};
 
 // The same with the descriptor and imm8 in one argument (desc | imm << 32), for CALL_IF, whose
 // helper has two.
@@ -1114,4 +1118,4 @@ static uint64_t helper_packed(void *state, uint64_t desc_imm, uint64_t src_offse
     return helper(state, (uint32_t)desc_imm, src_offset, desc_imm >> 32);
 }
 const IrHelper x86_sse_exact_helper = {"sse_exact", helper_packed, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
-                                       X86_HELPER_SSE_EXACT, 2};
+                                       X86_HELPER_SSE_EXACT, 2, x86_helper_sse_reads, x86_helper_fp};

@@ -17,6 +17,22 @@ const RcSlot *rc_slots_of(const RcSlots *s, const IrOp *op) {
     return slot && slot->local ? slot : NULL;
 }
 
+static int in_span(const RcSlot *slot, uint64_t span) {
+    return slot->offset < ir_state_span_offset(span) + ir_state_span_bytes(span) && ir_state_span_offset(span) < slot->offset + slot->bytes;
+}
+
+int rc_slot_read_by(const RcSlot *slot, const IrOp *op) {
+    if (op->op == IR_STORE_STATE) return in_span(slot, op->imm);
+    if (op->op == IR_LOAD_STATE) return 0;
+    return ir_helper_reads((const IrHelper *)(uintptr_t)op->imm, slot->offset, slot->bytes);
+}
+
+int rc_slot_written_by(const RcSlot *slot, const IrOp *op) {
+    if (op->op == IR_LOAD_STATE) return in_span(slot, op->imm);
+    if (op->op == IR_STORE_STATE) return 0;
+    return ir_helper_writes((const IrHelper *)(uintptr_t)op->imm, slot->offset, slot->bytes);
+}
+
 static int is_identifier(const char *s) {
     if (!s || !*s || (*s >= '0' && *s <= '9')) return 0;
     for (; *s; ++s)
@@ -29,7 +45,18 @@ void rc_slots_destroy(RcSlots *s) {
     memset(s, 0, sizeof *s);
 }
 
-int rc_slots_build(RcSlots *s, const RcFunc *f) {
+static RcSlot *add(RcSlots *s, size_t *cap, uint32_t offset, uint32_t bytes, int v128) {
+    if (s->n == *cap) {
+        *cap = *cap ? *cap * 2 : 32;
+        RcSlot *p = realloc(s->slots, *cap * sizeof *p);
+        if (!p) return NULL;
+        s->slots = p;
+    }
+    s->slots[s->n] = (RcSlot){.offset = offset, .bytes = bytes, .v128 = v128 != 0, .local = 1};
+    return &s->slots[s->n++];
+}
+
+int rc_slots_build(RcSlots *s, const RcFunc *f, const RcSlots *carried) {
     size_t cap = 0;
     memset(s, 0, sizeof *s);
     for (size_t i = 0; i < f->nblocks; ++i) {
@@ -40,20 +67,15 @@ int rc_slots_build(RcSlots *s, const RcFunc *f) {
             IrType ty = (IrType)(op->op == IR_GET ? op->ty : op->sty);
             uint32_t offset = (uint32_t)op->imm, bytes = ir_type_bytes(ty);
             RcSlot *slot = find(s, offset, bytes);
-            if (!slot) {
-                if (s->n == cap) {
-                    cap = cap ? cap * 2 : 32;
-                    RcSlot *p = realloc(s->slots, cap * sizeof *p);
-                    if (!p) return rc_slots_destroy(s), -1;
-                    s->slots = p;
-                }
-                slot = &s->slots[s->n++];
-                *slot = (RcSlot){.offset = offset, .bytes = bytes, .v128 = ty == IR_V128, .local = 1};
-            }
+            if (!slot && !(slot = add(s, &cap, offset, bytes, ty == IR_V128))) return rc_slots_destroy(s), -1;
             if (slot->v128 != (ty == IR_V128)) slot->local = 0;
             if (op->op == IR_PUT) slot->written = 1;
         }
     }
+    for (size_t i = 0; carried && i < carried->n; ++i)
+        if (!find(s, carried->slots[i].offset, carried->slots[i].bytes) &&
+            !add(s, &cap, carried->slots[i].offset, carried->slots[i].bytes, carried->slots[i].v128))
+            return rc_slots_destroy(s), -1;
     uint32_t pc = f->guest->pc_offset, flags = f->guest->flags_offset, flags_end = flags + f->guest->flags_size;
     for (size_t i = 0; i < s->n; ++i) {
         RcSlot *slot = &s->slots[i];

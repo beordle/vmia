@@ -202,6 +202,7 @@ static uint64_t avx_scratch(void *state, uint64_t desc, uint64_t x, uint64_t y) 
     }
 }
 
-const IrHelper x86_avx_helper = {"avx", avx, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_AVX, 1};
+static const uint64_t x86_helper_fp[] = {X86_HELPER_FP_SPAN, 0};
+const IrHelper x86_avx_helper = {"avx", avx, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_AVX, 1, x86_helper_fp, x86_helper_fp};
 const IrHelper x86_avx_scratch_helper = {"avx_scratch", avx_scratch, IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH,
-                                         X86_HELPER_AVX_SCRATCH, 1};
+                                         X86_HELPER_AVX_SCRATCH, 1, x86_helper_fp, x86_helper_fp};

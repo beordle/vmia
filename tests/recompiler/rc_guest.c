@@ -77,6 +77,8 @@ static uint32_t run_compare; // each block's first runs that are compared
 static int direct_calls;   // emitted code calls emitted code (emitted.h, resolve)
 static uint64_t n_direct;
 static uint64_t n_checks, n_checks_failed, check_failed_pc;
+static uint64_t n_helper_calls, n_helper_wrong;
+static const char *helper_wrong;
 // The stores to the stack compiled code did not make (RC_LEVEL_FRAME): how many, and, in a compared
 // run, where and what, the last of each address.
 #define ELIDED (1u << 20)
@@ -327,6 +329,12 @@ static void guest_exit(int status) {
         if (n_checks_failed) fprintf(stderr, " (the first at %#" PRIx64 ")", check_failed_pc);
         fputs("\n", stderr);
     }
+    if (emitted && n_helper_calls) {
+        fprintf(stderr, "rc_guest: %" PRIu64 " calls of helpers tested against what they say they touch of the state, %" PRIu64 " failed",
+                n_helper_calls, n_helper_wrong);
+        if (n_helper_wrong) fprintf(stderr, " (the first of %s)", helper_wrong);
+        fputs("\n", stderr);
+    }
     for (int top = 0; emitted && top < 5; ++top) { // what was interpreted most: code no function holds
         uint64_t best = 0;
         for (uint64_t pc = text0; pc < text1; ++pc)
@@ -336,7 +344,7 @@ static void guest_exit(int status) {
         fprintf(stderr, "rc_guest:   interpreted %" PRIu32 " times: %#" PRIx64 "\n", interpreted[best - text0], best);
         interpreted[best - text0] = 0;
     }
-    _exit(n_differ || emit_failed ? 70 : status);
+    _exit(n_differ || n_helper_wrong || emit_failed ? 70 : status);
 }
 
 static uint64_t system_call(void) {
@@ -461,6 +469,36 @@ static void interpret_run(const RcEmitted *f, RcEnv *env, IrExit *exit) {
 
 #define WINDOW (UINT64_C(1) << 40)
 
+// What a helper says it touches of the state (IrHelper.reads, IrHelper.writes), tested at each call
+// the compiled code makes of one that says: it is run on the state, and once more on a copy in which
+// every byte of the registers it says it does not read is another. It may have changed nothing
+// outside what it says it writes, and the two runs must give the same value and write the same.
+
+static int said(const uint64_t *spans, size_t at) {
+    for (; *spans; ++spans)
+        if (at >= ir_state_span_offset(*spans) && at < (size_t)ir_state_span_offset(*spans) + ir_state_span_bytes(*spans)) return 1;
+    return 0;
+}
+
+static uint64_t helper_checked(RcEnv *env, const IrHelper *h, uint64_t a, uint64_t b, uint64_t c) {
+    if (!h->reads || !h->writes) return h->fn(env->state, a, b, c);
+    static X86CpuState before, other;
+    memcpy(&before, env->state, sizeof before);
+    other = before;
+    for (size_t at = 0; at < offsetof(X86CpuState, fx); ++at) // the registers that are no vector's or x87's
+        if (!said(h->reads, at)) ((unsigned char *)&other)[at] ^= 0x5a;
+    uint64_t value = h->fn(env->state, a, b, c), value2 = h->fn(&other, a, b, c);
+    int wrong = value != value2;
+    for (size_t at = 0; at < sizeof before && !wrong; ++at) {
+        unsigned char now = env->state[at];
+        if (said(h->writes, at)) wrong = now != ((unsigned char *)&other)[at];
+        else wrong = now != ((unsigned char *)&before)[at];
+    }
+    n_helper_calls++;
+    if (wrong && !n_helper_wrong++) helper_wrong = h->name;
+    return value;
+}
+
 static void run_compiled(const RcEmitted *f, RcEnv *env, uint64_t limit, uint32_t budget) {
     memset(env, 0, sizeof *env);
     env->state = (unsigned char *)&cpu;
@@ -470,6 +508,7 @@ static void run_compiled(const RcEmitted *f, RcEnv *env, uint64_t limit, uint32_
     env->budget = budget;
     env->elided = elided_store;
     env->poison = poison_now;
+    env->helper = helper_checked;
     f->code(env, cpu.rip);
     n_compiled++;
     n_checks += env->checks;

@@ -40,6 +40,10 @@ typedef struct RcValues {
     RcFuncValues *funcs; // as p->funcs
     uint8_t flags_at_fault;
     unsigned rounds;
+    // The flags any function of the program names: every function has them as slots, also one
+    // that names none, so that who needs a flag from it (its returns show the flags) is seen to
+    // need it from its callers, or from its callees.
+    RcSlots carried;
 } RcValues;
 
 // flags_at_fault: whether a failed access or a trap shows the flags (whoever handles it reads

@@ -93,6 +93,13 @@ typedef struct X86CpuState {
     uint32_t compat;
 } X86CpuState;
 
+// What the helpers of the floating-point and vector instructions touch of the state
+// (IrHelper.reads, IrHelper.writes): the FXSAVE area, the upper halves of the YMM registers and the
+// IR's scratch, which lie one after another; never a general register, the flags or rip but where
+// the helper's own list says.
+#define X86_HELPER_FP_SPAN \
+    IR_STATE_SPAN(offsetof(X86CpuState, fx), offsetof(X86CpuState, scratch) + sizeof(((X86CpuState *)0)->scratch) - offsetof(X86CpuState, fx))
+
 static inline GuestCpuVendor x86_cpu_vendor(const X86CpuState *s) {
     return guest_cpu_vendor(s->env ? s->env->cpu : NULL);
 }
