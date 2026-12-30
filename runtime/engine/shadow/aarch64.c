@@ -4,6 +4,7 @@
 // host provides is in AArch64ShadowHost; the engine holds no host system call of its own.
 #include "aarch64.h"
 #include "aarch64_aot.h"
+#include "code_bloom.h"
 #include "code_space.h"
 #include "gdb_rsp.h"
 #include "slab.h"
@@ -94,7 +95,7 @@ struct AArch64ShadowSpace {
     // guest page; how many threads read the list of banks without the lock (collect_banks).
     _Atomic(AArch64ShadowPage *) table[FN_TABLE_SIZE];
     AArch64ShadowPage *page_buckets[PAGE_BUCKETS];
-    _Atomic uint64_t code_region_bits[256]; // 16384-bit 1 MiB bloom of translated/shared code ranges
+    ShadowCodeBloom code_bloom;
     _Atomic(size_t) bank_readers;
     AArch64ShadowStats stats;
     _Atomic(CodeBank *) banks;
@@ -533,49 +534,12 @@ static void remove_cached_page(AArch64ShadowSpace *engine, AArch64ShadowPage **l
     consider_retiring(engine, bank);
 }
 
-enum { CODE_REGION_SHIFT = 20, CODE_REGION_BITS = 16384, CODE_REGION_WORDS = CODE_REGION_BITS / 64 };
-
 static inline void mark_code_region(AArch64ShadowSpace *engine, uint64_t guest_page) {
-    size_t bit = (size_t)((guest_page >> CODE_REGION_SHIFT) & (CODE_REGION_BITS - 1));
-    uint64_t mask = UINT64_C(1) << (bit & 63);
-    if (!(atomic_load_explicit(&engine->code_region_bits[bit >> 6], memory_order_relaxed) & mask))
-        atomic_fetch_or_explicit(&engine->code_region_bits[bit >> 6], mask, memory_order_release);
-}
-
-static inline void mark_code_region_range(AArch64ShadowSpace *engine, uint64_t start, uint64_t size) {
-    if (!size) return;
-    uint64_t last = size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1;
-    uint64_t r0 = start >> CODE_REGION_SHIFT;
-    uint64_t r1 = last >> CODE_REGION_SHIFT;
-    if (r1 - r0 >= CODE_REGION_BITS) {
-        for (size_t i = 0; i < CODE_REGION_WORDS; ++i)
-            atomic_store_explicit(&engine->code_region_bits[i], UINT64_MAX, memory_order_release);
-        return;
-    }
-    for (uint64_t r = r0; r <= r1; ++r) {
-        size_t bit = (size_t)(r & (CODE_REGION_BITS - 1));
-        uint64_t mask = UINT64_C(1) << (bit & 63);
-        if (!(atomic_load_explicit(&engine->code_region_bits[bit >> 6], memory_order_relaxed) & mask))
-            atomic_fetch_or_explicit(&engine->code_region_bits[bit >> 6], mask, memory_order_release);
-    }
-}
-
-static inline void clear_code_regions(AArch64ShadowSpace *engine) {
-    for (size_t i = 0; i < CODE_REGION_WORDS; ++i)
-        atomic_store_explicit(&engine->code_region_bits[i], 0, memory_order_relaxed);
+    shadow_code_bloom_mark_addr(&engine->code_bloom, guest_page);
 }
 
 static inline int range_may_have_code(const AArch64ShadowSpace *engine, uint64_t first, uint64_t last) {
-    uint64_t r0 = first >> CODE_REGION_SHIFT;
-    uint64_t r1 = last >> CODE_REGION_SHIFT;
-    if (r1 - r0 >= CODE_REGION_BITS) return 1;
-    for (uint64_t r = r0; r <= r1; ++r) {
-        size_t bit = (size_t)(r & (CODE_REGION_BITS - 1));
-        if (atomic_load_explicit(&engine->code_region_bits[bit >> 6], memory_order_acquire) &
-            (UINT64_C(1) << (bit & 63)))
-            return 1;
-    }
-    return 0;
+    return shadow_code_bloom_may_contain_inclusive(&engine->code_bloom, first, last);
 }
 
 static void remove_cached_range(AArch64ShadowSpace *engine, uint64_t start, size_t size) {
@@ -1872,7 +1836,7 @@ void aarch64_shadow_reset(AArch64ShadowSpace *engine) {
     for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
         atomic_store_explicit(&engine->table[i], NULL, memory_order_release);
     memset(engine->page_buckets, 0, sizeof(engine->page_buckets));
-    clear_code_regions(engine);
+    shadow_code_bloom_clear(&engine->code_bloom);
     shadow_watch_reset(&engine->watch);
     // What other threads translate meanwhile is of the old program (their banks go below).
     invalidate_reads(engine, 0, SIZE_MAX);
@@ -1919,7 +1883,7 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
         atomic_store_explicit(&engine->table[i], NULL, memory_order_release);
     memset(engine->page_buckets, 0, sizeof(engine->page_buckets));
-    clear_code_regions(engine);
+    shadow_code_bloom_clear(&engine->code_bloom);
     atomic_store(&engine->banks, NULL);
     atomic_store(&engine->bank_readers, 0);
     engine->static_bank = engine->jit_bank = engine->detached = NULL;
@@ -2407,18 +2371,18 @@ static void share_changed_locked(AArch64ShadowSpace *engine, uint64_t start, uin
 
 void aarch64_shadow_mapped_file(AArch64ShadowSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
                                 const ShadowFileIdentity *file) {
-    mark_code_region_range(engine, start, size);
+    shadow_code_bloom_mark_range(&engine->code_bloom, start, size);
     shadow_share_mapped_file(&engine->share, start, size, offset, file);
 }
 
 void aarch64_shadow_mapped_content(AArch64ShadowSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
                                    const ShadowContentIdentity *content) {
-    mark_code_region_range(engine, start, size);
+    shadow_code_bloom_mark_range(&engine->code_bloom, start, size);
     shadow_share_mapped_content(&engine->share, start, size, offset, content);
 }
 
 void aarch64_shadow_mapped_images(AArch64ShadowSpace *engine, uint64_t start, uint64_t size) {
-    mark_code_region_range(engine, start, size);
+    shadow_code_bloom_mark_range(&engine->code_bloom, start, size);
     shadow_share_mapped_images(&engine->share, engine->host->memory, start, size);
 }
 
@@ -2441,6 +2405,7 @@ void aarch64_shadow_fork_space(AArch64ShadowSpace *child, AArch64ShadowSpace *pa
     share_fingerprint_refresh(child);
     share_fingerprint_refresh(parent);
     shadow_share_fork(&child->share, &parent->share);
+    shadow_code_bloom_copy(&child->code_bloom, &parent->code_bloom);
 }
 
 static void aarch64_exec_no_op(void *backend) { (void)backend; }
@@ -2448,12 +2413,9 @@ static void aarch64_exec_no_op(void *backend) { (void)backend; }
 static void aarch64_exec_invalidate(void *backend, uint64_t start, size_t size) {
     AArch64ShadowSpace *space = backend;
     if (!size) return;
-    if (!space->threaded) {
-        uint64_t mask = FN_CODE_SIZE - 1;
-        uint64_t first = start & ~mask;
-        uint64_t last = (size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1) & ~mask;
-        if (!range_may_have_code(space, first, last)) return;
-    }
+    if (!space->threaded && !shadow_watch_has_shared(&space->watch) &&
+        !shadow_code_bloom_may_contain(&space->code_bloom, start, size))
+        return;
     space->host->lock();
     aarch64_shadow_invalidate(space, start, size);
     space->host->unlock();

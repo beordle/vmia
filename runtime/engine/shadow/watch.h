@@ -155,8 +155,10 @@ typedef struct {
     int anonymous_armed;
     // Host threads in a host write scope (shadow_watch_host_enter): nothing is protected.
     size_t host_writers;
-    // Whether there are records at all (shadow_watch_idle), set with the engine's lock held.
+    // Whether there are records at all (shadow_watch_idle), and whether any dual-mapped shared-code
+    // watch is active (shadow_watch_has_shared), set with the engine's lock held.
     int busy;
+    int shared_busy;
     // No page is checked (shadow_watch_no_check): code that writes the rest of the block it runs in
     // runs as the CPU runs it only on pages that are watched.
     int no_check;
@@ -193,6 +195,9 @@ int shadow_watch_page_state(const ShadowWatch *w, uint64_t page);
 // (it holds the guest memory's lock for writing, translation for reading), or by a fault on a page
 // recorded already.
 static inline int shadow_watch_idle(const ShadowWatch *w) { return !__atomic_load_n(&w->busy, __ATOMIC_ACQUIRE); }
+static inline int shadow_watch_has_shared(const ShadowWatch *w) {
+    return __atomic_load_n(&w->shared_busy, __ATOMIC_ACQUIRE) != 0;
+}
 
 // Code at `address`, in a shared mapping, is about to be translated: watches the writable views of
 // the object page it comes from. 0, or -1 when they cannot be watched (the translation must not be

@@ -421,7 +421,10 @@ static const ShadowWatchOps watch_ops = {
 // Watches a page for writes: 1 when it is watched now and was not, 0 when it was already,
 // SHADOW_WATCH_CHECK when it is checked instead (its code checks its bytes), -1 when it cannot be
 // (no memory for the record, or the host could not make the page read-only).
-static int watch_page_locked(X86ShadowSpace *engine, uint64_t page) { return shadow_watch_arm(&engine->watch, page); }
+static int watch_page_locked(X86ShadowSpace *engine, uint64_t page) {
+    shadow_code_bloom_mark_addr(&engine->code_bloom, page);
+    return shadow_watch_arm(&engine->watch, page);
+}
 
 // The engine stops watching `page` (a block's next page watched for nothing, in translate) and
 // makes it writable again. Any thread may have written it while it was read-only, and faulted: its
@@ -1784,6 +1787,9 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     }
     // A shared block ends with its region: the bytes after it may be another's in another process.
     if (shared && avail > target.end - start) avail = (size_t)(target.end - start);
+    // Mark the range before arming watches or releasing the lock to translate, so lock-free
+    // invalidate_range cannot skip a range with watched or in-flight code.
+    shadow_code_bloom_mark_range(&engine->code_bloom, start, avail);
     // Shared code can change through another mapping, so it is never immutable.
     int immutable = !(perms & (GUEST_WRITE | GUEST_SHARED));
     // Shared code: the writable views of the pages it may come from are watched (by object where the
@@ -2203,6 +2209,7 @@ static size_t share_cells_used(X86ShadowSpace *engine, size_t bank) {
 
 void x86_shadow_mapped_images(X86ShadowSpace *engine, uint64_t start, uint64_t size) {
     if (!engine->share.count || !size || start + size < start) return;
+    shadow_code_bloom_mark_range(&engine->code_bloom, start, size);
     lock_engine(engine);
     shadow_share_mapped_images(&engine->share, engine->host.memory, start, size);
     kernel_mutex_unlock(&engine->lock);
@@ -2211,6 +2218,7 @@ void x86_shadow_mapped_images(X86ShadowSpace *engine, uint64_t start, uint64_t s
 void x86_shadow_mapped_file(X86ShadowSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
                             const X86FileIdentity *file) {
     if (!engine->share.count || !size || start + size < start) return;
+    shadow_code_bloom_mark_range(&engine->code_bloom, start, size);
     lock_engine(engine);
     shadow_share_mapped_file(&engine->share, start, size, offset, file);
     kernel_mutex_unlock(&engine->lock);
@@ -2710,6 +2718,7 @@ void x86_shadow_fork_space(X86ShadowSpace *child, X86ShadowSpace *parent) {
         return;
     }
     shadow_share_fork(&child->share, &parent->share);
+    shadow_code_bloom_copy(&child->code_bloom, &parent->code_bloom);
     kernel_mutex_unlock(&child->lock);
     kernel_mutex_unlock(&parent->lock);
 }
@@ -4303,6 +4312,8 @@ static void invalidate_range(void *backend, uint64_t start, size_t size) {
     }
     // The watches of the range end, and shared code a view of which the change may make writable
     // goes (shadow_watch_changed).
+    int shared_watch = shadow_watch_has_shared(&engine->watch);
+    if (!shared_watch && !shadow_code_bloom_may_contain(&engine->code_bloom, start, size)) return;
     int watched = !shadow_watch_idle(&engine->watch);
     unsigned code = holds_code(engine, start, size);
     if (!watched && !code) return;
@@ -4320,6 +4331,7 @@ static void invalidate_range(void *backend, uint64_t start, size_t size) {
 static void reset_all_locked(X86ShadowSpace *engine) {
     if (engine->host.run_compat)
         compat_mapping_changed_locked(engine, 0, COMPAT_ADDRESS_LIMIT);
+    shadow_code_bloom_clear(&engine->code_bloom);
     engine->host.clear_tables(engine->table_entries, TABLE_ENTRY_BYTES + TABLE_BUCKET_BYTES);
     engine->bucket_bits = X86_BLOCK_BUCKET_FIRST_BITS;
     engine->bucketed = 0;
