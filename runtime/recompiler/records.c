@@ -104,12 +104,64 @@ static int by_place(const void *a, const void *b) {
 
 void rc_records_destroy(RcRecords *r) {
     for (size_t i = 0; i < r->nrecords; ++i) free(r->records[i].fields);
-    free(r->records), free(r->first), free(r->parent), free(r->delta), free(r->record), free(r->low);
+    free(r->records), free(r->first), free(r->parent), free(r->delta), free(r->record);
     memset(r, 0, sizeof *r);
 }
 
+typedef struct Set {
+    RcField *f; // places from the class's root
+    size_t n, cap;
+    uint32_t funcs, last_func;
+} Set;
+
+typedef struct Hand { // what the class `from` (a callee's register at entry) has, the class `to` (the caller's value) has `shift` further on
+    uint32_t from, to;
+    int64_t shift;
+} Hand;
+
+typedef struct Build {
+    Set *sets;
+    size_t nsets, sets_cap;
+    Hand *hands;
+    size_t nhands, hands_cap;
+} Build;
+
+static uint32_t set_of(RcRecords *r, Build *b, uint32_t root) {
+    if (r->record[root] != UINT32_MAX) return r->record[root];
+    if (b->nsets == b->sets_cap) {
+        size_t cap = b->sets_cap ? b->sets_cap * 2 : 256;
+        Set *q = realloc(b->sets, cap * sizeof *q);
+        if (!q) return UINT32_MAX;
+        b->sets = q, b->sets_cap = cap;
+    }
+    b->sets[b->nsets] = (Set){.last_func = UINT32_MAX};
+    return r->record[root] = (uint32_t)b->nsets++;
+}
+
+// 1 when the field is new, 0 when it was there, -1 without memory.
+static int put(Set *s, int64_t at, uint32_t bytes, uint32_t loads, uint32_t stores) {
+    for (size_t k = 0; k < s->n; ++k)
+        if (s->f[k].at == at && s->f[k].bytes == bytes) return s->f[k].loads += loads, s->f[k].stores += stores, 0;
+    if (s->n == s->cap) {
+        size_t cap = s->cap ? s->cap * 2 : 4;
+        RcField *q = realloc(s->f, cap * sizeof *q);
+        if (!q) return -1;
+        s->f = q, s->cap = cap;
+    }
+    s->f[s->n++] = (RcField){at, bytes, loads, stores};
+    return 1;
+}
+
+static void build_free(Build *b) {
+    for (size_t x = 0; x < b->nsets; ++x) free(b->sets[x].f);
+    free(b->sets), free(b->hands);
+}
+
+#define RC_RECORD_FIELDS 512 // a class takes no more from its callees: something went round and round
+
 int rc_records_build(RcRecords *r, const RcStack *st) {
     const RcProgram *p = st->v->p;
+    Build b = {0};
     memset(r, 0, sizeof *r);
     r->s = st;
     r->first = malloc((p->nfuncs + 1) * sizeof *r->first);
@@ -124,16 +176,15 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
     r->parent = malloc((n ? n : 1) * sizeof *r->parent);
     r->delta = calloc(n ? n : 1, sizeof *r->delta);
     r->record = malloc((n ? n : 1) * sizeof *r->record);
-    r->low = calloc(n ? n : 1, sizeof *r->low);
-    if (!r->parent || !r->delta || !r->record || !r->low) return rc_records_destroy(r), -1;
+    if (!r->parent || !r->delta || !r->record) return rc_records_destroy(r), -1;
     for (uint32_t x = 0; x < n; ++x) r->parent[x] = x, r->record[x] = UINT32_MAX;
 
+    // Inside each function: every value with what it is a copy of or a sum with; a PHI with what
+    // comes together in it.
     for (size_t i = 0; i < p->nfuncs; ++i) {
         const RcFuncValues *fv = &st->v->funcs[i];
         const RcSsa *s = &fv->ssa;
-        const RcFunc *f = s->f;
-        uint32_t nops = s->base[f->nblocks];
-        // Every value with what it is a copy of or a sum with; a PHI with what comes together in it.
+        uint32_t nops = s->base[s->f->nblocks];
         for (RcValue v = 0; v < nops; ++v) {
             int64_t d = 0;
             RcValue o = origin(s, v, &d);
@@ -149,7 +200,32 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                 if (o != RC_NO_VALUE && !d) join(r, nops + (uint32_t)k + r->first[i], r->first[i] + o, 0);
             }
         }
-        // What a callee takes in a register is what the caller holds in it at the call.
+    }
+    // The accesses: each a field of its class, at its place from the class's root.
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        const RcFunc *f = p->funcs[i];
+        for (uint32_t blk = 0; blk < f->nblocks; ++blk)
+            for (uint32_t k = 0; k < f->blocks[blk]->nops; ++k) {
+                const IrOp *op = &f->blocks[blk]->ops[k];
+                uint32_t node;
+                int64_t d, dr;
+                if (!address(r, i, blk, k, &node, &d)) continue;
+                uint32_t x = set_of(r, &b, find(r, node, &dr));
+                IrType ty = (IrType)(op->op == IR_LOAD ? op->ty : op->sty);
+                if (x == UINT32_MAX || put(&b.sets[x], dr + d, ir_type_bytes(ty), op->op == IR_LOAD, op->op == IR_STORE) < 0)
+                    return build_free(&b), rc_records_destroy(r), -1;
+                if (b.sets[x].last_func != i) b.sets[x].funcs++, b.sets[x].last_func = (uint32_t)i;
+                r->accesses++;
+            }
+    }
+    // Across calls, one way: what a callee reaches through a register it takes, the value the
+    // caller hands in it has too. (Not the other way: a callee that takes every kind of record
+    // through one parameter would make them one.) An address of something inside (a value plus a
+    // constant handed on) is of what is there, another record than the one around it: not handed.
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        const RcFuncValues *fv = &st->v->funcs[i];
+        const RcSsa *s = &fv->ssa;
+        const RcFunc *f = s->f;
         uint32_t e = p->calls_of[i];
         for (size_t site = 0; site < f->ncalls; ++site) {
             for (; e < p->calls_of[i + 1] && p->calls[e].site < site; ++e) {}
@@ -165,79 +241,59 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                 if (f->guest->stack_offset_count && slot->offset == f->guest->stack_offsets[0]) continue;
                 for (size_t t = 0; t < fv->slots.n; ++t) {
                     if (fv->slots.slots[t].offset != slot->offset || fv->slots.slots[t].bytes != 8 || !fv->slots.slots[t].local) continue;
-                    int64_t d = 0;
+                    int64_t d = 0, d1, d2;
                     RcValue o = origin(s, st->funcs[i].pre[(size_t)f->calls[site].block * fv->slots.n + t], &d);
-                    // An address of something inside (a value plus a constant handed on) is of what
-                    // is there, which is another record than the one around it: not joined.
-                    if (o != RC_NO_VALUE && !is_const(s, o) && !d) join(r, r->first[i] + o, r->first[callee] + cnops + (uint32_t)k, 0);
+                    if (o == RC_NO_VALUE || is_const(s, o) || is_stack(s, o) || d) continue;
+                    uint32_t to = set_of(r, &b, find(r, r->first[i] + o, &d1));
+                    uint32_t from = set_of(r, &b, find(r, r->first[callee] + cnops + (uint32_t)k, &d2));
+                    if (b.nhands == b.hands_cap) {
+                        size_t cap = b.hands_cap ? b.hands_cap * 2 : 1024;
+                        Hand *q = realloc(b.hands, cap * sizeof *q);
+                        if (!q) return build_free(&b), rc_records_destroy(r), -1;
+                        b.hands = q, b.hands_cap = cap;
+                    }
+                    if (to == UINT32_MAX || from == UINT32_MAX) return build_free(&b), rc_records_destroy(r), -1;
+                    // The same address: the caller's root + d1 is the callee's root + d2.
+                    if (from != to) b.hands[b.nhands++] = (Hand){from, to, d1 - d2};
                 }
             }
         }
     }
-
-    // The fields: each access at its place from its root.
-    size_t cap = 0, nall = 0;
-    struct Access {
-        uint32_t root, func;
-        RcField f;
-    } *all = NULL;
-    for (size_t i = 0; i < p->nfuncs; ++i) {
-        const RcFunc *f = p->funcs[i];
-        for (uint32_t b = 0; b < f->nblocks; ++b)
-            for (uint32_t k = 0; k < f->blocks[b]->nops; ++k) {
-                const IrOp *op = &f->blocks[b]->ops[k];
-                uint32_t node;
-                int64_t d, dr;
-                if (!address(r, i, b, k, &node, &d)) continue;
-                if (nall == cap) {
-                    cap = cap ? cap * 2 : 1024;
-                    struct Access *q = realloc(all, cap * sizeof *q);
-                    if (!q) return free(all), rc_records_destroy(r), -1;
-                    all = q;
-                }
-                uint32_t root = find(r, node, &dr);
-                IrType ty = (IrType)(op->op == IR_LOAD ? op->ty : op->sty);
-                all[nall++] = (struct Access){root, (uint32_t)i, {dr + d, ir_type_bytes(ty), op->op == IR_LOAD, op->op == IR_STORE}};
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (size_t h = 0; h < b.nhands; ++h) {
+            const Set *from = &b.sets[b.hands[h].from];
+            Set *to = &b.sets[b.hands[h].to];
+            for (size_t k = 0; k < from->n && to->n < RC_RECORD_FIELDS; ++k) {
+                int got = put(to, from->f[k].at + b.hands[h].shift, from->f[k].bytes, 0, 0);
+                if (got < 0) return build_free(&b), rc_records_destroy(r), -1;
+                changed |= got;
+                from = &b.sets[b.hands[h].from];
             }
+        }
     }
-    r->accesses = nall;
-    // Records: the roots with an access, in the order of their first one.
-    for (size_t a = 0; a < nall; ++a)
-        if (r->record[all[a].root] == UINT32_MAX) r->record[all[a].root] = (uint32_t)r->nrecords++, r->low[all[a].root] = all[a].f.at;
-        else if (all[a].f.at < r->low[all[a].root]) r->low[all[a].root] = all[a].f.at;
-    r->records = calloc(r->nrecords ? r->nrecords : 1, sizeof *r->records);
-    uint32_t *last_func = malloc((r->nrecords ? r->nrecords : 1) * sizeof *last_func);
-    if (!r->records || !last_func) return free(all), free(last_func), rc_records_destroy(r), -1;
-    memset(last_func, 0xff, (r->nrecords ? r->nrecords : 1) * sizeof *last_func);
-    for (size_t a = 0; a < nall; ++a) r->records[r->record[all[a].root]].nfields++;
-    for (size_t x = 0; x < r->nrecords; ++x) {
-        r->records[x].fields = malloc(r->records[x].nfields * sizeof(RcField));
-        if (!r->records[x].fields) return free(all), free(last_func), rc_records_destroy(r), -1;
-        r->records[x].nfields = 0;
-    }
-    for (size_t a = 0; a < nall; ++a) {
-        RcRecord *rec = &r->records[r->record[all[a].root]];
-        RcField f = all[a].f;
-        f.at -= r->low[all[a].root];
-        rec->fields[rec->nfields++] = f;
-        if (last_func[r->record[all[a].root]] != all[a].func) rec->funcs++, last_func[r->record[all[a].root]] = all[a].func; // accesses are by function
-    }
-    free(all), free(last_func);
-    for (size_t x = 0; x < r->nrecords; ++x) {
+    // The records: the classes with a field.
+    r->records = calloc(b.nsets ? b.nsets : 1, sizeof *r->records);
+    if (!r->records) return build_free(&b), rc_records_destroy(r), -1;
+    r->nrecords = b.nsets;
+    for (size_t x = 0; x < b.nsets; ++x) {
         RcRecord *rec = &r->records[x];
-        size_t placed = rec->nfields, m = 0;
+        Set *set = &b.sets[x];
+        size_t own = 0, m = 0;
+        rec->fields = set->f, rec->nfields = set->n, rec->funcs = set->funcs;
+        set->f = NULL;
+        if (!rec->nfields) continue;
         qsort(rec->fields, rec->nfields, sizeof *rec->fields, by_place);
+        rec->low = rec->fields[0].at;
         for (size_t k = 0; k < rec->nfields; ++k) {
-            if (m && rec->fields[m - 1].at == rec->fields[k].at && rec->fields[m - 1].bytes == rec->fields[k].bytes) {
-                rec->fields[m - 1].loads += rec->fields[k].loads, rec->fields[m - 1].stores += rec->fields[k].stores;
-                continue;
-            }
+            rec->fields[k].at -= rec->low;
+            own += rec->fields[k].loads + rec->fields[k].stores;
             if (m && rec->fields[k].at < rec->fields[m - 1].at + rec->fields[m - 1].bytes) rec->mixed = 1;
-            rec->fields[m++] = rec->fields[k];
+            m++;
         }
-        rec->nfields = m;
-        if (m >= 2) r->placed += placed;
+        if (rec->nfields >= 2) r->placed += own;
     }
+    build_free(&b);
     return 0;
 }
 
@@ -246,19 +302,51 @@ int rc_records_of(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, uin
     int64_t d, dr;
     if (!address(r, fi, block, k, &node, &d)) return 0;
     uint32_t root = find(r, node, &dr);
-    if (r->record[root] == UINT32_MAX) return 0;
+    if (r->record[root] == UINT32_MAX || !r->records[r->record[root]].nfields) return 0;
     *record = r->record[root];
-    *at = dr + d - r->low[root];
+    *at = dr + d - r->records[*record].low;
     return 1;
 }
 
+int rc_records_parameter(const RcRecords *r, size_t fi, uint32_t offset, uint32_t *record, int64_t *at) {
+    const RcFuncValues *fv = &r->s->v->funcs[fi];
+    const RcSsa *s = &fv->ssa;
+    uint32_t nops = s->base[s->f->nblocks];
+    for (size_t k = 0; k < s->ndefs; ++k) {
+        int64_t d;
+        if (s->defs[k].kind != RC_DEF_ENTRY || fv->slots.slots[s->defs[k].slot].offset != offset || fv->slots.slots[s->defs[k].slot].bytes != 8) continue;
+        uint32_t root = find(r, r->first[fi] + nops + (uint32_t)k, &d);
+        if (r->record[root] == UINT32_MAX || !r->records[r->record[root]].nfields) return 0;
+        *record = r->record[root];
+        *at = d - r->records[*record].low;
+        return 1;
+    }
+    return 0;
+}
+
 void rc_records_print(const RcRecords *r, FILE *out) {
+    const RcProgram *p = r->s->v->p;
     for (size_t x = 0; x < r->nrecords; ++x) {
         const RcRecord *rec = &r->records[x];
+        if (!rec->nfields) continue;
         fprintf(out, "record %zu: %zu fields, accessed in %" PRIu32 " functions%s\n", x, rec->nfields, rec->funcs,
                 rec->mixed ? "; fields overlap" : "");
-        for (size_t k = 0; k < rec->nfields; ++k)
-            fprintf(out, "  +%#" PRIx64 " %" PRIu32 " bytes: %" PRIu32 " loads, %" PRIu32 " stores\n", (uint64_t)rec->fields[k].at,
-                    rec->fields[k].bytes, rec->fields[k].loads, rec->fields[k].stores);
+        for (size_t k = 0; k < rec->nfields; ++k) {
+            fprintf(out, "  +%#" PRIx64 " %" PRIu32 " bytes: ", (uint64_t)rec->fields[k].at, rec->fields[k].bytes);
+            if (rec->fields[k].loads + rec->fields[k].stores) fprintf(out, "%" PRIu32 " loads, %" PRIu32 " stores\n", rec->fields[k].loads, rec->fields[k].stores);
+            else fputs("a callee's\n", out);
+        }
+    }
+    // The registers a function takes that are addresses of records.
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        const RcFuncValues *fv = &r->s->v->funcs[i];
+        for (size_t t = 0; t < fv->slots.n; ++t) {
+            const RcSlot *slot = &fv->slots.slots[t];
+            uint32_t record;
+            int64_t at;
+            if (slot->bytes != 8 || slot->v128 || !rc_stack_bit(r->s->funcs[i].takes, slot->offset)) continue;
+            if (!rc_records_parameter(r, i, slot->offset, &record, &at)) continue;
+            fprintf(out, "function %" PRIx64 " %s: record %" PRIu32 " at %" PRId64 "\n", p->funcs[i]->entry, slot->name + 2, record, at);
+        }
     }
 }

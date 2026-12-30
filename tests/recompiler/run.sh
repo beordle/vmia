@@ -204,9 +204,16 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
     # two counters, is one of them, with its four fields and no other.
     grep -q ' records: [1-9][0-9]* loads and stores through a value plus a constant, [1-9][0-9]* of them in the [1-9][0-9]* records of two or more fields (0 with fields that overlap' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
-    grep -A4 '^record [0-9]*: 4 fields, accessed in 2 functions$' "$dir/records.txt" | tr -s ' \n' ' ' |
+    grep -A4 '^record [0-9]*: 4 fields, accessed in 1 functions$' "$dir/records.txt" | tr -s ' \n' ' ' |
         grep -q '+0 8 bytes: [0-9]* loads, [0-9]* stores +0x8 8 bytes: [0-9]* loads, [0-9]* stores +0x10 4 bytes: [0-9]* loads, [0-9]* stores +0x14 4 bytes: [0-9]* loads, [0-9]* stores' ||
         { echo "recompiler: level $level: records.txt has no record of the tree's node"; exit 1; }
+    # Across a call it goes one way: the callers' values have the node's fields as "a callee's", and
+    # the function that walks the tree takes its address in its first argument's register.
+    node=$(sed -n 's/^record \([0-9]*\): 4 fields, accessed in 1 functions$/\1/p' "$dir/records.txt" | head -1)
+    grep -q "^function [0-9a-f]* rdi: record $node at 0\$" "$dir/records.txt" ||
+        { echo "recompiler: level $level: no function takes the tree's node in rdi"; exit 1; }
+    grep -A4 '^record [0-9]*: 4 fields, accessed in 0 functions$' "$dir/records.txt" | grep -c "a callee's" | grep -q '^[1-9]' ||
+        { echo "recompiler: level $level: no caller's value has the node's fields from its callee"; exit 1; }
     grep -q ' stack: 18 of 20 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     grep -q ' stack: an unknown callee is taken to keep rbx rbp ' "$out/emit.$level.log" ||

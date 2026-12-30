@@ -4,32 +4,35 @@
 // The records the program reaches through addresses it holds in values: what `mem64(v + 0x18)` is
 // a field of.
 //
-// A value is an address of a record where a load or a store goes through it plus a constant. Two
-// values are addresses into the same kind of record, a known distance apart, where one is the
-// other plus a constant, where both come together (a PHI), and where one is what a caller hands
-// in a register the callee takes and the other that register as the callee is entered. Values so
-// joined are one record; its fields are the places and sizes of the accesses through any of them.
+// A value is an address of a record where a load or a store goes through it plus a constant. Inside
+// a function, two values are addresses into the same record, a known distance apart, where one is
+// the other plus a constant and where both come together (a PHI): such values are one record, whose
+// fields are the places and sizes of the accesses through any of them. Across a call it goes one
+// way: what the callee reaches through a register it takes, the value the caller hands in that
+// register has too (the fields "a callee's"). Not the other way: a callee that takes every kind of
+// record through one parameter (a collector, memcpy) would make them all one.
 //
-// This is a reading, not a fact of the run: joining is by the code alone, and a function that
-// takes addresses of several kinds of record through one parameter (memcpy) joins them. What says
-// so is the record itself: fields that overlap with different sizes (`mixed`).
+// So a record here is what one function sees of what an address of its own points at, itself and
+// through its callees: the same kind of record in two functions is two records, which say the same
+// of it as far as each reaches. Which are the same is not said yet.
 //
-// Not joined yet: what a function returns with what its caller gets, and an address stored in a
-// field with what is loaded from it.
+// This is a reading, by the code alone. Not handed on yet: what a function returns to what its
+// caller gets, and an address stored in a field to what is loaded from it.
 
 #include "stack.h"
 
 typedef struct RcField {
     int64_t at;      // from the record's start (the lowest place anything is joined at is 0)
     uint32_t bytes;
-    uint32_t loads, stores; // accesses in the program's code, not in a run
+    uint32_t loads, stores; // accesses in the program's code (not in a run) through the record's own values; both 0: a callee's
 } RcField;
 
 typedef struct RcRecord {
     RcField *fields; // by place, then size
     size_t nfields;
-    uint32_t funcs;  // functions with an access of it
+    uint32_t funcs;  // 1 where the function of its values accesses it itself, else 0
     uint8_t mixed;   // two fields overlap and are not the same
+    int64_t low;     // the place, from the root of its values, of its lowest field: the record's 0
 } RcRecord;
 
 typedef struct RcRecords {
@@ -37,8 +40,7 @@ typedef struct RcRecords {
     uint32_t *first;  // of each function: its values are nodes first[i] and on; first[nfuncs] is their number
     uint32_t *parent; // union-find with distances: node = parent + delta
     int64_t *delta;
-    uint32_t *record; // of each node that is a root with fields: its record, else UINT32_MAX
-    int64_t *low;     // of each such root: the lowest place of a field, which is the record's 0
+    uint32_t *record; // of each node that is a root some access or call names: its record (which may have no field), else UINT32_MAX
     RcRecord *records;
     size_t nrecords;
     size_t accesses, placed; // loads and stores through a value plus a constant; and those in records of two or more fields
@@ -53,7 +55,11 @@ void rc_records_destroy(RcRecords *r);
 // address that is no value plus a constant).
 int rc_records_of(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, uint32_t *record, int64_t *at);
 
-// As text, a record a paragraph.
+// The same of the register at state `offset` as the function `fi` is entered with it.
+int rc_records_parameter(const RcRecords *r, size_t fi, uint32_t offset, uint32_t *record, int64_t *at);
+
+// As text, a record a paragraph, then a line for each register a function takes that is an address
+// of one.
 void rc_records_print(const RcRecords *r, FILE *out);
 
 #endif
