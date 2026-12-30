@@ -41866,3 +41866,565 @@ fragment float4 fs_w99_sss_jade(W96VOut in [[stage_in]], constant float4 &cam_po
     float3 col = jade * (0.18f + 0.70f * wrap_diff) + sss_col * trans + float3(0.7f, 0.95f, 0.85f) * rim;
     return float4(saturate(col), 1.0f);
 }
+
+// ============================================================================
+// Wave 100 Milestone: AAA 3D Engine Grand Showcase Shaders
+// ============================================================================
+
+// 01: GPU Particle Physics (Verlet/Gravity/Floor Bounce) + 3D Point Sprites
+struct W100Particle {
+    float4 pos_size; // xyz = pos, w = point size
+    float4 vel_life; // xyz = vel, w = color phase
+};
+
+kernel void cs_w100_particle_step(device W100Particle *parts [[buffer(0)]],
+                                  constant float4 &params [[buffer(1)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    if (gid >= 48u) return;
+    float dt = params.x;
+    W100Particle p = parts[gid];
+    p.vel_life.y -= 3.2f * dt;
+    p.pos_size.xyz += p.vel_life.xyz * dt;
+    if (p.pos_size.y < -0.65f) {
+        p.pos_size.y = -0.65f;
+        p.vel_life.y = fabs(p.vel_life.y) * 0.72f;
+    }
+    parts[gid] = p;
+}
+
+struct W100PtOut {
+    float4 pos [[position]];
+    float psize [[point_size]];
+    float4 col;
+};
+
+vertex W100PtOut vs_w100_particles(device const W100Particle *parts [[buffer(0)]],
+                                   constant float4x4 &vp [[buffer(1)]],
+                                   uint vid [[vertex_id]]) {
+    W100Particle p = parts[vid];
+    W100PtOut o;
+    o.pos = vp * float4(p.pos_size.xyz, 1.0f);
+    o.psize = p.pos_size.w;
+    float t = p.vel_life.w;
+    o.col = float4(0.95f, 0.35f + 0.55f * t, 0.15f + 0.75f * (1.0f - t), 1.0f);
+    return o;
+}
+
+fragment float4 fs_w100_particles(W100PtOut in [[stage_in]], float2 pc [[point_coord]]) {
+    float d = length(pc * 2.0f - 1.0f);
+    if (d > 1.0f) discard_fragment();
+    float glow = pow(1.0f - d, 1.8f);
+    return float4(in.col.rgb * glow, glow);
+}
+
+// 02: 2-Pass Compute 3D Cloth Wave Simulation + Normal Recomputation
+kernel void cs_w100_cloth_pos(device W96Vert *verts [[buffer(0)]],
+                              device uint *indices [[buffer(1)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x > 6u || gid.y > 6u) return;
+    float u = float(gid.x) / 6.0f;
+    float v = float(gid.y) / 6.0f;
+    float x = (u * 2.0f - 1.0f) * 1.65f;
+    float y = (1.0f - v * 2.0f) * 1.25f;
+    float pin = smoothstep(0.0f, 0.25f, u);
+    float z = pin * (0.42f * sin(u * 5.2f + v * 1.8f) + 0.18f * cos(v * 6.0f - u * 3.0f));
+    uint idx = gid.y * 7u + gid.x;
+    W96Vert vt;
+    vt.pos = float3(x, y, z);
+    vt.nrm = float3(0, 0, 1);
+    vt.uv = float2(u, v);
+    vt.tan = float4(1, 0, 0, 1);
+    verts[idx] = vt;
+    if (gid.x < 6u && gid.y < 6u) {
+        uint q = (gid.y * 6u + gid.x) * 6u;
+        uint a = idx, b = idx + 1u, c = idx + 7u, d = idx + 8u;
+        indices[q + 0u] = a; indices[q + 1u] = c; indices[q + 2u] = b;
+        indices[q + 3u] = b; indices[q + 4u] = c; indices[q + 5u] = d;
+    }
+}
+
+kernel void cs_w100_cloth_nrm(device W96Vert *verts [[buffer(0)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x > 6u || gid.y > 6u) return;
+    uint x0 = (gid.x > 0u) ? gid.x - 1u : 0u;
+    uint x1 = (gid.x < 6u) ? gid.x + 1u : 6u;
+    uint y0 = (gid.y > 0u) ? gid.y - 1u : 0u;
+    uint y1 = (gid.y < 6u) ? gid.y + 1u : 6u;
+    float3 px = verts[gid.y * 7u + x1].pos - verts[gid.y * 7u + x0].pos;
+    float3 py = verts[y0 * 7u + gid.x].pos - verts[y1 * 7u + gid.x].pos;
+    verts[gid.y * 7u + gid.x].nrm = normalize(cross(px, py));
+}
+
+// 03: Function-Constant Specialized 3D Material Uber-Shader
+constant bool FC_W100_CHECKER [[function_constant(1000)]];
+constant bool FC_W100_RIM     [[function_constant(1001)]];
+constant bool FC_W100_TOON    [[function_constant(1002)]];
+
+fragment float4 fs_w100_ubershader(W96VOut in [[stage_in]], constant W96MVP &u [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 L = normalize(float3(0.55f, 0.85f, 0.45f));
+    float3 V = normalize(u.cam_pos.xyz - in.world_pos);
+    float ndl = max(dot(N, L), 0.0f);
+    if (FC_W100_TOON) {
+        ndl = (ndl > 0.65f) ? 1.0f : ((ndl > 0.25f) ? 0.55f : 0.18f);
+    }
+    float3 alb = in.color.rgb;
+    if (FC_W100_CHECKER) {
+        int chk = (int(floor(in.uv.x * 8.0f)) + int(floor(in.uv.y * 6.0f))) & 1;
+        alb *= chk ? 1.0f : 0.45f;
+    }
+    float3 col = alb * (0.20f + 0.80f * ndl);
+    if (FC_W100_RIM) {
+        float rim = pow(1.0f - max(dot(N, V), 0.0f), 2.5f);
+        col += float3(0.35f, 0.80f, 1.0f) * rim * 0.75f;
+    }
+    return float4(saturate(col), 1.0f);
+}
+
+// 05: Compute Post-Process Vignette + Contrast (used after Fence sync)
+kernel void cs_w100_post_grade(texture2d<float, access::read> src [[texture(0)]],
+                               texture2d<float, access::write> dst [[texture(1)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 64u || gid.y >= 64u) return;
+    float4 c = src.read(gid);
+    float2 uv = (float2(gid) + 0.5f) / 64.0f * 2.0f - 1.0f;
+    float vig = 1.0f - 0.25f * dot(uv, uv);
+    float3 g = pow(saturate(c.rgb * vig), float3(0.95f));
+    dst.write(float4(g, 1.0f), gid);
+}
+
+// 06: 3D Motion Vectors + Temporal History Blend (TAA-style)
+struct W100VelVOut {
+    float4 pos [[position]];
+    float4 cur_clip;
+    float4 prev_clip;
+    float3 world_nrm;
+    float4 color;
+};
+
+struct W100VelU {
+    float4x4 cur_mvp;
+    float4x4 prev_mvp;
+    float4x4 model;
+    float4 color;
+};
+
+struct W100VelFOut {
+    float4 col [[color(0)]];
+    float2 vel [[color(1)]];
+};
+
+vertex W100VelVOut vs_w100_velocity(device const W96Vert *verts [[buffer(0)]],
+                                    constant W100VelU &u [[buffer(1)]],
+                                    uint vid [[vertex_id]]) {
+    W96Vert v = verts[vid];
+    W100VelVOut o;
+    o.cur_clip = u.cur_mvp * float4(v.pos, 1.0f);
+    o.prev_clip = u.prev_mvp * float4(v.pos, 1.0f);
+    o.pos = o.cur_clip;
+    o.world_nrm = normalize((u.model * float4(v.nrm, 0.0f)).xyz);
+    o.color = u.color;
+    return o;
+}
+
+fragment W100VelFOut fs_w100_velocity(W100VelVOut in [[stage_in]]) {
+    W100VelFOut o;
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.5f, 0.85f, 0.45f))), 0.0f);
+    o.col = float4(saturate(in.color.rgb * (0.22f + 0.78f * ndl)), 1.0f);
+    float2 c_ndc = in.cur_clip.xy / max(in.cur_clip.w, 1e-5f);
+    float2 p_ndc = in.prev_clip.xy / max(in.prev_clip.w, 1e-5f);
+    o.vel = (c_ndc - p_ndc) * float2(0.5f, -0.5f);
+    return o;
+}
+
+fragment float4 fs_w100_taa_resolve(VOut in [[stage_in]],
+                                    texture2d<float> cur_tex [[texture(0)]],
+                                    texture2d<float> hist_tex [[texture(1)]],
+                                    texture2d<float> vel_tex [[texture(2)]],
+                                    sampler s [[sampler(0)]]) {
+    float3 cur = cur_tex.sample(s, in.uv).rgb;
+    float2 vel = vel_tex.sample(s, in.uv).rg;
+    float2 prev_uv = clamp(in.uv - vel, float2(0.0f), float2(1.0f));
+    float3 hist = hist_tex.sample(s, prev_uv).rgb;
+    return float4(saturate(mix(cur, hist, 0.45f)), 1.0f);
+}
+
+// 07: Shadow-Aware 3D Volumetric God-Rays
+struct W100VolRayU {
+    float4x4 inv_vp;
+    float4x4 light_vp;
+    float4 cam_pos;
+    float4 light_pos;
+};
+
+fragment float4 fs_w100_volumetric_rays(VOut in [[stage_in]],
+                                        constant W100VolRayU &u [[buffer(0)]],
+                                        texture2d<float> scene_col [[texture(0)]],
+                                        depth2d<float> scene_depth [[texture(1)]],
+                                        depth2d<float> shadow_map [[texture(2)]],
+                                        sampler s [[sampler(0)]],
+                                        sampler cmp_s [[sampler(1)]]) {
+    float3 base = scene_col.sample(s, in.uv).rgb;
+    float d = scene_depth.sample(s, in.uv);
+    float4 ndc = float4(in.uv.x * 2.0f - 1.0f, 1.0f - in.uv.y * 2.0f, min(d, 0.995f), 1.0f);
+    float4 wp = u.inv_vp * ndc;
+    float3 end_p = wp.xyz / max(wp.w, 1e-5f);
+    float3 start_p = u.cam_pos.xyz;
+    float accum = 0.0f;
+    for (int i = 1; i <= 14; ++i) {
+        float t = float(i) / 15.0f;
+        float3 p = mix(start_p, end_p, t);
+        float4 lp = u.light_vp * float4(p, 1.0f);
+        float3 lndc = lp.xyz / max(lp.w, 1e-5f);
+        float2 luv = float2(lndc.x * 0.5f + 0.5f, 0.5f - lndc.y * 0.5f);
+        if (luv.x > 0.02f && luv.x < 0.98f && luv.y > 0.02f && luv.y < 0.98f && lndc.z > 0.0f && lndc.z < 1.0f) {
+            float vis = shadow_map.sample_compare(cmp_s, luv, lndc.z - 0.005f);
+            float cone = smoothstep(0.55f, 0.0f, length(luv - 0.5f));
+            accum += vis * cone * (1.0f / 14.0f);
+        }
+    }
+    return float4(saturate(base + float3(1.0f, 0.85f, 0.55f) * accum * 0.65f), 1.0f);
+}
+
+// 08: Normal-Extruded Stencil Outline Vertex Shader
+vertex W96VOut vs_w100_outline_extrude(device const W96Vert *verts [[buffer(0)]],
+                                       constant W96MVP &u [[buffer(1)]],
+                                       uint vid [[vertex_id]]) {
+    W96Vert v = verts[vid];
+    float3 pos = v.pos + v.nrm * 0.11f;
+    W96VOut o;
+    o.pos = u.mvp * float4(pos, 1.0f);
+    o.world_pos = (u.model * float4(pos, 1.0f)).xyz;
+    o.world_nrm = normalize((u.model * float4(v.nrm, 0.0f)).xyz);
+    o.world_tan = float3(1, 0, 0);
+    o.tan_sign = 1.0f;
+    o.uv = v.uv;
+    o.color = u.color;
+    return o;
+}
+
+// 09: 3D World-Space Triplanar Texture Mapping (Zero UV Seams)
+fragment float4 fs_w100_triplanar(W96VOut in [[stage_in]],
+                                  texture2d<float> tex [[texture(0)]],
+                                  sampler s [[sampler(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 w = pow(abs(N), float3(4.0f));
+    w /= max(w.x + w.y + w.z, 1e-5f);
+    float3 cx = tex.sample(s, in.world_pos.yz * 0.75f).rgb;
+    float3 cy = tex.sample(s, in.world_pos.xz * 0.75f).rgb;
+    float3 cz = tex.sample(s, in.world_pos.xy * 0.75f).rgb;
+    float3 alb = cx * w.x + cy * w.y + cz * w.z;
+    float ndl = max(dot(N, normalize(float3(0.55f, 0.85f, 0.45f))), 0.0f);
+    return float4(saturate(alb * (0.22f + 0.78f * ndl)), 1.0f);
+}
+
+// 10: PBR Clearcoat + Thin-Film Iridescence
+fragment float4 fs_w100_clearcoat_iridescent(W96VOut in [[stage_in]], constant float4 &cam_pos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(cam_pos.xyz - in.world_pos);
+    float3 L = normalize(float3(0.55f, 0.85f, 0.45f));
+    float3 H = normalize(L + V);
+    float ndl = max(dot(N, L), 0.0f);
+    float ndv = max(dot(N, V), 0.0f);
+    float ndh = max(dot(N, H), 0.0f);
+    // Thin-film phase shift -> RGB iridescence
+    float phase = (1.0f - ndv) * 6.2831853f * 1.4f;
+    float3 irid = 0.5f + 0.5f * cos(phase + float3(0.0f, 2.094f, 4.188f));
+    float3 base = mix(float3(0.12f, 0.16f, 0.32f), irid, 0.65f);
+    float base_spec = pow(ndh, 18.0f) * 0.55f;
+    float coat_spec = pow(ndh, 96.0f) * 0.95f;
+    float fres = 0.04f + 0.96f * pow(1.0f - ndv, 5.0f);
+    float3 col = base * (0.18f + 0.72f * ndl) + irid * base_spec + float3(1.0f) * (coat_spec + fres * 0.35f);
+    return float4(saturate(col), 1.0f);
+}
+
+// 11: Multi-Light 3D Forward+ (16 Point Lights in SSBO)
+struct W100PointLight {
+    float4 pos_rad;
+    float4 col_int;
+};
+
+kernel void cs_w100_pack_lights(device W100PointLight *lights [[buffer(0)]],
+                                uint gid [[thread_position_in_grid]]) {
+    if (gid >= 16u) return;
+    float a = float(gid) * (6.2831853f / 16.0f);
+    float r = 1.65f + 0.45f * sin(float(gid) * 1.7f);
+    float y = 0.15f + 0.75f * cos(float(gid) * 2.3f);
+    lights[gid].pos_rad = float4(cos(a) * r, y, sin(a) * r, 2.6f);
+    lights[gid].col_int = float4(0.5f + 0.5f * cos(a + float3(0.0f, 2.094f, 4.188f)), 0.75f);
+}
+
+fragment float4 fs_w100_multi_light_16(W96VOut in [[stage_in]],
+                                       device const W100PointLight *lights [[buffer(0)]],
+                                       constant float4 &cam_pos [[buffer(1)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(cam_pos.xyz - in.world_pos);
+    float3 acc = in.color.rgb * 0.08f;
+    for (uint i = 0u; i < 16u; ++i) {
+        float3 lv = lights[i].pos_rad.xyz - in.world_pos;
+        float dist = length(lv);
+        float rad = lights[i].pos_rad.w;
+        if (dist < rad) {
+            float3 L = lv / max(dist, 1e-4f);
+            float att = pow(1.0f - dist / rad, 2.0f) * lights[i].col_int.w;
+            float ndl = max(dot(N, L), 0.0f);
+            float3 H = normalize(L + V);
+            float spec = pow(max(dot(N, H), 0.0f), 32.0f) * 0.30f;
+            acc += (in.color.rgb * ndl + spec) * lights[i].col_int.rgb * att;
+        }
+    }
+    return float4(saturate(acc), 1.0f);
+}
+
+// 12: Wave 100 Grand 3D Showcase Tone-Map + Vignette
+fragment float4 fs_w100_grand_tonemap(VOut in [[stage_in]],
+                                      texture2d<float> hdr [[texture(0)]],
+                                      sampler s [[sampler(0)]]) {
+    float3 c = hdr.sample(s, in.uv).rgb;
+    float2 p = in.uv * 2.0f - 1.0f;
+    c *= (1.0f - 0.18f * dot(p, p));
+    c = (c * (2.51f * c + 0.03f)) / (c * (2.43f * c + 0.59f) + 0.14f);
+    return float4(saturate(c), 1.0f);
+}
+
+// ============================================================================
+// Wave 101: Advanced Compute-for-3D & Pipeline Completeness Shaders
+// ============================================================================
+
+// 01: Compute Hi-Z Depth Pyramid (Max Depth Reduction across Mip Levels)
+kernel void cs_w101_hiz_copy(depth2d<float, access::read> src [[texture(0)]],
+                             texture2d<float, access::write> dst [[texture(1)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 64u || gid.y >= 64u) return;
+    float d = src.read(gid);
+    dst.write(float4(d, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void cs_w101_hiz_reduce(texture2d<float, access::read> src [[texture(0)]],
+                               texture2d<float, access::write> dst [[texture(1)]],
+                               constant uint4 &dims [[buffer(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dims.x || gid.y >= dims.y) return;
+    uint2 p = gid * 2u;
+    float d0 = src.read(p + uint2(0u, 0u)).r;
+    float d1 = src.read(p + uint2(1u, 0u)).r;
+    float d2 = src.read(p + uint2(0u, 1u)).r;
+    float d3 = src.read(p + uint2(1u, 1u)).r;
+    dst.write(float4(max(max(d0, d1), max(d2, d3)), 0.0f, 0.0f, 1.0f), gid);
+}
+
+fragment float4 fs_w101_hiz_vis(VOut in [[stage_in]],
+                                texture2d<float> hiz [[texture(0)]],
+                                sampler s [[sampler(0)]]) {
+    float lv = (in.uv.x < 0.34f) ? 0.0f : ((in.uv.x < 0.67f) ? 1.0f : 2.0f);
+    float2 q = float2(fract(in.uv.x * 3.0f), in.uv.y);
+    float d = hiz.sample(s, q, level(lv)).r;
+    float v = saturate((1.0f - d) * 6.0f);
+    return float4(v, v * 0.8f + 0.1f, 0.2f + 0.8f * (1.0f - v), 1.0f);
+}
+
+// 02: Compute Threadgroup Shared-Memory 2-Pass Separable Gaussian Blur
+kernel void cs_w101_blur_h(texture2d<float, access::read> src [[texture(0)]],
+                           texture2d<float, access::write> dst [[texture(1)]],
+                           uint2 gid [[thread_position_in_grid]],
+                           uint2 lid [[thread_position_in_threadgroup]]) {
+    threadgroup float4 tile[16];
+    uint gx = min(gid.x, 63u), gy = min(gid.y, 63u);
+    tile[lid.x] = src.read(uint2(gx, gy));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= 64u || gid.y >= 64u) return;
+    const float w[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
+    float4 acc = float4(0.0f);
+    for (int k = -2; k <= 2; ++k) {
+        int lx = int(lid.x) + k;
+        float4 c = (lx >= 0 && lx < 16) ? tile[lx] : src.read(uint2(uint(clamp(int(gid.x) + k, 0, 63)), gy));
+        acc += c * w[k + 2];
+    }
+    dst.write(float4(saturate(acc.rgb), 1.0f), gid);
+}
+
+kernel void cs_w101_blur_v(texture2d<float, access::read> src [[texture(0)]],
+                           texture2d<float, access::write> dst [[texture(1)]],
+                           uint2 gid [[thread_position_in_grid]],
+                           uint2 lid [[thread_position_in_threadgroup]]) {
+    threadgroup float4 tile[16];
+    uint gx = min(gid.x, 63u), gy = min(gid.y, 63u);
+    tile[lid.y] = src.read(uint2(gx, gy));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= 64u || gid.y >= 64u) return;
+    const float w[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
+    float4 acc = float4(0.0f);
+    for (int k = -2; k <= 2; ++k) {
+        int ly = int(lid.y) + k;
+        float4 c = (ly >= 0 && ly < 16) ? tile[ly] : src.read(uint2(gx, uint(clamp(int(gid.y) + k, 0, 63))));
+        acc += c * w[k + 2];
+    }
+    dst.write(float4(saturate(acc.rgb), 1.0f), gid);
+}
+
+// 03: Compute Bitonic Sort (16 Translucent 3D Quads Back-to-Front)
+struct W101SortQuad {
+    float4 pos_scale; // xyz, scale
+    float4 color;     // rgba
+};
+
+kernel void cs_w101_bitonic_sort(device const W101SortQuad *in_q [[buffer(0)]],
+                                 device W101SortQuad *out_q [[buffer(1)]],
+                                 constant float4 &cam_pos [[buffer(2)]],
+                                 uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup float keys[16];
+    threadgroup uint  vals[16];
+    float3 d = in_q[lid].pos_scale.xyz - cam_pos.xyz;
+    keys[lid] = dot(d, d); // squared distance from camera
+    vals[lid] = lid;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Bitonic sort descending (farthest first -> back-to-front alpha blending)
+    for (uint k = 2u; k <= 16u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            uint ixj = lid ^ j;
+            if (ixj > lid) {
+                bool desc = ((lid & k) == 0u);
+                bool swap_it = desc ? (keys[lid] < keys[ixj]) : (keys[lid] > keys[ixj]);
+                if (swap_it) {
+                    float tk = keys[lid]; keys[lid] = keys[ixj]; keys[ixj] = tk;
+                    uint  tv = vals[lid]; vals[lid] = vals[ixj]; vals[ixj] = tv;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    out_q[lid] = in_q[vals[lid]];
+}
+
+// 04: Compute Luminance Histogram + Auto-Exposure Tone-Mapping
+kernel void cs_w101_histogram(texture2d<float, access::read> hdr [[texture(0)]],
+                              device atomic_uint *bins [[buffer(0)]],
+                              uint2 gid [[thread_position_in_grid]],
+                              uint lidx [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint local_bins[16];
+    if (lidx < 16u) atomic_store_explicit(&local_bins[lidx], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x < 64u && gid.y < 64u) {
+        float3 c = hdr.read(gid).rgb;
+        float luma = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+        uint bin = uint(clamp(luma * 4.0f, 0.0f, 15.0f));
+        atomic_fetch_add_explicit(&local_bins[bin], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lidx < 16u) {
+        uint cnt = atomic_load_explicit(&local_bins[lidx], memory_order_relaxed);
+        if (cnt > 0u) atomic_fetch_add_explicit(&bins[lidx], cnt, memory_order_relaxed);
+    }
+}
+
+fragment float4 fs_w101_auto_expose(VOut in [[stage_in]],
+                                    texture2d<float> hdr [[texture(0)]],
+                                    device const uint *bins [[buffer(0)]],
+                                    sampler s [[sampler(0)]]) {
+    float weighted = 0.0f, total = 0.0f;
+    for (uint i = 0u; i < 16u; ++i) {
+        float cnt = float(bins[i]);
+        weighted += cnt * ((float(i) + 0.5f) / 4.0f);
+        total += cnt;
+    }
+    float avg_luma = max(weighted / max(total, 1.0f), 0.1f);
+    float exposure = clamp(0.45f / avg_luma, 0.25f, 3.0f);
+    float3 c = hdr.sample(s, in.uv).rgb * exposure;
+    c = c / (1.0f + c);
+    return float4(saturate(c), 1.0f);
+}
+
+// 05: Cross-Block SSBO Load + Bitcast + Store Stress Test
+kernel void cs_w101_cross_block_rw(device W98CandInst *insts [[buffer(0)]],
+                                   constant float4 &ctrl [[buffer(1)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    if (gid >= 4u) return;
+    device W98CandInst *ptr = &insts[gid];
+    float shift = 0.0f;
+    if ((gid & 1u) == 0u) {
+        shift = ctrl.x;
+    } else {
+        shift = -ctrl.x;
+    }
+    // Cross-block load from ptr (defined in entry BB, loaded after if/else merge!)
+    float4 ps = ptr->pos_scale;
+    float4 cl = ptr->color;
+    ps.y += shift;
+    if (ps.y > 0.0f) {
+        cl.rgb = cl.rgb * 1.15f;
+    } else {
+        cl.rgb = cl.rgb * 0.85f;
+    }
+    // Cross-block store back to ptr!
+    ptr->pos_scale = ps;
+    ptr->color = cl;
+}
+
+// 08: 3D Gizmo Line Vertex Shader
+struct W101LineV { float4 pos; float4 col; };
+struct W101LineOut { float4 pos [[position]]; float4 col; };
+
+vertex W101LineOut vs_w101_line3d(device const W101LineV *verts [[buffer(0)]],
+                                  constant float4x4 &vp [[buffer(1)]],
+                                  uint vid [[vertex_id]]) {
+    W101LineOut o;
+    o.pos = vp * float4(verts[vid].pos.xyz, 1.0f);
+    o.col = verts[vid].col;
+    return o;
+}
+
+fragment float4 fs_w101_line3d(W101LineOut in [[stage_in]]) { return in.col; }
+
+// 09: Packed HDR RG11B10Float RT + RGB9E5Float Environment Sample
+fragment float4 fs_w101_hdr_env(W96VOut in [[stage_in]],
+                                constant float4 &cam_pos [[buffer(0)]],
+                                texture2d<float> env_e5 [[texture(0)]],
+                                sampler s [[sampler(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(cam_pos.xyz - in.world_pos);
+    float3 R = reflect(-V, N);
+    float2 uv = float2(atan2(R.z, R.x) / 6.2831853f + 0.5f, acos(clamp(R.y, -1.0f, 1.0f)) / 3.14159265f);
+    float3 env = env_e5.sample(s, uv).rgb;
+    float fres = 0.25f + 0.75f * pow(1.0f - max(dot(N, V), 0.0f), 3.0f);
+    return float4(mix(in.color.rgb * 0.4f, env, fres), 1.0f);
+}
+
+// 11: Analytical Normal-Mapped Torus
+fragment float4 fs_w101_torus_nrm(W96VOut in [[stage_in]],
+                                  constant float4 &cam_pos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 T = normalize(in.world_tan - N * dot(in.world_tan, N));
+    float3 B = normalize(cross(N, T));
+    // Procedural tangent-space normal bumps
+    float bx = sin(in.uv.x * 6.2831853f * 10.0f) * 0.32f;
+    float by = cos(in.uv.y * 6.2831853f * 6.0f) * 0.32f;
+    float3 Nw = normalize(T * bx + B * by + N);
+    float3 L = normalize(float3(0.55f, 0.85f, 0.45f));
+    float3 V = normalize(cam_pos.xyz - in.world_pos);
+    float3 H = normalize(L + V);
+    float ndl = max(dot(Nw, L), 0.0f);
+    float spec = pow(max(dot(Nw, H), 0.0f), 36.0f) * 0.55f;
+    float3 base = float3(0.85f, 0.52f, 0.24f);
+    return float4(saturate(base * (0.20f + 0.80f * ndl) + spec), 1.0f);
+}
+
+// 12: Depth-Aware Bilateral Blur over SSAO
+fragment float4 fs_w101_bilateral_ao(VOut in [[stage_in]],
+                                     texture2d<float> ao_tex [[texture(0)]],
+                                     depth2d<float> dep_tex [[texture(1)]],
+                                     sampler s [[sampler(0)]]) {
+    float d0 = dep_tex.sample(s, in.uv);
+    float sum = 0.0f, wsum = 0.0f;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            float2 suv = in.uv + float2(float(dx), float(dy)) / 64.0f;
+            float d = dep_tex.sample(s, suv);
+            float w = exp(-float(dx*dx + dy*dy) * 0.25f) * exp(-abs(d - d0) * 180.0f);
+            sum += ao_tex.sample(s, suv).r * w;
+            wsum += w;
+        }
+    }
+    float ao = sum / max(wsum, 1e-4f);
+    return float4(ao, ao, ao, 1.0f);
+}

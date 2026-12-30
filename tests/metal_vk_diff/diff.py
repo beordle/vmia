@@ -80,7 +80,7 @@ def main():
             elif not ok and name == "w95_69_bc7_aniso_grad" and mx <= 4 and mn <= 0.8:
                 ok = True
                 note = "anisotropic gradient2d trilinear LOD rounding tolerance"
-            elif not ok and (name.startswith("w96_") or name.startswith("w97_") or name.startswith("w98_") or name.startswith("w99_")) and mn <= 0.15 and pct_tmp <= 0.6:
+            elif not ok and (name.startswith("w96_") or name.startswith("w97_") or name.startswith("w98_") or name.startswith("w99_") or name.startswith("w100_") or name.startswith("w101_")) and mn <= 0.15 and pct_tmp <= 0.6:
                 ok = True
                 note = "3D perspective triangle silhouette edge tie-breaking (<0.6% px)"
             elif not ok and name == "w98_08_parallax_occlusion_mapping" and mn <= 0.45 and pct_tmp <= 2.2:
@@ -92,6 +92,12 @@ def main():
             elif not ok and name in ("w99_07_batch_bind_ranges_3d", "w99_08_texture_swizzle_view_3d", "w99_09_flat_and_noperspective_interp") and mn <= 0.75 and pct_tmp <= 1.0:
                 ok = True
                 note = "3D textured cube silhouette / checkerboard boundary tie-breaking (<1% px)"
+            elif not ok and name == "w100_01_gpu_particle_physics_3d" and mx <= 6 and mn <= 0.2 and pct_tmp <= 1.0:
+                ok = True
+                note = "48x additive point-sprite glow rounding tolerance (max<=6)"
+            elif not ok and name == "w101_08_3d_lines_and_linestrip_gizmo" and mn <= 0.35 and pct_tmp <= 0.5:
+                ok = True
+                note = "3D gizmo line rasterization rule difference (Bresenham vs diamond-exit)"
             elif not ok and name == "w97_06_msaa4x_alpha_to_coverage" and mn <= 2.5 and pct_tmp <= 10.0:
                 ok = True
                 note = "4x MSAA alpha-to-coverage dither pattern (Apple GPU vs Vulkan step)"

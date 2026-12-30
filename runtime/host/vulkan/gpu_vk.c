@@ -3749,11 +3749,12 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
         if (is_depth) {
             t->is_depth = 1;
             t->has_stencil = has_stencil;
-            t->bpp = 4u;
+            uint32_t dbpp = (d->pixel_format == 250u) ? 2u : 4u;
+            t->bpp = dbpp;
             t->block_w = 1u;
             t->block_h = 1u;
-            t->block_bytes = 4u;
-            vk_fmt = has_stencil ? 130u : 126u; // VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT
+            t->block_bytes = dbpp;
+            vk_fmt = has_stencil ? 130u : ((d->pixel_format == 250u) ? 124u : 126u); // D32_SFLOAT_S8_UINT : D16_UNORM : D32_SFLOAT
         }
         if (!d->bytes_per_row) {
             t->bytes_per_row = ((t->width + t->block_w - 1u) / t->block_w) * t->block_bytes;
@@ -4493,7 +4494,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 };
             }
             uint32_t pso_has_stencil = (d->stencil_format != 0u || d->depth_format == 255u || d->depth_format == 260u) ? 1u : 0u;
-            uint32_t pso_depth_fmt = pso_has_stencil ? 130u : (d->depth_format != 0u ? 126u : 0u);
+            uint32_t pso_depth_fmt = pso_has_stencil ? 130u : (d->depth_format == 250u ? 124u : (d->depth_format != 0u ? 126u : 0u));
             uint32_t pso_has_depth = pso_depth_fmt ? 1u : 0u;
             VkRenderPass pso_rp = vk_get_render_pass_mrt(c, pso_vk_fmts, pso_lops, natt, pso_depth_fmt, 1u, pso_has_stencil ? 1u : 2u, pso_samples, 0u);
             VkPipelineDepthStencilStateCreateInfo dss = {
