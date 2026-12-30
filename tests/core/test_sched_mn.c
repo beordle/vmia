@@ -268,12 +268,12 @@ static KernelSliceEnd asking_slice(void *context, KernelSchedThread *st) {
 static int check_rest(void) {
     KernelSched sched;
     KernelProcess *process = fresh_process();
-    process->mn_sched = &sched;
     KernelTask tasks[2] = {{.process = process}, {.process = process}};
     KernelSchedThread threads[2];
     Asking asking = {.asks = &threads[1], .works = &threads[0]};
     TestEnv env = {0};
     if (pipe(env.wake_pipe)) return 0;
+    process->mn_sched = &sched;
     const KernelSchedHost host = {.caps = {.can_block = 1, .shared_memory = 1}, .idle = host_idle,
                                   .wake_poller = host_wake_poller, .context = &env};
     kernel_sched_init(&sched, &host, asking_slice, &asking);
