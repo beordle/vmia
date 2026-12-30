@@ -23,16 +23,24 @@ execFileSync('python3', [path.join(here, '../../runtime/tools/pack_rootfs.py'), 
 
 const wasm = fs.readFileSync(vmiaPath), image = fs.readFileSync(pack);
 const text = new TextDecoder();
-for (const threads of ['1', '2', '4', '8', '8', '8']) {
+async function run(...args) { // the kernel's memory when the program is done: it never shrinks
   let output = '';
   const write = bytes => { output += text.decode(bytes); };
   const vm = await Vmia.load(wasm, {stdout: write, stderr: write, workers: 2});
   vm.image('root', image);
-  const status = await vm.run(['run', '--root', 'root', '/bin/thread_files', threads, '100']);
+  const status = await vm.run(['run', '--root', 'root', '/bin/thread_files', ...args]);
   if (status !== 0 || output !== 'files right\n') {
-    console.error(`FAIL thread_files with ${threads} threads: status ${status}, ${JSON.stringify(output.slice(0, 600))}`);
+    console.error(`FAIL thread_files ${args.join(' ')}: status ${status}, ${JSON.stringify(output.slice(0, 600))}`);
     process.exit(1);
   }
+  return vm.memoryStats().linearBytes;
 }
-console.log('PASS native_wasm_thread_files: 1 to 8 threads, 100 rounds each');
+for (const threads of ['1', '2', '4', '8', '8', '8']) await run(threads, '100');
+// The kernel's copy of the guest's memory holds what the calls use now, not all that they ever used.
+const few = await run('4', '10', 'through'), many = await run('4', '600', 'through');
+if (many - few > 16 << 20) {
+  console.error(`FAIL thread_files: 150 MiB read and written left ${(many - few) >> 20} MiB more in the kernel's memory`);
+  process.exit(1);
+}
+console.log(`PASS native_wasm_thread_files: 1 to 8 threads, 100 rounds each; 150 MiB through the kernel +${(many - few) >> 20} MiB`);
 process.exit(0);

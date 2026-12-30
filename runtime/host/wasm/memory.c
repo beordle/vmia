@@ -73,9 +73,25 @@ static int pool_chunk_locked(uintptr_t chunk) {
     return 0;
 }
 
+enum { WASM_PAGE = 65536 };
+
+extern unsigned char __heap_end; // the linker's: the end of the memory the module asks for itself
+static size_t made_with;         // the pages beyond that end that the memory was made with
+static _Atomic size_t made_used; // of those beyond the module's own, how many are given out
+
+// Before every other constructor, and before the C library's allocator can grow the memory.
+__attribute__((constructor(1))) static void see_what_memory_was_made_with(void) {
+    size_t own = ((uintptr_t)&__heap_end + WASM_PAGE - 1) / WASM_PAGE;
+    made_with = __builtin_wasm_memory_size(0) - own;
+}
+
 void *wasm_memory_fresh(size_t bytes) {
-    enum { WASM_PAGE = 65536 };
     size_t pages = bytes / WASM_PAGE + (bytes % WASM_PAGE != 0);
+    size_t used = atomic_load_explicit(&made_used, memory_order_relaxed);
+    while (pages <= made_with - used)
+        if (atomic_compare_exchange_weak_explicit(&made_used, &used, used + pages, memory_order_relaxed,
+                                                  memory_order_relaxed))
+            return (void *)((((uintptr_t)&__heap_end + WASM_PAGE - 1) / WASM_PAGE + used) * WASM_PAGE);
     size_t old = __builtin_wasm_memory_grow(0, pages);
     return old == (size_t)-1 ? NULL : (void *)(old * WASM_PAGE);
 }
@@ -383,6 +399,7 @@ void wasm_memory_stats(WasmMemoryStats *out) {
     out->dedup_hits = __atomic_load_n(&stat_dedup_hits, __ATOMIC_RELAXED);
     out->dedup_indexed = indexed;
     out->table_bytes = __atomic_load_n(&stat_table_bytes, __ATOMIC_RELAXED);
+    out->untaken_bytes = (uint64_t)(made_with - atomic_load_explicit(&made_used, memory_order_relaxed)) * WASM_PAGE;
 }
 
 static void wasm_free_tables(void *tables, size_t bytes) {

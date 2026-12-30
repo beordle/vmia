@@ -142,6 +142,8 @@ void host_thread_faults(uint64_t *minor, uint64_t *major) { *minor = 0, *major =
 // Thread-safe segregated-freelist allocator for vmia-mt.wasm (wasi-libc's emmalloc is unlocked).
 // Strong malloc/calloc/realloc/free/aligned_alloc/posix_memalign override emmalloc's weak exports.
 // Magic tags guard against freeing pointers from libc's internal __libc_malloc (atexit/__tz/locale).
+#include "host/wasm/memory.h"
+
 #include <string.h>
 
 enum {
@@ -171,13 +173,6 @@ static HeapBlock *heap_bins[HEAP_NUM_BINS];
 static HeapBlock *heap_large_free;
 static unsigned char *heap_slab_cur;
 static size_t heap_slab_rem;
-
-static unsigned char *wasm_pages_grow(size_t bytes) {
-    size_t pages = (bytes >> 16) + ((bytes & 65535u) != 0);
-    if (!pages) pages = 1;
-    size_t prev = __builtin_wasm_memory_grow(0, pages);
-    return prev == (size_t)-1 ? NULL : (unsigned char *)(prev << 16);
-}
 
 static int heap_find_bin(size_t size) {
     for (int i = 0; i < HEAP_NUM_BINS; ++i)
@@ -233,10 +228,10 @@ static int heap_refill_slab_locked(size_t need) {
         }
         return 0;
     }
-    unsigned char *fresh = wasm_pages_grow(want_slab);
+    unsigned char *fresh = (unsigned char *)wasm_memory_fresh(want_slab);
     size_t slab = want_slab;
     if (!fresh) {
-        fresh = wasm_pages_grow(need);
+        fresh = (unsigned char *)wasm_memory_fresh(need);
         if (!fresh) return -1;
         slab = ((need + 65535u) & ~(size_t)65535u);
     }
@@ -245,7 +240,8 @@ static int heap_refill_slab_locked(size_t need) {
     return 0;
 }
 
-static void *wasm_alloc_locked(size_t size) {
+// `*zeroed` is set where the block is fresh memory, which holds zeroes (a large one only).
+static void *wasm_alloc_locked(size_t size, int *zeroed) {
     if (!size) size = 16;
     int b = heap_find_bin(size);
     if (b >= 0) {
@@ -297,7 +293,7 @@ static void *wasm_alloc_locked(size_t size) {
     }
     size_t total = HEAP_HDR_BYTES + want;
     if (total < want) return NULL;
-    unsigned char *fresh = wasm_pages_grow(total);
+    unsigned char *fresh = (unsigned char *)wasm_memory_fresh(total);
     if (!fresh) return NULL;
     size_t actual = ((total + 65535u) & ~(size_t)65535u) - HEAP_HDR_BYTES;
     HeapBlock *blk = (HeapBlock *)fresh;
@@ -305,6 +301,7 @@ static void *wasm_alloc_locked(size_t size) {
     blk->bin = HEAP_LARGE_BIN;
     blk->next = NULL;
     blk->magic = HEAP_MAGIC_DIRECT;
+    *zeroed = 1;
     return fresh + HEAP_HDR_BYTES;
 }
 
@@ -332,18 +329,24 @@ static void wasm_free_locked(void *ptr) {
     }
 }
 
-void *malloc(size_t size) {
+static void *wasm_alloc(size_t size, int *zeroed) {
     kernel_mutex_lock(&wasm_alloc_lock);
-    void *p = wasm_alloc_locked(size);
+    void *p = wasm_alloc_locked(size, zeroed);
     kernel_mutex_unlock(&wasm_alloc_lock);
     return p;
+}
+
+void *malloc(size_t size) {
+    int zeroed = 0;
+    return wasm_alloc(size, &zeroed);
 }
 
 void *calloc(size_t nmemb, size_t size) {
     if (nmemb && size > SIZE_MAX / nmemb) return NULL;
     size_t total = nmemb * size;
-    void *p = malloc(total);
-    if (p) memset(p, 0, total);
+    int zeroed = 0;
+    void *p = wasm_alloc(total, &zeroed);
+    if (p && !zeroed) memset(p, 0, total); // a large table that is mostly never used stays untouched
     return p;
 }
 
@@ -364,7 +367,8 @@ void *realloc(void *ptr, size_t size) {
         kernel_mutex_unlock(&wasm_alloc_lock);
         return ptr;
     }
-    void *next = wasm_alloc_locked(size);
+    int zeroed = 0;
+    void *next = wasm_alloc_locked(size, &zeroed);
     if (next) {
         memcpy(next, ptr, avail);
         wasm_free_locked(ptr);

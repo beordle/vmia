@@ -539,7 +539,8 @@ WKWebView）按页面碰过的内存结束页面（"此网页已刷新，因为�
 这一节写的是第 4.0 节之前的线性窗口：一块内存里每个进程一个 128 MiB 的窗口
 （`host/wasm/memory.h`）。在这个模型里，申请和复用是这样的：
 
-- **申请：不碰就不花钱。**新的页从 `memory.grow` 拿（`wasm_memory_fresh`），保证是零，不再 `calloc`（它会把整块
+- **申请：不碰就不花钱。**新的页由 `wasm_memory_fresh` 给：先用创建内存时多要的（`vmia.mjs`，128 MiB），再 `memory.grow`。WebKit 会把
+  共享内存每次长出来的部分写一遍零，于是全部占用；创建时就有的不会。两者都保证是零，不再 `calloc`（它会把整块
   写一遍零）。实例的共享状态（`KernelInstanceShared`）就是这样拿的："全零即为空"本来就是它的约定（`instance.h`）。
 - **复用：一个逻辑页池。**结束的进程的窗口不还给 malloc，而是进窗口池，下一个进程直接拿，连同每页"是不是零"的位图
   （`WasmSpace.zero`）。映射零页时只清零不是零的页；fork 只复制不是零的页（`MmHost.untouched`，判据就是内容全零：

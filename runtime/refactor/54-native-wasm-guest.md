@@ -36,6 +36,9 @@
 但哪个调用读写哪些字节只写一次。线程还要做两件事：
 - 调用前把 guest 新增长的内存告诉内核（`mirrorGrowth`），否则内核认为刚分配的地址不存在；镜像块的查找和增长在
   地址空间的锁下进行（`native_wasm_lock_space`），因为几个线程会同时来。
+- 一次调用从拷入之前到拷出之后（停下等待时也算）用 `mirrorEnter`、`mirrorLeave` 围住。两次调用之间没有人读镜像，
+  所以最后一个离开的调用在镜像超过 4 MiB 时按 `MADV_DONTNEED` 放掉它；否则 guest 读写过文件的内存在内核里都会一直
+  留着一份。一直停在内核里的线程会推迟这件事，不影响结果。
 - 别的线程增长共享内存后，本线程的 `memory.buffer` 可能还是旧长度，用之前先刷新（`embed/js/shared_memory.mjs`）。
 
 `tests/wasm/native_wasm_thread_files.mjs` 让一到八个线程在内存增长的同时做文件调用，并逐字节核对。
