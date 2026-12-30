@@ -11,6 +11,12 @@
 #define mem32(a) (*(uint32_t *)(uintptr_t)(a))
 #define mem64(a) (*(uint64_t *)(uintptr_t)(a))
 #define mem128(a) (*(IrV128 *)(uintptr_t)(a))
+// Of a function whose frame is known whole there is no stack pointer: what was in the frame is
+// the function's own objects (frame_N: N bytes below the return address), and an address in it is
+// addr(frame_N) plus a distance. rc_frame(k) is an address k from where the stack pointer was at
+// entry that is in none of them: the return address at 0, what the caller left above.
+#define addr(x) ((uint64_t)(uintptr_t)&(x))
+uint64_t rc_frame(int64_t plus);
 static inline unsigned char *rc_at(uint64_t a) { return (unsigned char *)(uintptr_t)a; }
 
 // The rest of the machine: the state's bytes for what is not a variable, and the environment the

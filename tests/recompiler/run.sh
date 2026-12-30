@@ -106,6 +106,13 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             -I "$runtime" -fsyntax-only "$dir/reading.c"
         grep -q '^uint64_t f_[0-9a-f]*(uint64_t r_rsi, uint64_t r_rdi) {$' "$dir/reading.c" ||
             { echo "recompiler: the reading form has no function of two parameters and a result" >&2; exit 1; }
+        # A frame known whole has no stack pointer in it: its objects by name, calls without their return address.
+        grep -q '^    unsigned char frame_[0-9]*\[[0-9]*\];$' "$dir/reading.c" && grep -q 'addr(frame_[0-9]*)' "$dir/reading.c" ||
+            { echo "recompiler: level $level: the reading form names no object of a frame"; exit 1; }
+        [ "$(grep -c 'r_rsp = ' "$dir/reading.c")" -lt 20 ] ||
+            { echo "recompiler: level $level: the reading form still moves the stack pointer"; exit 1; }
+        grep -q "; a call's return address\$" "$dir/frame.txt" && grep -q '^  object -[0-9]* [0-9]* bytes; its address leaves$' "$dir/frame.txt" ||
+            { echo "recompiler: level $level: frame.txt has no call's return address or no object"; exit 1; }
         if grep -q 'rc_mem(\|rc_leave\|rc_check(\|rc_elided(' "$dir/reading.c"; then
             echo "recompiler: the reading form holds what is for running beside the interpreter" >&2; exit 1
         fi

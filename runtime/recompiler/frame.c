@@ -35,6 +35,77 @@ static RcCell *cell(Cells *c, int64_t at, uint32_t bytes) {
 static void escape(RcFrame *f, int64_t at) {
     if (!f->escapes || at < f->lowest) f->lowest = at;
     f->escapes = 1;
+    if (f->nleft == f->left_cap) {
+        size_t cap = f->left_cap ? 2 * f->left_cap : 8;
+        int64_t *p = realloc(f->left, cap * sizeof *p);
+        if (!p) {
+            f->left_lost = 1;
+            return;
+        }
+        f->left = p, f->left_cap = cap;
+    }
+    f->left[f->nleft++] = at;
+}
+
+static int by_place(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+// A cell that is no part of an object: it is a variable, or a call's return address.
+static int apart(const RcCell *c) { return c->variable || c->link; }
+// A cell that is an object alone whatever addresses left below it: where a register is saved.
+static int alone(const RcCell *c) { return !c->reachable || c->kind == RC_CELL_SAVED; }
+
+// The frame's objects (frame.h), once its cells are what they are.
+static int objects(RcFrame *out) {
+    if (!out->whole || out->left_lost) return 0;
+    // Where something starts or ends: an address that left; a cell that is apart; a cell no such
+    // address reaches; the return address.
+    size_t cap = out->nleft + 2 * out->ncells + 1, n = 0;
+    int64_t *at = malloc(cap * sizeof *at);
+    RcObject *obj = malloc(cap * sizeof *obj);
+    if (!at || !obj) return free(at), free(obj), -1;
+    for (size_t i = 0; i < out->nleft; ++i)
+        if (out->left[i] < 0) at[n++] = out->left[i];
+    for (size_t i = 0; i < out->ncells; ++i) {
+        const RcCell *c = &out->cells[i];
+        if (c->at >= 0) continue;
+        if (apart(c) || alone(c) || !i || apart(c - 1) || (c - 1)->at + (int64_t)(c - 1)->bytes < c->at) at[n++] = c->at;
+        if (apart(c) || alone(c)) at[n++] = c->at + (int64_t)c->bytes < 0 ? c->at + (int64_t)c->bytes : 0;
+    }
+    at[n++] = 0;
+    qsort(at, n, sizeof *at, by_place);
+    size_t m = 0;
+    for (size_t i = 0; i < n; ++i) { // once each, and none inside a cell
+        int inside = m && at[m - 1] == at[i];
+        for (size_t k = 0; k < out->ncells && !inside; ++k) inside = out->cells[k].at < at[i] && at[i] < out->cells[k].at + (int64_t)out->cells[k].bytes;
+        if (!inside) at[m++] = at[i];
+    }
+    size_t nobj = 0;
+    for (size_t i = 0; i + 1 < m; ++i) {
+        int leaves = 0;
+        for (size_t k = 0; k < out->nleft; ++k) leaves |= out->left[k] == at[i];
+        const RcCell *first = NULL, *last = NULL;
+        size_t ncells = 0;
+        int hole = 0;
+        for (size_t k = 0; k < out->ncells; ++k) {
+            const RcCell *c = &out->cells[k];
+            if (c->at < at[i] || c->at >= at[i + 1]) continue;
+            if (apart(c)) hole = 1;
+            else first = first ? first : c, last = c, ncells++;
+        }
+        if (hole || (!first && !leaves)) continue;
+        int64_t end = (leaves && !(first && alone(first))) || !last ? at[i + 1] : last->at + (int64_t)last->bytes;
+        RcObject o = {.at = at[i], .bytes = (uint32_t)(end - at[i]), .leaves = (uint8_t)leaves};
+        if (ncells == 1 && first->at == o.at && !first->mixed && (first->bytes == 1 || first->bytes == 2 || first->bytes == 4 || first->bytes == 8) &&
+            (o.bytes == first->bytes || o.bytes <= 8))
+            o.scalar = 1, o.bytes = first->bytes;
+        obj[nobj++] = o;
+    }
+    free(at);
+    out->objects = obj, out->nobjects = nobj;
+    return 0;
 }
 
 static int by_at(const void *a, const void *b) {
@@ -219,7 +290,28 @@ static int frame(RcFrames *fr, size_t fi) {
     for (size_t k = 0; k < out->ncells; ++k) out->cells[k].variable = cand[k] && !(bad >> (cand[k] - 1) & 1);
     free(cand);
     free(state);
-    return 0;
+    // Which cells are only where calls leave their return address.
+    uint32_t *links = calloc(out->ncells ? out->ncells : 1, sizeof *links);
+    if (!links) return -1;
+    for (size_t i = 0; i < f->nblocks; ++i) {
+        const IrBlock *b = f->blocks[i];
+        if (b->term.hint != IR_HINT_CALL || st->end[i].kind != RC_SP_PLUS || !rc_sp_frame(s, st->end[i])) continue;
+        for (uint32_t k = 0; k < b->nops; ++k) {
+            const IrOp *op = &b->ops[k];
+            if (op->op != IR_STORE || op->sty != IR_I64 || op->b == IR_NONE || b->ops[op->b].op != IR_CONST) continue;
+            RcSp x = st->of[ssa->base[i] + op->a];
+            if (!rc_sp_frame(s, x) || x.plus != st->end[i].plus) continue;
+            for (size_t q = 0; q < out->ncells; ++q)
+                if (out->cells[q].at == x.plus && out->cells[q].bytes == 8) links[q]++;
+        }
+    }
+    for (size_t q = 0; q < out->ncells; ++q) {
+        RcCell *c = &out->cells[q];
+        c->link = out->whole && c->at < 0 && !c->loads && c->stores && links[q] == c->stores && !c->mixed && !c->reachable;
+        if (c->link) c->variable = 0; // it is what the call is, not a variable
+    }
+    free(links);
+    return objects(out);
 }
 
 int rc_frames_build(RcFrames *fr, const RcStack *s) {
@@ -234,9 +326,23 @@ int rc_frames_build(RcFrames *fr, const RcStack *s) {
 }
 
 void rc_frames_destroy(RcFrames *fr) {
-    for (size_t i = 0; fr->funcs && fr->s && i < fr->s->v->p->nfuncs; ++i) free(fr->funcs[i].cells);
+    for (size_t i = 0; fr->funcs && fr->s && i < fr->s->v->p->nfuncs; ++i) free(fr->funcs[i].cells), free(fr->funcs[i].left), free(fr->funcs[i].objects);
     free(fr->funcs);
     memset(fr, 0, sizeof *fr);
+}
+
+const RcObject *rc_frame_object(const RcFrames *fr, size_t fi, int64_t at) {
+    const RcFrame *f = &fr->funcs[fi];
+    for (size_t i = 0; i < f->nobjects; ++i)
+        if (f->objects[i].at <= at && at < f->objects[i].at + (int64_t)f->objects[i].bytes) return &f->objects[i];
+    return NULL;
+}
+
+const RcCell *rc_frame_cell(const RcFrames *fr, size_t fi, int64_t at) {
+    const RcFrame *f = &fr->funcs[fi];
+    for (size_t i = 0; i < f->ncells; ++i)
+        if (f->cells[i].at == at) return &f->cells[i];
+    return NULL;
 }
 
 const RcCell *rc_frame_private(const RcFrames *fr, size_t fi, int64_t at) {
@@ -269,7 +375,10 @@ void rc_frames_print(const RcFrames *fr, FILE *out) {
                 fprintf(out, " %s", p->guest->slot_name(c->saved));
             fprintf(out, "; %" PRIu32 " loads, %" PRIu32 " stores%s%s%s%s%s\n", c->loads, c->stores, c->mixed ? "; of several sizes" : "",
                     c->reachable ? "; reachable" : "", c->passed ? "; passed to a callee" : "",
-                    c->maybe_passed ? "; may be passed to a callee" : "", c->variable ? "; private, a variable" : rc_cell_private(f, c) ? "; private" : "");
+                    c->maybe_passed ? "; may be passed to a callee" : "", c->link ? "; a call's return address" : c->variable ? "; private, a variable" : rc_cell_private(f, c) ? "; private" : "");
         }
+        for (size_t k = 0; k < f->nobjects; ++k)
+            fprintf(out, "  object %+" PRId64 " %" PRIu32 " bytes%s%s\n", f->objects[k].at, f->objects[k].bytes, f->objects[k].scalar ? "; a scalar" : "",
+                    f->objects[k].leaves ? "; its address leaves" : "");
     }
 }

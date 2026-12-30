@@ -51,7 +51,21 @@ typedef struct RcCell {
     // dead). A local of 1, 2, 4 or 8 bytes: every access of the function that touches it is a load
     // or a store of exactly the cell.
     uint8_t variable;
+    // Nothing but where calls the function makes leave their return address: every store to it is
+    // of a constant at the place the stack pointer has when a call leaves, and it is never loaded.
+    uint8_t link;
 } RcCell;
+
+// What of the frame is neither a variable nor a call's return address, as the objects a reader
+// would take it for: from an address that left the function's hands, or from a cell such an
+// address does not reach, to the next of those. This is a reading, not something the run checks:
+// what is one object here may have been several, of which only the first had its address taken.
+typedef struct RcObject {
+    int64_t at;      // from the stack pointer at entry; below 0
+    uint32_t bytes;
+    uint8_t scalar;  // one cell of 1, 2, 4 or 8 bytes, which is all of it but padding
+    uint8_t leaves;  // it starts where an address left
+} RcObject;
 
 typedef struct RcFrame {
     uint8_t whole;    // the stack pointer is known at every block and operation that was reached
@@ -59,6 +73,11 @@ typedef struct RcFrame {
     int64_t lowest;   // the lowest such address (escapes)
     RcCell *cells;    // ascending by `at`, apart
     size_t ncells;
+    int64_t *left;    // every address that left (escapes), in no order, some twice
+    size_t nleft, left_cap;
+    uint8_t left_lost; // not all are in `left`: no objects
+    RcObject *objects; // ascending, apart; only of a frame known whole
+    size_t nobjects;
 } RcFrame;
 
 typedef struct RcFrames {
@@ -79,6 +98,10 @@ const RcCell *rc_frame_private(const RcFrames *fr, size_t fi, int64_t at);
 
 // The cell of function fi that is `variable` and starts at `at`, or NULL.
 const RcCell *rc_frame_variable(const RcFrames *fr, size_t fi, int64_t at);
+
+// The object of function fi that has the byte at `at`, or NULL; and the cell that starts there.
+const RcObject *rc_frame_object(const RcFrames *fr, size_t fi, int64_t at);
+const RcCell *rc_frame_cell(const RcFrames *fr, size_t fi, int64_t at);
 
 // As text, a function a line and its cells.
 void rc_frames_print(const RcFrames *fr, FILE *out);

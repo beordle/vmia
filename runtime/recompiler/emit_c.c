@@ -79,6 +79,7 @@ typedef struct Ctx {
     int reading;              // RcEmitC.reading
     int signatures;           // RC_LEVEL_SIGNATURES
     int cells;                // RC_LEVEL_CELLS: local cells in variables too
+    int framed;               // the reading form of a frame known whole: no stack pointer, the frame's objects by name
 } Ctx;
 
 typedef struct Prelude {
@@ -101,19 +102,21 @@ static int entry_kept(const Ctx *c, const Slot *s) {
 }
 
 // The function's variables, RC_IN and RC_OUT.
+static int hidden(const Ctx *c, const Slot *s) { return c->framed && s->offset == c->f->guest->stack_offsets[0]; }
+
 static void slots_macros(const Ctx *c) {
     FILE *out = c->out;
     fputs("#define RC_IN() do {", out);
     for (size_t i = 0; i < c->nslots; ++i) {
         const Slot *s = &c->slots[i];
-        if (!s->local) continue;
+        if (!s->local || hidden(c, s)) continue;
         if (s->v128) fprintf(out, " %s = rc_load_v128(st + %" PRIu32 ");", s->name, s->offset);
         else fprintf(out, " %s = rc_load(st + %" PRIu32 ", %" PRIu32 ");", s->name, s->offset, s->bytes);
     }
     fputs(" } while (0)\n#define RC_OUT() do {", out);
     for (size_t i = 0; i < c->nslots; ++i) {
         const Slot *s = &c->slots[i];
-        if (!s->local || !s->written) continue;
+        if (!s->local || !s->written || hidden(c, s)) continue;
         if (s->v128) fprintf(out, " rc_store_v128(st + %" PRIu32 ", %s);", s->offset, s->name);
         else fprintf(out, " rc_store(st + %" PRIu32 ", %s, %" PRIu32 ");", s->offset, s->name, s->bytes);
     }
@@ -130,9 +133,36 @@ static void slots_declare(const Ctx *c) {
 
 static void expression(const Ctx *c, IrValue v, int top);
 
+// Whether value v of the block is, in a framed function, an address of the frame: where.
+static int frame_at(const Ctx *c, IrValue v, int64_t *at) {
+    if (!c->framed || v == IR_NONE || ir_value_type(c->b, v) != IR_I64) return 0;
+    RcSp x = c->own->of[c->values->ssa.base[c->bi] + v];
+    if (!rc_sp_frame(c->stack, x)) return 0;
+    *at = x.plus;
+    return 1;
+}
+
+static void frame_address(const Ctx *c, int64_t at) {
+    const RcObject *o = rc_frame_object(c->frames, c->fi, at);
+    if (!o) o = at < 0 ? rc_frame_object(c->frames, c->fi, at - 1) : NULL; // one past its end
+    if (!o) fprintf(c->out, "rc_frame(%" PRId64 ")", at);
+    else if (at == o->at) fprintf(c->out, "addr(frame_%" PRId64 ")", -o->at);
+    else fprintf(c->out, "(addr(frame_%" PRId64 ") + %" PRId64 ")", -o->at, at - o->at);
+}
+
+// The scalar object that an access of `bytes` at address value v is all of, or NULL.
+static const RcObject *frame_scalar(const Ctx *c, IrValue v, unsigned bytes) {
+    int64_t at;
+    if (!frame_at(c, v, &at)) return NULL;
+    const RcObject *o = rc_frame_object(c->frames, c->fi, at);
+    return o && o->scalar && o->at == at && o->bytes == bytes ? o : NULL;
+}
+
 // Operand v as an integer (the low lane of a vector), and as a vector.
 static void lo(const Ctx *c, IrValue v) {
+    int64_t at;
     if (v == IR_NONE) fputs("0", c->out);
+    else if (frame_at(c, v, &at)) frame_address(c, at);
     else if (c->folded && c->folded[v]) expression(c, v, 0);
     else fprintf(c->out, ir_value_type(c->b, v) == IR_V128 ? "v%" PRIu32 ".lo" : "v%" PRIu32, v);
 }
@@ -319,6 +349,11 @@ static void expression(const Ctx *c, IrValue v, int top) {
     const IrOp *op = &c->b->ops[v];
     FILE *out = c->out;
     IrType ty = (IrType)op->ty, sty = (IrType)op->sty;
+    int64_t at;
+    if (frame_at(c, v, &at)) {
+        frame_address(c, at);
+        return;
+    }
     if (op->op == IR_CONST && is_int(ty)) {
         uint64_t x = op->imm & ir_mask(ty);
         fprintf(out, x < 10 ? "%" PRIu64 "ull" : "0x%" PRIx64 "ull", x);
@@ -893,6 +928,18 @@ static void operation(const Ctx *c, uint32_t k) {
     const IrOp *op = &c->b->ops[k];
     FILE *out = c->out;
     IrType ty = (IrType)op->ty, sty = (IrType)op->sty;
+    if (c->framed) {
+        int64_t at;
+        switch ((IrOpcode)op->op) {
+        case IR_PUT:
+            if (op->imm == c->f->guest->stack_offsets[0]) return; // there is no stack pointer
+            break;
+        case IR_STORE: case IR_STORE_STATE: case IR_CALL: case IR_CALL_IF: case IR_EXIT_IF: case IR_ATOMIC_RMW: case IR_CMPXCHG:
+        case IR_LOAD_STATE: case IR_NOP: break;
+        default:
+            if (frame_at(c, k, &at)) return; // written where it is used, as the address it is
+        }
+    }
     switch ((IrOpcode)op->op) {
     case IR_NOP: return;
     case IR_GET:
@@ -976,6 +1023,15 @@ static void operation(const Ctx *c, uint32_t k) {
         return;
     }
     case IR_LOAD:
+        if (c->framed && c->b->term.kind == IR_TERM_JUMP_IND && c->b->term.hint == IR_HINT_RETURN && c->b->term.target == k) {
+            int64_t at;
+            if (frame_at(c, op->a, &at) && at == 0) return; // the return address: the return is it
+        }
+        if (!held(c, op, &bit) && frame_scalar(c, op->a, ir_type_bytes(ty))) {
+            define(c, k);
+            fprintf(out, "frame_%" PRId64 ";\n", -frame_scalar(c, op->a, ir_type_bytes(ty))->at);
+            return;
+        }
         if (held(c, op, &bit) == 2) { // a local: the variable once it was stored, the memory before
             if (c->reading) {
                 define(c, k);
@@ -1013,7 +1069,15 @@ static void operation(const Ctx *c, uint32_t k) {
             return;
         }
         if (c->reading) {
+            int64_t at;
             if (held(c, op, &bit)) return; // the register is kept in a variable, not here
+            if (frame_at(c, op->a, &at) && rc_frame_cell(c->frames, c->fi, at) && rc_frame_cell(c->frames, c->fi, at)->link) return; // the call is it
+            if (frame_scalar(c, op->a, ir_type_bytes(sty))) {
+                fprintf(out, "    frame_%" PRId64 " = ", -frame_scalar(c, op->a, ir_type_bytes(sty))->at);
+                lo(c, op->b);
+                fputs(";\n", out);
+                return;
+            }
             fprintf(out, "    mem%u(", 8 * ir_type_bytes(sty));
             lo(c, op->a);
             fputs(") = ", out);
@@ -1272,7 +1336,7 @@ static void reading_head(const Ctx *c, unsigned nheld) {
     }
     for (size_t i = 0; i < c->nslots; ++i) {
         const Slot *s = &c->slots[i];
-        if (!s->local) continue;
+        if (!s->local || hidden(c, s)) continue;
         if ((s->bytes == 8 || s->v128) && rc_stack_bit(c->own->takes, s->offset)) continue; // a parameter
         fprintf(out, "    %s %s", s->v128 ? "IrV128" : "uint64_t", s->name);
         if (!open || wanted[i]) {
@@ -1284,6 +1348,11 @@ static void reading_head(const Ctx *c, unsigned nheld) {
     free(open);
     slots_macros(c);
     cells_declare(c, nheld);
+    for (size_t i = 0; c->framed && i < c->frames->funcs[c->fi].nobjects; ++i) {
+        const RcObject *o = &c->frames->funcs[c->fi].objects[i];
+        if (o->scalar) fprintf(out, "    uint%u_t frame_%" PRId64 ";\n", 8 * o->bytes, -o->at);
+        else fprintf(out, "    unsigned char frame_%" PRId64 "[%" PRIu32 "];\n", -o->at, o->bytes);
+    }
 }
 
 int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, const RcFrames *frames,
@@ -1323,6 +1392,15 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
         if (fi != RC_NO_FUNC) c.stack = stack, c.own = &stack->funcs[fi], c.fi = fi;
         c.signatures = e->level >= RC_LEVEL_SIGNATURES && c.own && !e->reading;
         c.cells = e->level >= RC_LEVEL_CELLS;
+        // The reading form of a frame known whole has no stack pointer, if every value the function
+        // gives it is a known place of the frame.
+        c.framed = e->reading && e->level >= RC_LEVEL_FRAME && frames && frames->funcs[c.fi].whole && !frames->funcs[c.fi].left_lost && c.own && c.values;
+        for (size_t i = 0; c.framed && i < f->nblocks; ++i)
+            for (uint32_t k = 0; c.framed && k < f->blocks[i]->nops; ++k) {
+                const IrOp *op = &f->blocks[i]->ops[k];
+                if (op->op != IR_PUT || op->imm != f->guest->stack_offsets[0]) continue;
+                c.framed = op->a != IR_NONE && rc_sp_frame(stack, c.own->of[c.values->ssa.base[i] + op->a]);
+            }
     }
 
     RcStructure structure = {0};
