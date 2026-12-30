@@ -85,7 +85,7 @@
 
 代价：线程不能为了负载均衡换 worker；一个 worker 上钉了两个忙的线程时，它们分时，别的 worker 可能空着。要搬，得先把上面那些 JavaScript 状态挪进 core 的 `WasmThread`，见第 4 节。
 
-### 2.8 自己一个 worker 的线程：futex 全在 JavaScript 里
+### 2.8 自己一个 worker 的线程：futex 不经过 core
 
 SDK 的 musl 先用 `0x564d0006`（`VNR_VMIA_THREAD_SPAWN`）建线程：`vmia.mjs` 给它一个专门的 worker（`native_wasm_mt_worker.mjs`），线程在里面一口气跑完，不经 M:N 调度（2.7 是另一条路：`CLONE_THREAD`）。这样的线程等 futex 是在 guest 线性内存上 `Atomics.wait`，core 的 futex（`core/event/futex.c`）里没有它；主线程在有这种 worker 时也一样。所以凡是叫醒或搬动等待者的操作都得在 `handleSharedFutex` 里答，送进 core 的那一个找不到人，等待者就永远睡着：`FUTEX_WAIT`/`WAIT_BITSET`、`FUTEX_WAKE`/`WAKE_BITSET`、`FUTEX_REQUEUE`、`FUTEX_CMP_REQUEUE`、`FUTEX_WAKE_OP`。`Atomics` 不能把等待者挪到另一个字上，所以要被 requeue 的等待者改为直接叫醒：这是 futex 等待者本来就得容忍的虚假唤醒，结果和 Linux 一样（`FUTEX_REQUEUE` 返回叫醒的个数，`FUTEX_CMP_REQUEUE` 加上搬走的个数）。`FUTEX_WAKE_OP` 用 `Atomics` 的原子操作改第二个字，比较和 Linux 的 `futex_atomic_op_inuser` 一样（移位超过 31 取低 5 位，未知的操作和比较是 `ENOSYS`）。
 
