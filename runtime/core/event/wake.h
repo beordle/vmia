@@ -104,6 +104,8 @@ typedef struct {
         _Alignas(64) KernelRwLock lock;
     } stripes[KERNEL_WAKE_STRIPES];
     KernelWakeWatch *watches[KERNEL_WAKE_BUCKETS]; // watches of the same point are adjacent
+    _Atomic uint32_t watch_count;
+    _Atomic uint64_t active_buckets[KERNEL_WAKE_BUCKETS / 64];
     // An optional process-local service on the same relay. The callback returns the delay until
     // its next check, or -1 when it only needs to run on the next notification.
     KernelWakePoint *service_point;

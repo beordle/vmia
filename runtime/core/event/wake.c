@@ -34,6 +34,9 @@ void kernel_wake_forked(KernelWake *wake) {
     atomic_store(&wake->doorbell, -1);
     wake->relay = 0;
     wake->notify_sched = NULL;
+    uint32_t surviving = 0;
+    for (size_t w = 0; w < KERNEL_WAKE_BUCKETS / 64; ++w)
+        atomic_store_explicit(&wake->active_buckets[w], 0, memory_order_relaxed);
     for (size_t i = 0; i < KERNEL_WAKE_BUCKETS; ++i) {
         // A call's watch is another thread's here (the forking thread is in fork, not in a wait):
         // unlinked without a look at its memory past the links, and with no disarm, since the
@@ -50,8 +53,12 @@ void kernel_wake_forked(KernelWake *wake) {
             watch->queue.wake_point = watch->point;
             prev = watch;
             link = &watch->next;
+            ++surviving;
         }
+        if (wake->watches[i])
+            atomic_fetch_or_explicit(&wake->active_buckets[i / 64], UINT64_C(1) << (i % 64), memory_order_relaxed);
     }
+    atomic_store_explicit(&wake->watch_count, surviving, memory_order_release);
 }
 
 void kernel_wake_set_self(KernelWake *wake, int32_t pid, int64_t host) {
@@ -111,9 +118,12 @@ static void watch_point(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoin
     watch->out_seen = atomic_load(&point->out);
     kernel_wq_init(&watch->queue);
     watch->queue.wake_point = point;
-    kernel_rwlock_write_lock(stripe_of(wake, point));
+    size_t b = bucket(point);
+    KernelRwLock *lock = stripe(wake, b);
+    kernel_rwlock_write_lock(lock);
     // Insert before the first watch for this point, or start a new group.
-    KernelWakeWatch **head = &wake->watches[bucket(point)];
+    KernelWakeWatch **head = &wake->watches[b];
+    int was_empty = *head == NULL;
     KernelWakeWatch *next = first_watch(wake, point);
     if (!next) next = *head;
     watch->prev = next ? next->prev : NULL;
@@ -121,7 +131,10 @@ static void watch_point(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoin
     if (watch->prev) watch->prev->next = watch;
     else *head = watch;
     if (next) next->prev = watch;
-    kernel_rwlock_write_unlock(stripe_of(wake, point));
+    if (was_empty)
+        atomic_fetch_or_explicit(&wake->active_buckets[b / 64], UINT64_C(1) << (b % 64), memory_order_release);
+    atomic_fetch_add_explicit(&wake->watch_count, 1, memory_order_release);
+    kernel_rwlock_write_unlock(lock);
 }
 
 void kernel_wake_watch(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoint *point) {
@@ -133,11 +146,15 @@ void kernel_wake_watch_call(KernelWake *wake, KernelWakeWatch *watch, KernelWake
 }
 
 static void unwatch(KernelWake *wake, KernelWakeWatch *watch, int disarm_last) {
-    KernelRwLock *lock = stripe_of(wake, watch->point);
+    size_t b = bucket(watch->point);
+    KernelRwLock *lock = stripe(wake, b);
     kernel_rwlock_write_lock(lock);
     if (watch->prev) watch->prev->next = watch->next;
-    else wake->watches[bucket(watch->point)] = watch->next;
+    else wake->watches[b] = watch->next;
     if (watch->next) watch->next->prev = watch->prev;
+    if (!wake->watches[b])
+        atomic_fetch_and_explicit(&wake->active_buckets[b / 64], ~(UINT64_C(1) << (b % 64)), memory_order_release);
+    atomic_fetch_sub_explicit(&wake->watch_count, 1, memory_order_release);
     if (disarm_last) {
         // Once the final watch is unlinked, fan_out cannot find this point to
         // clear its bit. Serialize the check and clear with new registrations.
@@ -193,33 +210,41 @@ static uint32_t notify_local(KernelWake *wake, const KernelWakePoint *point) {
 // waiter can enqueue and arm without that lock, so recheck after clearing
 // and wake the entire group if the waiter raced with the clear.
 static void fan_out(KernelWake *wake, int index) {
+    KernelWakeDoorbell *bell = &wake->area->doorbells[index];
+    if (!atomic_load_explicit(&wake->watch_count, memory_order_acquire)) {
+        atomic_fetch_add(&bell->fanouts, 1);
+        return;
+    }
     uint32_t events_seen = 0, waiters_signaled = 0;
     uint64_t bit = UINT64_C(1) << (index % 64);
-    kernel_rwlock_write_lock(&wake->lock);
-    for (size_t i = 0; i < KERNEL_WAKE_STRIPES; ++i) kernel_rwlock_write_lock(stripe(wake, i));
-    for (size_t i = 0; i < KERNEL_WAKE_BUCKETS; ++i) {
-        KernelWakeWatch *next = wake->watches[i];
-        while (next) {
-            KernelWakeWatch *first = next;
-            KernelWakePoint *point = first->point;
-            do {
-                waiters_signaled += notify_watch(next, &events_seen);
-                next = next->next;
-            } while (next && next->point == point);
-            _Atomic uint64_t *word = &point->watchers[index / 64];
-            if (!(atomic_load(word) & bit) || point_busy(first, next)) continue;
-            atomic_fetch_and(word, ~bit);
-            if (!point_busy(first, next)) continue;
-            atomic_fetch_or(word, bit);
-            for (KernelWakeWatch *w = first; w != next; w = w->next) {
-                waiters_signaled += kernel_wq_notify(&w->queue, WAKE_IN | WAKE_OUT);
-                ++events_seen;
+    for (size_t w = 0; w < KERNEL_WAKE_BUCKETS / 64; ++w) {
+        uint64_t bits = atomic_load_explicit(&wake->active_buckets[w], memory_order_acquire);
+        while (bits) {
+            size_t b = w * 64 + (size_t)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            KernelRwLock *lock = stripe(wake, b);
+            kernel_rwlock_write_lock(lock);
+            KernelWakeWatch *next = wake->watches[b];
+            while (next) {
+                KernelWakeWatch *first = next;
+                KernelWakePoint *point = first->point;
+                do {
+                    waiters_signaled += notify_watch(next, &events_seen);
+                    next = next->next;
+                } while (next && next->point == point);
+                _Atomic uint64_t *word = &point->watchers[index / 64];
+                if (!(atomic_load(word) & bit) || point_busy(first, next)) continue;
+                atomic_fetch_and(word, ~bit);
+                if (!point_busy(first, next)) continue;
+                atomic_fetch_or(word, bit);
+                for (KernelWakeWatch *ww = first; ww != next; ww = ww->next) {
+                    waiters_signaled += kernel_wq_notify(&ww->queue, WAKE_IN | WAKE_OUT);
+                    ++events_seen;
+                }
             }
+            kernel_rwlock_write_unlock(lock);
         }
     }
-    for (size_t i = KERNEL_WAKE_STRIPES; i--;) kernel_rwlock_write_unlock(stripe(wake, i));
-    kernel_rwlock_write_unlock(&wake->lock);
-    KernelWakeDoorbell *bell = &wake->area->doorbells[index];
     atomic_fetch_add(&bell->fanouts, 1);
     atomic_fetch_add(&bell->events_seen, events_seen);
     atomic_fetch_add(&bell->waiters_signaled, waiters_signaled);
