@@ -3085,9 +3085,13 @@ static void aot_finish(void) {
         unsigned waiting = 0; // for a worker's slice: with several, the last images' may
         for (const AotLeaving *l = aot.leaving; l; l = l->next) waiting += l->functions != 0;
         for (const AotLeaving *l = aot.next; l; l = l->next) waiting += l->functions != 0;
-        if (aot.slots_freed || waiting)
-            fprintf(stderr, "vmia: aot: %llu modules of retired images let go of, %u waiting\n",
-                    (unsigned long long)aot.slots_freed, waiting);
+        unsigned coming = 0; // asked of the embedder, which had not put them into every worker's table
+        for (size_t i = 0; i < aot.image_count; ++i)
+            for (uint32_t m = 0; aot.images[i].retired && m < aot.images[i].module_count; ++m)
+                coming += aot.images[i].modules[m].state == MODULE_LOADING;
+        if (aot.slots_freed || waiting || coming)
+            fprintf(stderr, "vmia: aot: %llu modules of retired images let go of, %u waiting, %u not in place yet\n",
+                    (unsigned long long)aot.slots_freed, waiting, coming);
         aot_mt_unlock();
         const WasmAotLiveCode *live = &worker.live_gcache.live;
         fprintf(stderr, "vmia: jit: %llu modules made, %u kept (%llu bytes, at most %llu of %llu), %llu let go of"

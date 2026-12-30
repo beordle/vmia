@@ -56,16 +56,18 @@ async function run(translate) {
     },
   });
   assert.equal(status, 0, err);
-  const [, free, waiting] = (err.match(/aot: (\d+) modules of retired images let go of, (\d+) waiting/) ?? [0, 0, 0]).map(Number);
-  return {out, made, retired, instantiated, free, waiting, largest};
+  const [, free, waiting, coming] =
+    (err.match(/aot: (\d+) modules of retired images let go of, (\d+) waiting, (\d+) not in place yet/) ?? [0, 0, 0, 0]).map(Number);
+  return {out, made, retired, instantiated, free, waiting, coming, largest};
 }
 
 const plain = await run(false), images = await run(true);
 assert.match(plain.out, program ? /./ : /same\nnone\n/);
 assert.equal(images.out, plain.out);
 assert.ok(images.retired > 0, 'no image that ran was retired: the check checked nothing');
-// The instance ends in a slice, which the last ones may wait for.
-assert.equal(images.free + images.waiting, images.retired);
+// The instance ends in a slice, which the last ones may wait for; and with several workers maybe
+// before each has put a module into its table, which is retired once they all have.
+assert.equal(images.free + images.waiting + images.coming, images.retired);
 assert.ok(images.free > 0);
 assert.ok(images.largest <= 32, `${images.largest} images of one region`);
 console.log(`wasm: ${images.made} images made, ${images.instantiated} modules taken, ` +
