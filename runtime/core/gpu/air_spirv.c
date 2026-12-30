@@ -5766,14 +5766,21 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                                     spv_push(&body, id_u32); spv_push(&body, w_idx);
                                     spv_push(&body, word_base); spv_push(&body, c_idx);
                                 }
-                                uint32_t lp = next_id++, lf = next_id++, lu = next_id++;
+                                int is_at_sub = (bslot >= 0 && bslot < 16 && (atomic_ssbo_mask & (1u << (uint32_t)bslot)) && id_ptr_ussbo_u32);
+                                uint32_t lp = next_id++, lu = next_id++;
                                 spv_op(&body, SPV_OP_ACCESS_CHAIN, 6);
-                                spv_push(&body, id_ptr_ssbo_f32); spv_push(&body, lp);
+                                spv_push(&body, is_at_sub ? id_ptr_ussbo_u32 : id_ptr_ssbo_f32); spv_push(&body, lp);
                                 spv_push(&body, ssbo_var); spv_push(&body, id_c_u32_zero); spv_push(&body, w_idx);
-                                spv_op(&body, SPV_OP_LOAD, 4);
-                                spv_push(&body, id_f32); spv_push(&body, lf); spv_push(&body, lp);
-                                spv_op(&body, SPV_OP_BITCAST, 4);
-                                spv_push(&body, id_u32); spv_push(&body, lu); spv_push(&body, lf);
+                                if (is_at_sub) {
+                                    spv_op(&body, SPV_OP_LOAD, 4);
+                                    spv_push(&body, id_u32); spv_push(&body, lu); spv_push(&body, lp);
+                                } else {
+                                    uint32_t lf = next_id++;
+                                    spv_op(&body, SPV_OP_LOAD, 4);
+                                    spv_push(&body, id_f32); spv_push(&body, lf); spv_push(&body, lp);
+                                    spv_op(&body, SPV_OP_BITCAST, 4);
+                                    spv_push(&body, id_u32); spv_push(&body, lu); spv_push(&body, lf);
+                                }
                                 if (sh_bits != 0u) {
                                     uint32_t c_sh = spv_emit_u32_const(&ctx, sh_bits);
                                     uint32_t sh = next_id++;
@@ -5850,19 +5857,25 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                                         spv_push(&body, word_base);
                                         spv_push(&body, c_idx);
                                     }
-                                    uint32_t lp = next_id++;
+                                    int is_at_h = (bslot >= 0 && bslot < 16 && (atomic_ssbo_mask & (1u << (uint32_t)bslot)) && id_ptr_ussbo_u32);
+                                    uint32_t lp = next_id++, lu = next_id++;
                                     spv_op(&body, SPV_OP_ACCESS_CHAIN, 6);
-                                    spv_push(&body, id_ptr_ssbo_f32);
+                                    spv_push(&body, is_at_h ? id_ptr_ussbo_u32 : id_ptr_ssbo_f32);
                                     spv_push(&body, lp);
                                     spv_push(&body, ssbo_var);
                                     spv_push(&body, id_c_u32_zero);
                                     spv_push(&body, w_idx);
-                                    uint32_t lf = next_id++, lu = next_id++;
                                     last_unp = next_id++;
-                                    spv_op(&body, SPV_OP_LOAD, 4);
-                                    spv_push(&body, id_f32); spv_push(&body, lf); spv_push(&body, lp);
-                                    spv_op(&body, SPV_OP_BITCAST, 4);
-                                    spv_push(&body, id_u32); spv_push(&body, lu); spv_push(&body, lf);
+                                    if (is_at_h) {
+                                        spv_op(&body, SPV_OP_LOAD, 4);
+                                        spv_push(&body, id_u32); spv_push(&body, lu); spv_push(&body, lp);
+                                    } else {
+                                        uint32_t lf = next_id++;
+                                        spv_op(&body, SPV_OP_LOAD, 4);
+                                        spv_push(&body, id_f32); spv_push(&body, lf); spv_push(&body, lp);
+                                        spv_op(&body, SPV_OP_BITCAST, 4);
+                                        spv_push(&body, id_u32); spv_push(&body, lu); spv_push(&body, lf);
+                                    }
                                     spv_op(&body, SPV_OP_EXT_INST, 6);
                                     spv_push(&body, id_vec2); spv_push(&body, last_unp); spv_push(&body, id_glsl);
                                     spv_push(&body, GLSL_UNPACK_HALF2X16); spv_push(&body, lu);

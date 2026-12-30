@@ -132,7 +132,9 @@ enum {
     VK_ACCESS_TRANSFER_WRITE_BIT = 0x1000,
     VK_DEPENDENCY_BY_REGION_BIT = 0x1,
     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT = 0x1,
+    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT = 0x08,
     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT = 0x80,
+    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT = 0x800,
     VK_FORMAT_R8_UNORM = 9,
     VK_FORMAT_R16G16_SFLOAT = 83,
     VK_FORMAT_R16G16B16A16_SFLOAT = 97,
@@ -7559,10 +7561,12 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 if (ct.dst_y + ch > dmh) ch = dmh > ct.dst_y ? dmh - ct.dst_y : 0u;
                                 if (ct.dst_z + cd > dmd) cd = dmd > ct.dst_z ? dmd - ct.dst_z : 0u;
                                 if (cw == 0 || ch == 0 || cd == 0) continue;
+                                uint32_t s_asp = st->has_stencil ? (0x2u | 0x4u) : (st->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT);
+                                uint32_t d_asp = dt->has_stencil ? (0x2u | 0x4u) : (dt->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT);
                                 VkImageCopy ic = {
-                                    .srcSubresource = {st->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, sl + li, ss, n_slices},
+                                    .srcSubresource = {s_asp, sl + li, ss, n_slices},
                                     .srcOffset = {(int32_t)ct.src_x, (int32_t)ct.src_y, (int32_t)ct.src_z},
-                                    .dstSubresource = {dt->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, dl + li, ds, n_slices},
+                                    .dstSubresource = {d_asp, dl + li, ds, n_slices},
                                     .dstOffset = {(int32_t)ct.dst_x, (int32_t)ct.dst_y, (int32_t)ct.dst_z},
                                     .extent = {cw, ch, cd},
                                 };
@@ -7643,7 +7647,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 .image = mt->img,
                                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, li - 1u, 1u, 0u, lays},
                             };
-                            c->cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                            c->cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                            0, 0, NULL, 0, NULL, 1, &back_ro);
                         }
                         VkImageMemoryBarrier last_ro = {
@@ -7656,7 +7661,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             .image = mt->img,
                             .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mt->mip_levels - 1u, 1u, 0u, lays},
                         };
-                        c->cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                        c->cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                        0, 0, NULL, 0, NULL, 1, &last_ro);
                         vk_tex_set_layout(mt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                     }

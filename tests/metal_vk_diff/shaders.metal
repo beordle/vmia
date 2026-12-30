@@ -43359,3 +43359,215 @@ fragment float4 fs_w105_striped_taa(W96VOut in [[stage_in]]) {
     float3 alb = mix(float3(0.18f, 0.24f, 0.38f), float3(0.95f, 0.72f, 0.25f), st);
     return float4(saturate(alb * (0.22f + 0.78f * ndl)), 0.25f);
 }
+
+// ============================================================================
+// Wave 106: Vertex Texture Heightmap, Depth+Stencil Blit Copy, 3D Mipmaps, HDR & Shared-Mem Compute
+// ============================================================================
+
+// 01: Vertex Shader Heightmap Texture Sampling (texture2d in VS + finite-diff normals)
+vertex W96VOut vs_w106_heightmap(const device W96Vert *vb [[buffer(0)]],
+                                 constant W96MVP &u [[buffer(1)]],
+                                 texture2d<float> hmap [[texture(0)]],
+                                 sampler s [[sampler(0)]],
+                                 uint vid [[vertex_id]]) {
+    W96Vert v = vb[vid];
+    float2 uv = v.uv.xy;
+    float h  = hmap.sample(s, uv, level(0.0f)).r;
+    float hx = hmap.sample(s, uv + float2(1.0f / 32.0f, 0.0f), level(0.0f)).r;
+    float hz = hmap.sample(s, uv + float2(0.0f, 1.0f / 32.0f), level(0.0f)).r;
+    float3 n = normalize(float3((h - hx) * 4.5f, 1.0f, (h - hz) * 4.5f));
+    float3 lp = float3(v.pos.x, h * 0.95f - 0.35f, v.pos.z);
+    float4 wp = u.model * float4(lp, 1.0f);
+    W96VOut o;
+    o.pos = u.mvp * float4(lp, 1.0f);
+    o.world_pos = wp.xyz;
+    o.world_nrm = normalize((u.model * float4(n, 0.0f)).xyz);
+    o.world_tan = float3(1, 0, 0);
+    o.tan_sign = 1.0f;
+    o.uv = uv;
+    o.color = float4(mix(float3(0.18f, 0.45f, 0.22f), float3(0.88f, 0.84f, 0.78f), saturate(h)), 1.0f);
+    return o;
+}
+
+// 03: 3D Mipmapped Volume Sampling (Left=Mip0, Right=Mip2)
+fragment float4 fs_w106_vol3d_mip(VOut in [[stage_in]],
+                                  texture3d<float> vol [[texture(0)]],
+                                  sampler s [[sampler(0)]]) {
+    float lod = (in.uv.x < 0.5f) ? 0.0f : 2.0f;
+    float3 uvw = float3(fract(in.uv.x * 2.0f), in.uv.y, 0.35f + 0.3f * in.uv.y);
+    float3 c = vol.sample(s, uvw, level(lod)).rgb;
+    return float4(saturate(c), 1.0f);
+}
+
+// 04: RGB9E5Float HDR CubeMap IBL + Reinhard Tone Mapping
+fragment float4 fs_w106_hdr_reinhard_ibl(W96VOut in [[stage_in]],
+                                         texturecube<float> env [[texture(0)]],
+                                         sampler s [[sampler(0)]],
+                                         constant float4 &camPos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(camPos.xyz - in.world_pos);
+    float3 R = reflect(-V, N);
+    float3 hdr = env.sample(s, R).rgb;
+    float3 ldr = hdr / (hdr + float3(1.0f));
+    return float4(saturate(ldr), 1.0f);
+}
+
+// 06: Compute Threadgroup Shared-Memory 3x3 Tiled Gaussian Blur
+kernel void cs_w106_shared_blur(texture2d<float, access::read> src [[texture(0)]],
+                                texture2d<float, access::write> dst [[texture(1)]],
+                                uint2 gid [[thread_position_in_grid]],
+                                uint2 lid [[thread_position_in_threadgroup]],
+                                uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup float4 tile[10][10];
+    int2 base = int2(tgid * 8u) - int2(1, 1);
+    for (uint dy = lid.y; dy < 10u; dy += 8u) {
+        for (uint dx = lid.x; dx < 10u; dx += 8u) {
+            uint2 p = uint2(clamp(base + int2(int(dx), int(dy)), int2(0), int2(63)));
+            tile[dy][dx] = src.read(p);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= 64u || gid.y >= 64u) return;
+    uint cx = lid.x + 1u, cy = lid.y + 1u;
+    float4 c = (tile[cy-1][cx-1] + tile[cy-1][cx+1] + tile[cy+1][cx-1] + tile[cy+1][cx+1]) * 0.0625f
+             + (tile[cy-1][cx]   + tile[cy+1][cx]   + tile[cy][cx-1]   + tile[cy][cx+1])   * 0.125f
+             +  tile[cy][cx] * 0.25f;
+    dst.write(float4(saturate(c.rgb), 1.0f), gid);
+}
+
+// 07: Compute Luminance Histogram from Blit copyFromTexture:toBuffer:
+kernel void cs_w106_histogram(const device uchar4 *px [[buffer(0)]],
+                              device atomic_uint *bins [[buffer(1)]],
+                              uint tid [[thread_position_in_grid]]) {
+    if (tid >= 4096u) return;
+    uchar4 c = px[tid];
+    float l = (0.299f * float(c.r) + 0.587f * float(c.g) + 0.114f * float(c.b)) / 255.0f;
+    uint b = min(uint(l * 16.0f), 15u);
+    atomic_fetch_add_explicit(&bins[b], 1u, memory_order_relaxed);
+}
+
+fragment float4 fs_w106_hist_overlay(VOut in [[stage_in]],
+                                     texture2d<float> scene [[texture(0)]],
+                                     sampler s [[sampler(0)]],
+                                     const device uint *bins [[buffer(0)]]) {
+    float3 base = scene.sample(s, in.uv).rgb;
+    uint b = min(uint(in.uv.x * 16.0f), 15u);
+    float h = saturate(float(bins[b]) / 900.0f) * 0.45f;
+    if (1.0f - in.uv.y < h) {
+        return float4(mix(base, float3(0.95f, 0.82f, 0.22f), 0.78f), 1.0f);
+    }
+    return float4(base, 1.0f);
+}
+
+// 08: Single-Pass Barycentric Wireframe (fwidth anti-aliased edges)
+struct W106BaryOut {
+    float4 pos [[position]];
+    float3 world_nrm;
+    float3 bary;
+    float4 color;
+};
+
+vertex W106BaryOut vs_w106_bary_wire(const device W96Vert *vb [[buffer(0)]],
+                                     constant W96MVP &u [[buffer(1)]],
+                                     uint vid [[vertex_id]]) {
+    W96Vert v = vb[vid];
+    W106BaryOut o;
+    o.pos = u.mvp * float4(v.pos.xyz, 1.0f);
+    o.world_nrm = normalize((u.model * float4(v.nrm.xyz, 0.0f)).xyz);
+    uint m = vid % 3u;
+    o.bary = (m == 0u) ? float3(1, 0, 0) : ((m == 1u) ? float3(0, 1, 0) : float3(0, 0, 1));
+    o.color = u.color;
+    return o;
+}
+
+fragment float4 fs_w106_bary_wire(W106BaryOut in [[stage_in]]) {
+    float3 d = fwidth(in.bary);
+    float3 a = smoothstep(float3(0.0f), d * 1.4f, in.bary);
+    float edge = 1.0f - min(a.x, min(a.y, a.z));
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.55f, 0.80f, 0.45f))), 0.0f);
+    float3 fill = in.color.rgb * (0.24f + 0.76f * ndl);
+    return float4(saturate(mix(fill, float3(0.10f, 0.95f, 0.90f), edge)), 1.0f);
+}
+
+// 09: Equirectangular Panorama Skydome + Reflective 3D Sphere
+fragment float4 fs_w106_equirect_env(W96VOut in [[stage_in]],
+                                     texture2d<float> pano [[texture(0)]],
+                                     sampler s [[sampler(0)]],
+                                     constant float4 &camPos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(camPos.xyz - in.world_pos);
+    float3 R = reflect(-V, N);
+    float u = atan2(R.z, R.x) / 6.2831853f + 0.5f;
+    float v = asin(clamp(R.y, -1.0f, 1.0f)) / 3.14159265f + 0.5f;
+    float3 c = pano.sample(s, float2(u, v)).rgb;
+    return float4(saturate(c), 1.0f);
+}
+
+// 10: 3D Projected Decal on World-Space Surface
+fragment float4 fs_w106_decal(W96VOut in [[stage_in]]) {
+    float3 N = normalize(in.world_nrm);
+    float ndl = max(dot(N, normalize(float3(0.55f, 0.80f, 0.45f))), 0.0f);
+    float3 base = in.color.rgb * (0.22f + 0.78f * ndl);
+    // Project radial bullseye decal onto XZ box [-0.85, 0.85]
+    float2 d = in.world_pos.xz / 0.85f;
+    float r = length(d);
+    if (r < 1.0f && in.world_pos.y > -0.8f) {
+        float ring = step(0.5f, fract(r * 3.0f));
+        float3 dcol = mix(float3(0.95f, 0.20f, 0.15f), float3(0.98f, 0.96f, 0.92f), ring);
+        float alpha = smoothstep(1.0f, 0.90f, r) * 0.88f;
+        base = mix(base, dcol * (0.35f + 0.65f * ndl), alpha);
+    }
+    return float4(saturate(base), 1.0f);
+}
+
+// 11: 3D Chromatic Dispersion Glass Sphere (R/G/B distinct IORs)
+fragment float4 fs_w106_chromatic_glass(W96VOut in [[stage_in]],
+                                        texturecube<float> env [[texture(0)]],
+                                        sampler s [[sampler(0)]],
+                                        constant float4 &camPos [[buffer(0)]]) {
+    float3 N = normalize(in.world_nrm);
+    float3 V = normalize(camPos.xyz - in.world_pos);
+    float3 rR = refract(-V, N, 1.0f / 1.44f);
+    float3 rG = refract(-V, N, 1.0f / 1.52f);
+    float3 rB = refract(-V, N, 1.0f / 1.62f);
+    float3 refr = float3(env.sample(s, rR).r, env.sample(s, rG).g, env.sample(s, rB).b);
+    float3 refl = env.sample(s, reflect(-V, N)).rgb;
+    float fres = 0.06f + 0.94f * pow(1.0f - max(dot(N, V), 0.0f), 4.0f);
+    return float4(saturate(mix(refr, refl, fres)), 1.0f);
+}
+
+// 12: Compute 3D Vortex Particle Advection -> Instanced 3D Glow Cubes
+kernel void cs_w106_vortex_particles(device float4 *pos [[buffer(0)]],
+                                     uint tid [[thread_position_in_grid]]) {
+    if (tid >= 64u) return;
+    float f = float(tid);
+    float a = f * 0.3927f;
+    float r = 0.35f + 1.15f * fract(f * 0.173f);
+    float3 p = float3(cos(a) * r, (f / 63.0f) * 2.2f - 1.1f, sin(a) * r);
+    for (int s = 0; s < 4; ++s) {
+        float3 vel = float3(-p.z * 0.9f, 0.22f * cos(p.x * 2.0f), p.x * 0.9f);
+        p += vel * 0.12f;
+    }
+    pos[tid] = float4(p, 0.12f + 0.06f * fract(f * 0.31f));
+}
+
+vertex W96VOut vs_w106_vortex_inst(const device W96Vert *vb [[buffer(0)]],
+                                   constant W96MVP &u [[buffer(1)]],
+                                   const device float4 *ppos [[buffer(2)]],
+                                   uint vid [[vertex_id]],
+                                   uint iid [[instance_id]]) {
+    W96Vert v = vb[vid];
+    float4 pp = ppos[iid];
+    float3 lp = v.pos.xyz * pp.w + pp.xyz;
+    W96VOut o;
+    o.pos = u.mvp * float4(lp, 1.0f);
+    o.world_pos = lp;
+    o.world_nrm = v.nrm.xyz;
+    o.world_tan = float3(1, 0, 0);
+    o.tan_sign = 1.0f;
+    o.uv = v.uv.xy;
+    float t = float(iid) / 63.0f;
+    o.color = float4(mix(float3(0.20f, 0.72f, 1.0f), float3(1.0f, 0.35f, 0.65f), t), 0.75f);
+    return o;
+}
