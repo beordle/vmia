@@ -101,6 +101,7 @@ enum {
     VNR_WAITID = 95,
     VNR_SET_TID_ADDRESS = 96,
     VNR_FUTEX = 98,
+    VNR_SCHED_YIELD = 124,
     VNR_SET_ROBUST_LIST = 99,
     VNR_GET_ROBUST_LIST = 100,
     VNR_NANOSLEEP = 101,
@@ -647,9 +648,10 @@ long __vmia_musl_syscall_noblock(long n, long a0, long a1, long a2, long a3, lon
  * looks whether the program ends or stops), and threads that take turns in one worker, whose waiters only the kernel
  * knows. Those never wait here: threads wait at the host until a wake here found somebody. From then on the memory knows all
  * waiters, and a wake that finds none is over too. Not so where other processes may wait: only private futexes are here. */
+static _Atomic int waiters_are_here;
+
 static long vmia_futex(long addr, long op, long value, long timeout) {
     enum { WAIT = 0, WAKE = 1, PRIVATE = 128 };
-    static _Atomic int waiters_are_here;
     int *word = (int *)(uintptr_t)addr;
     if ((addr & 3) || (uint64_t)(uint32_t)addr + 4 > (uint64_t)__builtin_wasm_memory_size(0) << 16) return -ENOSYS;
     if (op == (WAKE | PRIVATE)) {
@@ -664,6 +666,15 @@ static long vmia_futex(long addr, long op, long value, long timeout) {
         }
     }
     return -ENOSYS;
+}
+
+/* sched_yield: threads that look for work yield many times before they sleep. Where each has a worker of its own the
+ * system shares the processors out, and there is nobody to give this worker to. Every 1024th yield, about one in a
+ * millisecond, still goes out, where signals are delivered and a thread learns that the program ends. */
+static long vmia_yield(void) {
+    static _Thread_local unsigned yields;
+    if (waiters_are_here && ++yields % 1024) return 0;
+    return (long)vmia_syscall(VNR_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
 }
 #endif
 
@@ -1041,6 +1052,10 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
             if (ts32) { ts32[0] = (long)kts.tv_sec; ts32[1] = (long)kts.tv_nsec; }
             return (long)r;
         }
+#ifdef __wasm_atomics__
+        case VNR_SCHED_YIELD:
+            return vmia_yield();
+#endif
         case VNR_FUTEX: {
 #ifdef __wasm_atomics__
             const long here = vmia_futex(a0, a1, a2, a3);
