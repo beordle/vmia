@@ -1,5 +1,5 @@
 // The jump table a process's helper workers read (WasmAotJumps.mt_entries, refactor/39-aot.md section
-// 10.21) after the blocks it names are gone. The two tables do not have the same free cells, so a block
+// 10.21): how it follows the process's own, and after the blocks it names are gone. The two tables do not have the same free cells, so a block
 // may be named in one alone; whatever clears one of its blocks must find it there: compiled code that
 // follows a name left behind calls a function that is another's by then, or none.
 //
@@ -17,7 +17,54 @@ static inline int no_notify(int *word, unsigned count) { return (void)word, (voi
 
 enum { AHEAD = 0x40000, LIVE = 0x80000, STEP = 0x1000 };
 
+static int quiesced;
+static void quiesce(void) { ++quiesced; }
+
+// What the live JIT makes goes where the other workers look once they have its module, block by block:
+// nobody is kept out of compiled code for it, but for a table of another size.
+static void check_follows(void) {
+    static WasmAotGlobalCache cache;
+    static WasmAotJumps jumps, other;
+    wasm_aot_live_init(&cache, 0, NULL);
+    cache.live.mt_quiesce_begin = quiesce;
+    wasm_aot_jumps_attach(&jumps, &cache);
+    wasm_aot_jumps_attach(&other, &cache);
+    uint32_t masks = 0, mask = 0;
+    enum { BLOCKS = 6000 };
+    for (uint32_t i = 0; i < BLOCKS; ++i) {
+        const uint64_t pc = LIVE + i * 16u;
+        atomic_store(&cache.live.mt_gen, i + 1);
+        assert(wasm_aot_jumps_install(&jumps, &pc, 1, 1 + i, NULL));
+        if (i) wasm_aot_live_sync_mt(&cache, i); // all but the last
+        assert(!wasm_aot_jumps_lookup_mt(&jumps, pc));
+        assert(!i || wasm_aot_jumps_lookup_mt(&jumps, pc - 16) == i);
+        masks += jumps.mask != mask, mask = jumps.mask;
+    }
+    wasm_aot_live_sync_mt(&cache, BLOCKS);
+    for (uint32_t i = 0; i < BLOCKS; ++i) assert(wasm_aot_jumps_lookup_mt(&jumps, LIVE + i * 16u) == 1 + i);
+    assert(quiesced < (int)masks + 8); // cells for one more that the two tables do not share
+    // Made again in one module with others: the same blocks, other functions.
+    const uint64_t both[] = {LIVE, LIVE + 16};
+    const int before = quiesced;
+    atomic_store(&cache.live.mt_gen, BLOCKS + 1);
+    assert(wasm_aot_jumps_install(&jumps, both, 2, 9000, NULL));
+    wasm_aot_live_sync_mt(&cache, BLOCKS);
+    assert(wasm_aot_jumps_lookup_mt(&jumps, LIVE) == 1);
+    wasm_aot_live_sync_mt(&cache, BLOCKS + 1);
+    assert(wasm_aot_jumps_lookup_mt(&jumps, LIVE) == 9000 && wasm_aot_jumps_lookup_mt(&jumps, LIVE + 16) == 9001);
+    // Another process with the same code, as after a fork.
+    wasm_aot_jumps_clone(&other, &jumps);
+    wasm_aot_live_sync_mt(&cache, BLOCKS + 1);
+    assert(wasm_aot_jumps_lookup_mt(&other, LIVE + 32) == 3 && quiesced == before);
+    // Worker 0's image blocks go to both tables at once.
+    wasm_aot_jumps_name_ahead(&jumps, AHEAD, 7, 0);
+    assert(wasm_aot_jumps_lookup(&jumps, AHEAD) == 7 && wasm_aot_jumps_lookup_mt(&jumps, AHEAD) == 7 && quiesced == before);
+    wasm_aot_jumps_destroy(&other);
+    wasm_aot_jumps_destroy(&jumps);
+}
+
 int main(void) {
+    check_follows();
     static WasmAotGlobalCache cache;
     static WasmAotJumps jumps;
     _Atomic uint32_t generation = 1;

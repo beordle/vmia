@@ -143,7 +143,7 @@ typedef struct WasmAotJumps {
     uint32_t count;
     uint32_t ahead; // of those, images' (WASM_JUMP_AHEAD)
     uint32_t mt_ahead; // images' in `mt_entries`, some of which `entries` may have had no cell for
-    uint32_t alloc_gen;
+    _Atomic uint32_t alloc_gen; // read by every worker that counts what it interprets
     uint64_t pc_tags; // the bits of the guest's pcs that are not an address (CrossGuest.pc_tags)
     uint64_t min_pc;
     uint64_t max_pc;
@@ -152,26 +152,32 @@ typedef struct WasmAotJumps {
     struct WasmAotGlobalCache *owner;
     struct WasmAotJumps *owner_prev, *owner_next;
 #ifdef __wasm_atomics__
-    // Helper-safe mirror of `entries`: only contains slots whose `gen <= min_ack` across all
-    // helper workers so helpers stay in Live JIT while Worker 0 compiles newer modules.
-    IrWasmJump *mt_entries;
+    // What the other workers' compiled code looks up: of `entries`, the images' blocks and the live
+    // JIT's that every worker has the module of. It follows `entries` block by block (`fresh`: those
+    // to go there once their module is everywhere, oldest first) while it is being read. It is made
+    // again as a whole, with nobody in compiled code, only when it has another size or cells that
+    // had a block another worker's code may still hold the address of (`mt_stale`).
+    IrWasmJump *_Atomic mt_entries;
     uint32_t mt_mask;
-    uint32_t mt_synced_gen;
-    uint32_t mt_synced_count;
-    uint32_t mt_synced_alloc;
+    uint32_t fresh_count, fresh_size;
+    uint64_t *fresh;
+    int mt_stale;
 #endif
 } WasmAotJumps;
 
-// Worker-local, like the hotness scores. Serial includes the process, ISA and
-// jump-table generation. A collision evicts a hint, never a compiled target.
+// What the interpreter runs over and over and the jumps it takes there: one table an instance. A guest
+// thread goes from worker to worker, and what each alone saw of it would be a part. Every worker writes
+// it, worker 0 alone makes code from it, and nobody waits: a count may be lost, an edge be put together
+// of two. They are hints; what is compiled is read from the guest's memory. Serial includes the
+// process, ISA and jump-table generation. A collision evicts a hint, never a compiled target.
 typedef struct WasmAotEdge {
-    uint64_t serial, from, to;
+    _Atomic uint64_t serial, from, to;
 } WasmAotEdge;
 
 typedef struct WasmAotHitTable {
     WasmAotEdge edges[WASM_AOT_EDGE_SLOTS];
-    uint64_t pc[WASM_AOT_HITS_SLOTS];
-    uint32_t cnt[WASM_AOT_HITS_SLOTS];
+    _Atomic uint64_t pc[WASM_AOT_HITS_SLOTS];
+    _Atomic uint32_t cnt[WASM_AOT_HITS_SLOTS];
 } WasmAotHitTable;
 
 typedef struct WasmAotLiveState {
@@ -180,10 +186,10 @@ typedef struct WasmAotLiveState {
     uint32_t super_stride;
     uint32_t cross_exits;
     uint32_t cross_stride;
-    uint32_t interpreted; // only tracked until the steady-state compilation threshold
+    _Atomic uint32_t interpreted; // only tracked until the steady-state compilation threshold
     uint32_t pending_count;
     uint64_t pending_pcs[WASM_AOT_BATCH_SEEDS];
-    uint64_t compiled_blocks;
+    _Atomic uint64_t compiled_blocks;
 } WasmAotLiveState;
 
 struct KernelProcess;
@@ -269,9 +275,12 @@ static inline uint32_t wasm_aot_jumps_lookup(const WasmAotJumps *j, uint64_t pc)
 
 #ifdef __wasm_atomics__
 static inline uint32_t wasm_aot_jumps_lookup_mt(const WasmAotJumps *j, uint64_t pc) {
-    const IrWasmJump *e = j->mt_entries ? ir_wasm_jump_find(j->mt_entries, j->mt_mask, pc) : NULL;
+    IrWasmJump *entries = atomic_load_explicit(&j->mt_entries, memory_order_acquire);
+    const IrWasmJump *e = entries ? ir_wasm_jump_find(entries, j->mt_mask, pc) : NULL;
     return e ? e->function : 0;
 }
+// Worker 0, between slices: every worker has the modules made up to generation `min_ack`, so what the
+// jump tables name of them goes where the other workers look.
 void wasm_aot_live_sync_mt(WasmAotGlobalCache *gc, uint32_t min_ack);
 // wasm_aot_jumps_name_ahead by a helper worker, whose compiled code and other workers' may be reading
 // the tables: into free cells of them as they are. A table that is full takes it later, when worker 0
@@ -287,6 +296,12 @@ static inline uint32_t wasm_aot_edge_slot(uint64_t from, uint64_t to) {
     return (key * 0x85ebca6bu) >> (32 - WASM_AOT_EDGE_BITS);
 }
 
+// Written only where it says something else: most say what they did, and a store takes the line from the
+// other workers.
+static inline void wasm_aot_hint(_Atomic uint64_t *at, uint64_t value) {
+    if (atomic_load_explicit(at, memory_order_relaxed) != value) atomic_store_explicit(at, value, memory_order_relaxed);
+}
+
 // Consecutive entries are taken edges. A fault, trap or syscall ends the path
 // without an outgoing edge, even if its exit record also contains a PC.
 static inline void wasm_aot_record_path(WasmAotHitTable *ht, uint64_t serial, const uint64_t *path,
@@ -294,13 +309,18 @@ static inline void wasm_aot_record_path(WasmAotHitTable *ht, uint64_t serial, co
     for (int i = 0; i < ran; ++i) {
         if (i + 1 == ran && exit->kind != IR_EXIT_JUMP) break;
         uint64_t from = path[i], to = i + 1 < ran ? path[i + 1] : exit->pc;
-        ht->edges[wasm_aot_edge_slot(from, to)] = (WasmAotEdge){serial, from, to};
+        WasmAotEdge *e = &ht->edges[wasm_aot_edge_slot(from, to)];
+        wasm_aot_hint(&e->serial, serial);
+        wasm_aot_hint(&e->from, from);
+        wasm_aot_hint(&e->to, to);
     }
 }
 
 static inline int wasm_aot_taken(const WasmAotHitTable *ht, uint64_t serial, uint64_t from, uint64_t to) {
     const WasmAotEdge *e = &ht->edges[wasm_aot_edge_slot(from, to)];
-    return e->serial == serial && e->from == from && e->to == to;
+    return atomic_load_explicit(&e->serial, memory_order_relaxed) == serial &&
+           atomic_load_explicit(&e->from, memory_order_relaxed) == from &&
+           atomic_load_explicit(&e->to, memory_order_relaxed) == to;
 }
 
 // Bootstrap small hot loops as a unit. Thereafter only follow a static
@@ -334,8 +354,9 @@ static inline uint32_t wasm_aot_hit(const WasmAotHitTable *ht, uint64_t serial, 
     uint32_t lowest = base;
     for (uint32_t k = 0; k < 4u; ++k) {
         uint32_t s = (base + k) & mask;
-        if (ht->pc[s] == key) return s;
-        if (ht->cnt[s] < ht->cnt[lowest]) lowest = s;
+        if (atomic_load_explicit(&ht->pc[s], memory_order_relaxed) == key) return s;
+        if (atomic_load_explicit(&ht->cnt[s], memory_order_relaxed) <
+            atomic_load_explicit(&ht->cnt[lowest], memory_order_relaxed)) lowest = s;
     }
     return lowest;
 }
@@ -349,15 +370,19 @@ enum { WASM_JIT_WAIT, WASM_JIT_COMPILE, WASM_JIT_FLUSH };
 static inline int wasm_aot_visit(WasmAotLiveState *st, WasmAotHitTable *ht, uint64_t serial,
                                  uint64_t pc, uint32_t shift, int ran) {
     uint32_t weight = 16;
-    if (st->interpreted < WASM_AOT_JIT_STEADY) {
-        st->interpreted += (uint32_t)(ran > 0 ? ran : 1);
-        if (st->compiled_blocks >= WASM_AOT_JIT_INITIAL_BLOCKS && st->interpreted < WASM_AOT_JIT_STEADY)
-            weight = st->interpreted < WASM_AOT_JIT_WARM ? 1u : 4u;
+    uint32_t interpreted = atomic_load_explicit(&st->interpreted, memory_order_relaxed);
+    if (interpreted < WASM_AOT_JIT_STEADY) {
+        interpreted += (uint32_t)(ran > 0 ? ran : 1);
+        atomic_store_explicit(&st->interpreted, interpreted, memory_order_relaxed);
+        if (atomic_load_explicit(&st->compiled_blocks, memory_order_relaxed) >= WASM_AOT_JIT_INITIAL_BLOCKS &&
+            interpreted < WASM_AOT_JIT_STEADY)
+            weight = interpreted < WASM_AOT_JIT_WARM ? 1u : 4u;
     }
     uint32_t at = wasm_aot_hit(ht, serial, pc, shift);
-    ht->pc[at] = wasm_aot_hit_key(serial, pc);
-    uint32_t old = ht->cnt[at], score = old > UINT32_MAX - weight ? old : old + weight;
-    ht->cnt[at] = score;
+    wasm_aot_hint(&ht->pc[at], wasm_aot_hit_key(serial, pc));
+    uint32_t old = atomic_load_explicit(&ht->cnt[at], memory_order_relaxed);
+    uint32_t score = old > UINT32_MAX - weight ? old : old + weight;
+    atomic_store_explicit(&ht->cnt[at], score, memory_order_relaxed);
     _Static_assert(!(WASM_AOT_JIT_SCORE & (WASM_AOT_JIT_SCORE - 1)), "a doubling of the count");
     if (score < WASM_AOT_JIT_SCORE || __builtin_clz(score) == __builtin_clz(old | 1u)) return WASM_JIT_WAIT;
     return score < WASM_AOT_JIT_FLUSH_SCORE ? WASM_JIT_COMPILE : WASM_JIT_FLUSH;
@@ -366,7 +391,19 @@ static inline int wasm_aot_visit(WasmAotLiveState *st, WasmAotHitTable *ht, uint
 // The block at `pc` is compiled: its place in the table is for one that is not.
 static inline void wasm_aot_hit_done(WasmAotHitTable *ht, uint64_t serial, uint64_t pc, uint32_t shift) {
     uint32_t at = wasm_aot_hit(ht, serial, pc, shift);
-    if (ht->pc[at] == wasm_aot_hit_key(serial, pc)) ht->pc[at] = 0, ht->cnt[at] = 0;
+    if (atomic_load_explicit(&ht->pc[at], memory_order_relaxed) != wasm_aot_hit_key(serial, pc)) return;
+    atomic_store_explicit(&ht->pc[at], 0, memory_order_relaxed);
+    atomic_store_explicit(&ht->cnt[at], 0, memory_order_relaxed);
+}
+
+// What wasm_aot_visit asked for could not be asked for: the block's next visit asks again, not the one
+// at which its count has doubled.
+static inline void wasm_aot_hit_unasked(WasmAotHitTable *ht, uint64_t serial, uint64_t pc, uint32_t shift) {
+    uint32_t at = wasm_aot_hit(ht, serial, pc, shift);
+    uint32_t score = atomic_load_explicit(&ht->cnt[at], memory_order_relaxed);
+    if (score < WASM_AOT_JIT_SCORE || atomic_load_explicit(&ht->pc[at], memory_order_relaxed) != wasm_aot_hit_key(serial, pc))
+        return;
+    atomic_store_explicit(&ht->cnt[at], (UINT32_C(1) << (31 - __builtin_clz(score))) - 1u, memory_order_relaxed);
 }
 
 // Before any jump table: the live code's budget in bytes (0: WASM_AOT_LIVE_BUDGET), and what the

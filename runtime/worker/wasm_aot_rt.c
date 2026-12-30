@@ -47,6 +47,17 @@ static void entries_free(IrWasmJump *entries) {
     if (entries) free(entries - 1);
 }
 
+// Takes the blocks out of `entries` (`which`: those with one of its bits in `reserved`; 0: all) while
+// other workers' code may be reading them: who has read an entry's function finds the pc_delta that
+// goes with it, which stays, and no other block goes into its cell (WASM_JUMP_CLEARED).
+static void entries_forget(IrWasmJump *entries, uint32_t mask, uint32_t which) {
+    for (uint32_t i = 0; i < ir_wasm_jump_cells(mask); ++i) {
+        if (!entries[i].function || (which && !(entries[i].reserved & which))) continue;
+        entries[i].pc = ir_wasm_jump_empty(i);
+        entries[i].function = 0, entries[i].reserved = WASM_JUMP_CLEARED;
+    }
+}
+
 #ifdef __wasm_atomics__
 // Under the lock: every retired array goes.
 static void retired_free(WasmAotLiveCode *live) {
@@ -112,11 +123,10 @@ static void jumps_clear(WasmAotJumps *j) {
     entries_clear(j->entries, j->mask);
 #ifdef __wasm_atomics__
     if (j->mt_entries) {
-        entries_clear(j->mt_entries, j->mt_mask);
-        j->mt_synced_gen = 0;
-        j->mt_synced_count = 0;
-        j->mt_synced_alloc = 0;
+        entries_forget(j->mt_entries, j->mt_mask, 0);
+        j->mt_stale = 1;
     }
+    j->fresh_count = 0;
 #endif
     if (j->deps) j->deps->count = 0;
     j->count = 0;
@@ -194,6 +204,9 @@ static void jumps_clone(WasmAotJumps *dst, const WasmAotJumps *src) {
     dst->min_pc = src->min_pc;
     dst->max_pc = src->max_pc;
     ++dst->alloc_gen;
+#ifdef __wasm_atomics__
+    dst->mt_stale = 1;
+#endif
     jumps_retire(dst->owner, old);
 }
 
@@ -221,9 +234,10 @@ void wasm_aot_jumps_destroy(WasmAotJumps *j) {
     IrWasmJump *old_mt = j->mt_entries;
     j->mt_entries = NULL;
     j->mt_mask = 0;
-    j->mt_synced_gen = 0;
-    j->mt_synced_count = 0;
-    j->mt_synced_alloc = 0;
+    free(j->fresh);
+    j->fresh = NULL;
+    j->fresh_count = j->fresh_size = 0;
+    j->mt_stale = 0;
 #endif
     free(j->deps);
     j->deps = NULL;
@@ -400,6 +414,24 @@ void wasm_aot_reading_end(WasmAotReading *r) {
     r->lock = NULL;
 }
 
+#ifdef __wasm_atomics__
+// `pcs` are to go where the other workers look once they have the module (wasm_aot_live_sync_mt).
+static void jumps_fresh(WasmAotJumps *j, const uint64_t *pcs, uint32_t count) {
+    if (!j->owner || !j->mt_entries || j->mt_stale) return; // it is made of `entries` then
+    if (count > j->fresh_size - j->fresh_count) {
+        uint32_t size = 2u * (j->fresh_count + count);
+        uint64_t *grown = realloc(j->fresh, size * sizeof *grown);
+        if (!grown) {
+            j->mt_stale = 1;
+            return;
+        }
+        j->fresh = grown, j->fresh_size = size;
+    }
+    memcpy(j->fresh + j->fresh_count, pcs, count * sizeof *pcs);
+    j->fresh_count += count;
+}
+#endif
+
 int wasm_aot_jumps_install(WasmAotJumps *j, const uint64_t *pcs, uint32_t count, uint32_t base,
                            const WasmJitDeps *deps) {
     int installed = 0;
@@ -411,17 +443,13 @@ int wasm_aot_jumps_install(WasmAotJumps *j, const uint64_t *pcs, uint32_t count,
 #endif
         for (uint32_t i = 0; i < count; ++i) jumps_put(j, pcs[i], base + i, gen, 0);
         if (deps) *j->deps = *deps;
+#ifdef __wasm_atomics__
+        jumps_fresh(j, pcs, count);
+#endif
         installed = 1;
     }
     live_unlock(j->owner);
     return installed;
-}
-
-void wasm_aot_jumps_name_ahead(WasmAotJumps *j, uint64_t pc, uint32_t function, uint64_t pc_delta) {
-    if (wasm_aot_jumps_lookup(j, pc)) return;
-    live_lock(j->owner);
-    jumps_put(j, pc, function, (uint32_t)WASM_JUMP_AHEAD, pc_delta);
-    live_unlock(j->owner);
 }
 
 #ifdef __wasm_atomics__
@@ -433,7 +461,20 @@ static int entries_name(IrWasmJump *entries, uint32_t mask, IrWasmJump jump) {
     ir_wasm_jump_publish(cell, jump);
     return 1;
 }
+#endif
 
+void wasm_aot_jumps_name_ahead(WasmAotJumps *j, uint64_t pc, uint32_t function, uint64_t pc_delta) {
+    if (wasm_aot_jumps_lookup(j, pc)) return;
+    live_lock(j->owner);
+    jumps_put(j, pc, function, (uint32_t)WASM_JUMP_AHEAD, pc_delta);
+#ifdef __wasm_atomics__
+    const IrWasmJump jump = {.pc = pc, .function = function, .reserved = (uint32_t)WASM_JUMP_AHEAD, .pc_delta = pc_delta};
+    if (!wasm_aot_jumps_lookup_mt(j, pc) && entries_name(j->mt_entries, j->mt_mask, jump)) ++j->mt_ahead;
+#endif
+    live_unlock(j->owner);
+}
+
+#ifdef __wasm_atomics__
 void wasm_aot_jumps_name_ahead_mt(WasmAotJumps *j, uint64_t pc, uint32_t function, uint64_t pc_delta,
                                   const _Atomic uint32_t *generation, uint32_t as_of) {
     const IrWasmJump jump = {.pc = pc, .function = function, .reserved = (uint32_t)WASM_JUMP_AHEAD, .pc_delta = pc_delta};
@@ -442,13 +483,10 @@ void wasm_aot_jumps_name_ahead_mt(WasmAotJumps *j, uint64_t pc, uint32_t functio
         live_unlock(j->owner);
         return;
     }
-    // Both, for the mirror is made again from the process's table (wasm_aot_live_sync_mt); but either
+    // Both, for the other is made again from the process's table (wasm_aot_live_sync_mt); but either
     // may have no cell for it when the other has.
     int named = 0;
-    if (2u * (j->count + 1u) < j->mask && entries_name(j->entries, j->mask, jump)) {
-        ++j->count, ++j->ahead, named = 1;
-        if (j->mt_entries) ++j->mt_synced_count;
-    }
+    if (2u * (j->count + 1u) < j->mask && entries_name(j->entries, j->mask, jump)) ++j->count, ++j->ahead, named = 1;
     if (entries_name(j->mt_entries, j->mt_mask, jump)) ++j->mt_ahead, named = 1;
     uint64_t at = pc & ~j->pc_tags;
     if (named && at < j->min_pc) j->min_pc = at;
@@ -457,22 +495,14 @@ void wasm_aot_jumps_name_ahead_mt(WasmAotJumps *j, uint64_t pc, uint32_t functio
 }
 #endif
 
-// No images' entry in `entries`, while helper workers' code may be reading them: who has read an
-// entry's function finds the pc_delta that goes with it, which stays.
-static void entries_forget_ahead(IrWasmJump *entries, uint32_t mask) {
-    for (uint32_t i = 0; i < ir_wasm_jump_cells(mask); ++i) {
-        if (!(entries[i].reserved & (uint32_t)WASM_JUMP_AHEAD)) continue;
-        entries[i].pc = ir_wasm_jump_empty(i);
-        entries[i].function = 0, entries[i].reserved = WASM_JUMP_CLEARED;
-    }
-}
-
 void wasm_aot_jumps_forget_ahead(WasmAotJumps *j) {
     live_lock(j->owner);
-    if (j->ahead) entries_forget_ahead(j->entries, j->mask);
+    if (j->ahead) entries_forget(j->entries, j->mask, (uint32_t)WASM_JUMP_AHEAD);
 #ifdef __wasm_atomics__
-    if (j->mt_ahead) entries_forget_ahead(j->mt_entries, j->mt_mask);
-    j->mt_synced_gen = 0; // made again at the next chance: `count` no longer says whether it has them all
+    if (j->mt_ahead) {
+        entries_forget(j->mt_entries, j->mt_mask, (uint32_t)WASM_JUMP_AHEAD);
+        j->mt_stale = 1;
+    }
 #endif
     j->count -= j->ahead;
     j->ahead = j->mt_ahead = 0;
@@ -552,6 +582,13 @@ static void live_reclaim(WasmAotGlobalCache *gc, uint64_t need) {
             WasmAotLiveMod *m = t->entries[i].function ? live_owner(sorted, n, t->entries[i].function) : NULL;
             if (m) m->mark = LIVE_NAMED;
         }
+#ifdef __wasm_atomics__
+        // What replaced a block here may not have gone where the other workers look yet.
+        for (uint32_t i = 0; t->mt_entries && i < ir_wasm_jump_cells(t->mt_mask); ++i) {
+            WasmAotLiveMod *m = t->mt_entries[i].function ? live_owner(sorted, n, t->mt_entries[i].function) : NULL;
+            if (m) m->mark = LIVE_NAMED;
+        }
+#endif
     }
     uint64_t kept = 0, target = live->budget - live->budget / 4;
     for (uint32_t i = 0; i < n; ++i)
@@ -621,48 +658,73 @@ static void live_reclaim(WasmAotGlobalCache *gc, uint64_t need) {
 }
 
 #ifdef __wasm_atomics__
+static uint32_t entry_gen(const IrWasmJump *e) {
+    return e->reserved & (uint32_t)WASM_JUMP_AHEAD ? 0 : e->reserved; // an image's: every worker's table has it
+}
+
+// The other workers' table of `j` as a new array of `entries`, what `min_ack` allows of it.
+static void mirror_make(WasmAotGlobalCache *gc, WasmAotJumps *j, uint32_t min_ack) {
+    IrWasmJump *made = entries_new(j->mask);
+    if (!made) return;
+    uint32_t ahead = 0;
+    for (uint32_t i = 0; i < ir_wasm_jump_cells(j->mask); ++i) {
+        const IrWasmJump *e = &j->entries[i];
+        if (!e->function || entry_gen(e) > min_ack) continue;
+        made[i] = *e;
+        ahead += (e->reserved & (uint32_t)WASM_JUMP_AHEAD) != 0;
+    }
+    IrWasmJump *old = j->mt_entries;
+    j->mt_mask = j->mask;
+    atomic_store_explicit(&j->mt_entries, made, memory_order_release);
+    jumps_retire(gc, old);
+    j->mt_ahead = ahead;
+    j->mt_stale = 0;
+    // What it could not have yet comes as it is acknowledged.
+    j->fresh_count = 0;
+    for (uint32_t i = 0; i < ir_wasm_jump_cells(j->mask); ++i)
+        if (j->entries[i].function && entry_gen(&j->entries[i]) > min_ack) jumps_fresh(j, &j->entries[i].pc, 1);
+}
+
+// The blocks of `j->fresh` that `min_ack` allows, into the array as it is read.
+static void mirror_follow(WasmAotJumps *j, uint32_t min_ack) {
+    uint32_t left = 0;
+    for (uint32_t i = 0; i < j->fresh_count && !j->mt_stale; ++i) {
+        const uint64_t pc = j->fresh[i];
+        const IrWasmJump *e = ir_wasm_jump_find(j->entries, j->mask, pc);
+        if (!e) continue;
+        if (entry_gen(e) > min_ack) {
+            j->fresh[left++] = pc;
+            continue;
+        }
+        IrWasmJump *there = ir_wasm_jump_find(j->mt_entries, j->mt_mask, pc);
+        // The same block in another module: only its function is another. An image's stays: its
+        // pc_delta goes with it, and it runs as well.
+        if (there && !(there->reserved & (uint32_t)WASM_JUMP_AHEAD) && !e->pc_delta) {
+            there->reserved = e->reserved;
+            __atomic_store_n(&there->function, e->function, __ATOMIC_RELEASE);
+        } else if (!there && !entries_name(j->mt_entries, j->mt_mask, *e)) j->mt_stale = 1;
+    }
+    j->fresh_count = left;
+}
+
 void wasm_aot_live_sync_mt(WasmAotGlobalCache *gc, uint32_t min_ack) {
     if (!gc || !min_ack) return;
+    int again = 0;
     live_lock(gc);
-    int need_any = 0;
     for (WasmAotJumps *t = gc->live.tables; t; t = t->owner_next) {
         if (!t->entries || !t->count) continue;
-        if (!t->mt_entries || t->mt_synced_gen != min_ack ||
-            t->mt_synced_count != t->count || t->mt_synced_alloc != t->alloc_gen) {
-            need_any = 1;
-            break;
-        }
+        if (!t->mt_entries) mirror_make(gc, t, min_ack); // nobody reads what was not there
+        else if (t->fresh_count && !t->mt_stale) mirror_follow(t, min_ack);
+        again |= t->mt_entries && (t->mt_stale || t->mt_mask != t->mask);
     }
     live_unlock(gc);
-    if (!need_any) return;
+    if (!again) return;
     // Lock order: mt_quiesce -> live_lock (helpers take mt_live_active -> mm_read, and
     // munmap/mprotect take mm_write -> live_lock, so quiescing before live_lock prevents cycles).
     if (gc->live.mt_quiesce_begin) gc->live.mt_quiesce_begin();
     live_lock(gc);
-    for (WasmAotJumps *t = gc->live.tables; t; t = t->owner_next) {
-        if (!t->entries || !t->count) continue;
-        if (t->mt_entries && t->mt_synced_gen == min_ack &&
-            t->mt_synced_count == t->count && t->mt_synced_alloc == t->alloc_gen)
-            continue;
-        if (!t->mt_entries || t->mt_mask != t->mask) {
-            IrWasmJump *nj = entries_new(t->mask);
-            if (!nj) continue;
-            IrWasmJump *old = t->mt_entries;
-            t->mt_entries = nj;
-            t->mt_mask = t->mask;
-            jumps_retire(gc, old);
-        }
-        t->mt_ahead = 0;
-        for (uint32_t i = 0; i < ir_wasm_jump_cells(t->mask); ++i) {
-            IrWasmJump e = t->entries[i];
-            int known = e.function && (e.reserved & ~(uint32_t)WASM_JUMP_AHEAD) <= min_ack;
-            t->mt_ahead += known && (e.reserved & (uint32_t)WASM_JUMP_AHEAD);
-            t->mt_entries[i] = known ? e : (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
-        }
-        t->mt_synced_gen = min_ack;
-        t->mt_synced_count = t->count;
-        t->mt_synced_alloc = t->alloc_gen;
-    }
+    for (WasmAotJumps *t = gc->live.tables; t; t = t->owner_next)
+        if (t->entries && t->count && t->mt_entries && (t->mt_stale || t->mt_mask != t->mask)) mirror_make(gc, t, min_ack);
     live_unlock(gc);
     if (gc->live.mt_quiesce_end) gc->live.mt_quiesce_end();
 }

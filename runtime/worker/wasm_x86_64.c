@@ -380,7 +380,7 @@ static struct {
         _Atomic uint32_t ready[64];
         uint64_t serial[64];
         uint64_t pc[64];
-        uint8_t compat[64];
+        uint8_t compat[64], flush[64];
     } mt_jit_req;
     _Atomic uint32_t preempt[MAX_WASM_WORKERS];
     uint64_t processes_made; // for WasmProcess.serial
@@ -2676,6 +2676,27 @@ static uint64_t aot_as_of(const WasmProcess *self) {
            atomic_load_explicit(&self->aot_changes, memory_order_acquire);
 }
 
+#ifdef __wasm_atomics__
+// Worker 0 alone makes code and binds images: another asks it to look at the block at `pc`, and to
+// make what waits for company as well (`flush`). 0: the queue is full, nothing was asked.
+static int ask_home_for_code(const WasmProcess *self, uint64_t pc, int compat, int flush) {
+    uint32_t tail = atomic_load_explicit(&worker.mt_jit_req.tail, memory_order_relaxed);
+    do {
+        if (tail - atomic_load_explicit(&worker.mt_jit_req.head, memory_order_acquire) >= 64u) return 0;
+    } while (!atomic_compare_exchange_weak_explicit(&worker.mt_jit_req.tail, &tail, tail + 1u, memory_order_acq_rel,
+                                                    memory_order_relaxed));
+    uint32_t slot = tail & 63u;
+    worker.mt_jit_req.serial[slot] = self->serial;
+    worker.mt_jit_req.pc[slot] = pc;
+    worker.mt_jit_req.compat[slot] = (uint8_t)compat;
+    worker.mt_jit_req.flush[slot] = (uint8_t)flush;
+    atomic_store_explicit(&worker.mt_jit_req.ready[slot], 1u, memory_order_release);
+    // The first of what waits brings it from what it does; the others are taken with that one.
+    if (tail == atomic_load_explicit(&worker.mt_jit_req.head, memory_order_acquire)) wasm_home_wanted();
+    return 1;
+}
+#endif
+
 // The table's function of an image's block at `pc`, or 0: none, or not loaded yet.
 static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_t *delta_out) {
     WasmCode *code = &self->code[compat];
@@ -2721,16 +2742,7 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_
             uint64_t req_key = (self->serial << 40) ^ (pc >> 16) ^ ((uint64_t)compat << 63);
             if (req_key != last_aot_req_key) {
                 last_aot_req_key = req_key;
-                uint32_t tail = atomic_load_explicit(&worker.mt_jit_req.tail, memory_order_relaxed);
-                uint32_t head = atomic_load_explicit(&worker.mt_jit_req.head, memory_order_acquire);
-                if (tail - head < 64u &&
-                    atomic_compare_exchange_strong_explicit(&worker.mt_jit_req.tail, &tail, tail + 1u,
-                                                            memory_order_acq_rel, memory_order_relaxed)) {
-                    worker.mt_jit_req.serial[tail & 63u] = self->serial;
-                    worker.mt_jit_req.pc[tail & 63u] = pc;
-                    worker.mt_jit_req.compat[tail & 63u] = (uint8_t)compat;
-                    atomic_store_explicit(&worker.mt_jit_req.ready[tail & 63u], 1u, memory_order_release);
-                }
+                (void)ask_home_for_code(self, pc, compat, 0);
             }
         }
 #endif
@@ -2924,7 +2936,10 @@ static void prepare_context(WasmThread *t, void *state) {
 // while worker 0 changes that, the images' alone.
 static const IrWasmJump *code_table(const WasmCode *code, int live, uint32_t *mask) {
 #ifdef __wasm_atomics__
-    if (tls_worker_id != 0 && live && code->live_jumps.mt_entries) return *mask = code->live_jumps.mt_mask, code->live_jumps.mt_entries;
+    if (tls_worker_id != 0 && live) {
+        const IrWasmJump *entries = atomic_load_explicit(&code->live_jumps.mt_entries, memory_order_acquire);
+        if (entries) return *mask = code->live_jumps.mt_mask, entries;
+    }
 #else
     (void)live;
 #endif
@@ -4282,7 +4297,8 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 }
                 if (t->ifunc_ret_pc) chain_fuel = 1;
             }
-            int live_eligible = live_jit() && tls_worker_id == 0;
+            // What is interpreted on any worker is counted; of the other ISA's only here (mt_jit_drain_requests).
+            int live_eligible = live_jit() && (tls_worker_id == 0 || !a64);
             if (live_eligible && chain_fuel > WASM_AOT_CHAIN)
                 chain_fuel = WASM_AOT_CHAIN;
             uint64_t path[WASM_AOT_CHAIN];
@@ -4302,31 +4318,18 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 uint64_t hit_serial = cache_owner(self, compat) ^ ((uint64_t)made->live_jumps.alloc_gen << 24);
                 wasm_aot_record_path(&worker.live_hits, hit_serial, path, ran, &exit);
                 int action = wasm_aot_visit(&made->live_aot, &worker.live_hits, hit_serial, pc, a64 ? process_cross(self)->align_shift : 0u, ran);
+#ifdef __wasm_atomics__
+                if (action != WASM_JIT_WAIT && tls_worker_id != 0) {
+                    if (!ask_home_for_code(self, pc, compat, action == WASM_JIT_FLUSH))
+                        wasm_aot_hit_unasked(&worker.live_hits, hit_serial, pc, 0);
+                } else
+#endif
                 if (action != WASM_JIT_WAIT) {
                     WasmAotLiftOps ops = a64 ? cross_live_lift_ops(process_cross(self)) : x86_live_lift_ops[compat];
                     wasm_aot_live_compile_hot(&made->live_jumps, &made->live_aot, &worker.live_gcache, self, &ops,
                                               &worker.live_hits, hit_serial, pc, action == WASM_JIT_FLUSH, &aot.loaded, NULL);
                 }
             }
-#ifdef __wasm_atomics__
-            else if (tls_worker_id != 0 && live_jit() && !a64 && !kind) {
-                static _Thread_local uint8_t helper_jit_hits[256];
-                uint8_t *hc = &helper_jit_hits[(pc >> 2) & 255u];
-                if (++(*hc) >= 16u) {
-                    *hc = 0;
-                    uint32_t tail = atomic_load_explicit(&worker.mt_jit_req.tail, memory_order_relaxed);
-                    uint32_t head = atomic_load_explicit(&worker.mt_jit_req.head, memory_order_acquire);
-                    if (tail - head < 64u &&
-                        atomic_compare_exchange_strong_explicit(&worker.mt_jit_req.tail, &tail, tail + 1u,
-                                                                memory_order_acq_rel, memory_order_relaxed)) {
-                        worker.mt_jit_req.serial[tail & 63u] = self->serial;
-                        worker.mt_jit_req.pc[tail & 63u] = pc;
-                        worker.mt_jit_req.compat[tail & 63u] = (uint8_t)compat;
-                        atomic_store_explicit(&worker.mt_jit_req.ready[tail & 63u], 1u, memory_order_release);
-                    }
-                }
-            }
-#endif
             if (!a64 && tls_worker_id == 0 && aot.record && kind == 0 && exit.kind == IR_EXIT_JUMP && ran == 1 &&
                 code->block->term.kind == IR_TERM_JUMP_IND && code->block->term.hint != IR_HINT_RETURN) {
                 aot_mt_lock();
@@ -7133,13 +7136,15 @@ static void mt_jit_drain_requests(void) {
     uint32_t head = atomic_load_explicit(&worker.mt_jit_req.head, memory_order_relaxed);
     uint32_t tail = atomic_load_explicit(&worker.mt_jit_req.tail, memory_order_acquire);
     if (head == tail) return;
-    uint32_t budget = 4;
-    while (head != tail && budget--) {
+    // Whoever asked interprets until it is done, and so does what worker 0 itself would run now wait.
+    enum { DRAIN_NS = 2 * 1000 * 1000 };
+    const int64_t until = kernel_clock_monotonic_ns() + DRAIN_NS;
+    while (head != tail && kernel_clock_monotonic_ns() < until) {
         uint32_t slot = head & 63u;
         if (!atomic_load_explicit(&worker.mt_jit_req.ready[slot], memory_order_acquire)) break;
         uint64_t ser = worker.mt_jit_req.serial[slot];
         uint64_t pc = worker.mt_jit_req.pc[slot];
-        int compat = worker.mt_jit_req.compat[slot];
+        int compat = worker.mt_jit_req.compat[slot], flush = worker.mt_jit_req.flush[slot];
         atomic_store_explicit(&worker.mt_jit_req.ready[slot], 0u, memory_order_release);
         ++head;
         atomic_store_explicit(&worker.mt_jit_req.head, head, memory_order_release);
@@ -7165,7 +7170,7 @@ static void mt_jit_drain_requests(void) {
         uint64_t hit_serial = cache_owner(p, compat) ^ ((uint64_t)code->live_jumps.alloc_gen << 24);
         wasm_guest_enter(&p->quiesce);
         wasm_aot_live_compile_hot(&code->live_jumps, &code->live_aot, &worker.live_gcache, p, &x86_live_lift_ops[compat],
-                                  &worker.live_hits, hit_serial, pc, 0, &aot.loaded, NULL);
+                                  &worker.live_hits, hit_serial, pc, flush, &aot.loaded, NULL);
         wasm_guest_leave(&p->quiesce);
     }
 #endif

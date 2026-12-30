@@ -46,6 +46,9 @@ The first public development line. Everything below is new to users of this repo
 - On hosts with a scheduler of their own (WebAssembly on several workers, Hypervisor.framework), a thread
   that gives its turn up over and over with no other to take it leaves its CPU to the machine's other
   work for 50 us at a time (`runtime/refactor/36-scheduler.md`).
+- On several workers in WebAssembly, the code made for a program reaches the other workers block by
+  block. The first worker copied every process's whole table for each piece it made, with the others
+  stopped, which took a tenth of its time while a large program started.
 - On several workers in WebAssembly, a program no longer ends now and then with `null function` as it
   starts: the table other workers look compiled code up in kept blocks of images that had gone.
 - Guests may use RDFSBASE, WRFSBASE, RDGSBASE and WRGSBASE on every named x86-64 CPU baseline, whatever
