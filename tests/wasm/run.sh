@@ -622,11 +622,13 @@ for seed in 1 2; do
         compat_fuzz "seed=$seed" count=200 isa=avx2 defined skip=int80,tf,xsave,smc hot=40
 done
 # Ahead of time: the image alone (jit=off makes no code while it runs) must run the cases' loops.
+# Its modules arrive while the program runs, which the interpreter does until then: a slice or two of
+# 16384 blocks, more on a busy machine, of the about 477000 there are.
 compat32 'a profile' "--aot-profile $out/aot/compat32.profile" '--debug aot-profile' compat
 build_image compat32 "$out/compat32"
 compat32 'ahead of time' "--aot $out/aot/compat32.idx" '--debug aot=stats --debug jit=off' compat
 if grep -q ' compat$' "$out/aot/compat32.profile" &&
-    awk '/^vmia: aot: / { ok = $3 > 20 * $10 } END { exit !ok }' "$out/compat32.err"; then
+    awk '/^vmia: aot: / { ok = $3 > 5 * $10 } END { exit !ok }' "$out/compat32.err"; then
     sed -n 's/^vmia: aot: \([0-9]* .* interpreter\).*/wasm: 32-bit code:   \1/p' "$out/compat32.err"
 else
     printf '%s\n' 'wasm: 32-bit code: the image made ahead of time did not run it'
