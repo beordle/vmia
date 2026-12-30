@@ -132,8 +132,15 @@ int main(void) {
     siginfo_t info;
     if (waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT)) return perror("waitid"), 1;
     snprintf(path, sizeof path, "/proc/%d/syscall", child);
-    text[0] = 0;
-    if (!read_file(path, text, sizeof text) && strcmp(text, "-1 0x0 0x0\n") && strcmp(text, "running\n")) {
+    // The parent hears of the exit before the child has left the CPU: until then its stack, with the
+    // exit_group it is in, is still there.
+    int settled = 0;
+    for (int tries = 0; !settled && tries < 1000; ++tries) {
+        if (tries) usleep(1000);
+        text[0] = 0;
+        settled = read_file(path, text, sizeof text) || !strcmp(text, "-1 0x0 0x0\n") || !strcmp(text, "running\n");
+    }
+    if (!settled) {
         printf("proc_syscall: a zombie's says \"%s\"\n", text);
         failed = 1;
     }
