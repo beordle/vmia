@@ -861,7 +861,8 @@ static int darwin_stat_fill(KernelTask *task, const GuestMemory *memory, const u
             st = (KernelStat){.mode = st.mode & 07777, .uid = st.uid, .gid = st.gid, .size = st.size};
         }
         if (!error && !st.dev) mount = darwin_file_mount(files, guest_file_resource(file));
-        if (!error) (void)kernel_files_describe_file(files, guest_file_resource(file), stat_path, sizeof(stat_path));
+        if (!error && ((st.mode & 0170000u) == 0100000u || (st.mode & 0170000u) == 0040000u))
+            (void)kernel_files_describe_file(files, guest_file_resource(file), stat_path, sizeof(stat_path));
         guest_file_release(file);
     } else if (syscall == 469 || syscall == 470) { // fstatat, fstatat64
         enum {
@@ -880,19 +881,29 @@ static int darwin_stat_fill(KernelTask *task, const GuestMemory *memory, const u
             if (!file) return -LINUX_EBADF;
             error = kernel_file_stat(file, &st);
             if (!error && !st.dev) mount = darwin_file_mount(files, guest_file_resource(file));
-            if (!error) (void)kernel_files_describe_file(files, guest_file_resource(file), stat_path, sizeof(stat_path));
+            if (!error && ((st.mode & 0170000u) == 0100000u || (st.mode & 0170000u) == 0040000u))
+                (void)kernel_files_describe_file(files, guest_file_resource(file), stat_path, sizeof(stat_path));
             guest_file_release(file);
         } else {
             unsigned flags = (args[3] & (DARWIN_AT_SYMLINK_NOFOLLOW | DARWIN_AT_SYMLINK_NOFOLLOW_ANY))
                              ? KERNEL_AT_SYMLINK_NOFOLLOW : 0;
-            if (dirfd == KERNEL_AT_FDCWD) (void)guest_copy_string(memory, args[1], stat_path, sizeof(stat_path));
-            error = kernel_files_stat_at(files, memory, dirfd, args[1], flags, &st, &mount);
+            error = guest_copy_string(memory, args[1], stat_path, sizeof(stat_path));
+            if (!error) {
+                char walk_path[KERNEL_PATH_MAX];
+                memcpy(walk_path, stat_path, strlen(stat_path) + 1);
+                error = kernel_files_stat_named(files, dirfd, walk_path, flags, &st, &mount, NULL, 0);
+            }
+            if (dirfd != KERNEL_AT_FDCWD) stat_path[0] = '\0';
         }
         output = args[2];
     } else {
         unsigned flags = syscall == 340 ? KERNEL_AT_SYMLINK_NOFOLLOW : 0;
-        (void)guest_copy_string(memory, args[0], stat_path, sizeof(stat_path));
-        error = kernel_files_stat_at(files, memory, KERNEL_AT_FDCWD, args[0], flags, &st, &mount);
+        error = guest_copy_string(memory, args[0], stat_path, sizeof(stat_path));
+        if (!error) {
+            char walk_path[KERNEL_PATH_MAX];
+            memcpy(walk_path, stat_path, strlen(stat_path) + 1);
+            error = kernel_files_stat_named(files, KERNEL_AT_FDCWD, walk_path, flags, &st, &mount, NULL, 0);
+        }
     }
     if (error) return error;
     darwin_volume_identity(&st, mount);

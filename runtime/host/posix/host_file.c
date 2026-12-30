@@ -795,7 +795,11 @@ ssize_t host_owner_attribute(int dir, const char *name, int nofollow, HostOwnerO
         int failed = itself ? fstat(dir, value) : fstatat(dir, name, value, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
         return failed ? -1 : (ssize_t)sizeof(struct stat);
     }
-    if (itself) {
+    if (itself
+#ifdef __linux__
+        && !nofollow // O_PATH directory fds (nofollow=1) always fail fgetxattr with EBADF
+#endif
+    ) {
         // An O_PATH descriptor (EBADF) and a lent permission take the path way below.
         ssize_t result = fd_attribute(dir, op, value, size);
         if (result >= 0 || (errno != EBADF && errno != EACCES)) return result;
@@ -881,7 +885,11 @@ ssize_t host_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperat
         ssize_t result = fd_xattr(dir, op, attribute, value, size, host_flags);
         return op == KXATTR_SET || op == KXATTR_REMOVE ? (result ? -1 : 0) : result;
     }
-    if (!strcmp(name, ".")) {
+    if (!strcmp(name, ".")
+#ifdef __linux__
+        && !nofollow // O_PATH descriptors (nofollow=1) always fail fgetxattr with EBADF
+#endif
+    ) {
         // An O_PATH descriptor (EBADF) takes the path way below.
         ssize_t result = fd_xattr(dir, op, attribute, value, size, host_flags);
         if (result >= 0 || errno != EBADF) return op == KXATTR_SET || op == KXATTR_REMOVE ? (result ? -1 : 0) : result;
@@ -909,6 +917,18 @@ ssize_t host_file_internal_xattr(int fd, KernelXattrOperation op, const char *at
         return internal_xattr_broker(fd, op, attribute, value, size);
     }
     return host_xattr_at(fd, ".", 0, op, attribute, value, size, 0);
+}
+
+ssize_t host_file_internal_xattr_opath(int fd, KernelXattrOperation op, const char *attribute, void *value,
+                                       size_t size) {
+    if (host_file_caged) {
+        if (!internal_xattr_broker) {
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+        return internal_xattr_broker(fd, op, attribute, value, size);
+    }
+    return host_xattr_at(fd, ".", 1, op, attribute, value, size, 0);
 }
 
 // The owner calls, made where this process may: by itself, or by the broker for a caged worker,

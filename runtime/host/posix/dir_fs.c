@@ -431,7 +431,7 @@ static ssize_t fd_getxattr(int fd, const char *attr, void *value, size_t size) {
 #ifdef __APPLE__
     return fgetxattr(fd, attr, value, size, 0, 0);
 #else
-    return host_file_internal_xattr(fd, KXATTR_GET, attr, value, size);
+    return host_file_internal_xattr_opath(fd, KXATTR_GET, attr, value, size);
 #endif
 }
 
@@ -439,7 +439,7 @@ static int fd_setxattr(int fd, const char *attr, const void *value, size_t size)
 #ifdef __APPLE__
     return fsetxattr(fd, attr, value, size, 0, 0);
 #else
-    return host_file_internal_xattr(fd, KXATTR_SET, attr, (void *)value, size) < 0 ? -1 : 0;
+    return host_file_internal_xattr_opath(fd, KXATTR_SET, attr, (void *)value, size) < 0 ? -1 : 0;
 #endif
 }
 
@@ -447,7 +447,7 @@ static int fd_removexattr(int fd, const char *attr) {
 #ifdef __APPLE__
     return fremovexattr(fd, attr, 0);
 #else
-    return host_file_internal_xattr(fd, KXATTR_REMOVE, attr, NULL, 0) < 0 ? -1 : 0;
+    return host_file_internal_xattr_opath(fd, KXATTR_REMOVE, attr, NULL, 0) < 0 ? -1 : 0;
 #endif
 }
 
@@ -566,8 +566,8 @@ static int fs_lookup_identity(void *opaque, KernelFsNode dir, const char *name, 
 static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
     int error = fs_lookup_identity(opaque, dir, name, out, child);
 #if defined(__APPLE__) || defined(__linux__)
-    if (!error && ((DirFs *)opaque)->confined && (S_ISDIR(out->mode) || S_ISREG(out->mode))) {
-        if (child && S_ISDIR(out->mode)) apply_dir_flags_fd((int)child->handle, out);
+    if (!error && ((DirFs *)opaque)->confined && S_ISDIR(out->mode)) {
+        if (child) apply_dir_flags_fd((int)child->handle, out);
         else apply_dir_flags_at((int)dir.handle, name, 1, out->mode, out);
     }
 #endif
@@ -876,7 +876,7 @@ static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollo
         host_stat_to_kernel(&status, out);
         if (status.st_uid == cached_host_uid()) host_owner_apply_at(walk_top(&walk), walk.name, walk.nofollow, out);
 #if defined(__APPLE__) || defined(__linux__)
-        if (fs->confined && (S_ISDIR(status.st_mode) || S_ISREG(status.st_mode)))
+        if (fs->confined && S_ISDIR(status.st_mode))
             apply_dir_flags_at(walk_top(&walk), walk.name, walk.nofollow, (uint32_t)status.st_mode, out);
 #endif
     }
