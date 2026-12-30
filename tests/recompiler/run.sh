@@ -202,6 +202,9 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             grep -q '^struct s[0-9]* \*f_[0-9a-f]*(.*) {$' "$dir/reading.c" && grep -q '^ *return r_[a-z0-9_]*;$' "$dir/reading.c" &&
                 grep -q '^ *r_[a-z0-9_]* = f_[0-9a-f]*(' "$dir/reading.c" ||
                 { echo "recompiler: the reading form has no function declared to return a structure's address" >&2; exit 1; }
+            # Nothing is written after a call that does not return.
+            grep -q '^ *rc_never();$' "$dir/reading.c" ||
+                { echo "recompiler: the reading form goes on after a call that does not return" >&2; exit 1; }
 # A value that is a structure's address is declared as one, and its fields are read through it.
             grep -q '^ *struct s[0-9]* \*const v[0-9]* = S[0-9]*(.*);$' "$dir/reading.c" && grep -q '[ (]v[0-9]*->f_[0-9a-f]*' "$dir/reading.c" ||
                 { echo "recompiler: the reading form declares no value as a structure's address" >&2; exit 1; }

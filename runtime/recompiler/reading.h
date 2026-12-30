@@ -45,6 +45,8 @@ IrV128 rc_entry_v128(uint32_t offset);
 uint64_t rc_call(uint64_t pc, ...); // a call by address: what it is read to take, and its result
 uint64_t rc_stack(unsigned n);     // the n-th word on the stack at a call, where the frame is not known
 uint64_t rc_jump(uint64_t pc);
+// Where a call that does not return would return to: nothing is written from there on.
+_Noreturn void rc_never(void);
 IrV128 rc_jump_vector(uint64_t pc);
 void rc_syscall(void);
 // A helper of the guest's front end, by its name, and its three operands (what it reads and

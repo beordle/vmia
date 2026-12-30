@@ -1019,6 +1019,10 @@ static void statements(Ctx *c, uint8_t *folded, uint32_t *room);
 static void jump(const Ctx *c, uint64_t pc, int end) {
     RcGo how = rc_structure_go(c->structure, c->bi, rc_func_block_index(c->f, pc), c->reading);
     if (how == RC_GO_ON && end) return;
+    if (how == RC_GO_NEVER) { // after a call that does not return
+        fputs("rc_never();", c->out);
+        return;
+    }
     if (how == RC_GO_COPY) { // the block at pc, here
         Ctx d = *c;
         d.bi = rc_func_block_index(c->f, pc);
@@ -2315,6 +2319,9 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
             for (uint32_t k = 0; k < b->nops; ++k)
                 statements += c.values->ssa.live[c.values->ssa.base[i] + k] && (b->ops[k].ty == IR_VOID || b->ops[k].op == IR_LOAD);
             copied[i] = (uint8_t)((statements <= RC_COPY_STATEMENTS) | (statements <= RC_COPY_THROUGH) << 1);
+            // To be read: what only a call that does not return would get to if it returned is other
+            // code, the next function's as a rule, and is not written (a reading: stack.h, RC_SP_WEAK).
+            if (e->reading && c.own && c.own->in && c.own->in[i].kind == RC_SP_WEAK) copied[i] |= 4;
         }
         int failed = rc_structure_build(&structure, f, copied);
         free(copied);

@@ -47,6 +47,8 @@ typedef struct RcStructure {
     // or does nothing but jump on to one other block (2): then whoever jumps to it goes on to that
     // block, and that is what the order and the scopes are made for. Its own place is after all
     // others, in no scope: where a jump by address finds it.
+    // 3: the caller said the block is never got to (bit 2 of its `copied`): it is not written, no
+    // way to it or from it is part of the structure, and a jump to it is RC_GO_NEVER.
     uint8_t *copied;
     // By block: it is a case of the switch around it: a block the switch's jump by address was seen
     // to go to (RC_EDGE_SEEN).
@@ -64,7 +66,7 @@ void rc_structure_destroy(RcStructure *s);
 // How the end of block `from` gets to block `to`, as the text has it: by going on (nothing is
 // written), by `continue` or `break` of the innermost loop around `from`, by a goto, or by the
 // block `to` written there once more (RcStructure.copied).
-typedef enum { RC_GO_ON, RC_GO_CONTINUE, RC_GO_BREAK, RC_GO_GOTO, RC_GO_COPY } RcGo;
+typedef enum { RC_GO_ON, RC_GO_CONTINUE, RC_GO_BREAK, RC_GO_GOTO, RC_GO_COPY, RC_GO_NEVER } RcGo;
 // `switches`: whether switches are written (a `break` inside one is the switch's); they are a
 // reading, since the code that runs leaves the function at a jump by address.
 RcGo rc_structure_go(const RcStructure *s, uint32_t from, uint32_t to, int switches);

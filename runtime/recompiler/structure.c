@@ -264,6 +264,10 @@ int rc_structure_build(RcStructure *s, const RcFunc *f, const uint8_t *copied) {
         // Only ends of blocks and exits go to it, two or more: and it ends the function's run
         // (1), or does nothing but go on to one other block (2).
         const IrTerm *t = &f->blocks[i]->term;
+        if ((copied[i] & 4) && i != entry) {
+            s->copied[i] = 3;
+            continue;
+        }
         int ok = i != entry && f->in[i + 1] - f->in[i] >= 2;
         for (uint32_t k = f->in[i]; ok && k < f->in[i + 1]; ++k)
             ok = ends_block(f->edges[f->by_to[k]].kind) || f->edges[f->by_to[k]].kind == RC_EDGE_EXIT_IF;
@@ -394,6 +398,7 @@ const RcScope *rc_structure_switch(const RcStructure *s, uint32_t block) {
 
 RcGo rc_structure_go(const RcStructure *s, uint32_t from_block, uint32_t to_block, int switches) {
     if (to_block >= s->f->nblocks) return RC_GO_GOTO;
+    if (s->copied[to_block] == 3) return RC_GO_NEVER;
     if (s->copied[to_block]) return RC_GO_COPY;
     uint32_t from = s->pos[from_block], to = s->pos[to_block];
     if (on(s, s->n, from, from + 1) == to) return RC_GO_ON;
