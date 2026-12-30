@@ -452,7 +452,7 @@ The first public development line. Everything below is new to users of this repo
   (`runtime/refactor/34-wasm.md`, section 4.0).
 - wasm32 programs use every page again that they unmapped. Beyond 256 separate free regions the pages were
   lost, so a program that allocates much, above all with several threads, grew until its memory was full.
-  Programs have to be linked again with the SDK (`runtime/refactor/54-native-wasm-guest.md`, section 2.10).
+  Programs have to be linked again with the SDK (`runtime/refactor/54-native-wasm-guest.md`, section 2.9).
 - In WebAssembly, the memory of a wasm32 program is given back when the instance ends, no longer only when the
   embedder lets go of the `Vmia` object.
 - macOS programs on Linux hosts: a system call that a signal handler runs at the end of returns to the program
