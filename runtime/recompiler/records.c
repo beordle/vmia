@@ -644,8 +644,9 @@ int rc_records_value(const RcRecords *r, size_t fi, RcValue v, uint32_t *layout)
     return *layout != UINT32_MAX;
 }
 
-void rc_records_declare(const RcRecords *r, FILE *out) {
+void rc_records_declare(const RcRecords *r, const uint8_t *used, FILE *out) {
     for (size_t l = 0; l < r->nlayouts; ++l) {
+        if (used && !used[l]) continue;
         const RcRecord *rec = &r->records[r->layouts[l]];
         int64_t end = 0;
         fprintf(out, "struct s%zu {\n", l);

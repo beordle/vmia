@@ -99,8 +99,9 @@ int rc_records_value(const RcRecords *r, size_t fi, RcValue v, uint32_t *layout)
 uint32_t rc_records_result(const RcRecords *r, size_t fi);
 
 // The layouts as C: `struct sN { ... }` with a member f_<place in hex> for each field and what lies
-// between them as bytes, and `SN(address)`, the address as one's.
-void rc_records_declare(const RcRecords *r, FILE *out);
+// between them as bytes, and `SN(address)`, the address as one's. `used`: by layout, whether to
+// declare it, or NULL for all.
+void rc_records_declare(const RcRecords *r, const uint8_t *used, FILE *out);
 
 // As text, a record a paragraph, then a line for each register a function takes that is an address
 // of one.

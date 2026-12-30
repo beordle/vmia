@@ -101,6 +101,11 @@ typedef struct RcEmitC {
     const struct RcGlobals *globals; // the reading form: the variables at constant addresses, or NULL
     const struct RcRecords *records; // the reading form: the records reached through addresses, or NULL
     size_t framed; // of the functions written in the reading form, those without a stack pointer
+    // The reading form: `out` is this text until the end, when the declarations it names are written
+    // to `held`, the caller's file, before it.
+    FILE *held;
+    char *text;
+    size_t text_size;
 } RcEmitC;
 
 void rc_emit_c_begin(RcEmitC *e, FILE *out, RcLevel level);

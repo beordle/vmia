@@ -1133,7 +1133,10 @@ void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *ty
     e->records = records;
     e->globals = globals;
     fputs("#include \"recompiler/reading.h\"\n\n", e->out);
-    if (records) rc_records_declare(records, e->out);
+    // The structures are declared once it is known which the text names (rc_emit_c_end).
+    FILE *text = open_memstream(&e->text, &e->text_size);
+    if (text) e->held = e->out, e->out = text;
+    else if (records) rc_records_declare(records, NULL, e->out);
     if (globals) rc_globals_declare(globals, e->out);
     for (size_t i = 0; i < stack->v->p->nfuncs; ++i) {
         signature(e->out, stack, e->types, e->records, i);
@@ -2614,6 +2617,23 @@ int rc_emit_c_end(RcEmitC *e) {
     FILE *out = e->out;
     if (e->reading) {
         int failed = e->failed || ferror(out);
+        if (e->held) { // the structures the text names, then the text
+            const struct RcRecords *r = e->records;
+            uint8_t *used = r && r->nlayouts ? calloc(r->nlayouts, 1) : NULL;
+            failed |= fclose(out) != 0 || (r && r->nlayouts && !used);
+            for (const char *t = e->text; used && t && *t; ++t) {
+                // `struct sN` and `SN(`
+                int cast = *t == 'S' && (t == e->text || !(isalnum((unsigned char)t[-1]) || t[-1] == '_'));
+                if (!cast && strncmp(t, "struct s", 8)) continue;
+                char *end;
+                unsigned long l = strtoul(t + (cast ? 1 : 8), &end, 10);
+                if (end != t + (cast ? 1 : 8) && l < r->nlayouts && (!cast || *end == '(')) used[l] = 1;
+            }
+            if (r && !failed) rc_records_declare(r, used, e->held);
+            if (!failed && e->text) failed |= fwrite(e->text, 1, e->text_size, e->held) != e->text_size;
+            failed |= ferror(e->held);
+            free(used), free(e->text);
+        }
         free(e->entries);
         memset(e, 0, sizeof *e);
         return failed ? -1 : 0;
