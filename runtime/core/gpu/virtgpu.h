@@ -33,8 +33,11 @@ void kernel_gpu_fence_signal(KernelGpu *gpu);
 
 // Snapshot restoration of a GPU render-node descriptor (KERNEL_SNAPSHOT_FILE_GPU).
 extern const KernelSnapshotFileKind kernel_gpu_snapshot_kind;
-// Recreates or adopts a virtio-gpu resource backing by id during snapshot restore, returning its
-// mappable host_memory handle so shared guest mappings (e.g. GLES reply blob) bind to the same memory.
+// Why a snapshot cannot hold the render node's file or exported buffer `file` ("draws with virgl",
+// what a sentence that names the descriptor goes on with), or NULL: it can, or it is neither.
+const char *kernel_gpu_snapshot_refusal(const GuestFdResource *file);
+// The memory object behind resource `res_id` of a snapshot, `size` bytes at least, for a mapping of
+// it: the file that has the resource, restored before or after, finds the same one.
 int kernel_gpu_restore_backing(KernelGpu *gpu, uint32_t res_id, uint64_t size, int64_t *handle_out);
 
 // An open file of the render node; stat of the node.

@@ -64,6 +64,8 @@ struct drm_virtgpu_get_caps { uint32_t cap_set_id, cap_set_ver; uint64_t addr; u
 
 static struct {
     int contexts, attached, resources, destroyed;
+    HostGpuResource made; // the last resource
+    uint64_t made_size;
     uint32_t last_capset;
     unsigned char *backing[8];
     unsigned char seen; // the first byte of the backing in the last transfer to the host
@@ -72,6 +74,7 @@ static struct {
     uint32_t blob_context, blob_commands;
     uint64_t blob, blob_size;
     int refuses; // the next submission
+    int no_context;
 } fake;
 
 static int capset_info(void *ctx, uint32_t index, uint32_t *id, uint32_t *version, uint32_t *size) {
@@ -91,6 +94,7 @@ static int capset(void *ctx, uint32_t id, uint32_t version, void *out, uint32_t 
 }
 static int context_create(void *ctx, uint32_t context, uint32_t capset_id, const char *name) {
     (void)ctx, (void)context, (void)name;
+    if (fake.no_context) return -LINUX_EIO;
     fake.last_capset = capset_id;
     ++fake.contexts;
     return 0;
@@ -100,7 +104,8 @@ static void context_destroy(void *ctx, uint32_t context) {
     --fake.contexts;
 }
 static int resource_create(void *ctx, uint32_t resource, const HostGpuResource *info, void *backing, uint64_t size) {
-    (void)ctx, (void)info, (void)size;
+    (void)ctx;
+    fake.made = *info, fake.made_size = size;
     fake.backing[resource] = backing;
     ++fake.resources;
     return 0;
@@ -462,6 +467,174 @@ static void test_host_blob(void) {
     CHECK_EQ(guest_fd_close(&table, fd), 0);
 }
 
+// What the file `fd` is in a snapshot, into `buf`: what its hook returned.
+static int save_file(int fd, SnapshotBuffer *buf) {
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, snapshot_collect, buf);
+    snapshot_begin(&writer, SNAPSHOT_FILE, 0);
+    GuestFileDescription *file = guest_fd_acquire(&table, fd);
+    const GuestFdResource *resource = guest_file_resource(file);
+    int error = resource->ops->snapshot ? resource->ops->snapshot(resource->metadata, &writer) : -LINUX_ENOTSUP;
+    CHECK_EQ(kernel_gpu_snapshot_refusal(resource) != NULL, error == -LINUX_ENOTSUP);
+    guest_file_release(file);
+    if (error) snapshot_cancel(&writer);
+    else snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+    return error;
+}
+
+// The file of `buf`, whose record is of `version`, in the instance's GPU as it is now.
+static int restore_file(const SnapshotBuffer *buf, uint32_t version, GuestFdResource *out) {
+    SnapshotReader stream, reader = {0};
+    uint32_t type = 0, flags;
+    CHECK_EQ(snapshot_reader_init(&stream, buf->data, buf->size), 0);
+    CHECK_EQ(snapshot_next(&stream, &type, &flags, &reader), 1);
+    CHECK_EQ(snapshot_get_u32(&reader), KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_GPU, version));
+    KernelProcess process = {.instance = &instance};
+    KernelSnapshotRestore restore = {.process = &process};
+    return kernel_gpu_snapshot_kind.restore(&restore, version, &reader, out);
+}
+
+static uint32_t guest_blob(int fd, uint64_t size, uint32_t *resource) {
+    struct {
+        uint32_t blob_mem, blob_flags, bo_handle, res_handle;
+        uint64_t size;
+        uint32_t pad, cmd_size;
+        uint64_t cmd, blob_id;
+    } *blob = (void *)arena;
+    memset(blob, 0, sizeof(*blob));
+    blob->blob_mem = 1, blob->blob_flags = 1, blob->size = size;
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x4a, 48), blob), 0);
+    *resource = blob->res_handle;
+    return blob->bo_handle;
+}
+
+static void context_init(int fd, uint32_t capset_id) {
+    uint64_t *param = (void *)(arena + 0x200);
+    param[0] = 1, param[1] = capset_id;
+    struct { uint32_t count, pad; uint64_t params; } *init = (void *)arena;
+    init->count = 1, init->pad = 0, init->params = at(param);
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x4b, 16), init), 0);
+}
+
+// A GLES context's file in another instance: its context, buffers and handles again, each made once
+// and with what it was made with, also where a mapping of the buffer was restored first.
+static void test_snapshot_gles(void) {
+    KernelGpu *before = instance.gpu;
+    int fd = open_node();
+    context_init(fd, HOST_GPU_CAPSET_GLES);
+    uint32_t gone_resource, resource;
+    uint32_t gone = guest_blob(fd, 4096, &gone_resource), handle = guest_blob(fd, 5 * 4096, &resource);
+    struct drm_gem_close *close = (void *)arena;
+    *close = (struct drm_gem_close){.handle = gone};
+    CHECK_EQ(ioctl_fd(fd, GEM_CLOSE, close), 0);
+    SnapshotBuffer buf = {0};
+    CHECK_EQ(save_file(fd, &buf), 0);
+
+    for (int mapped_first = 0; mapped_first < 2; ++mapped_first) {
+        KernelGpu *fresh = instance.gpu = kernel_gpu_new(&backend);
+        int made = fake.resources, contexts = fake.contexts, attached = fake.attached, destroyed = fake.destroyed;
+        int64_t object = -1, again = -1;
+        if (mapped_first) { // of a part of it
+            CHECK_EQ(kernel_gpu_restore_backing(fresh, resource, 4096, &object), 0);
+            CHECK_EQ(fake.resources, made); // nothing says yet what it is
+        }
+        GuestFdResource file = {0};
+        CHECK_EQ(restore_file(&buf, 1, &file), 0);
+        CHECK_EQ(fake.resources, made + 1);
+        CHECK_EQ(fake.made_size, 5 * 4096);
+        CHECK_EQ(fake.made.width, 5 * 4096);
+        CHECK_EQ(fake.made.array_size, 1);
+        CHECK_EQ(fake.contexts, contexts + 1);
+        CHECK_EQ(fake.last_capset, HOST_GPU_CAPSET_GLES);
+        CHECK_EQ(fake.attached, attached + 1);
+        CHECK_EQ(kernel_gpu_restore_backing(fresh, resource, 5 * 4096, &again), 0);
+        if (mapped_first) CHECK_EQ(again, object);
+        int second = guest_fd_add(&table, file, 0);
+        CHECK(second >= 0);
+        struct drm_virtgpu_resource_info *info = (void *)arena;
+        *info = (struct drm_virtgpu_resource_info){.bo_handle = handle};
+        CHECK_EQ(ioctl_fd(second, RESOURCE_INFO, info), 0);
+        CHECK_EQ(info->res_handle, resource);
+        CHECK_EQ(info->size, 5 * 4096);
+        CHECK_EQ(info->blob_mem, 1);
+        *info = (struct drm_virtgpu_resource_info){.bo_handle = gone};
+        CHECK_EQ(ioctl_fd(second, RESOURCE_INFO, info), -LINUX_ENOENT);
+        // The handle is the only holder.
+        *close = (struct drm_gem_close){.handle = handle};
+        CHECK_EQ(ioctl_fd(second, GEM_CLOSE, close), 0);
+        CHECK_EQ(fake.destroyed, destroyed + 1);
+        CHECK_EQ(guest_fd_close(&table, second), 0);
+        CHECK_EQ(fake.contexts, contexts);
+        kernel_gpu_free(fresh);
+    }
+
+    // A backing no file claims was never the host's, and goes with the device.
+    KernelGpu *fresh = instance.gpu = kernel_gpu_new(&backend);
+    int destroyed = fake.destroyed;
+    CHECK_EQ(kernel_gpu_restore_backing(fresh, 3, 4096, NULL), 0);
+    CHECK_EQ(kernel_gpu_restore_backing(fresh, 0, 4096, NULL), -LINUX_EINVAL);
+    CHECK_EQ(kernel_gpu_restore_backing(fresh, 3, UINT64_MAX, NULL), -LINUX_EINVAL);
+    kernel_gpu_free(fresh);
+    CHECK_EQ(fake.destroyed, destroyed);
+
+    // Where the host makes no context of it, the restore fails and leaves nothing.
+    fresh = instance.gpu = kernel_gpu_new(&backend);
+    int contexts = fake.contexts;
+    GuestFdResource file = {0};
+    fake.no_context = 1;
+    CHECK_EQ(restore_file(&buf, 1, &file), -LINUX_EIO);
+    fake.no_context = 0;
+    CHECK_EQ(fake.contexts, contexts);
+    kernel_gpu_free(fresh);
+
+    free(buf.data);
+    instance.gpu = before;
+    CHECK_EQ(guest_fd_close(&table, fd), 0);
+}
+
+// What the host holds and nothing saves is said, not lost: a virgl context, a texture, an exported
+// buffer. A record an earlier version wrote of such a context comes back as a device that is gone.
+static void test_snapshot_refused(void) {
+    int fd = open_node();
+    SnapshotBuffer buf = {0};
+    context_init(fd, HOST_GPU_CAPSET_VIRGL2);
+    CHECK_EQ(save_file(fd, &buf), -LINUX_ENOTSUP);
+    CHECK_EQ(guest_fd_close(&table, fd), 0);
+    fd = open_node();
+    uint32_t handle = create(fd, 16, NULL);
+    CHECK_EQ(save_file(fd, &buf), -LINUX_ENOTSUP);
+    struct drm_prime_handle *prime = (void *)arena;
+    *prime = (struct drm_prime_handle){.handle = handle, .fd = -1};
+    CHECK_EQ(ioctl_fd(fd, PRIME_HANDLE_TO_FD, prime), 0);
+    int buffer = prime->fd;
+    CHECK_EQ(save_file(buffer, &buf), -LINUX_ENOTSUP);
+    CHECK_EQ(guest_fd_close(&table, buffer), 0);
+    CHECK_EQ(guest_fd_close(&table, fd), 0);
+    free(buf.data);
+
+    buf = (SnapshotBuffer){0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, snapshot_collect, &buf);
+    snapshot_begin(&writer, SNAPSHOT_FILE, 0);
+    snapshot_put_u32(&writer, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_GPU, 1));
+    const uint32_t record[] = {KOPEN_RDWR, 5, HOST_GPU_CAPSET_VIRGL2, 1, 1, 1, 4096, 0, 2, 1, 16, 1, 1, 2, 0};
+    for (size_t i = 0; i < sizeof(record) / sizeof(*record); ++i) snapshot_put_u32(&writer, record[i]);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+    int contexts = fake.contexts, made = fake.resources;
+    GuestFdResource file = {0};
+    CHECK_EQ(restore_file(&buf, 1, &file), 0);
+    free(buf.data);
+    CHECK_EQ(fake.contexts, contexts);
+    CHECK_EQ(fake.resources, made);
+    CHECK_EQ(file.ops->poll_mask(file.metadata), GUEST_EVENT_ERR | GUEST_EVENT_HUP);
+    int lost = guest_fd_add(&table, file, 0);
+    CHECK_EQ(guest_fd_close(&table, lost), 0);
+}
+
 static void test_hotplug_and_snapshot(void) {
     int fd = open_node();
     CHECK(fd >= 0);
@@ -544,6 +717,8 @@ int main(void) {
     uint32_t left = create(fd, 16, NULL); // a handle the file still has when it closes
     CHECK(left != 0);
     CHECK_EQ(guest_fd_close(&table, fd), 0);
+    test_snapshot_gles();
+    test_snapshot_refused();
     test_hotplug_and_snapshot();
     CHECK_EQ(fake.contexts, 0);
     CHECK_EQ(fake.resources, fake.destroyed);

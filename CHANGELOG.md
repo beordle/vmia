@@ -36,6 +36,9 @@ The first public development line. Everything below is new to users of this repo
   64 KiB copies about 25 times as fast as before. `REP MOVS` and `REP STOS`, in 32-bit and 64-bit code,
   move whole pages at once, wherever source and destination are
   (`runtime/refactor/61-regions.md`, section 10.7).
+- A snapshot of a program with a GPU context whose state it cannot hold yet (OpenGL through Mesa's
+  virgl driver, Vulkan) is refused and says so; it used to restore to an empty context, without a
+  word (`runtime/refactor/63-gpu-snapshot.md`).
 - In the browser page, a snapshot or a root file system that is loaded lazily (`?restore=`, `?lazyRoot=1`) is
   read ahead, several blocks at once, where the page has shared memory: a 316 MB session's restore over the
   Internet took 6 seconds instead of 125 (`runtime/refactor/43-lazy-snapshot-cos.md`, section 4.2). A restored

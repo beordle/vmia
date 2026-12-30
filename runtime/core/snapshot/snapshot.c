@@ -1950,6 +1950,9 @@ static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t inde
                         "descriptor %d (%s) is an AF_UNIX socket a snapshot cannot carry (descriptors in flight in "
                         "it, connections not yet accepted)",
                         fd, name);
+        const char *of_gpu = kernel_gpu_snapshot_refusal(file);
+        if (of_gpu)
+            return FAIL(save, -LINUX_ENOTSUP, "descriptor %d (%s) %s, which a snapshot does not hold yet", fd, name, of_gpu);
         return FAIL(save, error == -LINUX_ENOENT ? -LINUX_ENOTSUP : error, "descriptor %d (%s) cannot be saved", fd, name);
     }
     snapshot_end(out);
