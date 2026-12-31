@@ -177,7 +177,7 @@ static void end_file(CloudfsIndex *index) {
     index->run_count_at = 0;
 }
 
-void cloudfs_index_file(CloudfsIndex *index, const CloudfsFile *file, uint64_t keep) {
+void cloudfs_index_file(CloudfsIndex *index, const CloudfsFile *file) {
     end_file(index);
     ++index->files;
     put64(index, file->id);
@@ -187,7 +187,6 @@ void cloudfs_index_file(CloudfsIndex *index, const CloudfsFile *file, uint64_t k
     put32(index, file->modified_ns);
     put_bytes(index, file->attributes, file->attribute_bytes);
     put_bytes(index, file->target, file->target ? strlen(file->target) : 0);
-    put64(index, keep);
     index->run_count_at = index->size;
     put32(index, 0);
 }
@@ -222,6 +221,10 @@ void cloudfs_index_names(CloudfsIndex *index, const CloudfsName *names, size_t c
         put64(index, names[i].file);
         put_bytes(index, names[i].path, strlen(names[i].path));
     }
+}
+
+void cloudfs_index_set_next_file(CloudfsIndex *index, uint64_t next_file) {
+    if (!index->error) store64(index->bytes + 8, next_file);
 }
 
 int cloudfs_index_end(CloudfsIndex *index) {
@@ -301,7 +304,6 @@ static int apply_file(CloudfsImage *image, Reader *in) {
     int error = take_bytes(in, &read.attributes, &read.attribute_bytes);
     if (!error) error = take_bytes(in, &target, &target_bytes);
     read.target = (char *)target;
-    uint64_t keep = take64(in);
     uint32_t runs = take32(in);
     if (!error && (in->bad || !read.id)) error = -LINUX_EIO;
     size_t at = file_at(image, read.id);
@@ -327,8 +329,7 @@ static int apply_file(CloudfsImage *image, Reader *in) {
     free(file->target);
     *file = read;
     uint64_t blocks = file->size / CLOUDFS_BLOCK + (file->size % CLOUDFS_BLOCK != 0);
-    if (keep > blocks) keep = blocks;
-    if (keep < file->block_count) file->block_count = keep;
+    if (blocks < file->block_count) file->block_count = blocks;
     while (runs--) {
         uint64_t first = take64(in), pack = take64(in), offset = take64(in);
         uint32_t count = take32(in);

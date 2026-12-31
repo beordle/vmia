@@ -301,7 +301,7 @@ int cloudfs_remote_merge(CloudfsRemote *remote) {
         cloudfs_index_begin(&index, id, CLOUDFS_PACK_CHECKPOINT, image->next_file);
         for (size_t f = 0; !error && f < image->file_count; ++f) {
             const CloudfsFile *file = &image->files[f];
-            cloudfs_index_file(&index, file, 0);
+            cloudfs_index_file(&index, file);
             for (uint64_t block = 0; !error && block < file->block_count; ++block) {
                 CloudfsPlace place = file->places[block];
                 if (!place.pack) continue;

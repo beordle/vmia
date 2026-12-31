@@ -83,6 +83,7 @@
 
 #include "host/posix/record_file.h"
 #include "../host/linux/broker.h"
+#include "../host/linux/cloudfs.h"
 #include "../host/posix/control.h"
 #include "../host/posix/detach.h"
 #include "../host/linux/syscall_filter.h"
@@ -388,6 +389,7 @@ static struct {
         DirFs directory;
         KernelHostfs host;
         KernelIndexFs index;
+        LinuxCloudfs *cloudfs; // a cloudfs= mount's, in place of `directory`; NULL for the others
     } *volumes;
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
@@ -602,6 +604,7 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
             source.shared_no_write = 1;
         } else {
             source.writable = 1;
+            host_file_note_mapping(host);
         }
         source.object = kernel_object_host_file_key(&status);
     }
@@ -1446,6 +1449,26 @@ static void caller_nofile(uint64_t out[2]) {
     out[0] = files.rlim_cur == RLIM_INFINITY || files.rlim_cur > out[1] ? out[1] : files.rlim_cur;
 }
 
+// Opens the sessions of the cloudfs= mounts, before the broker's process and the guest's part.
+static void open_cloudfs(const RunSpec *spec) {
+    worker.volumes = spec->mount_count ? calloc(spec->mount_count, sizeof(*worker.volumes)) : NULL;
+    if (spec->mount_count && !worker.volumes) fail("cannot allocate the mounts");
+    for (size_t i = 0; i < spec->mount_count; ++i) {
+        if (!spec->mounts[i].cloudfs) continue;
+        // Its commits are made in the broker's process, which a window's instance does not have.
+        if (worker.multi) fail_setting("-v", "cloudfs= does not go with --debug window");
+        char message[PATH_MAX + 128];
+        worker.volumes[i].cloudfs = linux_cloudfs_open(spec->mounts[i].host, spec->mounts[i].cloudfs, message, sizeof(message));
+        if (!worker.volumes[i].cloudfs) fail_setting("-v", message);
+    }
+}
+
+// The host directory of mount `index` that the instance's processes work in.
+static const char *mount_directory(size_t index) {
+    const LinuxCloudfs *volume = worker.volumes[index].cloudfs;
+    return volume ? linux_cloudfs_directory(volume) : worker.spec->mounts[index].host;
+}
+
 static void open_instance(WorkerProcess *self) {
     uint64_t nofile[2];
     caller_nofile(nofile);
@@ -1480,7 +1503,7 @@ static void open_instance(WorkerProcess *self) {
                                                         spec->upper != NULL || spec->root_kind == RUN_ROOT_PACK);
         if (spec->upper && *spec->upper) linux_broker_add_mount(spec->upper, 0);
         for (size_t i = 0; i < spec->mount_count; ++i)
-            linux_broker_add_mount(spec->mounts[i].host, spec->mounts[i].read_only || spec->mounts[i].immutable);
+            linux_broker_add_mount(mount_directory(i), spec->mounts[i].read_only || spec->mounts[i].immutable);
         linux_broker_start(shared, &linux_process_table_host, (char *)worker.spec->egress,
                            worker.control_name.listener >= 0 ? &worker.control_name : NULL);
     }
@@ -2322,7 +2345,12 @@ static int64_t mem_mincore(KernelTask *task, uint64_t address, uint64_t size, ui
     return linux_memory_mincore(space_of(task), address, size, vector);
 }
 static int64_t mem_sync(KernelTask *task, uint64_t address, uint64_t size, uint64_t flags) {
-    return linux_memory_sync(space_of(task), address, size, flags);
+    int64_t result = linux_memory_sync(space_of(task), address, size, flags);
+    // As fsync of the mapped file: the host's msync is no more than this machine's part. A version is of
+    // the whole volume, so it does not matter which file it was.
+    const InstanceWorkspace *workspace = &worker.instance.instance.workspace;
+    if (!result && (flags & MS_SYNC) && workspace->commit) result = workspace->commit(workspace->context);
+    return result;
 }
 static uint64_t mem_brk(KernelTask *task, uint64_t address) { return linux_memory_brk(space_of(task), address); }
 
@@ -3059,6 +3087,17 @@ static void prepare_darwin_upper_dir(const char *root_path, const char *upper_pa
     close(upper);
 }
 
+static KernelFsLayer open_volume(struct WorkerVolume *volume) {
+    int error = linux_cloudfs_mount(volume->cloudfs, processes(), &kernel_block_hooks);
+    if (error) fail_setting("-v", "cannot open the volume's files");
+    DirFs *directory = linux_cloudfs_fs(volume->cloudfs);
+    kernel_hostfs_init(&volume->host, linux_cloudfs_lower(), directory, dir_fs_root(directory), &worker.instance.instance,
+                       &kernel_block_hooks);
+    if (!worker.instance.instance.workspace.status)
+        worker.instance.instance.workspace = linux_cloudfs_workspace(volume->cloudfs);
+    return (KernelFsLayer){kernel_hostfs_ops(&volume->host), &volume->host, dir_fs_root(directory)};
+}
+
 // The guest's mount table (core/fs/mount_plan.h): its root (a host directory, a rootfs pack, or
 // nothing), --upper over it, the -v directories, and the host's /dev below the kernel's.
 static void mount_file_systems(WorkerProcess *self) {
@@ -3097,13 +3136,16 @@ static void mount_file_systems(WorkerProcess *self) {
         plan.upper_dir = (KernelFsLayer){kernel_hostfs_ops(&worker.upper_host), &worker.upper_host,
                                          dir_fs_root(&worker.upper)};
     }
-    worker.volumes = spec->mount_count ? calloc(spec->mount_count, sizeof(*worker.volumes)) : NULL;
     KernelMountPlanDir *dirs = spec->mount_count ? calloc(spec->mount_count, sizeof(*dirs)) : NULL;
-    if (spec->mount_count && (!worker.volumes || !dirs)) fail("cannot allocate the mounts");
+    if (spec->mount_count && !dirs) fail("cannot allocate the mounts");
     for (size_t i = 0; i < spec->mount_count; ++i) {
         const RunMount *mount = &spec->mounts[i];
         struct WorkerVolume *volume = &worker.volumes[i];
         dirs[i].path = mount->guest;
+        if (volume->cloudfs) {
+            dirs[i].layer = open_volume(volume);
+            continue;
+        }
         dirs[i].layer = open_directory(mount, "-v", &volume->directory, &volume->host, &volume->index, &dirs[i].flags);
     }
     plan.dirs = dirs;
@@ -4497,12 +4539,12 @@ const DebugOptionInfo *const instance_debug_options[] = {
 #if defined(__aarch64__)
     aarch64_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_cross_debug_options,
     linux_syscall_filter_debug_options,
-    host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options,
+    host_file_debug_options, linux_cloudfs_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options,
     linux_gui_debug_options, NULL,
 #else
     x86_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_cross_debug_options,
     linux_syscall_filter_debug_options,
-    host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options,
+    host_file_debug_options, linux_cloudfs_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options,
     linux_gui_debug_options, NULL,
 #endif
 };
@@ -4510,6 +4552,7 @@ const DebugOptionInfo *const instance_debug_options[] = {
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {
     .platform = LINUX_GUEST_PLATFORM, .sandboxes = sandboxes, .empty_root = true, .pack_root = true, .cache_policy = true,
+    .cloudfs = true,
     .publish = true, .names = true, .detach = true,
     .exec = true, .serial = true, .snapshot = true, .gui = true, .gpu = true, .audio = true, .gui_screen = true,
     .boot_darwin = true,
@@ -4675,7 +4718,7 @@ static void enter_linux_sandbox(const RunSpec *spec) {
     // Never grant the worker access to spec->state_dir ($VMIA_HOME) itself: prevents cross-instance
     // control socket hijacking ($VMIA_HOME/run/) and translation cache poisoning.
     for (size_t i = 0; i < spec->mount_count; ++i) {
-        const char *h = spec->mounts[i].host;
+        const char *h = mount_directory(i);
         if (!h || !*h) continue;
         if (spec->mounts[i].read_only || spec->mounts[i].immutable) {
             if (rcount < 64) read_paths[rcount++] = h;
@@ -4802,6 +4845,7 @@ int instance_run(const RunSpec *spec) {
         }
     }
     take_name();
+    open_cloudfs(spec);
     open_instance(self);
     // Initialise the empty process table and broker before the standby
     // announces PINNED. No snapshot is opened or guest started here.

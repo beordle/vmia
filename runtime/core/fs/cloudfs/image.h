@@ -85,14 +85,15 @@ typedef struct {
 } CloudfsIndex;
 
 void cloudfs_index_begin(CloudfsIndex *index, uint64_t pack, uint32_t flags, uint64_t next_file);
-// `file`'s id, mode, size, times, attributes and target (its places are not read). Of its earlier
-// blocks, those from `keep` on are dropped.
-void cloudfs_index_file(CloudfsIndex *index, const CloudfsFile *file, uint64_t keep);
+// `file`'s id, mode, size, times, attributes and target (its places are not read). Its earlier blocks stay,
+// as far as `size` has room for them.
+void cloudfs_index_file(CloudfsIndex *index, const CloudfsFile *file);
 // Block `block` of that file is at `place`: blocks in ascending order.
 void cloudfs_index_block(CloudfsIndex *index, uint64_t block, const CloudfsPlace *place);
 // After the files: every name, replacing the version's before. Files without one are dropped. Or none:
 // the names stay.
 void cloudfs_index_names(CloudfsIndex *index, const CloudfsName *names, size_t count);
+void cloudfs_index_set_next_file(CloudfsIndex *index, uint64_t next_file); // known once the files are
 int cloudfs_index_end(CloudfsIndex *index); // 0, or the error met
 void cloudfs_index_free(CloudfsIndex *index);
 

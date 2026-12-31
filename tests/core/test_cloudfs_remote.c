@@ -132,9 +132,9 @@ static int write_block(CloudfsRemote *remote, uint64_t block, unsigned char valu
     CloudfsIndex index;
     uint64_t id = cloudfs_remote_next_pack(remote);
     cloudfs_index_begin(&index, id, 0, 3);
-    if (!remote->image.file_count) cloudfs_index_file(&index, &(CloudfsFile){.id = 2, .mode = 040755}, 0);
+    if (!remote->image.file_count) cloudfs_index_file(&index, &(CloudfsFile){.id = 2, .mode = 040755});
     cloudfs_index_file(&index, &(CloudfsFile){.id = 1, .mode = 0100644, .size = size, .modified = 7,
-                                              .attributes = (unsigned char *)"xy", .attribute_bytes = 2}, UINT64_MAX);
+                                              .attributes = (unsigned char *)"xy", .attribute_bytes = 2});
     cloudfs_index_block(&index, block, &(CloudfsPlace){id, 0, cloudfs_checksum(bytes, sizeof(bytes))});
     if (!remote->image.name_count)
         cloudfs_index_names(&index, (CloudfsName[]){{(char *)"", 2}, {(char *)"a", 1}}, 2);

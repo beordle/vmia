@@ -1,6 +1,7 @@
 // The Linux worker's instance broker (broker.h): the broker process, and a member's side of it.
 
 #include "broker.h"
+#include "host/linux/cloudfs.h"
 #include "host_process.h"
 #include "syscall_filter.h"
 #include "core/instance/broker.h"
@@ -2790,6 +2791,8 @@ static _Noreturn void end_instance(int status) {
     // The instance's processes are all in the broker's host process group (the guest's groups are
     // the process table's).
     while (waitpid(0, NULL, __WALL) > 0 || errno == EINTR) {}
+    // Nobody changes the volumes any more. What could not be kept is an error of an instance that had none.
+    if (linux_cloudfs_finish() && WIFEXITED(status) && !WEXITSTATUS(status)) _exit(EXIT_BROKER_FAILURE);
     if (WIFSIGNALED(status)) {
         int signal = WTERMSIG(status);
         struct rlimit none = {0, 0};
@@ -3077,6 +3080,7 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     // From here this process only serves and reaps: it waits for no word a member asks under.
     broker.instance.processes.broker = 1;
     start_shm_thread();
+    linux_cloudfs_start(&broker.instance.processes);
     // The setting is read: its text, which may hold credentials, leaves this process's memory
     // (and its command line, where the text is).
     if (egress) memset(egress, 0, strlen(egress));
