@@ -104,7 +104,9 @@ typedef struct {
     uint16_t dirty_flags; // activity tracking options and current dirty state
     uint8_t memorystatus_managed; // MEMORYSTATUS_CMD_SET_PROCESS_IS_MANAGED
     uint8_t pid_suspended; // pid_suspend / pid_resume state
-    uint64_t suspended_at_ns; // monotonic timestamp when suspended (LRU jetsam)
+    uint8_t jetsam_priority_set; // MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES seen
+    int32_t jetsam_priority; // XNU jetsam priority band (<=3 background/idle, >=10 foreground)
+    uint64_t suspended_at_ns; // monotonic timestamp when suspended or lowered to background band
     uint16_t sandbox; // one-based immutable policy slot shared with fork descendants
     uint8_t sandbox_permissive; // --unsandboxed fallback: sandbox_check(pid, NULL, 0) reports 1
     uint8_t platform_binary;
@@ -169,6 +171,8 @@ int kernel_ptable_darwin_memorystatus_managed(KernelProcessTable *table, int32_t
                                               int set, int *managed);
 int kernel_ptable_darwin_set_suspended(KernelProcessTable *table, int32_t observer, int32_t target,
                                        int suspended, uint64_t now_ns);
+int kernel_ptable_darwin_set_jetsam_priority(KernelProcessTable *table, int32_t observer, int32_t target,
+                                             int32_t priority, uint64_t now_ns);
 int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32_t observer,
                                                 uint32_t max_live_procs);
 enum KernelDarwinPriorityScope { DARWIN_PRIORITY_PROCESS, DARWIN_PRIORITY_GROUP, DARWIN_PRIORITY_USER };

@@ -2589,7 +2589,24 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         uint32_t cmd = (uint32_t)args[0];
         int32_t target = (int32_t)args[1];
         KernelProcessTable *ptable = kernel_cred_table(task->process);
-        if (cmd == 16 && target > 0 && ptable) { // MEMORYSTATUS_CMD_SET_PROCESS_IS_MANAGED
+        if (cmd == 2 && target > 0 && ptable && args[3] && args[4] >= sizeof(int32_t)) { // MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES
+            int32_t prio = 0;
+            if (guest_copy_in(memory, args[3], &prio, sizeof(prio))) {
+                result.value = -LINUX_EFAULT;
+            } else {
+                uint64_t now_ns = (uint64_t)kernel_clock_monotonic_ns();
+                result.value = kernel_ptable_darwin_set_jetsam_priority(ptable, task->process->pid, target, prio, now_ns);
+#ifdef __ANDROID__
+                if (prio <= 3 && result.value == 0) {
+                    for (int i = 0; i < 8; ++i) {
+                        int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(ptable, task->process->pid, 20u);
+                        if (victim <= 0) break;
+                        (void)kernel_kill(task, victim, 9);
+                    }
+                }
+#endif
+            }
+        } else if (cmd == 16 && target > 0 && ptable) { // MEMORYSTATUS_CMD_SET_PROCESS_IS_MANAGED
             int managed = args[2] != 0;
             result.value = kernel_ptable_darwin_memorystatus_managed(ptable, task->process->pid, target, 1, &managed);
         } else if (cmd == 17 && target > 0 && ptable) { // MEMORYSTATUS_CMD_GET_PROCESS_IS_MANAGED
