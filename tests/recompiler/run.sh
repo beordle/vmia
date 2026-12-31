@@ -189,6 +189,10 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
             # after that: relink_move's next node is a value of its own until the node at hand is done with.
             grep -Eq '^ *(r_[a-z0-9_]+) = \1 [-+] [0-9a-fx]+ull;$' "$dir/reading.c" ||
                 { echo "recompiler: the reading form has no variable counted in place" >&2; exit 1; }
+            # relink_move's loop starts at its first instruction: what the loop starts with is an
+            # argument (stack.c, loop_starts_with), in the signature and where it is called.
+            grep -q '^void f_[0-9a-f]*(struct s[0-9]* \*r_rdi, [a-z_0-9]* r_rsi) {$' "$dir/reading.c" ||
+                { echo "recompiler: the reading form's relink_move does not take the list" >&2; exit 1; }
             if grep -q '^ *r_rdi = r_rdi->f_0;$' "$dir/reading.c" || ! grep -q '^ *struct s[0-9]* \*const v[0-9]* = r_rdi->f_0;$' "$dir/reading.c"; then
                 echo "recompiler: the reading form gives relink_move's next node to the variable still read" >&2; exit 1
             fi

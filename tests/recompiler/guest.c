@@ -156,11 +156,12 @@ typedef struct Link {
 } Link;
 static Link links[64];
 static Link *bucket[4];
+// The loop starts at the function's first instruction: the list is an argument all the same.
 // In assembly, so that the order is this one: while (p) { next = p->next; b = p->key & 3;
 // p->next = bucket[b]; bucket[b] = p; p = next; }
 void relink_move(Link *p, Link **to);
-__asm__(".text\n.globl relink_move\nrelink_move:\n mov %rsi, %r8\n1: test %rdi, %rdi\n je 2f\n mov (%rdi), %rax\n mov 8(%rdi), %ecx\n and $3, %ecx\n"
-        " mov (%r8,%rcx,8), %rdx\n mov %rdx, (%rdi)\n mov %rdi, (%r8,%rcx,8)\n mov %rax, %rdi\n jmp 1b\n2: xor %eax, %eax\n ret\n");
+__asm__(".text\n.globl relink_move\nrelink_move:\n1: test %rdi, %rdi\n je 2f\n mov (%rdi), %rax\n mov 8(%rdi), %ecx\n and $3, %ecx\n"
+        " mov (%rsi,%rcx,8), %rdx\n mov %rdx, (%rdi)\n mov %rdi, (%rsi,%rcx,8)\n mov %rax, %rdi\n jmp 1b\n2: xor %eax, %eax\n ret\n");
 NI u32 relink(u32 s) {
     Link *p = 0;
     for (u32 i = 0; i < 64; i++) {

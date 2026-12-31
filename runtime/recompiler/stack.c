@@ -458,6 +458,79 @@ void rc_stack_wants(const RcStack *s, size_t fi, uint64_t *bits) { wants(s, fi, 
 void rc_stack_wants_by(const RcStack *s, size_t fi, uint64_t *bits, RcHandBits *hand, void *ctx) { wants(s, fi, bits, 1, hand, ctx); }
 int rc_stack_carried(const RcStack *s, size_t fi, const RcDef *d) { return carried(s, fi, d); }
 
+// Whether every path from the function's entry to block `to` goes through block `through`
+// (`room`: 5 bytes a block).
+static int only_through(const RcFunc *f, uint32_t through, uint32_t to, unsigned char *room) {
+    uint32_t entry = rc_func_block_index(f, f->entry), n = 0;
+    uint32_t *todo = (uint32_t *)(void *)(room + f->nblocks + (4 - f->nblocks % 4) % 4);
+    if (through == entry || to == through) return 1;
+    if (entry >= f->nblocks) return 0;
+    memset(room, 0, f->nblocks);
+    room[entry] = 1, todo[n++] = entry;
+    while (n) {
+        uint32_t b = todo[--n];
+        if (b == to) return 0;
+        for (uint32_t e = f->out[b]; e < f->out[b + 1]; ++e) {
+            uint32_t next = f->edges[e].to;
+            if (next < f->nblocks && next != through && !room[next]) room[next] = 1, todo[n++] = next;
+        }
+    }
+    return 1;
+}
+
+// Whether a PHI's argument n, a register as the function was entered with it, is what a loop
+// starts with: every other way into the PHI's block brings the same, or comes from inside the
+// loop the block heads (it is reached only through the block). The loop's first round then reads
+// the register as entered wherever a later one reads what the loop made of it: a use of the PHI is
+// a use of it, as one outside a loop is. (Where two paths join otherwise, the one that did not
+// write the register may never be the one that goes on to read it: that stays a `maybe`.)
+// Lua 5.4.7, against its symbols: counting every join's readers gets 13 more of 56 signatures wrong.
+static int loop_starts_with(const RcFunc *f, const RcSsa *ssa, const RcFuncStack *st, const RcDef *def, uint32_t n, unsigned char *room) {
+    uint32_t npreds = f->in[def->block + 1] - f->in[def->block], loops = 0;
+    RcSp x = st->of[ssa->phi_args[def->args + n]];
+    for (uint32_t m = 0; m < def->nargs && m < npreds; ++m) {
+        RcValue arg = ssa->phi_args[def->args + m];
+        if (m == n || arg == RC_NO_VALUE) continue;
+        if (st->of[arg].kind == RC_SP_PLUS && st->of[arg].base == x.base && st->of[arg].plus == x.plus) continue;
+        // What the loop made of it is something the function wrote: what a callee happened to
+        // leave there (or a join of such) is read by nobody but a callee wrongly said to take it.
+        if (arg >= ssa->base[f->nblocks]) return 0;
+        if (!only_through(f, def->block, f->edges[f->by_to[f->in[def->block] + m]].from, room)) return 0;
+        loops++;
+    }
+    return loops != 0;
+}
+
+// Whether an operation of the function uses the PHI's value as read from its register: wanting
+// some bit of it, and not to copy it or to save it in the frame (as uses() counts a use of a
+// register as entered). What only reaches a use through another join or a callee is not seen here.
+static int read_and_used(const RcStack *s, size_t fi, RcValue phi, const uint64_t *bits) {
+    const RcFuncValues *fv = &s->v->funcs[fi];
+    const RcSsa *ssa = &fv->ssa;
+    const RcFunc *f = s->v->p->funcs[fi];
+    const RcFuncStack *st = &s->funcs[fi];
+    uint32_t sp = s->v->p->guest->stack_offsets[0];
+    for (size_t i = 0; i < f->nblocks; ++i) {
+        const IrBlock *b = f->blocks[i];
+        for (uint32_t k = 0; k < b->nops; ++k) {
+            const IrOp *op = &b->ops[k];
+            const IrValue operands[3] = {op->a, op->b, op->c};
+            RcSp at = op->a != IR_NONE ? st->of[ssa->base[i] + op->a] : (RcSp){RC_SP_NOT, 0, 0};
+            for (int n = 0; n < 3; ++n) {
+                if (operands[n] == IR_NONE || b->ops[operands[n]].op != IR_GET || ssa->reach[ssa->base[i] + operands[n]] != phi) continue;
+                if (!rc_bits_wants(&fv->slots, b, op, n, bits[ssa->base[i] + k])) continue;
+                if (op->op == IR_PUT && rc_slots_of(&fv->slots, op)) continue;
+                if (op->op == IR_STORE && n == 1 && at.kind == RC_SP_PLUS && at.base == sp && op->sty == IR_I64) continue;
+                return 1;
+            }
+        }
+        const IrTerm *t = &b->term;
+        IrValue used = t->kind == IR_TERM_BRANCH ? t->cond : t->kind == IR_TERM_JUMP_IND ? t->target : IR_NONE;
+        if (used != IR_NONE && b->ops[used].op == IR_GET && ssa->reach[ssa->base[i] + used] == phi) return 1;
+    }
+    return 0;
+}
+
 // The function's uses of what its registers held at entry, given what its callees take so far and
 // what it gives: 1 when its takes grew.
 //
@@ -554,6 +627,7 @@ static int uses(RcStack *s, size_t fi) {
     // What somebody unknown is handed is not counted, here as above.
     memset(bits, 0, total * sizeof *bits);
     wants(s, fi, bits, 0, NULL, NULL);
+    unsigned char *room = malloc(5 * (size_t)f->nblocks + 8); // without it, as before: a `maybe`
     for (size_t d = 0; d < ssa->ndefs; ++d) {
         const RcDef *def = &ssa->defs[d];
         RcValue v = ssa->base[f->nblocks] + (RcValue)d;
@@ -562,9 +636,12 @@ static int uses(RcStack *s, size_t fi) {
             RcValue arg = ssa->phi_args[def->args + n];
             if (arg == RC_NO_VALUE) continue;
             RcSp x = st->of[arg];
-            if (x.kind == RC_SP_PLUS && x.base != sp && !bit(s->ambient, x.base)) changed |= add(st->maybe, x.base);
+            if (x.kind != RC_SP_PLUS || x.base == sp || bit(s->ambient, x.base)) continue;
+            if (room && x.plus == 0 && loop_starts_with(f, ssa, st, def, n, room) && read_and_used(s, fi, v, bits)) changed |= add(st->takes, x.base);
+            else changed |= add(st->maybe, x.base);
         }
     }
+    free(room);
     free(bits);
     free(loaded_at);
     return changed;
