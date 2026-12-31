@@ -462,6 +462,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- On Linux hosts, `vmia` says what to raise when the host refuses an instance another thread or process:
+  the limits of the container or service, of the user and of the machine. It said only "Resource
+  temporarily unavailable" when it could not start, and nothing when a program inside met the limit.
 - Threads of one program that open, create and list files under the same directories at once no longer
   get `ENOMEM` or `ENOTDIR` now and then, nor a directory that was just made reported missing
   (`runtime/refactor/18-path-resolution.md`, section 3).
