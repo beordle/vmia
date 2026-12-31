@@ -231,6 +231,7 @@ typedef struct {
     unsigned slot;
     unsigned temp;
     unsigned access;
+    uint8_t no_spill;
 } VregMap;
 
 typedef struct {
@@ -239,13 +240,14 @@ typedef struct {
     uint32_t used_mask;
 } VregWrap;
 
-static int prepare_vreg_wrap(const RegPlan *plan, VregWrap *wrap) {
+static int prepare_vreg_wrap_with(const RegPlan *plan, VregWrap *wrap, uint32_t free_scratch_mask) {
     enum { VREG_MASK = (1u << 18) | (1u << 26) | (1u << 27) | (1u << 28) };
     wrap->count = 0;
     wrap->used_mask = 0;
     for (unsigned i = 0; i < plan->count; ++i)
         wrap->used_mask |= 1u << plan->fields[i].reg;
     if (!(wrap->used_mask & VREG_MASK)) return 0;
+    uint32_t scratch_used = 0;
     for (unsigned i = 0; i < plan->count; ++i) {
         int slot = vreg_slot(plan->fields[i].reg);
         if (slot < 0) continue;
@@ -258,21 +260,40 @@ static int prepare_vreg_wrap(const RegPlan *plan, VregWrap *wrap) {
         }
         if (j == wrap->count) {
             unsigned temp = 0;
-            for (unsigned cand = 9; cand <= 15; ++cand) {
-                if (!(wrap->used_mask & (1u << cand))) {
+            uint8_t no_spill = 0;
+            // Prefer dedicated host scratch registers (x26, and x27 when unwindowed) to avoid
+            // spilling and restoring guest x9..x15 to [x28, #FN_SCRATCH0..].
+            for (unsigned k = 0; k < 2; ++k) {
+                unsigned cand = 26u + k;
+                if ((free_scratch_mask & (1u << cand)) && !(scratch_used & (1u << cand))) {
                     temp = cand;
-                    wrap->used_mask |= 1u << cand;
+                    scratch_used |= 1u << cand;
+                    no_spill = 1;
                     break;
+                }
+            }
+            if (!temp) {
+                for (unsigned cand = 9; cand <= 15; ++cand) {
+                    if (!(wrap->used_mask & (1u << cand))) {
+                        temp = cand;
+                        wrap->used_mask |= 1u << cand;
+                        break;
+                    }
                 }
             }
             if (!temp) return -1;
             wrap->maps[wrap->count++] = (VregMap){
                 .vreg = plan->fields[i].reg, .slot = (unsigned)slot,
                 .temp = temp, .access = plan->fields[i].access,
+                .no_spill = no_spill,
             };
         }
     }
     return (int)wrap->count;
+}
+
+static int prepare_vreg_wrap(const RegPlan *plan, VregWrap *wrap) {
+    return prepare_vreg_wrap_with(plan, wrap, 0);
 }
 
 static uint32_t rewrite_vregs(uint32_t insn, const RegPlan *plan, const VregWrap *wrap) {
@@ -289,7 +310,8 @@ static uint32_t rewrite_vregs(uint32_t insn, const RegPlan *plan, const VregWrap
 
 static void emit_vreg_prologue(EmitCtx *c, const VregWrap *wrap) {
     for (unsigned i = 0; i < wrap->count; ++i) {
-        emit(c, str_x28(wrap->maps[i].temp, FN_SCRATCH0 + i * 8));
+        if (!wrap->maps[i].no_spill)
+            emit(c, str_x28(wrap->maps[i].temp, FN_SCRATCH0 + i * 8));
         if (wrap->maps[i].access & RU_READ)
             emit(c, ldr_x28(wrap->maps[i].temp, wrap->maps[i].slot * 8));
     }
@@ -299,13 +321,15 @@ static void emit_vreg_epilogue(EmitCtx *c, const VregWrap *wrap) {
     for (unsigned i = 0; i < wrap->count; ++i) {
         if (wrap->maps[i].access & RU_WRITE)
             emit(c, str_x28(wrap->maps[i].temp, wrap->maps[i].slot * 8));
-        emit(c, ldr_x28(wrap->maps[i].temp, FN_SCRATCH0 + i * 8));
+        if (!wrap->maps[i].no_spill)
+            emit(c, ldr_x28(wrap->maps[i].temp, FN_SCRATCH0 + i * 8));
     }
 }
 
 static void emit_wrapped_plain(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
     VregWrap wrap;
-    int n = prepare_vreg_wrap(plan, &wrap);
+    uint32_t free_scratch = (1u << 26) | ((!c->window && !c->fixed_window_bits) ? (1u << 27) : 0u);
+    int n = prepare_vreg_wrap_with(plan, &wrap, free_scratch);
     if (n <= 0) {
         emit(c, insn);
         return;
@@ -387,7 +411,8 @@ static void emit_mem_redirect(EmitCtx *c, uint32_t insn, unsigned rn, int writeb
 
 static void emit_wrapped_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, unsigned orig_rn, int writeback) {
     VregWrap wrap;
-    int n = prepare_vreg_wrap(plan, &wrap);
+    uint32_t free_scratch = (!c->window && !c->fixed_window_bits) ? ((1u << 26) | (1u << 27)) : 0u;
+    int n = prepare_vreg_wrap_with(plan, &wrap, free_scratch);
     if (n <= 0) {
         emit_mem_redirect(c, insn, orig_rn, writeback);
         return;
@@ -652,11 +677,13 @@ static void emit_lookup(EmitCtx *c, TargetSrc target, uint32_t final, AArch64Cou
     emit(c, 0x92000000u | logical_imm64(FN_CODE_SHIFT, 66 - FN_CODE_SHIFT) | 17u << 5 | 17u);
     emit_lookup_miss(c, 0xb5000000u | 17u);                                  // cbnz x17
     emit(c, 0xf9400000u | (FN_PAGE_LOOKUP_GEN / 8) << 10 | 16u << 5 | 17u);  // ldr x17, [x16, #LOOKUP_GEN]
-    emit(c, ldr_x28(26, FN_SEEN_GEN));
-    emit(c, 0xcb000000u | 17u << 16 | 26u << 5 | 26u);                       // sub x26, x26, x17
+    int keep_x26 = (!c->window && !c->fixed_window_bits);
+    unsigned gen_reg = keep_x26 ? 27u : 26u;
+    emit(c, ldr_x28(gen_reg, FN_SEEN_GEN));
+    emit(c, 0xcb000000u | 17u << 16 | gen_reg << 5 | gen_reg);               // sub gen_reg, gen_reg, x17
     size_t rare = c->len;
     emit(c, FN_NOP);
-    emit_target(c, target, 1);
+    if (!keep_x26) emit_target(c, target, 1);
     emit(c, ubfx64(17, 26, 2 + FN_OFFSET_GROUP_SHIFT, FN_CODE_SHIFT - 2 - FN_OFFSET_GROUP_SHIFT));
     emit(c, 0x78607800u | 17u << 16 | 16u << 5 | 17u);                       // ldrh w17, [x16, x17, lsl #1]
     emit(c, ubfx64(26, 26, 2, FN_CODE_SHIFT - 2));
@@ -668,10 +695,10 @@ static void emit_lookup(EmitCtx *c, TargetSrc target, uint32_t final, AArch64Cou
     emit_count(c, 17, found);
     emit(c, 0xa9400000u | s0 << 15 | 17u << 10 | 28u << 5 | 16u);           // ldp x16, x17, [x28, #S0]
     emit(c, final);
-    // tbnz x26, #63, here
-    patch(c, rare, 0xb7f80000u | (((uint32_t)(c->len - rare) & 0x3fffu) << 5) | 26u);
+    // tbnz gen_reg, #63, here
+    patch(c, rare, 0xb7f80000u | (((uint32_t)(c->len - rare) & 0x3fffu) << 5) | gen_reg);
     emit_count(c, 17, (AArch64CountKind)(found + 1)); // FN_BANK_HIT reads x16 and x26, not x17
-    emit_target(c, target, 1);
+    if (!keep_x26) emit_target(c, target, 1);
     emit_branch_to_bank(c, FN_BANK_HIT);
 }
 
@@ -742,6 +769,30 @@ static void emit_ret_push(EmitCtx *c, uint64_t guest_return) {
 }
 
 static void emit_ret_pop(EmitCtx *c, unsigned reg) {
+    if (!c->window && !c->fixed_window_bits) {
+        // Unwindowed hosts do not use x27 as fixed_bias: hold the return-stack entry pointer in
+        // x27 so host_ret loads in parallel with the match check, avoiding the redundant reload
+        // and add/and/add sequence on every RET.
+        _Static_assert(FN_RET_STACK + 1 <= 4095, "FN_RET_STACK + 1 must fit in ADD imm12");
+        emit(c, ldr_x28(27, FN_RET_TOP));
+        emit(c, 0x8b000000u | 27u << 16 | 28u << 5 | 27u);                       // add  x27, x28, x27
+        emit(c, 0xf9400000u | (FN_RET_STACK / 8) << 10 | 27u << 5 | 26u);        // ldr  x26, [x27, #STACK]
+        emit(c, 0xca000000u | reg << 16 | 26u << 5 | 26u);                       // eor  x26, x26, xN
+        emit(c, 0xaa000000u | reg << 16 | 63u << 10 | 26u << 5 | 26u);           // orr  x26, x26, xN, lsl #63
+        size_t check = c->len;
+        emit(c, FN_NOP);
+        emit_count(c, 26, AARCH64_COUNT_RET_STACK);
+        emit(c, 0xf9400000u | ((FN_RET_STACK + 8) / 8) << 10 | 27u << 5 | 26u);  // ldr  x26, [x27, #STACK + 8]
+        emit(c, 0xcb000000u | 28u << 16 | 27u << 5 | 27u);                       // sub  x27, x27, x28
+        emit(c, 0xd1000000u | 16u << 10 | 27u << 5 | 27u);                       // sub  x27, x27, #16
+        emit(c, 0x92000000u | logical_imm64(4, __builtin_ctz(FN_RET_SLOTS)) | 27u << 5 | 27u); // and x27, x27, #MASK
+        emit(c, str_x28(27, FN_RET_TOP));
+        emit(c, FN_RET_X26);
+        patch(c, check, 0xb5000000u | ((uint32_t)(c->len - check) & 0x7ffffu) << 5 | 26u); // cbnz x26, miss
+        emit(c, 0x91000000u | (FN_RET_STACK + 1) << 10 | 27u << 5 | 27u);        // add  x27, x27, #STACK + 1
+        emit(c, 0xf81ff000u | 27u << 5 | 27u);                                   // stur x27, [x27, #-1]
+        return;
+    }
     emit(c, ldr_x28(26, FN_RET_TOP));
     emit(c, 0x8b000000u | 26u << 16 | 28u << 5 | 26u);                 // add x26, x28, x26
     emit(c, x26_from_x26(0xf9400000u, FN_RET_STACK));                 // ldr x26, [x26, #STACK]
