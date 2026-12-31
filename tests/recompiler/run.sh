@@ -124,7 +124,7 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
     if [ "$level" -ge 7 ]; then
         # The reading form of the same analyses (recompiler/reading.h): every function, C a compiler
         # takes, and what it still holds that nobody would have written. It is not run.
-        grep -q '^rc_guest: reading form: 42 of 42 functions, 40 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+        grep -q '^rc_guest: reading form: 45 of 45 functions, 43 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
         # A conversion between an address and a number, or between two structures' addresses, that is the
         # whole of what is assigned, handed or returned is not written: those two warnings are off.
         "$cc" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-unused -Wno-type-limits -Wno-maybe-uninitialized -Wno-uninitialized \
@@ -150,9 +150,17 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
             reading_flags="$reading_flags -Wno-int-conversion -Wno-incompatible-pointer-types -I $runtime"
             # shellcheck disable=SC2086 # the flags are words
             (cd "$dir" && "$cc" $reading_flags reading_run.c reading.ld -o reading.so)
+            # The same text once more with other bytes in what no statement gave a value: where
+            # the two do different things the text depends on what it never set (rc_guest.c,
+            # reading_unset), as padded() does, which copies a record with bytes between its fields.
+            unset_flags=$(printf '%s' "$reading_flags" | sed 's/-ftrivial-auto-var-init=pattern/-ftrivial-auto-var-init=zero/')
+            if [ "$unset_flags" != "$reading_flags" ]; then
+                # shellcheck disable=SC2086
+                (cd "$dir" && "$cc" $unset_flags reading_run.c reading.ld -o reading_unset.so)
+            fi
             "$out/rc_guest" read "$dir" 20 "$out/guest" >"$out/read.out" 2>"$out/read.log"
             cmp "$out/native.out" "$out/read.out"
-            grep -q ' reading form run: 35 of 42 functions compared (18 of them with calls or what the model does not say runs by itself; it says so of 25); [1-9][0-9]* calls compared, 0 differ; .*; 0 against what the model says; [1-9][0-9]* system calls given what the interpreter.s gave$' \
+            grep -q ' reading form run: 36 of 45 functions compared (18 of them with calls or what the model does not say runs by itself; it says so of 27); [1-9][0-9]* calls compared, 0 differ; .*; 0 against what the model says; [1-9][0-9]* system calls given what the interpreter.s gave$' \
                 "$out/read.log" || { cat "$out/read.log"; exit 1; }
             # A call by address is a call of the function at that address, its arguments by position
             # (section 0.56): the one in the guest is run so, and no call is left for want of it.
@@ -216,6 +224,19 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
             # argument is a variable.
             [ "$(grep -c 'ffffffffffffff00ull' "$dir/reading.c")" -le 2 ] && grep -q "; passed to a callee; a callee's argument, a variable\$" "$dir/frame.txt" ||
                 { echo "recompiler: the reading form reads what a register held around a byte written, or keeps a callee's argument in the frame" >&2; exit 1; }
+            # A jump by address goes where a run saw it go also when the switch does not own the
+            # place (another way leads there): a case that goes there. And what is not compared
+            # for bytes nobody set is said, and is padded() alone.
+            shared=$(nm "$out/guest" | sed -n 's/^0*\([0-9a-f]*\) . shared$/\1/p')
+            padded=$(nm "$out/guest" | sed -n 's/^0*\([0-9a-f]*\) . padded$/\1/p')
+            sed -n "/ f_$shared(.*{\$/,/^}/p" "$dir/reading.c" | grep -q '^ *case UINT64_C(0x[0-9a-f]*): goto L_[0-9a-f]*;$' &&
+                grep -q "^function $shared: 20 calls compared, 0 differ\$" "$dir/reading_run.txt" ||
+                { echo "recompiler: a case of a switch that another way leads to is not written or was not compared" >&2; exit 1; }
+            if [ -f "$dir/reading_unset.so" ]; then
+                grep -q "^function $padded: 0 calls compared, 0 differ; not compared: what no statement set: " "$dir/reading_run.txt" &&
+                    [ "$(grep -c 'not compared: what no statement set: ' "$dir/reading_run.txt")" = 1 ] ||
+                    { echo "recompiler: a copy of bytes nobody set is not told from a difference, or more than that is" >&2; exit 1; }
+            fi
             # A wrong reading form is found: hash() with another multiplier gives
             # another result, fill() with another multiplier (of four steps at once,
             # as it is compiled) stores other bytes, named() asking for another system call,
@@ -228,6 +249,10 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
                 cp "$dir/reading_run.c" "$dir/reading.ld" "$dir/wrong/"
                 # shellcheck disable=SC2086
                 (cd "$dir/wrong" && "$cc" $reading_flags reading_run.c reading.ld -o reading.so)
+                if [ -f "$dir/reading_unset.so" ]; then # a wrong text is found with the second library there too
+                    # shellcheck disable=SC2086
+                    (cd "$dir/wrong" && "$cc" $unset_flags reading_run.c reading.ld -o reading_unset.so)
+                fi
                 if "$out/rc_guest" read "$dir/wrong" 20 "$out/guest" >/dev/null 2>"$out/read.wrong.log"; then
                     echo "recompiler: a wrong reading form (${wrong%%:*}) ran as the interpreter does" >&2; exit 1
                 fi
@@ -348,7 +373,7 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
             gotos=$(grep -c 'goto L_' "$dir/reading.c")
             # (Two of them are several()'s: its loop is compiled as two turns at once, each with
             # two ways to fetch an argument, and the second turn is entered from both of the first's.)
-            [ "$gotos" -le 12 ] || { echo "recompiler: the reading form has $gotos lines with a goto, more than 12" >&2; exit 1; }
+            [ "$gotos" -le 13 ] || { echo "recompiler: the reading form has $gotos lines with a goto, more than 13" >&2; exit 1; }
             grep -q '^ *switch (v[0-9]*) {$' "$dir/reading.c" && grep -q '^ *default: return rc_jump(v[0-9]*);$' "$dir/reading.c" &&
                 [ "$(grep -c '^ *case UINT64_C(0x[0-9a-f]*):;$' "$dir/reading.c")" -ge 6 ] ||
                 { echo "recompiler: the reading form has no switch with its cases" >&2; exit 1; }
@@ -412,7 +437,9 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
     # the run moved it between blocks by what the analysis says.
     # The records reached through addresses (records.h): the guest's tree node, two addresses and
     # two counters, is one of them, with its four fields and no other.
-    grep -q ' records: [1-9][0-9]* loads and stores through a value plus a constant, [1-9][0-9]* of them in the [1-9][0-9]* records of two or more fields (0 with fields that overlap' \
+    # (One record has fields that overlap: padded()'s, whose first four bytes are a field and
+    # are also read with the four nobody set after them, when the record is copied whole.)
+    grep -q ' records: [1-9][0-9]* loads and stores through a value plus a constant, [1-9][0-9]* of them in the [1-9][0-9]* records of two or more fields (1 with fields that overlap' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     grep -A4 '^record [0-9]*: 4 fields, accessed in 1 functions; s[0-9]*$' "$dir/records.txt" | tr -s ' \n' ' ' |
         grep -q '+0 8 bytes: [0-9]* loads, [0-9]* stores +0x8 8 bytes: [0-9]* loads, [0-9]* stores +0x10 4 bytes: [0-9]* loads, [0-9]* stores +0x14 4 bytes: [0-9]* loads, [0-9]* stores' ||
@@ -427,7 +454,7 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
         { echo "recompiler: level $level: no function takes the tree's node in rdi"; exit 1; }
     grep -A4 '^record [0-9]*: 4 fields, accessed in 0 functions; s[0-9]*$' "$dir/records.txt" | grep -c "a callee's" | grep -q '^[1-9]' ||
         { echo "recompiler: level $level: no caller's value has the node's fields from its callee"; exit 1; }
-    grep -q ' stack: 39 of 42 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
+    grep -q ' stack: 42 of 45 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     grep -q ' stack: an unknown callee is taken to keep rbx rbp ' "$out/emit.$level.log" ||
         { echo "recompiler: level $level: the registers an unknown callee keeps were not found" >&2; exit 1; }
@@ -465,7 +492,7 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
     grep -q '^function [0-9a-f]*: .*; takes rsi; gives rax; .*; [1-9][0-9]* calls asked: seen to use rsi, on that alone rsi$' "$dir/stack.txt" ||
         { echo "recompiler: level $level: the run did not say that handed_in takes its second argument" >&2; exit 1; }
     # (The other five are several()'s arguments after its named one: the code leaves them a "may use".)
-    grep -q " signatures: [1-9][0-9]* of 42 functions were asked what they depend on .* 7 more are taken on the run's word alone; " \
+    grep -q " signatures: [1-9][0-9]* of 45 functions were asked what they depend on .* 7 more are taken on the run's word alone; " \
         "$out/emit.$level.log" || { grep ' signatures: ' "$out/emit.$level.log" >&2; exit 1; }
     # The frames (recompiler/frame.h): cells nobody else can see are found, saved registers among
     # them, and no call of the run changed one.
@@ -473,7 +500,7 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
     # one object, and a callee reaches only an object whose address left (or what it was passed).
     grep -q ' objects: [1-9][0-9]* accesses of known frames in the run ([1-9][0-9]* by callees) against [1-9][0-9]* objects: 0 reach across the end of their object, 0 by a callee where no address led, 0 at no known place; callees reached [1-9][0-9]* of the [1-9][0-9]* objects' \
         "$out/emit.$level.log" || { grep ' objects: ' "$out/emit.$level.log" >&2; echo "recompiler: level $level: the run does not agree with the frames' objects" >&2; exit 1; }
-    grep -q ' frame: 40 of 42 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
+    grep -q ' frame: 43 of 45 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     # lost() reads its frame pointer after a callee that is not known to keep it: its frame is not known whole.
     grep -q '^function [0-9a-f]*: frame not known whole; a register that held an address of it is read after something not known to keep it$' "$dir/frame.txt" ||

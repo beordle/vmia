@@ -1963,6 +1963,13 @@ static void reading_left(const Ctx *c, uint32_t result) {
         fprintf(c->out, "rc_%s%s(%s)", given ? "given" : "left", reg->v128 ? "_vector" : "", register_name(c, reg->offset));
         fputs(layout != UINT32_MAX ? ");" : ";", c->out);
     }
+    // The function's result where its own code never names the register (unnamed_result): what
+    // this call did to it. A callee that keeps it leaves it as it was.
+    uint32_t unnamed = c->own ? unnamed_result(c) : UINT32_MAX;
+    if (unnamed == UINT32_MAX || unnamed == result) return;
+    const RcFuncStack *to = leave.call && leave.callee != RC_NO_FUNC ? &c->stack->funcs[leave.callee] : NULL;
+    if (to ? rc_stack_bit(to->keeps, unnamed) : rc_stack_bit(c->stack->guess_keeps, unnamed)) return;
+    fprintf(c->out, "\n    r_%s = rc_%s(%s);", register_name(c, unnamed), to && rc_stack_bit(to->gives, unnamed) ? "given" : "left", register_name(c, unnamed));
 }
 
 // The system call the block ends with: `rc_syscall(number, arguments...)`, the registers the guest's
@@ -2806,8 +2813,14 @@ static void terminator(const Ctx *c) {
                 }
                 // Where a run saw it go and the function's own code is: the cases of a switch
                 // on the address (structure.h); anywhere else is the default.
+                // Where a run saw it go and the function's own code is but the switch does not hold
+                // (a block other ways lead to as well, or one written again where it is jumped to)
+                // is a case that goes there.
                 int cases = t->hint == IR_HINT_NONE && c->structure && rc_structure_switch(c->structure, c->bi);
-                if (cases) {
+                int others = 0;
+                for (uint32_t e = c->f->out[c->bi]; t->hint == IR_HINT_NONE && c->structure && e < c->f->out[c->bi + 1]; ++e)
+                    others += c->f->edges[e].kind == RC_EDGE_SEEN && !(cases && c->structure->is_case[c->f->edges[e].to]);
+                if (cases || others) {
                     fputs("switch (", out);
                     lo(c, t->target);
                     fputs(") {\n    default: ", out);
@@ -2815,7 +2828,18 @@ static void terminator(const Ctx *c) {
                 fprintf(out, "%s%s(", t->hint == IR_HINT_CALL ? "rc_call" : reading_out(c)[0] ? (reading_out(c)[7] ? "return (void *)rc_jump" : "return rc_jump") : "rc_jump",
                         t->hint != IR_HINT_CALL && reading_vector(c) ? "_vector" : "");
                 lo(c, t->target);
-                fputs(cases && !reading_out(c)[0] ? "); return;" : ");", out);
+                fputs((cases || others) && !reading_out(c)[0] ? "); return;" : ");", out);
+                for (uint32_t e = c->f->out[c->bi]; others && e < c->f->out[c->bi + 1]; ++e) {
+                    const RcEdge *g = &c->f->edges[e];
+                    if (g->kind != RC_EDGE_SEEN || (cases && c->structure->is_case[g->to])) continue;
+                    uint64_t pc = c->f->blocks[g->to]->pc;
+                    RcGo how = rc_structure_go(c->structure, c->bi, g->to, c->reading);
+                    fprintf(out, "\n    case UINT64_C(0x%" PRIx64 "): ", pc);
+                    // Inside the switch's braces a `break` would be the switch's.
+                    if (how == RC_GO_COPY || how == RC_GO_CONTINUE || how == RC_GO_NEVER) fputs("{ ", out), jump(c, pc, 0), fputs("}", out);
+                    else fprintf(out, "goto L_%" PRIx64 ";", pc);
+                }
+                if (others && !cases) fputs("\n    }", out);
             }
             break;
         }

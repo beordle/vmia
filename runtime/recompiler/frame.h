@@ -91,6 +91,7 @@ typedef struct RcFrame {
     size_t nleft, left_cap;
     int64_t *indexed; // addresses something that is no constant is added to, and the step of each:
     uint32_t *step;   // the constant that something is multiplied by, 1 when by none
+    uint8_t *below;   // and whether what is added may be below 0: nothing in the code says it is not
     size_t nindexed;
     uint8_t left_lost; // not all are in `left`: no objects
     uint8_t lost;      // a register that held an address of the frame is read after something not known to keep it: not whole

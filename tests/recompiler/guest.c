@@ -281,6 +281,45 @@ NI u32 halves(u32 k, u32 s) {
     return (u32)(p.first ^ (p.second >> 5)) + flag;
 }
 
+// A switch one case of which is also got to another way, so the switch's jump does not own it;
+// and a record with bytes nobody sets (between its fields), copied whole from a frame: what the
+// copy holds there is what the stack happened to hold.
+NI u32 shared(u32 k, u32 s) {
+    u32 r = s;
+    if (k % 9 == 8) goto common;
+    switch (k & 7) {
+    case 0: r += 11; break;
+    case 1: r ^= k; break;
+    case 2: r *= 3; break;
+    case 3:
+    common:
+        r = r * 5 + k;
+        r ^= r >> 9;
+        r += tab[r & 255];
+        break;
+    case 4: r -= k; break;
+    case 5: r <<= 1; break;
+    case 6: r ^= 0x5bd1e995; break;
+    default: r++;
+    }
+    return r ^ (r >> 7);
+}
+typedef struct Padded {
+    u32 kind;
+    u64 value;
+} Padded;
+static Padded kept[4];
+NI void set_padded(Padded *p, u32 k) {
+    p->kind = k & 3;
+    p->value = k * 5;
+}
+NI u32 padded(u32 k) {
+    Padded p;
+    set_padded(&p, k);
+    kept[k & 3] = p;
+    return kept[k & 3].kind + (u32)kept[k & 3].value;
+}
+
 // A system call that writes where the function's own frame is: the system's name (uname).
 NI u32 named(u32 k) {
     char name[390];
@@ -296,6 +335,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         if (named(k) != k + 'L' * 3u + 'x') s++;
         s += several(1, k) + several(3, s, k, s >> 3) + several(6, k, s, k + 1, s + 1, k + 2, s + 2);
         s ^= halves(k, s);
+        s += shared(k, s) + padded(k);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);

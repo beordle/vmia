@@ -22,7 +22,8 @@
 //   rc_guest interp ELF [ARG...]             run interpreted
 //   rc_guest read DIR COMPARE ELF [ARG...]   run interpreted, and with the reading form compiled
 //                                            (DIR/reading.so, of DIR/reading_run.c and
-//                                            DIR/reading.ld): the first COMPARE calls of each
+//                                            DIR/reading.ld; and DIR/reading_unset.so when
+//                                            there: see reading_unset): the first COMPARE calls of each
 //                                            function that leaves only by returning are also
 //                                            made of its reading form, by itself, and what it
 //                                            gives and stores is held against the interpreter's
@@ -132,6 +133,12 @@ static uint64_t n_unflagged; // compared runs that left saying the flags are not
 
 // The reading form's functions run by themselves (the `read` mode; below).
 static const RcReadingRun *reading; // DIR/reading.so's table
+// DIR/reading_unset.so's, or NULL: the same text built so that a variable no statement gave a value
+// holds other bytes than in reading.so. Where the two then do different things, what the text
+// does there depends on what it never set (in the guest: on what the stack happened to hold).
+static const RcReadingRun *reading_unset;
+static const uint32_t *reading_passing, *reading_unwritten;
+static size_t reading_npassing, reading_nunwritten;
 static size_t reading_count;
 static uint32_t *reading_of;        // by address: 1 + the function of the table entered there
 static uint32_t *read_times;        // by function: calls compared
@@ -938,6 +945,7 @@ static void read_needed(const char *what) {
     read_needs = what;
     siglongjmp(trial_out, 2);
 }
+static const char read_unset[] = "what no statement set: a variable or bytes of a frame read before anything was put there";
 enum { READ_TRIES = 3 }; // calls of a function that could not be compared before it is left alone
 
 // One run of the reading form's function from the state `from`: 0, 1 when it failed in the host or
@@ -953,6 +961,11 @@ static int read_run(const RcReadingRun *r, const X86CpuState *from, uint64_t oth
         setitimer(ITIMER_REAL, &watch, NULL);
         rc_reading_enter((const unsigned char *)from, sizeof *from, (uint32_t)(offsetof(X86CpuState, gpr) + 8 * X86_RSP), other, read_needed);
         rc_reading_place(lower);
+        // Below the stack pointer the guest's stack is the called function's frame to come: the
+        // reading form's frames are elsewhere, so what it reads there (through an address made
+        // of the frame's place) is what nobody keeps, as the other value says.
+        uint64_t sp = from->gpr[X86_RSP], low = sp > STACK + STACK_SLACK ? sp - STACK_SLACK : STACK;
+        for (uint64_t at = low & ~UINT64_C(7); at + 8 <= sp; at += 8) memcpy((void *)(uintptr_t)at, &other, 8);
         volatile char *room = alloca(lower + 16);
         room[0] = 0;
         r->run((const unsigned char *)from, result);
@@ -1125,7 +1138,10 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
         if (!mine) die("out of memory", total);
         copy_out(mine, rg, n);
         copy_in(before, rg, n);
-        int broke2 = read_run(r, &cpu0, RC_POISON, 256, result2), moved = broke2 != broke;
+        // (And with the other value in what nobody keeps, which is also what the stacks kept for
+        // called functions hold where nobody wrote: bytes read there through an address made of
+        // a frame's place are then other bytes. A register that mattered was found above.)
+        int broke2 = read_run(r, &cpu0, ~RC_POISON, 256, result2), moved = broke2 != broke;
         uint64_t a = 0, b = 0;
         memcpy(&a, result, r->bytes < 8 ? r->bytes : 8), memcpy(&b, result2, r->bytes < 8 ? r->bytes : 8);
         moved |= a != b && !(read_frame_ours(a) && read_frame_ours(b));
@@ -1136,8 +1152,27 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
                 memcpy(&a, q + o, 8), memcpy(&b, (const void *)(uintptr_t)(rg[i].at + o), 8);
                 moved = a != b && !(read_frame_ours(a) && read_frame_ours(b));
             }
+        // And the same with other bytes in what no statement gave a value.
+        int unset = 0;
+        if (!moved && reading_unset) {
+            unsigned char result3[16] = {0};
+            copy_in(before, rg, n);
+            rc_reading_functions(reading_unset, reading_count, reading_passing, reading_npassing, reading_unwritten, reading_nunwritten);
+            unset = read_run(&reading_unset[ri], &cpu0, RC_POISON, 0, result3) != broke;
+            rc_reading_functions(reading, reading_count, reading_passing, reading_npassing, reading_unwritten, reading_nunwritten);
+            memcpy(&a, result, r->bytes < 8 ? r->bytes : 8), memcpy(&b, result3, r->bytes < 8 ? r->bytes : 8);
+            unset |= a != b && !(read_frame_ours(a) && read_frame_ours(b));
+            q = mine;
+            for (size_t i = 0; i < n && !unset; q += rg[i].size, ++i)
+                for (uint64_t o = 0; o + 8 <= rg[i].size && !unset; o += 8) {
+                    if (rg[i].at + o >= STACK && rg[i].at + o < dead) continue;
+                    memcpy(&a, q + o, 8), memcpy(&b, (const void *)(uintptr_t)(rg[i].at + o), 8);
+                    unset = a != b && !(read_frame_ours(a) && read_frame_ours(b));
+                }
+        }
         free(mine);
         if (moved) broke = 2, what = NULL, read_needs = "where its frames are: an address of one is used as a number";
+        if (unset) broke = 2, what = NULL, read_needs = read_unset;
     }
     if (broke == 2) {
         n_read_needs++;
@@ -1145,7 +1180,9 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
         size_t k = 0;
         while (k + 1 < sizeof read_needed_of / sizeof *read_needed_of && read_needed_of[k].what && read_needed_of[k].what != read_needs) k++;
         read_needed_of[k].what = read_needs, read_needed_of[k].n++;
-        if (r->alone) {
+        // (That its text names nothing of the machine is what the model says of a function; that
+        // the guest read bytes nobody set is nothing a text shows.)
+        if (r->alone && read_needs != read_unset) {
             n_read_refuted++;
             fprintf(stderr, "rc_guest: the reading form of %#" PRIx64 " is said to run by itself and needs %s\n", r->entry, read_needs);
         }
@@ -2125,7 +2162,13 @@ int main(int argc, char **argv) {
         const uint32_t *unwritten = dlsym(lib, "rc_reading_unwritten");
         const size_t *nunwritten = dlsym(lib, "rc_reading_unwritten_count");
         if (!passing || !npassing || !unwritten || !nunwritten) die("the reading form's library does not say where arguments are passed", 0);
+        reading_passing = passing, reading_npassing = *npassing, reading_unwritten = unwritten, reading_nunwritten = *nunwritten;
         rc_reading_functions(reading, reading_count, passing, *npassing, unwritten, *nunwritten);
+        snprintf(path, sizeof path, "%s/reading_unset.so", argv[2]);
+        void *other = access(path, F_OK) ? NULL : dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        const size_t *other_count = other ? dlsym(other, "rc_reading_run_count") : NULL;
+        reading_unset = other_count && *other_count == reading_count ? dlsym(other, "rc_reading_run") : NULL;
+        if (!access(path, F_OK) && !reading_unset) die("the reading form's second library does not load or is of another text", 0);
         rc_reading_syscalls(read_syscall);
         reading_of = calloc((size_t)(text1 - text0), sizeof *reading_of);
         read_times = calloc(reading_count + 1, sizeof *read_times);

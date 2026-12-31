@@ -60,18 +60,37 @@ static int alone(const RcCell *c) { return !c->reachable || c->kind == RC_CELL_S
 // The frame's objects (frame.h), once its cells are what they are.
 // An address of the frame with something added that is no constant: an array's element, the
 // step what that something is multiplied by.
-static void indexed(RcFrame *f, int64_t at, uint32_t step) {
+static void indexed(RcFrame *f, int64_t at, uint32_t step, int below) {
     for (size_t i = 0; i < f->nindexed; ++i)
         if (f->indexed[i] == at) {
             if (step < f->step[i]) f->step[i] = step;
+            f->below[i] |= (uint8_t)below;
             return;
         }
     int64_t *p = realloc(f->indexed, (f->nindexed + 1) * sizeof *p);
     if (p) f->indexed = p;
     uint32_t *q = p ? realloc(f->step, (f->nindexed + 1) * sizeof *q) : NULL;
-    if (!q) return; // forgotten: the object is then bytes
-    f->step = q;
-    f->indexed[f->nindexed] = at, f->step[f->nindexed++] = step;
+    if (q) f->step = q;
+    uint8_t *r = q ? realloc(f->below, f->nindexed + 1) : NULL;
+    if (!r) { // forgotten: the object is then bytes, and nothing is known of what is below it
+        f->left_lost = 1;
+        return;
+    }
+    f->below = r;
+    f->indexed[f->nindexed] = at, f->step[f->nindexed] = step, f->below[f->nindexed++] = (uint8_t)below;
+}
+
+// Whether what the operation computes, read as a number with a sign, is known not to be below 0:
+// something narrower widened with zeros, or masked with a constant that has no top bit, and such a
+// thing of 32 bits or fewer times a small constant.
+static int not_below(const IrBlock *b, IrValue v, int narrow) {
+    if (v == IR_NONE) return 0;
+    const IrOp *op = &b->ops[v];
+    const IrOp *x = op->a != IR_NONE ? &b->ops[op->a] : NULL, *y = op->b != IR_NONE ? &b->ops[op->b] : NULL;
+    if (op->op == IR_ZEXT) return ir_bits((IrType)op->sty) <= (narrow ? 32 : 63);
+    if (op->op == IR_AND) return (x && ir_is_plain_const(x) && x->imm <= (narrow ? UINT32_MAX : (uint64_t)INT64_MAX)) || (y && ir_is_plain_const(y) && y->imm <= (narrow ? UINT32_MAX : (uint64_t)INT64_MAX));
+    if ((op->op == IR_SHL && y && ir_is_plain_const(y) && y->imm < 16) || (op->op == IR_MUL && y && ir_is_plain_const(y) && y->imm < 65536)) return not_below(b, op->a, 1);
+    return 0;
 }
 
 static int objects(RcFrame *out) {
@@ -112,6 +131,16 @@ static int objects(RcFrame *out) {
     for (size_t i = 0, next; i + 1 < m; i = next) {
         int leaves = 0;
         for (size_t k = 0; k < out->nleft; ++k) leaves |= out->left[k] == at[2 * i];
+        // Bytes no cell is in, before an address that left to which something that may be below 0
+        // is added: whoever has the address can reach them, so they are of what starts there
+        // (an array filled from its end).
+        int64_t inner = at[2 * i];
+        if (!leaves && i + 2 < m && at[2 * (i + 1) + 1] < 2) {
+            int below = 0, empty = 1;
+            for (size_t k = 0; k < out->nindexed; ++k) below |= out->indexed[k] == at[2 * (i + 1)] && out->below[k];
+            for (size_t k = 0; k < out->ncells; ++k) empty &= out->cells[k].at + (int64_t)out->cells[k].bytes <= at[2 * i] || out->cells[k].at >= at[2 * (i + 1)];
+            if (below && empty) leaves = 1, inner = at[2 * (i + 1)];
+        }
         next = i + 1;
         while (leaves && next + 1 < m && at[2 * next + 1] < 2) next++;
         const RcCell *first = NULL, *last = NULL;
@@ -133,7 +162,7 @@ static int objects(RcFrame *out) {
         // constant is elements. A record: its cells are its fields.
         uint32_t step = 0;
         for (size_t k = 0; k < out->nindexed; ++k)
-            if (out->indexed[k] == o.at) step = out->step[k];
+            if (out->indexed[k] == o.at || out->indexed[k] == inner) step = out->step[k];
         int bytes_only = 1;
         int fields = !o.scalar && ncells > 0, elements = !o.scalar && (step == 1 || step == 2 || step == 4 || step == 8) && o.bytes % step == 0;
         const RcCell *before = NULL;
@@ -280,7 +309,7 @@ static int frame(RcFrames *fr, size_t fi) {
                     uint32_t step = 1;
                     if (by && ir_is_plain_const(by) && other->op == IR_SHL && by->imm < 16) step = UINT32_C(1) << by->imm;
                     if (by && ir_is_plain_const(by) && other->op == IR_MUL && by->imm && by->imm < 65536) step = (uint32_t)by->imm;
-                    if (!ir_is_plain_const(other)) indexed(out, x.plus, step);
+                    if (!ir_is_plain_const(other)) indexed(out, x.plus, step, !not_below(b, n == 0 ? op->b : op->a, 0));
                 }
                 escape(out, x.plus);
             }
@@ -454,7 +483,7 @@ int rc_frames_build(RcFrames *fr, const RcStack *s) {
 }
 
 void rc_frames_destroy(RcFrames *fr) {
-    for (size_t i = 0; fr->funcs && fr->s && i < fr->s->v->p->nfuncs; ++i) free(fr->funcs[i].cells), free(fr->funcs[i].left), free(fr->funcs[i].objects), free(fr->funcs[i].indexed), free(fr->funcs[i].step);
+    for (size_t i = 0; fr->funcs && fr->s && i < fr->s->v->p->nfuncs; ++i) free(fr->funcs[i].cells), free(fr->funcs[i].left), free(fr->funcs[i].objects), free(fr->funcs[i].indexed), free(fr->funcs[i].step), free(fr->funcs[i].below);
     free(fr->funcs);
     memset(fr, 0, sizeof *fr);
 }
