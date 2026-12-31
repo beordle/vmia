@@ -690,6 +690,22 @@ static void test_instances(void) {
     CHECK_REFUSED(parse("snapshot", "web", NULL), "name and a file");
     CHECK_REFUSED(parse("snapshot", "--quit", "web", "f", NULL), "unknown option --quit");
 
+    line = parse("volume", "web", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_VOLUME);
+    CHECK_STR(line.command.names.items[0], "web");
+    CHECK(!line.command.volume);
+    done(&line);
+    line = parse("volume", "web", "/root/.codex", "500M", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_STR(line.command.volume, "/root/.codex");
+    CHECK(line.command.limit == 500ull << 20);
+    done(&line);
+    CHECK_REFUSED(parse("volume", NULL), "needs an instance's name");
+    CHECK_REFUSED(parse("volume", "web", "/a", NULL), "a guest path and a size");
+    CHECK_REFUSED(parse("volume", "web", "a", "1G", NULL), "not an absolute guest path");
+    CHECK_REFUSED(parse("volume", "web", "/a", "0", NULL), "not a size");
+
     line = parse("stop", "a", "b", NULL);
     CHECK_EQ(line.result, 0);
     CHECK_EQ(line.command.kind, VMIA_STOP);

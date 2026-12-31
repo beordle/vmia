@@ -8,18 +8,26 @@
 #             alone gives back is one moment, with every synced write
 #   large     files larger than the volume's limit: no more than it is on the disk, and every byte is there,
 #             also after kill -9 at any time
+#   full      the host's disk is smaller than the volume's limit and fills up: what is uploaded makes room, and every
+#             byte is there. Skipped, with status 77, where this user may not mount a small one
 #   takeover  an instance that opens the session ends the one that has it
 #   outage    a store that fails holds fsync up, and loses nothing once it is back
 # and with the session at servers (cloudfs_servers.py), where $store and $store.b are two machines' own:
 #   servers   the instance is killed and goes on at the other machine, while the servers lose answers and
 #             connections: every synced write is there
 #   apart     as large, with those servers, which are also away for a while as pieces are read
+#   resize    vmia volume lowers the limit of a running instance and raises it, also while the servers are away: the
+#             files come to take no more than it, and no write is lost
 #   s3        as large and servers, with a real object store and only the metadata proxy of those servers
 #             (cloudfs_s3.py says how it is named), or with VMIA_TEST_VERSITYGW, a program that is one
 #             (versitygw.sh makes it), started here. Neither: skipped, with status 77
 #   moved     as takeover, from the other machine; and as outage, with servers that refuse everything
 set -eu
 vmia=$1 guest=$2 store=$3/cloudfs-$4 case=$4
+if [ "$case" = full ] && [ -z "${CLOUDFS_OWN_MOUNTS:-}" ]; then
+    unshare -rm true 2>/dev/null || { echo "skipped: no mounts of its own"; exit 77; }
+    CLOUDFS_OWN_MOUNTS=1 exec unshare -rm sh "$0" "$@"
+fi
 rm -rf "$store" "$store".*
 run() { # guest's arguments...
     "$vmia" run --root / --debug cloudfs-interval=100 -v "$store:/mnt:cloudfs=${limit:-256M}" "$guest" "$@" /mnt
@@ -27,7 +35,7 @@ run() { # guest's arguments...
 start() { # guest's arguments...: in the background as $instance, with its output in $store.out and .err
     : >"$store.out"
     # In a session of its own, so that all its processes are killed at once, and no others.
-    setsid "$vmia" run --root / --debug cloudfs-interval=100 -v "$store:/mnt:cloudfs=${limit:-256M}" \
+    setsid "$vmia" run ${name:+--name "$name"} --root / --debug cloudfs-interval=100 -v "$store:/mnt:cloudfs=${limit:-256M}" \
         "$guest" "$@" /mnt >"$store.out" 2>"$store.err" &
     instance=$!
 }
@@ -117,6 +125,63 @@ large)
         have=$(run churned)
         [ "$have" -ge "$synced" ] || fail "round $round: $synced were synced, $have are there"
     done
+    ;;
+full)
+    mkdir -p "$store"
+    mount -t tmpfs -o size=28m none "$store"
+    servers
+    limit=1G
+    run large
+    start churn
+    wait_for "$store.out" 00
+    sleep 1
+    [ "$(df -k "$store" | awk 'END { print $4 }')" -lt 12288 ] || fail "the disk never filled up"
+    kill_all
+    synced=$(last "$store.out")
+    have=$(run churned)
+    [ "$have" -ge "$synced" ] || fail "$synced were synced, $have are there"
+    elsewhere run larger
+    umount "$store"
+    ;;
+resize)
+    volume() { "$vmia" volume "$name" "$@"; }
+    comes_to() { # KiB: what the files take, by what it says and by what the disk says
+        i=0
+        until volume | awk 'NR == 2 { exit !($2 <= $1) }'; do
+            i=$((i + 1))
+            [ $i -lt 600 ] || fail "$(volume)"
+            sleep 0.05
+        done
+        now=$(du -sk "$store"/work/*/files | tail -1 | cut -f1)
+        [ "$now" -le $(($1 + 2048)) ] || fail "the working files take $now KiB"
+    }
+    servers
+    name=cloudfs-resize-$$ limit=64M
+    start churn
+    wait_for "$store.out" 00
+    volume | awk 'NR == 2 { exit !($1 == 67108864 && $2 > 40000000 && $4 == "ok" && $5 == "/mnt") }' || fail "$(volume)"
+    volume /mnt 16M >/dev/null
+    comes_to 16384
+    : >"$servers/down"
+    wait_for "$store.err" 'cannot commit, and tries again'
+    # Its answer waits for nothing, and what is only here stays.
+    volume /mnt 1M | awk 'NR == 2 { exit !($1 == 1048576 && $2 > $1 && $3 > 0) }' || fail "$(volume)"
+    volume /mnt 8M >/dev/null
+    rm "$servers/down"
+    comes_to 8192
+    volume /mnt 64M >/dev/null
+    before=$(last "$store.out")
+    i=0
+    until [ "$(last "$store.out")" -gt "$before" ]; do
+        i=$((i + 1))
+        [ $i -lt 600 ] || fail "nothing is synced under the new limit"
+        sleep 0.05
+    done
+    ! volume /other 8M 2>/dev/null || fail "a volume that is not there has a limit"
+    kill_all
+    synced=$(last "$store.out")
+    have=$(elsewhere run churned)
+    [ "$have" -ge "$synced" ] || fail "$synced were synced, $have are there"
     ;;
 takeover)
     limit=16M

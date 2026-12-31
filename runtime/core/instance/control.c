@@ -35,6 +35,10 @@ static int emit_data(void *context, const void *data, size_t size) {
     return 0;
 }
 
+int kernel_control_send_data(const ControlStream *stream, const void *data, size_t size) {
+    return emit_data((void *)(uintptr_t)stream, data, size);
+}
+
 void kernel_control_answer(const ControlStream *stream, int error, const char *message) {
     if (error) send_frame(stream, CONTROL_FAILED, message, strnlen(message, CONTROL_MESSAGE_BYTES - 1));
     else send_frame(stream, CONTROL_DONE, NULL, 0);
@@ -120,9 +124,9 @@ int kernel_control_request(const ControlStream *stream, const char *command, con
             for (size_t part; size; size -= part) {
                 part = size < sizeof(data) ? size : sizeof(data);
                 if ((error = stream->read(stream->stream, data, part)))
-                    return broken(message, capacity, "the instance went away while it sent the snapshot", error);
+                    return broken(message, capacity, "the instance went away while it sent its answer", error);
                 if ((error = sink->write(sink->sink, data, part)))
-                    return broken(message, capacity, "cannot write the snapshot", error);
+                    return broken(message, capacity, "cannot write the instance's answer", error);
             }
         } else if (header[0] == CONTROL_FAILED && size < CONTROL_MESSAGE_BYTES) {
             char text[CONTROL_MESSAGE_BYTES] = "";

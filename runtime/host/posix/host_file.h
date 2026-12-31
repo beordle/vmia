@@ -62,6 +62,7 @@ typedef struct {
     uint64_t length;
     int synchronous; // a write's file is open with O_SYNC or O_DSYNC: `sync` follows it (`begin` says)
     uint64_t size, reserved; // the guard's own, from `begin` to `end`
+    int again;               // the guard's own, from one attempt to the next; 0 for the first
 } HostFileChange;
 
 typedef struct {
@@ -69,7 +70,8 @@ typedef struct {
     // 0, after which no other change to the file system is made until `end`; or a negative Linux errno, and
     // the change is not made.
     int (*begin)(void *context, HostFileChange *change);
-    void (*end)(void *context, const HostFileChange *change, int64_t result); // the bytes written, 0, or an error
+    // `result`: the bytes written, 0, or an error. Whether a write is to be attempted once more, from `begin` on.
+    int (*end)(void *context, HostFileChange *change, int64_t result);
     // Around a read: 0 once the bytes are in the file. Then, whether they may have gone from it meanwhile, and are to
     // be read again.
     int (*begin_read)(void *context, HostFileRead *read);

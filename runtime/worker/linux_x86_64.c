@@ -1459,7 +1459,8 @@ static void open_cloudfs(const RunSpec *spec) {
         // Its commits are made in the broker's process, which a window's instance does not have.
         if (worker.multi) fail_setting("-v", "cloudfs= does not go with --debug window");
         char message[PATH_MAX + 128];
-        worker.volumes[i].cloudfs = linux_cloudfs_open(spec->mounts[i].host, spec->mounts[i].cloudfs, message, sizeof(message));
+        worker.volumes[i].cloudfs = linux_cloudfs_open(spec->mounts[i].host, spec->mounts[i].guest, spec->mounts[i].cloudfs, message,
+                                                         sizeof(message));
         if (!worker.volumes[i].cloudfs) fail_setting("-v", message);
     }
 }

@@ -29,6 +29,13 @@
 //                   broker duplicates: host/win32/control.h). The reply is CONTROL_FAILED when no process started, else
 //                   CONTROL_EXITED once the process ended: four bytes, its wait status as Linux's
 //                   wait reports it (little-endian). A client that goes away leaves the process be.
+//   volumes         the reply is one CONTROL_DATA frame or more with a line of text for each volume that cloudfs keeps,
+//                   after one of column names: LIMIT USED PENDING STATE GUEST. The first three are bytes: what the
+//                   files may take on this machine, what they take, and what was written and is not uploaded yet.
+//                   STATE is ok, over (more is used than the limit says, and is being let go of), failing
+//                   (the store is away) or lost (another instance has the session). GUEST, the path, is the rest
+//   volume-limit BYTES GUEST   sets the limit of the volume at GUEST, and answers as `volumes` does without waiting
+//                   for it to hold. Nothing that is not uploaded is lost to it
 //   anything else   is the host's (ControlHost.other): devices, for one
 
 #include <stddef.h>
@@ -105,6 +112,8 @@ void kernel_control_serve(const ControlStream *stream, const ControlHost *host);
 int kernel_control_read_command(const ControlStream *stream, char *line);
 int kernel_control_is_stop(const char *line);
 void kernel_control_serve_command(const ControlStream *stream, const char *line, const ControlHost *host);
+// Text or a part of a snapshot, in CONTROL_DATA frames. 0, or a negative Linux errno.
+int kernel_control_send_data(const ControlStream *stream, const void *data, size_t size);
 // The last frame of a reply: CONTROL_DONE when `error` is 0, else CONTROL_FAILED with `message`.
 void kernel_control_answer(const ControlStream *stream, int error, const char *message);
 

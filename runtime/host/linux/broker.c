@@ -2900,6 +2900,10 @@ static void kill_first_from_thread(void) {
 // deadline (a frozen or stuck process).
 static void carry_out_control(int client, const char *line) {
     ControlStream stream = posix_control_stream(&client);
+    if (linux_cloudfs_control(&stream, line)) { // this process's own business
+        close(client);
+        return;
+    }
     int stop = kernel_control_is_stop(line);
     int error = posix_control_hand(control_pair, client, line);
     if (stop && error) {

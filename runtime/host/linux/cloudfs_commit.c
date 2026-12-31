@@ -40,12 +40,10 @@ enum {
     RETRY_FIRST_MS = 100,  // between attempts at a store that fails, doubled up to the next
     RETRY_LAST_MS = 10000,
     FIRST_BYTES = 16 << 20, // of the version are brought before the instance starts, the rest when it is wanted
-    DISK_FREE_LEAST = 5,    // percent
     FINISH_MS = 30000,     // how long the end of the instance waits for a store that fails
 };
 
 const DebugOptionInfo linux_cloudfs_debug_options[] = {
-    {"cloudfs-disk-free", "PERCENT", "take uploaded pieces away while the host disk has less than this free, instead of 5"},
     {"cloudfs-interval", "MS", "commit a cloudfs volume this long after a change, instead of 30000"},
     {NULL, NULL, NULL},
 };
@@ -286,11 +284,9 @@ static void *count_thread(void *argument) {
     while (!atomic_load(&own->ending)) {
         uint32_t seen = atomic_load(&shared->count_bell);
         if (seen == atomic_load(&shared->counts_done)) {
-            // Files that are done with go on their own, a while after; and what the machine's other instances
-            // need of the disk.
-            enum { LOOK_MS = 5000, DISK_MS = 60000 };
-            cloudfs_wait(&shared->count_bell, seen, atomic_load(&shared->removed_count) ? LOOK_MS : DISK_MS);
-            if (seen == atomic_load(&shared->count_bell)) cloudfs_relieve_disk(own);
+            // Files that are done with go on their own, a while after.
+            enum { LOOK_MS = 5000 };
+            cloudfs_wait(&shared->count_bell, seen, atomic_load(&shared->removed_count) ? LOOK_MS : -1);
             if (seen == atomic_load(&shared->count_bell) && !atomic_load(&shared->removed_count)) continue;
         }
         seen = atomic_load(&shared->count_bell);
@@ -298,9 +294,18 @@ static void *count_thread(void *argument) {
         (void)count_files(volume); // what was counted before stands
         cloudfs_unlock(volume);
         const uint64_t room = atomic_exchange(&shared->room, 0);
-        if (room) (void)cloudfs_make_room(own, room); // who asked looks at what there is
-        atomic_store(&shared->counts_done, seen - 1);
-        cloudfs_ring(&shared->counts_done);
+        const uint64_t host_room = atomic_exchange(&shared->host_room, 0);
+        const int asked = room || host_room;
+        for (int step = 0; step < 2; ++step) {
+            if (step == asked) { // who asked for room waits for it, and others for the count alone
+                atomic_store(&shared->counts_done, seen - 1);
+                cloudfs_ring(&shared->counts_done);
+                continue;
+            }
+            // Without `room` too: the limit may be lower now.
+            (void)cloudfs_make_room(own, room);
+            if (host_room) (void)cloudfs_make_host_room(own, host_room, 1);
+        }
     }
     return NULL;
 }
@@ -470,7 +475,7 @@ static int make_cut(struct CloudfsCommitter *own, Cut *cut, Dirty *dirty) {
     free(now);
     free(reader);
     if (!error) {
-        atomic_store(&shared->dirty, 0);
+        atomic_fetch_add(&shared->leaving, atomic_exchange(&shared->dirty, 0));
         atomic_store(&shared->changed, 0);
         own->scan_names = 0;
     }
@@ -532,6 +537,11 @@ static int insist(struct CloudfsCommitter *own, int (*attempt)(struct CloudfsCom
     int64_t ending_since = 0;
     for (int pause = RETRY_FIRST_MS;; pause = pause * 2 < RETRY_LAST_MS ? pause * 2 : RETRY_LAST_MS) {
         int error = attempt(own, argument);
+        // The host's disk is full, and this may need little of it.
+        if ((error == -LINUX_ENOSPC || error == -LINUX_EDQUOT) && cloudfs_make_host_room(own, CLOUDFS_DIRTY_MOST, 0)) {
+            pause = RETRY_FIRST_MS / 2;
+            continue;
+        }
         if (atomic_exchange(&volume->shared->failing, error && error != -LINUX_ESTALE ? -error : 0) == 0 && error &&
             error != -LINUX_ESTALE)
             cloudfs_say(volume, "cannot commit, and tries again", error);
@@ -600,6 +610,7 @@ static int commit_files(struct CloudfsCommitter *own) {
     cloudfs_lock(volume);
     own->remote.opening.log_position = cut.position;
     volume->log.truncate(volume->log.context, cut.position);
+    atomic_store(&volume->shared->leaving, 0);
     cloudfs_unlock(volume);
     if (cloudfs_remote_should_merge(&own->remote) && !atomic_load(&own->ending)) {
         error = insist(own, try_merge, NULL);
@@ -687,6 +698,46 @@ CloudfsEnd linux_cloudfs_finish(void) {
     return result;
 }
 
+// ---- The control channel (core/instance/control.h) --------------------------------------------------------
+
+static const char *state_of(const CloudfsShared *shared) {
+    if (atomic_load(&shared->stopped)) return "lost";
+    if (atomic_load(&shared->failing) || atomic_load(&shared->fetch_failing)) return "failing";
+    return atomic_load(&shared->used) > atomic_load(&shared->limit) ? "over" : "ok";
+}
+
+int linux_cloudfs_control(const ControlStream *stream, const char *line) {
+    static const char set[] = "volume-limit ";
+    if (!strncmp(line, set, sizeof(set) - 1)) {
+        char *guest;
+        const uint64_t limit = strtoull(line + sizeof(set) - 1, &guest, 10);
+        size_t at = 0;
+        while (at < volume_count && (*guest != ' ' || strcmp(volumes[at]->guest, guest + 1))) ++at;
+        if (!limit || at == volume_count) {
+            char message[CONTROL_MESSAGE_BYTES];
+            snprintf(message, sizeof(message), "no cloudfs volume is at %.400s", *guest ? guest + 1 : "");
+            kernel_control_answer(stream, -LINUX_EINVAL, message);
+            return 1;
+        }
+        atomic_store(&volumes[at]->shared->limit, limit);
+        cloudfs_ring(&volumes[at]->shared->count_bell); // whose thread sees to it
+    } else if (strcmp(line, "volumes")) {
+        return 0;
+    }
+    static const char head[] = "LIMIT USED PENDING STATE GUEST\n";
+    int error = kernel_control_send_data(stream, head, sizeof(head) - 1);
+    for (size_t i = 0; !error && i < volume_count; ++i) {
+        const CloudfsShared *shared = volumes[i]->shared;
+        char text[PATH_MAX + 128];
+        int size = snprintf(text, sizeof(text), "%" PRIu64 " %" PRIu64 " %" PRIu64 " %s %s\n", atomic_load(&shared->limit),
+                            atomic_load(&shared->used), atomic_load(&shared->dirty) + atomic_load(&shared->leaving),
+                            state_of(shared), volumes[i]->guest);
+        if (size > 0) error = kernel_control_send_data(stream, text, (size_t)size < sizeof(text) ? (size_t)size : sizeof(text) - 1);
+    }
+    kernel_control_answer(stream, 0, "");
+    return 1;
+}
+
 // ---- Opening ----------------------------------------------------------------------------------------------
 
 static int remove_tree(int parent, const char *name) {
@@ -770,12 +821,24 @@ static int open_directory(const char *path) {
     return fd < 0 ? failure() : fd;
 }
 
+// Makes file `fd`, which is to be mapped, `size` bytes long with all of its space taken: a page that the disk has no
+// room for would end the process that touches it.
+static int make_whole(int fd, size_t size) {
+    int error = ftruncate(fd, (off_t)size) ? errno : posix_fallocate(fd, 0, (off_t)size);
+    return error ? -(int)linux_errno_from_posix(error) : 0;
+}
+
 // The map of absent pieces in own->work: a new one says that everything is there.
 static int open_absent(LinuxCloudfs *volume) {
     char path[WORK_PATH + 48];
     snprintf(path, sizeof(path), "%s/absent", volume->committer->work);
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0 || ftruncate(fd, sizeof(CloudfsAbsent))) return failure();
+    if (fd < 0) return failure();
+    int error = make_whole(fd, sizeof(CloudfsAbsent));
+    if (error) {
+        close(fd);
+        return error;
+    }
     void *memory = mmap(NULL, sizeof(CloudfsAbsent), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (memory == MAP_FAILED) return failure();
@@ -817,11 +880,16 @@ static int open_work(LinuxCloudfs *volume) {
     own->pack = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     snprintf(path, sizeof(path), "%s/log", own->work);
     int log = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (own->pack < 0 || log < 0 || ftruncate(log, (off_t)CLOUDFS_LOG_BYTES)) return failure();
+    if (own->pack < 0 || log < 0) return failure();
+    int error = make_whole(log, CLOUDFS_LOG_BYTES);
+    if (error) {
+        close(log);
+        return error;
+    }
     void *memory = mmap(NULL, CLOUDFS_LOG_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, log, 0);
     close(log);
     if (memory == MAP_FAILED) return failure();
-    int error = volume->absent ? 0 : open_absent(volume);
+    if (!volume->absent) error = open_absent(volume);
     if (!error) error = adopt_absent(volume);
     return error ? error : cloudfs_local_log_init(&volume->log, memory);
 }
@@ -943,7 +1011,7 @@ static LinuxCloudfs *discard(LinuxCloudfs *volume, struct CloudfsCommitter *own,
     return NULL;
 }
 
-LinuxCloudfs *linux_cloudfs_open(const char *store, uint64_t limit, char *message, size_t capacity) {
+LinuxCloudfs *linux_cloudfs_open(const char *store, const char *guest, uint64_t limit, char *message, size_t capacity) {
     LinuxCloudfs *volume = volume_count < VOLUMES ? calloc(1, sizeof(*volume)) : NULL;
     struct CloudfsCommitter *own = calloc(1, sizeof(*own));
     void *shared = mmap(NULL, sizeof(CloudfsShared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -953,14 +1021,13 @@ LinuxCloudfs *linux_cloudfs_open(const char *store, uint64_t limit, char *messag
     }
     volume->shared = shared;
     volume->shared->limit = limit;
+    volume->guest = guest;
     volume->committer = own;
     own->volume = volume;
     own->spool = (CloudfsSpool){own, spool_write, spool_read};
     const char *interval = debug_option("cloudfs-interval"), *what;
     own->interval = interval ? strtol(interval, NULL, 10) : INTERVAL_MS;
     if (own->interval < 1) own->interval = 1;
-    const char *free_least = debug_option("cloudfs-disk-free");
-    own->disk_free_least = free_least ? (unsigned)strtoul(free_least, NULL, 10) : DISK_FREE_LEAST;
     char why[PATH_MAX + 128] = "";
     int error = open_session(volume, store, &what, why, sizeof(why));
     if (error) {

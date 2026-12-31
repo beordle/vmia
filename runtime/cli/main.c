@@ -279,6 +279,15 @@ static int carry_out(int argc, char **argv) {
         }
         return 0;
     }
+    case VMIA_VOLUME: {
+        char line[CONTROL_LINE_BYTES] = "volumes";
+        if (command.volume && snprintf(line, sizeof(line), "volume-limit %llu %s", (unsigned long long)command.limit,
+                                       command.volume) >= (int)sizeof(line)) {
+            fputs("vmia: the guest path is too long\n", stderr);
+            return EXIT_USAGE;
+        }
+        return request_each(state_dir, &command.names, line, NULL);
+    }
     case VMIA_STOP:
         return request_each(state_dir, &command.names, "stop", NULL);
     case VMIA_EXEC:

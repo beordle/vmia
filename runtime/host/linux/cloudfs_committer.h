@@ -58,7 +58,6 @@ struct CloudfsCommitter {
     int started;
     _Atomic int ending;
     int64_t interval;
-    unsigned disk_free_least; // percent of the host disk (cloudfs_relieve_disk)
 };
 
 KnownFile *cloudfs_known_file(const struct CloudfsCommitter *own, uint64_t inode); // or NULL
@@ -82,8 +81,10 @@ void *cloudfs_fetch_thread(void *argument);
 int cloudfs_bring_removed(struct CloudfsCommitter *own);
 // Takes pieces away until `bytes` more fit, after a commit if it must. 0, or -LINUX_ENOSPC.
 int cloudfs_make_room(struct CloudfsCommitter *own, uint64_t bytes);
-// After a commit: takes pieces away when the volume is nearly full, or the host disk is.
+// The host's disk was full: takes at least `bytes` of pieces away if it can, with `commit` after a commit if it must
+// (not on the thread that commits). The bytes that went: 0 when the volume has nothing more to give.
+uint64_t cloudfs_make_host_room(struct CloudfsCommitter *own, uint64_t bytes, int commit);
+// After a commit, or once the limit was set: takes pieces away when the volume is nearly full.
 void cloudfs_relieve(struct CloudfsCommitter *own);
-void cloudfs_relieve_disk(struct CloudfsCommitter *own);
 
 #endif

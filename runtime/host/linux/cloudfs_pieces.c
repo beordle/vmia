@@ -14,7 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <unistd.h>
 
 enum {
@@ -23,6 +22,7 @@ enum {
 };
 
 static int failure(void) { return -(int)linux_errno_from_posix(errno); }
+static int is_full(int error) { return error == -LINUX_ENOSPC || error == -LINUX_EDQUOT; }
 
 // ---- The working files ---------------------------------------------------------------------------------
 
@@ -144,14 +144,15 @@ static int by_age(const void *a, const void *b) {
 }
 
 // Takes pieces away until the volume uses no more than `goal`, from the file that changed longest ago on: first those
-// that nobody used since the last look, and then, with `recent`, the others.
-static void take_away(struct CloudfsCommitter *own, uint64_t goal, int recent) {
+// that nobody used since the last look, and then, with `recent`, the others. The bytes that went.
+static uint64_t take_away(struct CloudfsCommitter *own, uint64_t goal, int recent) {
     LinuxCloudfs *volume = own->volume;
     Dirty dirty = {0};
     size_t count = 0;
     cloudfs_lock(volume);
+    const uint64_t before = atomic_load(&volume->shared->used);
     CloudfsEntry **files = malloc((own->tree.count + 1) * sizeof(*files));
-    if (files && atomic_load(&volume->shared->used) > goal && !cloudfs_dirty_read(own, &dirty) && !dirty.any) {
+    if (files && before > goal && !cloudfs_dirty_read(own, &dirty) && !dirty.any) {
         for (size_t i = 0; i < own->tree.count; ++i)
             if (S_ISREG(own->tree.entries[i].file.mode)) files[count++] = &own->tree.entries[i];
         if (count) qsort(files, count, sizeof(*files), by_age);
@@ -161,25 +162,16 @@ static void take_away(struct CloudfsCommitter *own, uint64_t goal, int recent) {
             for (size_t i = 0; !error && i < count; ++i) error = take_from(&(Taking){own, &dirty, goal, pass}, files[i]);
         cloudfs_remote_let_go(&own->remote);
     }
+    const uint64_t went = before - atomic_load(&volume->shared->used);
     cloudfs_unlock(volume);
     free(files);
     cloudfs_dirty_free(&dirty);
+    return went;
 }
 
-static int fits(const LinuxCloudfs *volume, uint64_t bytes) {
-    return atomic_load(&volume->shared->used) + bytes <= volume->shared->limit;
-}
-
-int cloudfs_make_room(struct CloudfsCommitter *own, uint64_t bytes) {
-    LinuxCloudfs *volume = own->volume;
-    CloudfsShared *shared = volume->shared;
-    if (fits(volume, bytes)) return 0;
-    if (bytes > shared->limit) return -LINUX_ENOSPC;
-    // Some more than asked for, so that the next write does not ask again.
-    const uint64_t more = bytes + shared->limit / 16, goal = shared->limit > more ? shared->limit - more : 0;
-    take_away(own, goal, 1);
-    if (fits(volume, bytes)) return 0;
-    // The rest is not uploaded yet. While the store is away, there is no room.
+// Waits until what has changed so far is uploaded, or it is known that it will not be soon.
+static void wait_commit(struct CloudfsCommitter *own) {
+    CloudfsShared *shared = own->volume->shared;
     const uint32_t mine = atomic_fetch_add(&shared->commits_wanted, 1) + 1;
     cloudfs_ring(&shared->bell);
     enum { LOOK_MS = 50 };
@@ -189,20 +181,43 @@ int cloudfs_make_room(struct CloudfsCommitter *own, uint64_t bytes) {
             break;
         cloudfs_wait(&shared->commits_done, done, LOOK_MS);
     }
-    take_away(own, goal, 1);
+}
+
+// Takes pieces away down to `goal`, and when that does not come to `enough`, what a commit makes free too. The bytes
+// that went.
+static uint64_t let_go(struct CloudfsCommitter *own, uint64_t goal, uint64_t enough) {
+    const uint64_t went = take_away(own, goal, 1);
+    if (atomic_load(&own->volume->shared->used) <= enough) return went;
+    wait_commit(own);
+    return went + take_away(own, goal, 1);
+}
+
+static int fits(const LinuxCloudfs *volume, uint64_t bytes) {
+    return atomic_load(&volume->shared->used) + bytes <= atomic_load(&volume->shared->limit);
+}
+
+static uint64_t less(uint64_t from, uint64_t bytes) { return from > bytes ? from - bytes : 0; }
+
+int cloudfs_make_room(struct CloudfsCommitter *own, uint64_t bytes) {
+    LinuxCloudfs *volume = own->volume;
+    const uint64_t limit = atomic_load(&volume->shared->limit);
+    if (fits(volume, bytes)) return 0;
+    if (bytes > limit) return -LINUX_ENOSPC;
+    // Some more than asked for, so that the next write does not ask again. While the store is away, there is no room
+    // but what is uploaded.
+    (void)let_go(own, less(limit, bytes + limit / 16), limit - bytes);
     return fits(volume, bytes) ? 0 : -LINUX_ENOSPC;
 }
 
-void cloudfs_relieve_disk(struct CloudfsCommitter *own) {
-    struct statvfs disk;
-    if (fstatvfs(own->volume->live_fd, &disk) || !disk.f_blocks) return;
-    if ((double)disk.f_bavail * 100 < (double)disk.f_blocks * own->disk_free_least) take_away(own, 0, 0);
+uint64_t cloudfs_make_host_room(struct CloudfsCommitter *own, uint64_t bytes, int commit) {
+    // Room for the next commit's pack too: without one nothing more can go.
+    const uint64_t used = atomic_load(&own->volume->shared->used), goal = less(used, bytes + CLOUDFS_DIRTY_MOST);
+    return commit ? let_go(own, goal, less(used, bytes)) : take_away(own, goal, 1);
 }
 
 void cloudfs_relieve(struct CloudfsCommitter *own) {
-    const uint64_t limit = own->volume->shared->limit;
-    if (atomic_load(&own->volume->shared->used) > limit - limit / 8) take_away(own, limit - limit / 4, 1);
-    cloudfs_relieve_disk(own);
+    const uint64_t limit = atomic_load(&own->volume->shared->limit);
+    if (atomic_load(&own->volume->shared->used) > limit - limit / 8) (void)take_away(own, limit - limit / 4, 1);
 }
 
 // ---- Bringing ----------------------------------------------------------------------------------------------
@@ -279,7 +294,9 @@ static int bring_run(struct CloudfsCommitter *own, Run *run, int beyond) {
                 continue;
             const uint64_t charge = piece_charge((uint64_t)status.st_size, piece);
             if (!beyond && !fits(volume, charge)) error = -LINUX_ENOSPC;
-            if (!error) error = put_piece(run, piece, fd, (uint64_t)status.st_size);
+            if (!error && (error = put_piece(run, piece, fd, (uint64_t)status.st_size)))
+                // The part that is there would take space that nobody counts.
+                (void)fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(piece * CLOUDFS_PIECE), CLOUDFS_PIECE);
             if (error) break;
             cloudfs_absent_clear(volume->absent, run->inode, piece);
             atomic_store(cloudfs_recent(volume->shared, run->inode, piece), 1);
@@ -391,6 +408,19 @@ static void refuse(LinuxCloudfs *volume, const Run *run, int error) {
     cloudfs_unlock(volume);
 }
 
+// Brings the run, or less of it when there is no room for all: the piece that is waited for is its first.
+static int bring_with_room(struct CloudfsCommitter *own, Run *run) {
+    enum { HOST_TRIES = 3 }; // others may take what this volume lets go of
+    for (int tries = 0;;) {
+        int error = bring_run(own, run, 0);
+        if (!is_full(error)) return error;
+        const uint64_t bytes = run->count * CLOUDFS_PIECE;
+        if (fits(own->volume, bytes) && tries < HOST_TRIES && cloudfs_make_host_room(own, bytes, 1)) ++tries;
+        else if (run->count > 1) run->count = 1;
+        else return -LINUX_ENOSPC;
+    }
+}
+
 void *cloudfs_fetch_thread(void *argument) {
     struct CloudfsCommitter *own = argument;
     LinuxCloudfs *volume = own->volume;
@@ -406,11 +436,7 @@ void *cloudfs_fetch_thread(void *argument) {
             cloudfs_wait(&shared->fetch_bell, bell, -1);
             continue;
         }
-        int error = bring_run(own, &run, 0);
-        if (error == -LINUX_ENOSPC && run.count > 1) {
-            run.count = 1; // the one that is waited for, without the others
-            error = bring_run(own, &run, 0);
-        }
+        int error = bring_with_room(own, &run);
         const int lost = is_lost(error, &tries);
         if (error && !lost && error != -LINUX_ENOSPC) {
             if (error == -LINUX_ENOENT || error == -LINUX_EIO) continue;

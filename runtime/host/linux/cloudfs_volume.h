@@ -30,11 +30,14 @@ typedef struct {
     _Atomic uint32_t lock; // a member's word (core/instance/process_table.h)
     // Set for good once the session is another's.
     _Atomic uint32_t stopped;
-    uint64_t limit; // constant
+    // What `used` is to stay within. It may be set lower at any time (vmia volume): the counting thread then takes
+    // pieces away until it holds, and who needs space meanwhile waits for that as when the volume is full.
+    _Atomic uint64_t limit;
     // What the files count for. A member adds what it makes them grow by before they do; what they
     // shrink by, but for a file cut shorter, is found by the next count (cloudfs_commit.c).
     _Atomic uint64_t used;
     _Atomic uint64_t dirty;   // bytes written since the last cut
+    _Atomic uint64_t leaving; // those that cuts took and no commit has uploaded yet
     _Atomic uint32_t changed; // whether anything was, since the last cut
 
     // Futexes. Who wants a commit raises `commits_wanted` and rings `bell`, and waits until `commits_done`
@@ -45,7 +48,9 @@ typedef struct {
 
     // Who asks for pieces (cloudfs_absent.h) rings `fetch_bell`, and looks again when `fetched` changes.
     _Atomic uint32_t fetch_bell, fetched;
-    _Atomic uint64_t room; // bytes that a count is to make room for, by taking pieces away
+    // Bytes that a count is to make room for, by taking pieces away: within the limit, and on the host's disk, which said
+    // that it was full.
+    _Atomic uint64_t room, host_room;
     _Atomic uint32_t pinned_count;
     uint64_t pinned[CLOUDFS_PINNED_MOST]; // inode numbers
     // Set by who uses a piece, and taken back by who looks for one to take away: by cloudfs_recent. Without the lock.
@@ -68,6 +73,7 @@ struct LinuxCloudfs {
     DirFs directory; // a member's: first, so that a pointer to the volume is one to its file system
     char files[PATH_MAX];  // the host directory that holds the next two
     char live[PATH_MAX];   // the guest's files
+    const char *guest;     // where the guest sees them, as -v says it
     int live_fd, removed_fd; // that directory, and the one of files without a name (cloudfs_mount.c)
     CloudfsShared *shared;
     CloudfsLog log;

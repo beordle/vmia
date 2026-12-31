@@ -19,6 +19,7 @@
 //     change of a name and fsync is EIO. Reads go on.
 
 #include "core/fs/hostfs.h"
+#include "core/instance/control.h"
 #include "core/instance/instance.h"
 #include "core/util/debug_options.h"
 
@@ -28,8 +29,9 @@ typedef struct LinuxCloudfs LinuxCloudfs;
 
 // Opens the session that host directory `store` keeps, and its working files, before the broker and the
 // first process part (linux_broker_start), both of which have it then. `limit`: the bytes the
-// files may take. NULL with why in `message`.
-LinuxCloudfs *linux_cloudfs_open(const char *store, uint64_t limit, char *message, size_t capacity);
+// files may take here, until linux_cloudfs_control changes it. `guest`, where the guest sees them, stays the caller's.
+// NULL with why in `message`.
+LinuxCloudfs *linux_cloudfs_open(const char *store, const char *guest, uint64_t limit, char *message, size_t capacity);
 
 // ---- In the instance's processes ----------------------------------------------------------------
 
@@ -48,6 +50,10 @@ InstanceWorkspace linux_cloudfs_workspace(LinuxCloudfs *volume);
 // Starts committing every volume that was opened, once the process has forked the first member. `end`, called
 // from any thread, ends the instance: once another has opened one of its sessions.
 void linux_cloudfs_start(KernelProcessTable *processes, void (*end)(void));
+
+// Answers `line` when it is a command about volumes (core/instance/control.h), without waiting for what it starts:
+// whether it was one.
+int linux_cloudfs_control(const ControlStream *stream, const char *line);
 
 typedef enum {
     CLOUDFS_KEPT,       // everything

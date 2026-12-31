@@ -166,12 +166,16 @@ static int is_guarded(HostFile *file) { return file->guard && file_kind(file) ==
 // is, so that what it kept of the write is where the bytes go.
 static int64_t guarded_write(HostFile *file, const void *buffer, size_t length, int64_t offset) {
     if (!length) return 0;
-    HostFileChange change = {.kind = HOST_FILE_WRITE, .fd = file->fd, .offset = offset, .length = length};
-    int error = file->guard->begin(file->guard->context, &change);
-    if (error) return error;
-    int64_t result = result_of(pwrite(file->fd, buffer, (size_t)change.length, (off_t)change.offset));
-    if (offset < 0 && result > 0 && lseek(file->fd, (off_t)(change.offset + result), SEEK_SET) < 0) result = result_of(-1);
-    file->guard->end(file->guard->context, &change, result);
+    HostFileChange change = {.kind = HOST_FILE_WRITE, .fd = file->fd};
+    int64_t result;
+    int error;
+    do {
+        change.offset = offset;
+        change.length = length;
+        if ((error = file->guard->begin(file->guard->context, &change))) return error;
+        result = result_of(pwrite(file->fd, buffer, (size_t)change.length, (off_t)change.offset));
+        if (offset < 0 && result > 0 && lseek(file->fd, (off_t)(change.offset + result), SEEK_SET) < 0) result = result_of(-1);
+    } while (file->guard->end(file->guard->context, &change, result));
     if (change.synchronous && result > 0 && (error = file->guard->sync(file->guard->context, file->fd))) return error;
     return result;
 }
@@ -258,8 +262,8 @@ static int begin_change(const HostFile *file, HostFileChangeKind kind, int64_t o
     return file->guard ? file->guard->begin(file->guard->context, change) : 0;
 }
 
-static int end_change(const HostFile *file, const HostFileChange *change, int64_t result) {
-    if (file->guard) file->guard->end(file->guard->context, change, result);
+static int end_change(const HostFile *file, HostFileChange *change, int64_t result) {
+    if (file->guard) (void)file->guard->end(file->guard->context, change, result);
     return (int)result;
 }
 
