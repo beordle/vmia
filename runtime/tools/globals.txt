@@ -32,7 +32,6 @@ core/fs/dcache.c own_changes host  changes under way, without an instance
 core/fs/dcache.c stripes host  the path cache's locks
 core/fs/dcache.c wide_changes host  the path cache's count of changes
 core/fs/indexfs.c reported host  a diagnostic said once
-core/fs/dir_lock.c held host  the directory locks this thread holds
 core/fs/dir_lock.c own_locks host  directory locks, without an instance
 core/fs/overlayfs.c next_device host  device numbers this process hands out, unique in it
 core/fs/tmpfs.c next_device host  device numbers this process hands out, unique in it
