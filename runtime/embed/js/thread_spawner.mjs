@@ -54,7 +54,7 @@ function discard(slot) {
 }
 
 function newSlot() {
-  const stack = kernel.vmia_mt_alloc(STACK_BYTES) >>> 0, tls = kernel.vmia_mt_alloc(tlsBytes) >>> 0;
+  const stack = kernel.vmia_alloc(STACK_BYTES) >>> 0, tls = kernel.vmia_mt_alloc(tlsBytes) >>> 0;
   const slot = {worker: null, stack, tls, job: null};
   const over = (failure, reusable) => {
     const {job} = slot;

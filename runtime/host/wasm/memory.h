@@ -17,7 +17,10 @@ enum {
 typedef NommuCodeWatch WasmCodeWatch;
 typedef NommuSpace WasmSpace;
 
-// Fresh zeroed pages from WebAssembly linear memory (memory.grow); never returned to the host.
+// Fresh zeroed pages from WebAssembly linear memory; never returned to the host. First those that the
+// embedder made the memory with beyond the module's own, then memory.grow: WebKit writes zeroes over
+// what a shared memory grows by, so that all of it takes room at once, and leaves alone what a memory
+// is made with. Tables that are mostly never used are only free there.
 void *wasm_memory_fresh(size_t bytes);
 
 typedef struct WasmMemoryStats {
@@ -27,6 +30,7 @@ typedef struct WasmMemoryStats {
     uint64_t dedup_hits;     // cumulative 64 KiB chunks deduplicated via dedup_ro
     uint64_t dedup_indexed;  // live 64 KiB RO chunks currently indexed in ro_table
     uint64_t table_bytes;    // cumulative bytes carved for GuestPaged tables
+    uint64_t untaken_bytes;  // what the memory was made with and wasm_memory_fresh has not given out
 } WasmMemoryStats;
 
 void wasm_memory_stats(WasmMemoryStats *out);
