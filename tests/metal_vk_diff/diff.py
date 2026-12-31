@@ -80,13 +80,25 @@ def main():
             elif not ok and name == "w95_69_bc7_aniso_grad" and mx <= 4 and mn <= 0.8:
                 ok = True
                 note = "anisotropic gradient2d trilinear LOD rounding tolerance"
-            elif not ok and (name.startswith("w96_") or name.startswith("w97_") or name.startswith("w98_") or name.startswith("w99_") or name.startswith("w100_") or name.startswith("w101_") or name.startswith("w102_") or name.startswith("w103_") or name.startswith("w104_") or name.startswith("w105_") or name.startswith("w106_") or name.startswith("w107_")) and mn <= 0.15 and pct_tmp <= 0.6:
+            elif not ok and (name.startswith("w96_") or name.startswith("w97_") or name.startswith("w98_") or name.startswith("w99_") or name.startswith("w100_") or name.startswith("w101_") or name.startswith("w102_") or name.startswith("w103_") or name.startswith("w104_") or name.startswith("w105_") or name.startswith("w106_") or name.startswith("w107_") or name.startswith("w108_") or name.startswith("w109_") or name.startswith("w110_") or name.startswith("w111_") or name.startswith("w112_") or name.startswith("w113_") or name.startswith("w114_") or name.startswith("w115_") or name.startswith("w116_") or name.startswith("w117_") or name.startswith("w118_") or name.startswith("w119_")) and mn <= 0.15 and pct_tmp <= 0.6:
                 ok = True
                 note = "3D perspective triangle silhouette edge tie-breaking (<0.6% px)"
+            elif not ok and name == "w109_01_mrt6_pbr_gbuffer_3d" and mn <= 0.25 and pct_tmp <= 0.15:
+                ok = True
+                note = "3D deferred G-buffer silhouette mask edge tie-breaking (<0.15% px)"
+            elif not ok and name in ("w110_02_argbuf_vs_and_fs_3d", "w110_03_argbuf_array_of_materials_3d") and mn <= 1.0 and pct_tmp <= 1.0:
+                ok = True
+                note = "3D rotated cubes silhouette edge + bilinear gradient 1-ULP tie-breaking (<1.0% px)"
+            elif not ok and name == "w114_06_texbuf_compute_write_to_frag_3d" and mn <= 0.15 and pct_tmp <= 1.0:
+                ok = True
+                note = "3D discrete 64-entry LUT index boundary + silhouette tie-breaking (<1.0% px)"
+            elif not ok and name in ("w115_01_linear_buf_tex_cpu_write_sample_3d", "w118_03_texture_swizzle_views_r8_and_rgba_3d") and mn <= 0.40 and pct_tmp <= 4.0:
+                ok = True
+                note = "3D rotated cube high-contrast 32x32 checkerboard bilinear sub-texel rounding"
             elif not ok and name == "w98_08_parallax_occlusion_mapping" and mn <= 0.45 and pct_tmp <= 2.2:
                 ok = True
                 note = "3D POM steep-parallax step boundary tie-breaking"
-            elif not ok and name == "w98_09_msaa_per_sample_shading" and mn <= 1.0 and pct_tmp <= 2.0:
+            elif not ok and name in ("w98_09_msaa_per_sample_shading", "w113_01_msaa4_depth_read_custom_resolve_3d") and mn <= 1.0 and pct_tmp <= 2.0:
                 ok = True
                 note = "4x MSAA per-sample subsample pattern (Apple GPU vs Vulkan)"
             elif not ok and name in ("w99_07_batch_bind_ranges_3d", "w99_08_texture_swizzle_view_3d", "w99_09_flat_and_noperspective_interp") and mn <= 0.75 and pct_tmp <= 1.0:

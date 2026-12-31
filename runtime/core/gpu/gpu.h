@@ -58,6 +58,7 @@ enum VmiaGpuOp {
     VMIA_GPU_OP_SET_VISIBLE_FUNC = 23,
     VMIA_GPU_OP_CREATE_ICB = 24,
     VMIA_GPU_OP_CREATE_STITCHED_LIBRARY = 25,
+    VMIA_GPU_OP_GET_ARGBUF_LAYOUT = 26,
 };
 
 enum VmiaGpuStitchNodeKind {
@@ -826,6 +827,21 @@ typedef struct {
 
 typedef struct KernelGpuContext KernelGpuContext;
 
+typedef struct {
+    uint32_t field_id;
+    uint32_t byte_offset;
+    uint32_t byte_size;
+    uint32_t kind; // 0=CONST, 1=BUFFER, 2=TEXTURE, 3=SAMPLER
+} VmiaGpuArgBufField;
+
+typedef struct {
+    uint32_t encoded_length;
+    uint32_t alignment;
+    uint32_t field_count;
+    uint32_t reserved;
+    VmiaGpuArgBufField fields[32];
+} VmiaGpuArgBufLayout;
+
 typedef struct KernelGpuBackend {
     const char *name;
     void *(*context_create)(void);
@@ -843,6 +859,7 @@ typedef struct KernelGpuBackend {
     void *(*stitched_library_create)(void *ctx, const KernelGpuContext *gctx, const void *data, size_t size);
     int (*library_get_functions)(void *ctx, void *lib_obj, char *out_buf, size_t out_cap, size_t *out_len);
     uint32_t (*get_function_type)(void *ctx, void *lib_obj, const char *name);
+    int (*function_get_argbuf_layout)(void *ctx, void *fn_obj, uint32_t buf_index, VmiaGpuArgBufLayout *out);
     void *(*function_create)(void *ctx, const KernelGpuContext *gctx, const VmiaGpuFunctionDesc *desc,
                              size_t desc_bytes, uint32_t *out_func_type);
     void *(*render_pipeline_create)(void *ctx, const KernelGpuContext *gctx, const VmiaGpuRenderPipelineDesc *desc);

@@ -826,6 +826,118 @@ static uint32_t lower_resolve_op(LlvmLowerCtx *lc, LLVMValueRef v) {
     return 0;
 }
 
+static void lower_parse_argbuf_struct_info(AirBcModule *m, const AirBindingDesc *desc,
+                                           LLVMValueRef struct_info_md, uint32_t base_off,
+                                           uint32_t base_id, int depth) {
+    if (!struct_info_md || depth > 4) return;
+    unsigned sn = g_llvm.md_node_num(struct_info_md);
+    if (sn == 0 || sn > 256) return;
+    LLVMValueRef sops[256];
+    g_llvm.md_node_ops(struct_info_md, sops);
+    for (unsigned k = 0; k < sn; ++k) {
+        if (!sops[k] || g_llvm.is_const(sops[k])) continue;
+        unsigned klen = 0;
+        const char *ks = g_llvm.md_string(sops[k], &klen);
+        if (!ks || klen != 21 || memcmp(ks, "air.indirect_argument", 21) != 0) continue;
+        if (k < 5u || k + 1u >= sn || !sops[k + 1u]) continue;
+        if (!sops[k - 5u] || !g_llvm.is_const(sops[k - 5u])) continue;
+        if (!sops[k - 4u] || !g_llvm.is_const(sops[k - 4u])) continue;
+        uint32_t f_off = (uint32_t)g_llvm.const_int_zext(sops[k - 5u]);
+        uint32_t f_sz  = (uint32_t)g_llvm.const_int_zext(sops[k - 4u]);
+        uint32_t f_cnt_hint = (sops[k - 3u] && g_llvm.is_const(sops[k - 3u]))
+                                  ? (uint32_t)g_llvm.const_int_zext(sops[k - 3u]) : 0u;
+        // Nested struct / metal::array<device T*, N>: preceded by ("air.struct_type_info", !nested) and followed by base_id int
+        if (g_llvm.is_const(sops[k + 1u]) && k >= 7u && sops[k - 7u] && !g_llvm.is_const(sops[k - 7u]) && sops[k - 6u]) {
+            unsigned taglen = 0;
+            const char *tags = g_llvm.md_string(sops[k - 7u], &taglen);
+            if (tags && taglen == 20 && memcmp(tags, "air.struct_type_info", 20) == 0) {
+                uint32_t sub_base_id = (uint32_t)g_llvm.const_int_zext(sops[k + 1u]);
+                lower_parse_argbuf_struct_info(m, desc, sops[k - 6u], base_off + f_off, base_id + sub_base_id, depth + 1);
+            }
+            continue;
+        }
+        unsigned tslen = 0;
+        const char *ty_str = (sops[k - 2u] && !g_llvm.is_const(sops[k - 2u]))
+                                 ? g_llvm.md_string(sops[k - 2u], &tslen) : NULL;
+        char ty_buf[96] = {0};
+        if (ty_str && tslen > 0) {
+            size_t cp = tslen < sizeof(ty_buf) - 1 ? tslen : sizeof(ty_buf) - 1;
+            memcpy(ty_buf, ty_str, cp);
+        }
+        unsigned subn = g_llvm.md_node_num(sops[k + 1u]);
+        if (subn == 0 || subn > 64) continue;
+        LLVMValueRef subops[64];
+        g_llvm.md_node_ops(sops[k + 1u], subops);
+        uint8_t f_kind = AIR_ARG_CONST;
+        uint8_t is_st = 0, is_cube = 0, is_depth = 0, is_arr = 0, is_3d = 0, is_u = 0, is_s = 0;
+        uint32_t f_id = 0, arr_sz = 1u;
+        int arr_from_total = 0;
+        for (unsigned j = 0; j < subn; ++j) {
+            if (!subops[j] || g_llvm.is_const(subops[j])) continue;
+            unsigned jlen = 0;
+            const char *js = g_llvm.md_string(subops[j], &jlen);
+            if (!js) continue;
+            if (jlen == 11 && memcmp(js, "air.texture", 11) == 0) f_kind = AIR_ARG_TEXTURE;
+            else if (jlen == 11 && memcmp(js, "air.sampler", 11) == 0) f_kind = AIR_ARG_SAMPLER;
+            else if (jlen == 10 && memcmp(js, "air.buffer", 10) == 0) f_kind = AIR_ARG_BUFFER;
+            else if (jlen == 21 && memcmp(js, "air.indirect_constant", 21) == 0) f_kind = AIR_ARG_CONST;
+            else if (jlen == 9 && memcmp(js, "air.write", 9) == 0) is_st = 1;
+            else if (jlen == 14 && memcmp(js, "air.read_write", 14) == 0) is_st = 1;
+            else if (jlen == 18 && memcmp(js, "air.location_index", 18) == 0 && j + 1u < subn &&
+                     subops[j + 1u] && g_llvm.is_const(subops[j + 1u])) {
+                f_id = (uint32_t)g_llvm.const_int_zext(subops[j + 1u]);
+                if (j + 2u < subn && subops[j + 2u] && g_llvm.is_const(subops[j + 2u])) {
+                    uint32_t av = (uint32_t)g_llvm.const_int_zext(subops[j + 2u]);
+                    if (av > 1u && av <= 16u) { arr_sz = av; arr_from_total = 1; }
+                }
+            } else if (jlen == 14 && memcmp(js, "air.array_size", 14) == 0 && j + 1u < subn &&
+                       subops[j + 1u] && g_llvm.is_const(subops[j + 1u])) {
+                uint32_t av = (uint32_t)g_llvm.const_int_zext(subops[j + 1u]);
+                if (av > 1u && av <= 16u) { arr_sz = av; arr_from_total = 1; }
+            } else if (jlen == 17 && memcmp(js, "air.arg_type_name", 17) == 0 && j + 1u < subn &&
+                       subops[j + 1u] && !g_llvm.is_const(subops[j + 1u])) {
+                unsigned atlen = 0;
+                const char *atn = g_llvm.md_string(subops[j + 1u], &atlen);
+                if (atn && atlen > 0) {
+                    size_t cp = atlen < sizeof(ty_buf) - 1 ? atlen : sizeof(ty_buf) - 1;
+                    memcpy(ty_buf, atn, cp);
+                    ty_buf[cp] = '\0';
+                }
+            }
+        }
+        if (arr_sz == 1u && f_cnt_hint > 1u && f_cnt_hint <= 16u) {
+            arr_sz = f_cnt_hint;
+            arr_from_total = 0;
+        }
+        if (f_kind == AIR_ARG_TEXTURE) {
+            if (strstr(ty_buf, "cube")) is_cube = 1;
+            if (strstr(ty_buf, "depth")) is_depth = 1;
+            if (strstr(ty_buf, "_array")) is_arr = 1;
+            if (strstr(ty_buf, "3d")) is_3d = 1;
+            if (strstr(ty_buf, "<uint")) is_u = 1;
+            if (strstr(ty_buf, "<int")) is_s = 1;
+        }
+        uint32_t elem_sz = (arr_from_total && arr_sz > 1u && f_sz >= arr_sz) ? (f_sz / arr_sz) : f_sz;
+        for (uint32_t ai = 0; ai < arr_sz && m->argbuf_field_count < 64u; ++ai) {
+            AirArgBufField *af = &m->argbuf_fields[m->argbuf_field_count++];
+            memset(af, 0, sizeof(*af));
+            af->buf_slot = desc->location_index;
+            af->arg_index = desc->arg_index;
+            af->field_id = base_id + f_id + ai;
+            af->byte_offset = base_off + f_off + ai * elem_sz;
+            af->byte_size = elem_sz;
+            af->kind = f_kind;
+            af->is_cube = is_cube;
+            af->is_depth = is_depth;
+            af->is_storage = is_st;
+            af->is_array = is_arr;
+            af->is_3d = is_3d;
+            af->is_uint = is_u;
+            af->is_sint = is_s;
+        }
+    }
+}
+
 static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_output, int is_frag, uint32_t out_idx) {
     if (!node || m->binding_count >= 64) return;
     unsigned n = g_llvm.md_node_num(node);
@@ -834,6 +946,8 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
     g_llvm.md_node_ops(node, ops);
 
     int has_kind = 0;
+    int is_indirect = 0;
+    LLVMValueRef struct_info_md = NULL;
     AirBindingDesc desc;
     memset(&desc, 0, sizeof(desc));
     desc.arg_index = is_output ? out_idx : UINT32_MAX;
@@ -880,6 +994,11 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
         }
         if (slen == 10 && memcmp(s, "air.buffer", 10) == 0) {
             desc.kind = AIR_BIND_BUFFER; has_kind = 1;
+        } else if (slen == 19 && memcmp(s, "air.indirect_buffer", 19) == 0) {
+            desc.kind = AIR_BIND_BUFFER; has_kind = 1;
+            is_indirect = 1;
+        } else if (slen == 20 && memcmp(s, "air.struct_type_info", 20) == 0 && i + 1 < n && ops[i + 1]) {
+            struct_info_md = ops[i + 1];
         } else if (slen == 11 && memcmp(s, "air.texture", 11) == 0) {
             desc.kind = AIR_BIND_TEXTURE_2D; has_kind = 1;
         } else if (slen == 11 && memcmp(s, "air.sampler", 11) == 0) {
@@ -944,6 +1063,8 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.kind = AIR_BIND_BASE_INSTANCE; has_kind = 1;
         } else if (slen == 15 && memcmp(s, "air.base_vertex", 15) == 0) {
             desc.kind = AIR_BIND_BASE_VERTEX; has_kind = 1;
+        } else if (slen == 20 && memcmp(s, "air.amplification_id", 20) == 0) {
+            desc.kind = AIR_BIND_AMP_ID; has_kind = 1;
         } else if (slen == 27 && memcmp(s, "air.thread_position_in_grid", 27) == 0) {
             desc.kind = AIR_BIND_GLOBAL_INVOCATION_ID; has_kind = 1;
         } else if (slen == 34 && memcmp(s, "air.thread_position_in_threadgroup", 34) == 0) {
@@ -995,7 +1116,12 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
         desc.kind = AIR_BIND_COLOR_OUT;
         has_kind = 1;
     }
-    if (has_kind) m->bindings[m->binding_count++] = desc;
+    if (has_kind) {
+        m->bindings[m->binding_count++] = desc;
+        if (is_indirect && struct_info_md) {
+            lower_parse_argbuf_struct_info(m, &desc, struct_info_md, 0u, 0u, 0);
+        }
+    }
 }
 
 static void lower_parse_named_md(AirBcModule *m, LLVMModuleRef lmod, const char *md_name, int is_frag) {
