@@ -16,6 +16,8 @@
 #   servers   the instance is killed and goes on at the other machine, while the servers lose answers and
 #             connections: every synced write is there
 #   apart     as large, with those servers, which are also away for a while as pieces are read
+#   ahead     a file that is read from one piece to the next, either way, is brought before it is asked for, in few
+#             requests; one that is read here and there is not
 #   resize    vmia volume lowers the limit of a running instance and raises it, also while the servers are away: the
 #             files come to take no more than it, and no write is lost
 #   s3        as large and servers, with a real object store and only the metadata proxy of those servers
@@ -307,6 +309,31 @@ s3)
         have=$(elsewhere run churned)
         [ "$have" -ge "$synced" ] || fail "round $round: $synced were synced, $have are there"
     done
+    ;;
+ahead)
+    servers
+    run big
+    # The pieces that are here: the first and the last from the start, six that are read, and what follows them.
+    for order in up down here-and-there; do
+        rm -rf "$store/work"
+        start $order
+        wait_for "$store.out" read
+        sleep 1
+        kill_all
+        have=$(du -sk "$store"/work/*/files | tail -1 | cut -f1)
+        case $order in
+        here-and-there) [ "$have" -lt 8500 ] || fail "read here and there: $have KiB are here" ;;
+        *) [ "$have" -ge 10240 ] && [ "$have" -lt 25600 ] || fail "read $order: $have KiB are here" ;;
+        esac
+    done
+    rm -rf "$store/work"
+    before=$(wc -l <"$servers/requests")
+    run backwards
+    requests=$(($(wc -l <"$servers/requests") - before))
+    [ $requests -lt 30 ] || fail "$requests requests for 40 pieces"
+    # Within less than the file is, what is read ahead has no place, and every byte is right all the same.
+    limit=8M
+    run backwards
     ;;
 moved)
     servers

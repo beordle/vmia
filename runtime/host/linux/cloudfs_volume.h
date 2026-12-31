@@ -21,8 +21,17 @@ enum {
     // Files that were mapped, and so keep their pieces; more than these, and every file does.
     CLOUDFS_PINNED_MOST = 256,
     CLOUDFS_RECENT = 8192,
+    CLOUDFS_STREAMS = 4, // files that are read from one piece to the next at a time, and so read ahead
     CLOUDFS_ROOM_MS = 30000, // how long who makes room waits for a commit, after which more can go
 };
+
+// Pieces [first, last] of a file, which were brought for who reads it from one piece to the next: the first read of any
+// of them takes `inode` away and sets `reached`, and then the fetch thread brings what follows, before it is waited for.
+// Without the lock: at worst a few pieces are brought that nobody reads, or that somebody waits for.
+typedef struct {
+    _Atomic uint64_t inode, first, last; // inode 0: nobody is to tell
+    _Atomic uint32_t reached;
+} CloudfsMark;
 
 // In memory that every process of the instance maps. Fields without a comment of their own are changed
 // under `lock`.
@@ -48,6 +57,7 @@ typedef struct {
 
     // Who asks for pieces (cloudfs_absent.h) rings `fetch_bell`, and looks again when `fetched` changes.
     _Atomic uint32_t fetch_bell, fetched;
+    CloudfsMark marks[CLOUDFS_STREAMS];
     // Bytes that a count is to make room for, by taking pieces away: within the limit, and on the host's disk, which said
     // that it was full.
     _Atomic uint64_t room, host_room;

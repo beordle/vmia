@@ -228,7 +228,14 @@ typedef struct {
     uint64_t inode, id, first, count;
     unsigned char *bytes;
     unsigned char *there; // for each block, whether the version has it: others are zeros
+    uint64_t asked;       // the piece that is waited for
 } Run;
+
+typedef enum {
+    MAKE_ROOM,   // others go for it, and what is uploaded first if need be
+    SPARE_ROOM,  // only what the limit leaves
+    BEYOND_LIMIT // the volume's limit notwithstanding
+} RoomFor;
 
 static int keep_block(void *context, uint64_t tag, const unsigned char *block) {
     const Run *run = context;
@@ -272,10 +279,10 @@ static int put_piece(const Run *run, uint64_t piece, int fd, uint64_t size) {
     return 0;
 }
 
-// Brings what is absent of the run; `beyond`: the volume's limit notwithstanding.
-static int bring_run(struct CloudfsCommitter *own, Run *run, int beyond) {
+// Brings what is absent of the run.
+static int bring_run(struct CloudfsCommitter *own, Run *run, RoomFor room) {
     LinuxCloudfs *volume = own->volume;
-    int error = beyond ? 0 : cloudfs_make_room(own, run->count * CLOUDFS_PIECE);
+    int error = room != MAKE_ROOM ? 0 : cloudfs_make_room(own, run->count * CLOUDFS_PIECE);
     // Less may do: the last piece of a file is a part of one.
     if (error == -LINUX_ENOSPC) error = 0;
     run->bytes = malloc(run->count * CLOUDFS_PIECE);
@@ -294,7 +301,7 @@ static int bring_run(struct CloudfsCommitter *own, Run *run, int beyond) {
             if (cloudfs_absent_next(volume->absent, run->inode, piece, piece, &span) == CLOUDFS_NO_PIECE || atomic_load(&span->id) != run->id)
                 continue;
             const uint64_t charge = piece_charge((uint64_t)status.st_size, piece);
-            if (!beyond && !fits(volume, charge)) error = -LINUX_ENOSPC;
+            if (room != BEYOND_LIMIT && !fits(volume, charge)) error = -LINUX_ENOSPC;
             if (!error && (error = put_piece(run, piece, fd, (uint64_t)status.st_size)))
                 // The part that is there would take space that nobody counts.
                 (void)fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(piece * CLOUDFS_PIECE), CLOUDFS_PIECE);
@@ -351,7 +358,7 @@ int cloudfs_bring_removed(struct CloudfsCommitter *own) {
             }
             cloudfs_unlock(volume);
             if (piece == CLOUDFS_NO_PIECE) break;
-            int error = bring_run(own, &run, 1);
+            int error = bring_run(own, &run, BEYOND_LIMIT);
             if (is_lost(error, &tries)) break; // who reads it is told so (fetch thread)
             if (error && error != -LINUX_ENOENT && error != -LINUX_EIO) return error;
         }
@@ -359,15 +366,89 @@ int cloudfs_bring_removed(struct CloudfsCommitter *own) {
     return 0;
 }
 
+// ---- Who reads a file from one piece to the next --------------------------------------------------------
+
+// A file of which pieces were brought lately, the last of them [first, last]. Codex reads what is newest first, and
+// so either way counts.
+typedef struct {
+    uint64_t inode, id, first, last;
+    int way;        // 1: to the end of the file; -1: to its start; 0: not known
+    uint64_t ahead; // how many pieces are brought at a time
+    uint64_t used;  // the higher, the later
+} Stream;
+
 // What the fetch thread goes by.
 typedef struct {
     size_t span; // it looked at last
-    // Where the last run ended, and how many pieces are brought when the next one is wanted then.
-    uint64_t inode, next, ahead;
+    uint64_t uses;
+    Stream streams[CLOUDFS_STREAMS]; // of each, shared->marks has where more is brought
 } Reader;
 
+static int is_absent(LinuxCloudfs *volume, uint64_t inode, uint64_t piece) {
+    return cloudfs_absent_next(volume->absent, inode, piece, piece, NULL) != CLOUDFS_NO_PIECE;
+}
+
+// The first absent piece after `from` in direction `way`, `far` pieces away at most. Or CLOUDFS_NO_PIECE.
+static uint64_t next_absent(LinuxCloudfs *volume, uint64_t inode, uint64_t from, int way, int far) {
+    for (int i = 1; i <= far && (way > 0 || from >= (uint64_t)i); ++i) {
+        const uint64_t piece = way > 0 ? from + (uint64_t)i : from - (uint64_t)i;
+        if (is_absent(volume, inode, piece)) return piece;
+    }
+    return CLOUDFS_NO_PIECE;
+}
+
+// Adds the absent pieces that follow the run in direction `way`, until it has `count`.
+static void extend(LinuxCloudfs *volume, Run *run, int way, uint64_t count) {
+    while (run->count < count && (way > 0 || run->first) && is_absent(volume, run->inode, way > 0 ? run->first + run->count : run->first - 1)) {
+        if (way < 0) --run->first;
+        ++run->count;
+    }
+}
+
+// Whether so many pieces fit with an eighth of the limit to spare: what is only read ahead takes nothing's place.
+static int has_spare(const LinuxCloudfs *volume, uint64_t pieces) {
+    return fits(volume, atomic_load(&volume->shared->limit) / 8 + pieces * CLOUDFS_PIECE);
+}
+
+// The stream that the run, which is waited for, goes on with, or one that starts there. How much is brought for it
+// doubles each time.
+static Stream *follow(LinuxCloudfs *volume, Reader *reader, const Run *run) {
+    Stream *stream = NULL;
+    for (Stream *each = reader->streams; each < reader->streams + CLOUDFS_STREAMS; ++each) {
+        if (each->inode == run->inode) {
+            stream = each;
+            break;
+        }
+        if (!stream || each->used < stream->used) stream = each;
+    }
+    atomic_store(&volume->shared->marks[stream - reader->streams].inode, 0);
+    int way = 0;
+    if (stream->inode == run->inode && stream->id == run->id) {
+        // What is there already does not interrupt who reads one way, but says nothing of who does not yet.
+        const int up = stream->way > 0 ? RUN_MOST : 1, down = stream->way < 0 ? RUN_MOST : 1;
+        if (next_absent(volume, run->inode, stream->last, 1, up) == run->first) way = 1;
+        else if (next_absent(volume, run->inode, stream->first, -1, down) == run->first + run->count - 1) way = -1;
+    }
+    const uint64_t ahead = !way ? 1 : way != stream->way ? 2 : stream->ahead * 2;
+    *stream = (Stream){.inode = run->inode, .id = run->id, .way = way, .ahead = ahead < RUN_MOST ? ahead : RUN_MOST, .used = ++reader->uses};
+    return stream;
+}
+
+// The run was brought for the stream: once it is read, more is. Not yet for one that went on once, which pieces that are
+// read here and there do by chance.
+static void set_mark(LinuxCloudfs *volume, Reader *reader, Stream *stream, const Run *run) {
+    stream->first = run->first;
+    stream->last = run->first + run->count - 1;
+    if (stream->ahead <= 2) return;
+    CloudfsMark *mark = &volume->shared->marks[stream - reader->streams];
+    atomic_store(&mark->reached, 0);
+    atomic_store(&mark->first, stream->first);
+    atomic_store(&mark->last, stream->last);
+    atomic_store(&mark->inode, stream->inode);
+}
+
 // The next pieces that a member waits for, and more of a file that is read from one piece to the next.
-static int next_run(LinuxCloudfs *volume, Reader *reader, Run *run) {
+static Stream *next_run(LinuxCloudfs *volume, Reader *reader, Run *run) {
     CloudfsAbsent *map = volume->absent;
     for (size_t i = 1; i <= CLOUDFS_SPANS; ++i) {
         CloudfsSpan *span = &map->spans[(reader->span + i) % CLOUDFS_SPANS];
@@ -379,19 +460,35 @@ static int next_run(LinuxCloudfs *volume, Reader *reader, Run *run) {
             if (!cloudfs_piece_get(span->wanted, piece) || !cloudfs_piece_get(span->absent, piece)) continue;
             const uint64_t start = atomic_load(&span->index) * CLOUDFS_SPAN_PIECES;
             *run = (Run){.inode = atomic_load(&span->inode), .id = atomic_load(&span->id), .first = start + piece, .count = 1};
-            const int follows = run->inode == reader->inode && run->first == reader->next;
-            reader->ahead = !follows ? 1 : reader->ahead < RUN_MOST ? reader->ahead * 2 : RUN_MOST;
-            // No reading ahead into the last of the room.
-            if (!fits(volume, volume->shared->limit / 8 + reader->ahead * CLOUDFS_PIECE)) reader->ahead = 1;
             while (run->count < RUN_MOST && piece + run->count < CLOUDFS_SPAN_PIECES &&
-                   cloudfs_piece_get(span->absent, piece + run->count) &&
-                   (run->count < reader->ahead || cloudfs_piece_get(span->wanted, piece + run->count)))
+                   cloudfs_piece_get(span->absent, piece + run->count) && cloudfs_piece_get(span->wanted, piece + run->count))
                 ++run->count;
             reader->span = (reader->span + i) % CLOUDFS_SPANS;
-            reader->inode = run->inode;
-            reader->next = run->first + run->count;
-            return 1;
+            Stream *stream = follow(volume, reader, run);
+            run->asked = run->first;
+            if (stream->way && has_spare(volume, stream->ahead)) extend(volume, run, stream->way, stream->ahead);
+            return stream;
         }
+    }
+    return NULL;
+}
+
+// Brings what follows a mark that was reached, if there is room to spare. Nobody waits for it: when it fails, who comes
+// to read it asks. Whether there was one.
+static int read_ahead(struct CloudfsCommitter *own, Reader *reader) {
+    LinuxCloudfs *volume = own->volume;
+    for (Stream *stream = reader->streams; stream < reader->streams + CLOUDFS_STREAMS; ++stream) {
+        if (!atomic_exchange(&volume->shared->marks[stream - reader->streams].reached, 0) || !stream->way) continue;
+        const uint64_t next = next_absent(volume, stream->inode, stream->way > 0 ? stream->last : stream->first, stream->way, RUN_MOST);
+        stream->ahead = stream->ahead * 2 < RUN_MOST ? stream->ahead * 2 : RUN_MOST;
+        if (next == CLOUDFS_NO_PIECE || !has_spare(volume, stream->ahead)) return 1;
+        Run run = {.inode = stream->inode, .id = stream->id, .first = next, .count = 1};
+        extend(volume, &run, stream->way, stream->ahead);
+        if (!bring_run(own, &run, SPARE_ROOM)) {
+            set_mark(volume, reader, stream, &run);
+            cloudfs_ring(&volume->shared->fetched);
+        }
+        return 1;
     }
     return 0;
 }
@@ -409,7 +506,7 @@ static void refuse(LinuxCloudfs *volume, const Run *run, int error) {
     cloudfs_unlock(volume);
 }
 
-// Brings the run, or less of it when there is no room for all: the piece that is waited for is its first.
+// Brings the run, or less of it when there is no room for all.
 // *starved: it failed since there is room only after a commit, and none came to an end. What is read is in the version,
 // so that who reads it waits for the store, as when the piece itself does not come.
 static int bring_with_room(struct CloudfsCommitter *own, Run *run, int *starved) {
@@ -417,12 +514,12 @@ static int bring_with_room(struct CloudfsCommitter *own, Run *run, int *starved)
     LinuxCloudfs *volume = own->volume;
     for (int host_tries = 0, tries = 0;;) {
         const uint32_t done = atomic_load(&volume->shared->commits_done);
-        int error = bring_run(own, run, 0);
+        int error = bring_run(own, run, MAKE_ROOM);
         if (!is_full(error)) return error;
         const uint64_t bytes = run->count * CLOUDFS_PIECE;
         const int host_full = fits(volume, bytes);
         if (host_full && host_tries < TRIES && cloudfs_make_host_room(own, bytes, 1)) ++host_tries;
-        else if (run->count > 1) run->count = 1;
+        else if (run->count > 1) run->first = run->asked, run->count = 1;
         else if (host_full || bytes > atomic_load(&volume->shared->limit)) return -LINUX_ENOSPC;
         else if ((*starved = atomic_load(&volume->shared->commits_done) == done)) return -LINUX_ENOSPC;
         else if (++tries >= TRIES) return -LINUX_ENOSPC; // all is uploaded, and what is here cannot go
@@ -440,8 +537,9 @@ void *cloudfs_fetch_thread(void *argument) {
     while (!atomic_load(&own->ending)) {
         const uint32_t bell = atomic_load(&shared->fetch_bell), done = atomic_load(&shared->commits_done);
         Run run;
-        if (!next_run(volume, &reader, &run)) {
-            cloudfs_wait(&shared->fetch_bell, bell, -1);
+        Stream *stream = next_run(volume, &reader, &run);
+        if (!stream) {
+            if (!read_ahead(own, &reader)) cloudfs_wait(&shared->fetch_bell, bell, -1);
             continue;
         }
         int starved = 0;
@@ -461,6 +559,8 @@ void *cloudfs_fetch_thread(void *argument) {
         if (error) {
             if (lost) cloudfs_say(volume, "a part of a file cannot be brought, and reading it fails", error);
             refuse(volume, &run, error);
+        } else {
+            set_mark(volume, &reader, stream, &run);
         }
         atomic_store(&shared->fetch_failing, 0);
         tries = 0;
