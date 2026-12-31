@@ -427,6 +427,7 @@ host/linux/broker.c
 host/posix/control.c
 host/linux/host_process.c
 host/linux/sandbox.c
+host/linux/spawn_limit.c
 host/linux/syscall_filter.c
 host/linux/zygote.c
 
