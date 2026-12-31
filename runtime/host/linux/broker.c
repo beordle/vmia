@@ -3,6 +3,7 @@
 #include "broker.h"
 #include "host/linux/cloudfs.h"
 #include "host_process.h"
+#include "spawn_limit.h"
 #include "syscall_filter.h"
 #include "core/instance/broker.h"
 #include "core/instance/broker_role.h"
@@ -107,6 +108,7 @@ static void watch_on_thread(void) {
     }
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (error) {
+        linux_spawn_limit_report(error);
         errno = error;
         fail("cannot watch the broker");
     }
@@ -3063,7 +3065,10 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     for (unsigned i = 0; i < BIO_DIR_TABLE_CAP; ++i) atomic_store_explicit(&broker.dir_fds[i], -1, memory_order_relaxed);
     fflush(NULL);
     pid_t first = fork();
-    if (first < 0) fail("cannot start the first process");
+    if (first < 0) {
+        linux_spawn_limit_report(errno);
+        fail("cannot start the first process");
+    }
     if (!first) {
         close(ends[0]);
         close(watched[1]);
@@ -3213,6 +3218,7 @@ void linux_broker_start_inprocess(Instance *instance, const char *egress, void (
     }
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (error) {
+        linux_spawn_limit_report(error);
         errno = error;
         fail("cannot start the broker's thread");
     }
