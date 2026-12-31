@@ -53,6 +53,7 @@
 #include <inttypes.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <ucontext.h>
 #include <stdio.h>
 #include <sys/time.h>
 #include <stdlib.h>
@@ -137,6 +138,9 @@ static uint32_t *read_times;        // by function: calls compared
 static uint64_t n_read, n_read_differ, n_read_needs, n_read_functions, n_read_calling, n_read_long, n_read_addresses;
 static uint64_t n_read_twice; // compared calls run twice, with two values where a called function reads a register as entered
 static uint64_t n_read_other, n_read_refuted; // the interpreter did not return from the call; and of a function said to
+static const char **read_why; // by function: why its last call tried was not compared, or how it differed
+static uint32_t *read_compared, *read_differed; // by function: calls compared, and those that differed
+static const char *read_dir;  // where the reading form is: its outcomes are written there (reading_run.txt)
 static uint8_t *read_same, *read_gave_up;   // by function: a call compared the same; no longer tried
 static struct { const char *what; uint64_t n; } read_needed_of[16]; // by what was needed
 
@@ -357,6 +361,15 @@ static void guest_exit(int status) {
         fputs("\n", stderr);
     }
     if (reading) {
+        // Function by function: how many of its calls were compared and differed, and why its last
+        // call tried was not compared.
+        char path[4096];
+        snprintf(path, sizeof path, "%s/reading_run.txt", read_dir);
+        FILE *by = fopen(path, "w");
+        for (size_t i = 0; by && i < reading_count; ++i)
+            fprintf(by, "function %" PRIx64 ": %" PRIu32 " calls compared, %" PRIu32 " differ%s%s\n", reading[i].entry, read_compared[i], read_differed[i],
+                    read_why[i] ? "; not compared: " : "", read_why[i] ? read_why[i] : "");
+        if (by) fclose(by);
         size_t alone = 0;
         for (size_t i = 0; i < reading_count; ++i) alone += reading[i].alone != 0;
         fprintf(stderr, "rc_guest: reading form run: %" PRIu64 " of %zu functions compared (%" PRIu64 " of them with calls or what the model does not "
@@ -556,9 +569,10 @@ static volatile sig_atomic_t trial_armed;
 
 static volatile int trial_signal;
 static void *volatile trial_address; // of the failed access, or of the instruction
+static void *volatile trial_pc;      // where the host was
 static void trial_broke(int sig, siginfo_t *info, void *context) {
-    (void)context;
     trial_signal = sig, trial_address = info ? info->si_addr : NULL;
+    trial_pc = context ? (void *)(uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP] : NULL;
     if (trial_armed) siglongjmp(trial_out, 1);
     signal(sig, SIG_DFL);
     raise(sig);
@@ -800,6 +814,7 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
         }
     }
     if (returned != 1) {
+        read_why[ri] = !returned && exit->kind == IR_EXIT_JUMP ? "the interpreter ran too long" : "the interpreter did not return from it";
         if (!returned && exit->kind == IR_EXIT_JUMP) n_read_long++; // still running: too long to hold against
         else if (r->alone) {
             n_read_refuted++;
@@ -834,21 +849,25 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
                          : broke2 ? "whether it runs at all: with the other value it fails in the host"
                          : depends ? "its result" : "what it stores";
         const unsigned char *q = mine;
+        uint64_t stored = 0;
         for (size_t i = 0; i < n && !depends; q += rg[i].size, ++i)
             for (uint64_t o = 0; o < rg[i].size && !depends; ++o)
-                depends = !(rg[i].at + o >= STACK && rg[i].at + o < dead) && q[o] != *(const unsigned char *)(uintptr_t)(rg[i].at + o);
+                if (!(rg[i].at + o >= STACK && rg[i].at + o < dead) && q[o] != *(const unsigned char *)(uintptr_t)(rg[i].at + o)) depends = 1, stored = rg[i].at + o;
         free(mine);
         n_read_twice++;
         if (depends) broke = 2, read_needs = "a register nobody keeps: as a called function was entered with it, or as a call left it";
-        Dl_info where = {0};
+        Dl_info where = {0}, at = {0};
         const char *last_name = dladdr(rc_reading_last(), &where) && where.dli_sname ? where.dli_sname : "?";
+        const char *failed_in = (broke || broke2 == 1) && dladdr(trial_pc, &at) && at.dli_sname ? at.dli_sname : "";
         if (depends && !read_gave_up[ri])
-            fprintf(stderr, "rc_guest: the reading form of %#" PRIx64 " depends on what nobody keeps (%s; last in %s): %s\n", r->entry, in, last_name, rc_reading_first());
+            fprintf(stderr, "rc_guest: the reading form of %#" PRIx64 " depends on what nobody keeps (%s; last in %s; failed in %s; stored at %#" PRIx64 "): %s\n", r->entry, in, last_name,
+                    failed_in, stored, rc_reading_first());
     }
     const char *what = NULL;
     uint64_t where = 0, had = 0, wanted = 0; // the 8 bytes around the first difference
     if (broke == 2) {
         n_read_needs++;
+        read_why[ri] = read_needs;
         size_t k = 0;
         while (k + 1 < sizeof read_needed_of / sizeof *read_needed_of && read_needed_of[k].what && read_needed_of[k].what != read_needs) k++;
         read_needed_of[k].what = read_needs, read_needed_of[k].n++;
@@ -888,6 +907,7 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
                 break;
             }
     }
+    if (broke != 2) read_compared[ri]++, read_differed[ri] += what != NULL;
     if (broke != 2) n_read++, n_read_functions += !read_same[ri], n_read_calling += !read_same[ri] && r->alone != 1, read_same[ri] = 1;
     if (what) {
         n_read_differ++;
@@ -1830,6 +1850,7 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(argv[1], "read")) {
         char path[4096];
+        read_dir = argv[2];
         snprintf(path, sizeof path, "%s/reading.so", argv[2]);
         void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
         const size_t *count = lib ? dlsym(lib, "rc_reading_run_count") : NULL;
@@ -1848,6 +1869,9 @@ int main(int argc, char **argv) {
         reading_of = calloc((size_t)(text1 - text0), sizeof *reading_of);
         read_times = calloc(reading_count + 1, sizeof *read_times);
         read_same = calloc(reading_count + 1, 1), read_gave_up = calloc(reading_count + 1, 1);
+        read_why = calloc(reading_count + 1, sizeof *read_why), read_compared = calloc(reading_count + 1, sizeof *read_compared);
+        read_differed = calloc(reading_count + 1, sizeof *read_differed);
+        if (!read_why || !read_compared || !read_differed) die("out of memory", 0);
         if (!reading_of || !read_times || !read_same || !read_gave_up) die("out of memory", 0);
         for (size_t i = 0; i < reading_count; ++i)
             if (reading[i].entry >= text0 && reading[i].entry < text1) reading_of[reading[i].entry - text0] = (uint32_t)i + 1;

@@ -138,7 +138,16 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
             # call uncompared; -finstrument-functions lets the support count how deep the calls
             # are (rc_reading.c). A function that does not return on every path is an error here.
             reading_flags="-std=c11 -D_GNU_SOURCE -O1 -shared -fPIC -fno-strict-aliasing -fwrapv -ffp-contract=off -Werror=return-type"
-            reading_flags="$reading_flags -finstrument-functions -Wno-int-conversion -Wno-incompatible-pointer-types -I $runtime"
+            # A variable the reading form gives no value on some path holds a fixed pattern, not
+            # what the host's stack happens to hold: the run is the same every time.
+            # (A compiler without the option is said, and the run may then differ from one time to the next.)
+            reading_flags="$reading_flags -finstrument-functions"
+            if echo 'int x;' | "$cc" -ftrivial-auto-var-init=pattern -x c -fsyntax-only - 2>/dev/null; then
+                reading_flags="$reading_flags -ftrivial-auto-var-init=pattern"
+            else
+                echo "recompiler: $cc has no -ftrivial-auto-var-init: the reading form's unset variables hold what the stack does"
+            fi
+            reading_flags="$reading_flags -Wno-int-conversion -Wno-incompatible-pointer-types -I $runtime"
             # shellcheck disable=SC2086 # the flags are words
             (cd "$dir" && "$cc" $reading_flags reading_run.c reading.ld -o reading.so)
             "$out/rc_guest" read "$dir" 20 "$out/guest" >"$out/read.out" 2>"$out/read.log"
@@ -162,6 +171,10 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
                 { echo "recompiler: the reading form's table does not say which registers no function writes" >&2; exit 1; }
             ! grep -q 'needed [0-9]* times: the stack pointer as a called function was entered with it' "$out/read.log" ||
                 { echo "recompiler: a called function of the reading form had no stack" >&2; exit 1; }
+            # Function by function, what became of its calls.
+            grep -q '^function [0-9a-f]*: 20 calls compared, 0 differ$' "$dir/reading_run.txt" &&
+                grep -q '^function [0-9a-f]*: 0 calls compared, 0 differ; not compared: a helper$' "$dir/reading_run.txt" ||
+                { echo "recompiler: the outcomes of the reading form's run are not written function by function" >&2; exit 1; }
             # Why a function is not said to run by itself stands beside it in the table.
             grep -q ', 0}, // not: a system call or a trap$' "$dir/reading_run.c" && grep -q ', 0}, // not: a call or jump by address$' "$dir/reading_run.c" ||
                 { echo "recompiler: the table of the reading form's functions does not say why one does not run by itself" >&2; exit 1; }

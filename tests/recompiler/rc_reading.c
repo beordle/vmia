@@ -13,6 +13,7 @@ static uint64_t sp_entered, poison;
 static uint32_t sp_at;
 static int poisoned;
 static char first[96]; // the first thing read that nobody keeps
+static char vectors[64]; // a vector register read as a called function was entered with it: where, in words
 static void (*needed)(const char *what);
 static const RcReadingRun *functions;
 static size_t nfunctions, npassing, nunwritten;
@@ -55,7 +56,7 @@ void rc_reading_enter(const unsigned char *state, size_t size, uint32_t sp_offse
     memset(&no_env, 0, sizeof no_env);
     sp_at = sp_offset;
     sp_entered = rc_run_u64(state, sp_offset);
-    poison = other, poisoned = 0, first[0] = 0;
+    poison = other, poisoned = 0, first[0] = 0, vectors[0] = 0;
     depth = 0;
     needed = needs;
 }
@@ -65,7 +66,11 @@ void rc_reading_enter(const unsigned char *state, size_t size, uint32_t sp_offse
 // other register reads as the value the caller chose, and the caller runs the call again with
 // another to see whether what is read so matters (rc_reading_poisoned).
 int rc_reading_poisoned(void) { return poisoned; }
-const char *rc_reading_first(void) { return first; }
+const char *rc_reading_first(void) {
+    static char all[sizeof first + sizeof vectors];
+    snprintf(all, sizeof all, "%s%s", first, vectors);
+    return all;
+}
 static void nobodys(const char *what, const char *name, uint64_t n) {
     if (!poisoned) name ? snprintf(first, sizeof first, "%s %s, %d deep", what, name, depth) : snprintf(first, sizeof first, "%s %#llx, %d deep", what, (unsigned long long)n, depth);
     poisoned = 1;
@@ -97,6 +102,7 @@ uint64_t rc_entry_u64(uint32_t offset) {
 }
 IrV128 rc_entry_v128(uint32_t offset) {
     if (depth <= 1 || unwritten(offset)) return rc_run_v128(entered, offset);
+    if (!vectors[0]) snprintf(vectors, sizeof vectors, "; and a vector register as entered, %d deep", depth);
     nobodys("as entered, the register at", NULL, offset);
     return (IrV128){poison, poison};
 }
