@@ -3931,7 +3931,6 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
         kernel_current = NULL;
         return KERNEL_SLICE_YIELD;
     }
-    int64_t began = kernel_clock_monotonic_ns();
     t->io_seq_seen = atomic_load_explicit(&worker.io_seq, memory_order_acquire);
     if (t->io_parked) {
         t->io_parked = 0;
@@ -4034,6 +4033,10 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 }
                 break;
             }
+        }
+        if (t->aot_ctx.spun) { // it waits in a loop for another thread
+            t->aot_ctx.spun = 0;
+            kernel_sched_give_up(&t->sched);
         }
         if (kind == AOT_INTERPRET) {
             compat = a64 ? 0 : (t->s.compat != 0);
@@ -4253,7 +4256,6 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
         if (end < 0 && wasm_host_kicked(&t->host)) end = safe_point(t, NULL, 0);
     }
     if (end < 0 && tls_lazy_pending) end = park_on_async_io(t);
-    if (end != KERNEL_SLICE_GONE) t->host.cpu_ns += (uint64_t)(kernel_clock_monotonic_ns() - began);
     kernel_current = NULL;
     return end < 0 ? KERNEL_SLICE_YIELD : (KernelSliceEnd)end;
 }

@@ -288,6 +288,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- In WebAssembly and on macOS's hypervisor engine, a thread that waits for input is answered sooner
+  beside threads that compute: threads take turns by the CPU time they have used, 3 ms at a time
+  (`runtime/refactor/36-scheduler.md`, section 3).
 - The browser page shows its first prompt sooner: the root file system comes compressed (3.5 MB in place
   of 8.0 for Alpine's), and the code made ahead of time comes while the shell already runs. On an
   emulated 50 Mbit/s connection in headless Chromium the first visit's prompt took 1.7 s in place of 3.0.
