@@ -99,6 +99,18 @@ typedef enum {
 // address, a system call, a helper, the state's bytes).
 enum { RC_NAMES_ENTRY = 2, RC_NAMES_LEFT = 4, RC_NAMES_MACHINE = 8 };
 
+// What a call of a front end's helper computes, for the reading form: a function of what is in one
+// or two vector registers that gives a vector (written where the first is) or a number, by the
+// name a reader knows. The call names its registers in its arguments, the function has no
+// registers: so also the arguments of the same operation on two registers of the front end's
+// choice, apart from each other and from any the operation has of its own.
+typedef struct RcHelperText {
+    char name[32];         // of the operation: one name, one function
+    uint32_t into, from;   // the state's offsets of the two registers of this call
+    uint64_t a, b, c;      // the same operation as a call on registers of the front end's choice:
+    uint32_t at_into, at_from; // these two
+} RcHelperText;
+
 typedef struct RcEmitC {
     FILE *out;
     RcLevel level;
@@ -111,6 +123,9 @@ typedef struct RcEmitC {
     // result. Wants RC_LEVEL_FRAME and its analyses. It is not run: what vouches for it is the
     // running form of the same level, written from the same analyses by the same statements.
     int reading;
+    // Set before rc_emit_c_reading_begin, or NULL: whether this call of the helper is such a
+    // function, and which. What it touches is held against what the helper says (IrHelper.touch).
+    int (*helper_text)(const IrHelper *helper, uint64_t a, uint64_t b, uint64_t c, RcHelperText *text);
     const RcTypes *types;
     const struct RcGlobals *globals; // the reading form: the variables at constant addresses, or NULL
     const struct RcRecords *records; // the reading form: the records reached through addresses, or NULL

@@ -39,6 +39,7 @@
 #include "arch/ir/ir_interp.h"
 #include "arch/x86_64/cpu_state.h"
 #include "arch/x86_64/lift.h"
+#include "arch/x86_64/sse.h"
 #include "recompiler/globals.h"
 #include "recompiler/records.h"
 #include "recompiler/skips.h"
@@ -1647,6 +1648,27 @@ static void returned_with(uint64_t target) {
     e->returned++, e->result_zero += !cpu.gpr[X86_RAX], e->result_mapped += cpu.gpr[X86_RAX] && mapped_address(cpu.gpr[X86_RAX]);
 }
 
+// RcEmitC.helper_text: an SSE instruction by its mnemonic (with the q of a 64-bit integer operand,
+// and its immediate, which decides what it does), on two registers that are not XMM0, which some
+// use besides. Not one on MMX registers, nor a VEX form.
+static int helper_text(const IrHelper *h, uint64_t a, uint64_t b, uint64_t c, RcHelperText *t) {
+    if (h != &x86_sse_helper || a & (X86_SSE_MMX | X86_SSE_VEX | X86_SSE_HIGH) || (a & 0xffff) >= X86_SSE_OP_COUNT) return 0;
+    const char *name = x86_sse_op_name((X86SseOp)(a & 0xffff));
+    size_t n = 0;
+    for (; name[n] && n + 8 < sizeof t->name; ++n) t->name[n] = (char)(name[n] >= 'A' && name[n] <= 'Z' ? name[n] + ('a' - 'A') : name[n]);
+    if (name[n]) return 0;
+    // (INSERTPS alone does something else with a source from memory.)
+    int memory = (a & X86_SSE_MEMORY) && (a & 0xffff) == X86_SSE_INSERTPS;
+    snprintf(t->name + n, sizeof t->name - n, "%s%s", a & X86_SSE_W ? "q" : "", memory ? "m" : "");
+    n = strlen(t->name);
+    if (c) snprintf(t->name + n, sizeof t->name - n, "_%x", (unsigned)c & 0xff);
+    t->into = X86_SLOT_XMM((a >> X86_SSE_DST_SHIFT) & X86_SSE_DST_MASK), t->from = (uint32_t)b;
+    t->at_into = X86_SLOT_XMM(1), t->at_from = X86_SLOT_XMM(2);
+    t->a = (a & ~((uint64_t)X86_SSE_DST_MASK << X86_SSE_DST_SHIFT)) | UINT64_C(1) << X86_SSE_DST_SHIFT;
+    t->b = t->at_from, t->c = c;
+    return 1;
+}
+
 // RcSource.not_address.
 static int not_address(void *ctx, uint64_t entry, uint32_t offset, int result) {
     (void)ctx;
@@ -1812,6 +1834,7 @@ static void emit_functions(const char *dir) {
         FILE *out = fopen(name, "w");
         if (!out) die("cannot write the reading form", 0);
         rc_emit_c_begin(&e, out, emit_level);
+        e.helper_text = helper_text;
         rc_emit_c_reading_begin(&e, &stack, &types, &records, &globals);
         for (size_t i = 0; i < p.nfuncs; ++i) {
             if (!rc_emit_c_function(&e, p.funcs[i], &values.funcs[i], &stack, &frames, why, sizeof why)) read++, written[i] = (uint8_t)(1 | e.names);

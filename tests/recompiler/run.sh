@@ -159,7 +159,7 @@ for level in "$@"; do
             fi
             "$out/rc_guest" read "$dir" 20 "$out/guest" >"$dir/read.out" 2>"$out/read.log"
             cmp "$out/native.out" "$dir/read.out"
-            grep -q ' reading form run: 52 of 59 functions compared (30 of them with calls or what the model does not say runs by itself; it says so of 33); [1-9][0-9]* calls compared, 0 differ; .*; 0 against what the model says; [1-9][0-9]* system calls given what the interpreter.s gave$' \
+            grep -q ' reading form run: 52 of 59 functions compared (28 of them with calls or what the model does not say runs by itself; it says so of 37); [1-9][0-9]* calls compared, 0 differ; .*; 0 against what the model says; [1-9][0-9]* system calls given what the interpreter.s gave$' \
                 "$out/read.log" || { cat "$out/read.log"; exit 1; }
             # A call by address is a call of the function at that address, its arguments by position
             # (section 0.56): the one in the guest is run so, and no call is left for want of it.
@@ -257,6 +257,13 @@ for level in "$@"; do
             ! grep -q ' times: a helper' "$out/read.log" && grep -q "^IrV128 f_$root_of(uint64_t r_rdi) {\$" "$dir/reading.c" &&
                 grep -q "^function $root_of: .*; takes rdi; gives xmm0; " "$dir/stack.txt" ||
                 { echo "recompiler: what only a helper reads or writes is not in a signature, or a helper did not run" >&2; exit 1; }
+            # A helper that is a function of vector registers is written as one (section 0.66), and a word
+            # everybody shares is read where it is used: the x87's check before an instruction is a line.
+            eighths=$(nm "$out/guest" | sed -n 's/^0*\([0-9a-f]*\) . eighths$/\1/p')
+            [ "$(sed -n "/^uint64_t f_$eighths(IrV128 r_xmm0) {\$/,/^}/p" "$dir/reading.c" | grep -c '^    r_xmm0 = addsd(r_xmm0, r_xmm0);$')" = 3 ] &&
+                [ "$(grep -c ' = (rc_helper("sse", ' "$dir/reading.c")" = 1 ] && # pcmpestri, which reads rax and rdx besides
+                grep -q '^    if (u16((rc_load(st + 194, 2) & ~rc_load(st + 192, 2)) & 0x3full) != 0ull) { rc_trap(7, ' "$dir/reading.c" ||
+                { echo "recompiler: a helper is not written as the function it is, or a shared word not where it is read" >&2; exit 1; }
             # Arguments on the stack (section 0.65): read through the caller's stack pointer where the
             # caller does not know how far it has moved it; and of more than 8 bytes, a long double,
             # two words, which the called function changes as its own and the caller has as one thing.

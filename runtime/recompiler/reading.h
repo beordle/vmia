@@ -79,6 +79,18 @@ uint64_t rc_syscall_n(unsigned n, ...);
 // A helper of the guest's front end, by its name, and its three operands (what it reads and
 // writes of the state besides is the helper's own).
 uint64_t rc_helper(const char *name, uint64_t a, uint64_t b, uint64_t c);
+// One that is a function of two vector registers is written as that function (its definition, at
+// the top of the text, calls these): `into` and `from` are put where the helper reads them, and
+// what is there otherwise is put back. The first gives the vector it leaves in the first.
+static inline uint64_t rc_helper_of(const char *name, uint64_t a, uint64_t b, uint64_t c, uint32_t at_into, IrV128 *into, uint32_t at_from, IrV128 from) {
+    IrV128 was_into, was_from;
+    __builtin_memcpy(&was_into, st + at_into, 16), __builtin_memcpy(&was_from, st + at_from, 16);
+    __builtin_memcpy(st + at_into, into, 16), __builtin_memcpy(st + at_from, &from, 16);
+    uint64_t r = rc_helper(name, a, b, c);
+    __builtin_memcpy(into, st + at_into, 16);
+    __builtin_memcpy(st + at_into, &was_into, 16), __builtin_memcpy(st + at_from, &was_from, 16);
+    return r;
+}
 _Noreturn void rc_trap(unsigned trap, uint64_t pc); // the guest stops there
 
 // What the calls of the reading form's functions from a state (RcReadingRun, emitted.h) read it with.

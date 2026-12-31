@@ -83,6 +83,7 @@ typedef struct Ctx {
     const RcTypes *types;     // the reading form: what parameters and results are, or NULL
     const RcRecords *records; // the reading form: the records reached through addresses, or NULL
     const RcGlobals *globals; // the reading form: the variables at constant addresses, or NULL
+    int (*helper_text)(const IrHelper *helper, uint64_t a, uint64_t b, uint64_t c, RcHelperText *text); // RcEmitC.helper_text
     const RcFuncStack *own;
     const RcFrames *frames;   // RC_LEVEL_FRAME, in the copy entered at the entry: the cells held in variables
     size_t fi;
@@ -975,6 +976,18 @@ static void expression(const Ctx *c, IrValue v, int top) {
         var_number(c, slot_local(c, op), read_of(c, v));
         return;
     }
+    if (op->op == IR_GET && c->reading && is_int(ty)) {
+        fprintf(out, "rc_load(st + %" PRIu64 ", %u)", op->imm, ir_type_bytes(ty));
+        return;
+    }
+    if (op->op == IR_ANDN && c->reading && is_int(ty)) {
+        fputs(top ? "" : "(", out);
+        lo(c, op->b);
+        fputs(" & ~", out);
+        lo(c, op->a);
+        fputs(top ? "" : ")", out);
+        return;
+    }
     if (rc_is_zero(op)) {
         fputs(op->ty == IR_V128 ? "(IrV128){0, 0}" : "0ull", out);
         return;
@@ -1126,14 +1139,16 @@ static void fold(const Ctx *c, uint8_t *folded, uint32_t *uses, uint32_t *user, 
         uint32_t r = user[k];
         if (op->op == IR_GET) {
             const Slot *slot = slot_local(c, op);
-            int moves = slot != NULL;
+            int moves = slot != NULL || c->reading; // to be read, also a word of the state (what everybody shares)
             for (uint32_t j = k + 1; moves && j < r; ++j) {
                 const IrOp *o = &b->ops[j];
                 if (!live[j]) continue;
                 if (o->op == IR_CALL || o->op == IR_CALL_IF || o->op == IR_LOAD_STATE || o->op == IR_STORE_STATE) moves = 0;
                 // A write of the register stops the read, but where the text gives what is written
                 // another name than what was read (another variable of the register: Ctx.web).
-                if (o->op == IR_PUT && slot_local(c, o) == slot) {
+                if (o->op == IR_PUT && !slot) {
+                    if (!slot_local(c, o) && o->imm < op->imm + ir_type_bytes(ty) && op->imm < o->imm + ir_type_bytes((IrType)o->sty)) moves = 0;
+                } else if (o->op == IR_PUT && slot_local(c, o) == slot) {
                     RcValue base = c->values->ssa.base[c->bi], was = c->values->ssa.reach[base + k];
                     if (!(c->reading && c->web && was != RC_NO_VALUE && c->web[was] != c->web[base + j])) moves = 0;
                 }
@@ -1666,6 +1681,79 @@ void rc_emit_c_reading_run(FILE *out, const RcStack *st, const RcTypes *types, c
     free(all), free(calls);
 }
 
+// ---- The reading form: helpers as functions ------------------------------------------------------
+
+// Whether the call of a helper is a function of vector registers (RcHelperText): what the helper
+// says the call touches is the two registers, whole, and what everybody shares; the same of the
+// call on the other registers, so that nothing the operation has of its own is among them.
+enum { TEXT_READS_INTO = 1, TEXT_READS_FROM = 2, TEXT_WRITES = 4 };
+static int text_touches(const IrHelper *h, uint64_t a, uint64_t b, uint64_t c, uint32_t into, uint32_t from, unsigned *touches) {
+    IrHelperTouch t;
+    if (!h->touch || !h->touch(a, b, c, &t)) return 0;
+    *touches = 0;
+    for (int writes = 0; writes < 2; ++writes)
+        for (const uint64_t *span = writes ? t.writes : t.reads; *span; ++span) {
+            uint32_t at = ir_state_span_offset(*span);
+            if (ir_state_span_bytes(*span) < 8) continue; // no register: a word everybody shares (RcSlot.shared), which stays in the state
+            if (ir_state_span_bytes(*span) != 16 || (at != into && (writes || at != from))) return 0;
+            if (writes) *touches |= TEXT_WRITES;
+            else *touches |= (at == into ? TEXT_READS_INTO : 0) | (at == from ? TEXT_READS_FROM : 0);
+        }
+    return 1;
+}
+static int helper_as_text(int (*of)(const IrHelper *, uint64_t, uint64_t, uint64_t, RcHelperText *), const IrBlock *b, const IrOp *op,
+                          RcHelperText *t, unsigned *touches) {
+    const IrHelper *h = (const IrHelper *)(uintptr_t)op->imm;
+    const IrValue operands[3] = {op->a, op->b, op->c};
+    uint64_t args[3] = {0, 0, 0};
+    unsigned here;
+    if (!of || op->op != IR_CALL || !h || !h->name) return 0;
+    for (int i = 0; i < 3; ++i) {
+        if (operands[i] == IR_NONE) continue;
+        if (!ir_is_plain_const(&b->ops[operands[i]])) return 0;
+        args[i] = b->ops[operands[i]].imm;
+    }
+    return of(h, args[0], args[1], args[2], t) && text_touches(h, args[0], args[1], args[2], t->into, t->from, &here) &&
+           text_touches(h, t->a, t->b, t->c, t->at_into, t->at_from, touches) &&
+           !(here & ~*touches & TEXT_WRITES) && !(*touches & ~here & TEXT_WRITES);
+}
+
+// Their definitions, once each, for the text's top.
+static int helper_functions(RcEmitC *e, const RcProgram *p) {
+    char(*names)[sizeof((RcHelperText *)0)->name] = NULL;
+    size_t n = 0, cap = 0;
+    for (size_t fi = 0; e->helper_text && fi < p->nfuncs; ++fi)
+        for (size_t i = 0; i < p->funcs[fi]->nblocks; ++i) {
+            const IrBlock *b = p->funcs[fi]->blocks[i];
+            for (uint32_t k = 0; k < b->nops; ++k) {
+                RcHelperText t;
+                unsigned touches;
+                if (b->ops[k].op != IR_CALL || !helper_as_text(e->helper_text, b, &b->ops[k], &t, &touches)) continue;
+                size_t j = 0;
+                while (j < n && strcmp(names[j], t.name)) j++;
+                if (j < n) continue;
+                if (n == cap) {
+                    cap = cap ? 2 * cap : 32;
+                    void *more = realloc(names, cap * sizeof *names);
+                    if (!more) return free(names), -1;
+                    names = more;
+                }
+                memcpy(names[n++], t.name, sizeof t.name);
+                int into = (touches & TEXT_READS_INTO) != 0, from = (touches & TEXT_READS_FROM) != 0, gives = (touches & TEXT_WRITES) != 0;
+                fprintf(e->out, "static inline %s %s(%s%s%s) {\n", gives ? "IrV128" : "uint64_t", t.name, into ? "IrV128 into" : "", into && from ? ", " : "",
+                        from ? "IrV128 from" : into ? "" : "void");
+                if (!into) fputs("    IrV128 into = {0, 0};\n", e->out);
+                fprintf(e->out, "    %src_helper_of(\"%s\", 0x%" PRIx64 "ull, 0x%" PRIx64 "ull, 0x%" PRIx64 "ull, %" PRIu32 ", &into, %" PRIu32 ", %s);\n",
+                        gives ? "(void)" : "return ", ((const IrHelper *)(uintptr_t)b->ops[k].imm)->name, t.a, t.b, t.c, t.at_into, t.at_from,
+                        from ? "from" : "(IrV128){0, 0}");
+                fputs(gives ? "    return into;\n}\n" : "}\n", e->out);
+            }
+        }
+    if (n) fputs("\n", e->out);
+    free(names);
+    return 0;
+}
+
 void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *types, const RcRecords *records, const RcGlobals *globals) {
     e->reading = 1;
     e->types = types;
@@ -1677,6 +1765,7 @@ void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *ty
     if (text) e->held = e->out, e->out = text;
     else if (records) rc_records_declare(records, NULL, e->out);
     if (globals) rc_globals_declare(globals, e->out);
+    if (helper_functions(e, stack->v->p)) e->failed = 1;
     for (size_t i = 0; i < stack->v->p->nfuncs; ++i) {
         signature(e->out, stack, e->types, e->records, i, NULL);
         fputs(";\n", e->out);
@@ -1984,6 +2073,39 @@ static RcValue before_operation(const Ctx *c, uint32_t k, uint32_t t) {
             w = nops + (RcValue)d, at = def->op + 1;
     }
     return w;
+}
+static int value_used(const Ctx *c, uint32_t k) {
+    const RcSsa *ssa = &c->values->ssa;
+    for (uint32_t j = k + 1; j < c->b->nops; ++j)
+        if (ssa->live[ssa->base[c->bi] + j] && (c->b->ops[j].a == k || c->b->ops[j].b == k || c->b->ops[j].c == k)) return 1;
+    return c->b->term.cond == k || c->b->term.target == k;
+}
+// The call of a helper as the function it is: x = addsd(x, y). 0: it is written as a call of the helper.
+static int helper_written(const Ctx *c, uint32_t k) {
+    const RcSsa *ssa = &c->values->ssa;
+    const IrOp *op = &c->b->ops[k];
+    RcHelperText t;
+    unsigned touches;
+    if (!helper_as_text(c->helper_text, c->b, op, &t, &touches)) return 0;
+    const Slot *into = slot_at(c, t.into), *from = slot_at(c, t.from);
+    int used = value_used(c, k), read = 0;
+    if ((touches & (TEXT_READS_INTO | TEXT_WRITES) && (!into || !into->v128 || hidden(c, into))) ||
+        (touches & TEXT_READS_FROM && (!from || !from->v128 || hidden(c, from))) || (used && (touches & TEXT_WRITES || op->ty != IR_I64)))
+        return 0;
+    for (size_t d = 0; d < ssa->ndefs && !read; ++d) {
+        const RcDef *def = &ssa->defs[d];
+        read = def->kind == RC_DEF_AFTER && def->after == RC_AFTER_HELPER && def->block == c->bi && def->op == k && ssa->live[ssa->base[c->f->nblocks] + d] &&
+               c->values->slots.slots[def->slot].offset == t.into;
+    }
+    if (used) define(c, k);
+    else if (touches & TEXT_WRITES && read) fprintf(c->out, "    %s = ", into->name);
+    else fputs("    (void)", c->out);
+    fprintf(c->out, "%s(%s%s%s);\n", t.name, touches & TEXT_READS_INTO ? into->name : "", (touches & TEXT_READS_INTO) && (touches & TEXT_READS_FROM) ? ", " : "",
+            touches & TEXT_READS_FROM ? from->name : "");
+    if (c->named && into && touches & TEXT_READS_INTO) c->named[into - c->slots] = 1;
+    if (c->named && into && touches & TEXT_WRITES && read) c->named[into - c->slots] = 1;
+    if (c->named && from && touches & TEXT_READS_FROM) c->named[from - c->slots] = 1;
+    return 1;
 }
 static void helper_before(const Ctx *c, uint32_t k) {
     const IrOp *op = &c->b->ops[k];
@@ -2583,11 +2705,16 @@ static void operation(const Ctx *c, uint32_t k) {
         uint32_t id = helper_index(c->f->guest, (const IrHelper *)(uintptr_t)op->imm);
         IrType rty = ty == IR_VOID ? IR_I64 : ty;
         barrier_before(c);
+        if (c->reading && helper_written(c, k)) {
+            barrier_after(c);
+            return;
+        }
         if (c->reading) helper_before(c, k);
-        if (ty != IR_VOID) define(c, k);
-        else fputs("    (void)", out);
-        if (ty == IR_V128) fputs("(IrV128){", out);
-        fputs("(", out);
+        int unused = ty == IR_VOID || (c->reading && !value_used(c, k)); // to be read, a result nobody reads is not named
+        if (!unused) define(c, k);
+        else fputs(c->reading ? "    " : "    (void)", out);
+        if (ty == IR_V128 && !unused) fputs("(IrV128){", out);
+        if (!unused || !c->reading) fputs("(", out);
         const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
         if (c->reading) { // by name
             if (op->op == IR_CALL_IF) lo(c, op->a), fputs(" ? ", out);
@@ -2614,8 +2741,8 @@ static void operation(const Ctx *c, uint32_t k) {
             lo(c, op->c);
             fputs(")", out);
         }
-        fprintf(out, ") & ir_mask(%s)", type_id(rty));
-        fputs(ty == IR_V128 ? ", 0};\n" : ";\n", out);
+        if (!unused || !c->reading) fprintf(out, ") & ir_mask(%s)", type_id(rty));
+        fputs(ty == IR_V128 && !unused ? ", 0};\n" : ";\n", out);
         barrier_after(c);
         if (c->reading) helper_after(c, k);
         return;
@@ -3403,7 +3530,8 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
     FILE *out = e->out;
     Prelude pre = {NULL, NULL, 0};
     IrFlagsPlan plan;
-    Ctx c = {.out = out, .f = f, .pre = &pre, .types = e->reading ? e->types : NULL, .records = e->reading ? e->records : NULL, .globals = e->reading ? e->globals : NULL};
+    Ctx c = {.out = out, .f = f, .pre = &pre, .types = e->reading ? e->types : NULL, .records = e->reading ? e->records : NULL, .globals = e->reading ? e->globals : NULL,
+             .helper_text = e->reading ? e->helper_text : NULL};
     RcSlots slots = {0};
     // The slots are the values' where there are values: the function's own and the ones carried through it.
     if (e->level >= RC_LEVEL_LOCALS && rc_slots_build(&slots, f, values ? &values->slots : NULL)) {
