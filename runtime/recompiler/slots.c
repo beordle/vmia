@@ -72,6 +72,10 @@ int rc_slots_build(RcSlots *s, const RcFunc *f, const RcSlots *carried) {
             if (op->op == IR_PUT) slot->written = 1;
         }
     }
+    // Every function has a stack pointer, also one that never names it (it only jumps to another
+    // function): where it returns to is there.
+    if (f->guest->stack_offset_count && !find(s, f->guest->stack_offsets[0], 8) && !add(s, &cap, f->guest->stack_offsets[0], 8, 0))
+        return rc_slots_destroy(s), -1;
     for (size_t i = 0; carried && i < carried->n; ++i)
         if (!find(s, carried->slots[i].offset, carried->slots[i].bytes) &&
             !add(s, &cap, carried->slots[i].offset, carried->slots[i].bytes, carried->slots[i].v128))

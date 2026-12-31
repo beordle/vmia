@@ -874,6 +874,8 @@ static int in_model(const RcProgram *p, uint64_t from, uint64_t to, unsigned hin
                 found = f->calls[p->calls[e].site].block == b && p->funcs[p->calls[e].callee]->entry == to;
         } else {
             for (uint32_t e = f->out[b]; e < f->out[b + 1] && !found; ++e) found = f->blocks[f->edges[e].to]->pc == to;
+            for (uint32_t e = p->jumps_of[i]; e < p->jumps_of[i + 1] && !found; ++e) // into another function
+                found = p->jumps[e].block == b && p->funcs[p->jumps[e].callee]->entry == to;
         }
         if (!found && !f->truncated) return 0;
     }

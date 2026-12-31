@@ -557,8 +557,16 @@ done:
 
 // The variable of register s that the writer w is: named after its own register, which is not s
 // where the variable is one that s's was only a copy of.
+static void frame_address(const Ctx *c, int64_t at);
 static void var(const Ctx *c, const Slot *s, RcValue w) {
     uint32_t web = c->web && w != RC_NO_VALUE ? c->web[w] : 0;
+    // A register that only points into the frame has no variable (operation()): what it holds is
+    // written as the address it is, also where a copy of it is read at a block's end.
+    if (c->framed && c->alias && c->own && w != RC_NO_VALUE && c->alias[web ? c->web_slot[web] : (size_t)(s - c->slots)] &&
+        rc_sp_frame_or_weak(c->stack, c->own->of[w])) {
+        frame_address(c, c->own->of[w].plus);
+        return;
+    }
     fputs(web ? c->slots[c->web_slot[web]].name : s->name, c->out);
     if (c->named && (!web || c->web_entered[web])) c->named[web ? c->web_slot[web] : (size_t)(s - c->slots)] = 1;
     if (!web || c->web_entered[web]) return;
@@ -1488,6 +1496,7 @@ static int unnamed_from_entry(const Ctx *c, uint32_t r) {
     return reached;
 }
 
+static void reading_left(const Ctx *c, uint32_t result);
 static void reading_call_by_address(const Ctx *c, IrValue target) {
     const RcStack *st = c->stack;
     FILE *out = c->out;
@@ -1512,10 +1521,11 @@ static void reading_call_by_address(const Ctx *c, IrValue target) {
         else if (rc_stack_bit(c->own->takes, st->order[i])) fprintf(out, "p_%s", register_name(c, st->order[i]));
         else fprintf(out, "rc_entry(%s, %" PRIu32 ")", register_name(c, st->order[i]), st->order[i]);
     }
-    fputs(typed ? "));" : ");", out);
+    fputs(typed ? "));" : ");", out);    reading_left(c, (into && c->call_result && c->call_result[c->bi]) || (!into && r != UINT32_MAX && r == unnamed_result(c)) ? r : UINT32_MAX);
 }
 
 // A call of the program's function at `target`, or of code that is none: `x = f_...(a, b)`.
+static void reading_return(const Ctx *c);
 static void reading_call(const Ctx *c, uint64_t target, int tail) {
     FILE *out = c->out;
     uint32_t fi = rc_program_func(c->stack->v->p, target);
@@ -1528,13 +1538,15 @@ static void reading_call(const Ctx *c, uint64_t target, int tail) {
     uint32_t r = result_of(c, fs);
     const Slot *into = r == UINT32_MAX ? NULL : slot_at(c, r);
     int typed = 0;
-    if (tail && r != UINT32_MAX) {
+    // A jump there in place of a return: the function's result is the callee's when both have one.
+    int returns = tail && r != UINT32_MAX && result_of(c, c->own) != UINT32_MAX;
+    if (returns) {
         uint32_t own = result_layout(c->stack, c->types, c->records, c->fi), its = result_layout(c->stack, c->types, c->records, fi);
         fputs("return ", out);
         if (own != its && own != UINT32_MAX) fprintf(out, "S%" PRIu32 "(", own), typed = 1;
         else if (own != its) fputs("(uint64_t)", out);
     }
-    else if (into) typed = call_into(c, into, result_layout(c->stack, c->types, c->records, fi));
+    else if (into && !tail) typed = call_into(c, into, result_layout(c->stack, c->types, c->records, fi));
     else if (!tail && r != UINT32_MAX && r == unnamed_result(c))
         fprintf(out, "r_%s = %s", register_name(c, r), result_layout(c->stack, c->types, c->records, fi) != UINT32_MAX ? "(uint64_t)" : "");
     fprintf(out, "f_%" PRIx64 "(", target);
@@ -1563,9 +1575,77 @@ static void reading_call(const Ctx *c, uint64_t target, int tail) {
         if (callee_starts(c, &starts)) frame_word(c, starts + fs->returns.plus + 8 * (int64_t)k);
         else fprintf(out, "rc_stack(%u)", k);
     }
-    fputs(tail && r == UINT32_MAX ? "); return;" : typed ? "));" : ");", out);
+    fputs(typed ? "));" : ");", out);
+    if (tail && !returns) {
+        fputs(" ", out);
+        if (result_of(c, c->own) == UINT32_MAX) fputs("return;", out);
+        else reading_return(c);
+    }
     for (uint32_t o = r == UINT32_MAX ? r : next_register(c, fs->gives, r + 8); o != UINT32_MAX; o = next_register(c, fs->gives, o + 8))
         fprintf(out, " /* and gives %s */", register_name(c, o));
+    if (!tail) reading_left(c, into || r == unnamed_result(c) ? r : UINT32_MAX);
+}
+
+// After the call or the system call the block ends with: what it leaves in each register that is
+// read afterwards and that is neither kept by it (the variable it was) nor its result `result`
+// (the call's own statement gives that). The stack pointer after a callee that returns with it
+// moved by a known distance is that; anything else is what the callee left there, `rc_left`.
+static void reading_left(const Ctx *c, uint32_t result) {
+    const RcSsa *ssa = &c->values->ssa;
+    RcValue nops = ssa->base[c->f->nblocks];
+    size_t n = c->values->slots.n, site = 0;
+    uint32_t sp = c->f->guest->stack_offsets[0];
+    RcLeave leave = {.callee = RC_NO_FUNC};
+    RcSp by = {RC_SP_NOT, 0, 0}; // how the callee returns with the stack pointer
+    for (uint32_t i = 0; c->own && i <= c->bi; ++i)
+        if (!rc_stack_leave(c->stack, c->fi, i, &site, &leave)) leave = (RcLeave){.callee = RC_NO_FUNC};
+    if (leave.call && leave.callee != RC_NO_FUNC) by = c->stack->funcs[leave.callee].returns;
+    for (size_t k = 0; c->web && c->own && k < ssa->ndefs; ++k) {
+        const RcDef *d = &ssa->defs[k];
+        if (d->kind != RC_DEF_AFTER || d->block != c->bi || d->op != c->b->nops) continue;
+        if (d->after != RC_AFTER_CALL && d->after != RC_AFTER_SYSCALL) continue;
+        RcValue w = nops + (RcValue)k, before = c->own->pre[(size_t)c->bi * n + d->slot];
+        const RcSlot *reg = &c->values->slots.slots[d->slot];
+        uint32_t web = c->web[w];
+        if (!web || !ssa->live[w] || reg->offset == result) continue;
+        if (before != RC_NO_VALUE && rc_stack_carried(c->stack, c->fi, d)) continue;
+        const Slot *s = &c->slots[c->web_slot[web]];
+        if (hidden(c, s) || (c->framed && c->alias && c->alias[c->web_slot[web]])) continue;
+        // A variable that also has a value of the function's own (it writes it, or it is as it was
+        // entered) is said here only where this very value is read (a GET reads it, or a block ends
+        // with it there): where the paths have met, the code knows which it came by, and saying it
+        // after every call it is dead after says nothing. One that only ever holds what calls left
+        // is said after each of them.
+        size_t own = 0;
+        for (RcValue x = 0; x < nops + ssa->ndefs && !own; ++x) {
+            if (c->web[x] != web) continue;
+            if (x < nops) own += c->web_copy[x] != 1; // a PUT that is not a copy inside the variable
+            else if (ssa->defs[x - nops].kind == RC_DEF_ENTRY) own++;
+            else if (ssa->defs[x - nops].kind == RC_DEF_AFTER)
+                own += ssa->defs[x - nops].after != RC_AFTER_CALL && ssa->defs[x - nops].after != RC_AFTER_SYSCALL;
+        }
+        int read = !own;
+        for (RcValue x = 0; !read && x < nops; ++x) read = ssa->reach[x] == w && ssa->live[x];
+        for (uint32_t i = 0; !read && i < c->f->nblocks; ++i) {
+            const IrTerm *t = &c->f->blocks[i]->term;
+            int leaves = t->kind == IR_TERM_JUMP_IND || t->kind == IR_TERM_SYSCALL || t->hint == IR_HINT_CALL ||
+                         (t->kind == IR_TERM_JUMP && !rc_func_block(c->f, t->pc));
+            read = leaves && c->own->pre[(size_t)i * n + d->slot] == w;
+        }
+        if (!read) continue;
+        uint32_t layout = var_layout(c, w);
+        fputs("\n    ", c->out); // a line of its own: one that nobody reads goes (tidy.h)
+        var(c, s, w);
+        fputs(" = ", c->out);
+        if (d->after == RC_AFTER_CALL && reg->offset == sp && before != RC_NO_VALUE && by.kind == RC_SP_PLUS && layout == UINT32_MAX) {
+            var_number(c, s, before);
+            fprintf(c->out, " %c %" PRId64 "ull;", by.plus < 0 ? '-' : '+', by.plus < 0 ? -by.plus : by.plus);
+            continue;
+        }
+        if (layout != UINT32_MAX) fprintf(c->out, "S%" PRIu32 "(", layout);
+        fprintf(c->out, "rc_left%s(%s)", reg->v128 ? "_vector" : "", register_name(c, reg->offset));
+        fputs(layout != UINT32_MAX ? ");" : ";", c->out);
+    }
 }
 
 // `return` with the function's result.
@@ -1629,13 +1709,14 @@ static const RcCell *variable(const Ctx *c, unsigned n) {
 static void names_after(const Ctx *c, uint32_t k, uint32_t result);
 static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
     if (c->reading) {
-        fputs("{ ", c->out);
-        reading_call(c, target, 0);
-        fputs(" ", c->out);
+        reading_call(c, target, 0); // and, each a line, what it left that is read (reading_left)
+        int never = c->structure && rc_func_block(c->f, ret) &&
+                    rc_structure_go(c->structure, c->bi, rc_func_block_index(c->f, ret), 1) == RC_GO_NEVER;
+        fputs(never ? " " : "\n    ", c->out); // `f(); rc_never();` stays one statement's line
         if (!rc_func_block(c->f, ret)) reading_return(c);
-        else if (c->structure) jump(c, ret, 1);
-        else fprintf(c->out, "goto L_%" PRIx64 "; ", ret);
-        fputs("}", c->out);
+        else if (never) jump(c, ret, 1);
+        else if (c->structure) fputs("{ ", c->out), jump(c, ret, 1), fputs("}", c->out);
+        else fprintf(c->out, "goto L_%" PRIx64 ";", ret);
         return;
     }
     // The callee runs with the cells this copy holds still in its variables: they are written only
@@ -2355,7 +2436,9 @@ static void terminator(const Ctx *c) {
         break;
     case IR_TERM_SYSCALL:
         if (c->reading) {
-            fputs("rc_syscall(); ", out);
+            fputs("rc_syscall();", out);
+            reading_left(c, UINT32_MAX);
+            fputs("\n    ", out);
             if (!rc_func_block(c->f, t->pc)) reading_call(c, t->pc, 1);
             else if (c->structure) fputs("{ ", out), jump(c, t->pc, 1), fputs("}", out);
             else fprintf(out, "goto L_%" PRIx64 ";", t->pc);

@@ -145,9 +145,26 @@ static size_t enters(const Line *l, const char **name) {
     if ((end - q > 11 && !memcmp(q, " = rc_entry", 11)) || (end - q > 16 && !memcmp(q, " = rc_load(st + ", 16))) return *name = p, n;
     return 0;
 }
+// What a call left in a register, given to a variable: `    r_a_2 = rc_left(a);`, the stack pointer
+// after it, `    r_rsp_3 = r_rsp_2 + 8ull;`: the name, and its length. Nobody reading the variable,
+// the statement can go.
+static size_t left(const Line *l, const char **name) {
+    const char *p = l->at, *end = l->at + l->n;
+    while (p < end && *p == ' ') p++;
+    size_t n = tracked(p, end);
+    if (!n || p[0] != 'r' || end[-1] != ';' || end - (p + n) < 4 || memcmp(p + n, " = ", 3)) return 0;
+    const char *q = p + n + 3;
+    if (end - q > 2 && q[0] == 'S' && isdigit((unsigned char)q[1])) {
+        while (q < end && *q != '(') q++;
+        q += q < end;
+    }
+    if (end - q > 8 && !memcmp(q, "rc_left", 7)) return *name = p, n;
+    return 0;
+}
 static size_t gives_or_enters(const Line *l, const char **name) {
     size_t n = gives(l, name);
-    return n ? n : enters(l, name);
+    if (!n) n = enters(l, name);
+    return n ? n : left(l, name);
 }
 
 // A declaration of registers' variables: `    uint64_t r_a, r_b;` or `    struct sN *r_a;`. The

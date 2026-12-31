@@ -301,6 +301,9 @@ static int function(RcStack *s, size_t fi) {
         uint32_t callee = tail ? rc_program_func(p, t->pc) : RC_NO_FUNC;
         RcSp by = tail || tail_ind ? returns_of(s, callee) : (RcSp){RC_SP_PLUS, 0, 0};
         returns = meet(returns, by.kind == RC_SP_PLUS ? moved(st->end[i], (uint64_t)by.plus) : by.kind == RC_SP_UNSEEN ? unseen : not_sp);
+        // Left by a jump to another function: the function keeps no more than that one does, of
+        // the registers it never names too.
+        for (size_t w = 0; (tail || tail_ind) && w < s->words; ++w) keeps[w] &= keeps_of(s, callee)[w];
         for (size_t slot_i = 0; slot_i < nslots; ++slot_i) {
             const RcSlot *slot = &fv->slots.slots[slot_i];
             if (!slot->local || slot->bytes != 8 || slot->v128) continue;

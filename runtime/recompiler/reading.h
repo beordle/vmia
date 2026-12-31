@@ -40,6 +40,13 @@ IrV128 rc_entry_v128(uint32_t offset);
 #define rc_entry(name, offset) rc_entry_u64(offset)
 #define rc_entry_vector(name, offset) rc_entry_v128(offset)
 
+// What the call or the system call just made left in a register that is not its result and that
+// it is not known to keep.
+uint64_t rc_left_u64(const char *name);
+IrV128 rc_left_v128(const char *name);
+#define rc_left(name) rc_left_u64(#name)
+#define rc_left_vector(name) rc_left_v128(#name)
+
 // Leaving for code that is not a function of the program, by address: a call, and a jump (which
 // does not come back; its value is for `return`).
 uint64_t rc_call(uint64_t pc, ...); // a call by address: what it is read to take, and its result

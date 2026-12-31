@@ -169,11 +169,20 @@ __asm__(".text\n.globl relink_move\nrelink_move:\n1: test %rdi, %rdi\n je 2f\n m
 // that it takes it; a run that calls it with another value there does.
 u64 handed_on(u64 (*f)(void *, u64, u64), u64 v);
 u64 handed_in(u64 unused, u64 v);
+// jumped_to is a function (it is called). jumps_on ends with a jump to it in place of a return, and
+// jumps_only is nothing but that jump (it never names the stack pointer): neither has jumped_to's
+// code as blocks of its own; both return what it returns and hand it what it takes.
+u64 jumped_to(u64 v);
+u64 jumps_on(u64 v, u64 w);
+u64 jumps_only(u64 v);
 u64 handed_to(void *f, u64 v, u64 three);
 __asm__(".text\n.globl handed_on\nhanded_on:\n sub $8, %rsp\n mov $3, %edx\n call *%rdi\n add $8, %rsp\n ret\n"
         ".globl handed_to\nhanded_to:\n lea (%rdx,%rsi,2), %rax\n ret\n"
         ".globl handed_in\nhanded_in:\n sub $24, %rsp\n mov %rsi, 8(%rsp)\n lea 8(%rsp), %rdi\n call handed_read\n add $24, %rsp\n ret\n"
-        "handed_read:\n mov (%rdi), %rax\n add %rax, %rax\n ret\n");
+        "handed_read:\n mov (%rdi), %rax\n add %rax, %rax\n ret\n"
+        ".globl jumped_to\njumped_to:\n lea 3(%rdi,%rdi,2), %rax\n ret\n"
+        ".globl jumps_on\njumps_on:\n add %rsi, %rdi\n jmp jumped_to\n"
+        ".globl jumps_only\njumps_only:\n jmp jumped_to\n");
 
 NI u32 relink(u32 s) {
     Link *p = 0;
@@ -198,7 +207,7 @@ NI u32 round_(u8 *p, u64 n, u32 s) {
     used = 0;
     Node *t = 0;
     for (u32 i = 0; i < 300; i++) t = insert(t, (u32)(p[i * 7] << 8 | p[i * 7 + 1]) & 2047);
-    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h) + spread(h, s) + real(h, s) + relink(h ^ s) + (u32)handed_on(handed_to, h) + (u32)handed_in(h, s);
+    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h) + spread(h, s) + real(h, s) + relink(h ^ s) + (u32)handed_on(handed_to, h) + (u32)handed_in(h, s) + (u32)jumped_to(s) + (u32)jumps_on(h, s) + (u32)jumps_only(h);
 }
 
 NI void print(u32 k, u32 v) {

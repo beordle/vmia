@@ -25,6 +25,13 @@ typedef struct RcCallEdge {
     uint8_t seen; // 1: an indirect call's callee, as a run saw it; 0: a direct call's
 } RcCallEdge;
 
+// A jump of the program from one function to another's entry, in place of a return (a tail call):
+// the block of `caller` it ends, and the function `callee`.
+typedef struct RcJumpEdge {
+    uint32_t caller, block, callee;
+    uint8_t seen; // 1: an indirect jump's target, as a run saw it; 0: a direct jump's
+} RcJumpEdge;
+
 // What running a function from its entry until it returns may do to the guest's state, its callees
 // included: bit i of reads[] and writes[] is the state's 8 bytes at 8 * i, read by a GET or written
 // by a PUT. `whole`: all of it may be read and written, for one of the reasons RC_WHOLE_*.
@@ -50,6 +57,10 @@ typedef struct RcProgram {
     RcCallEdge *calls; // sorted by caller, then site; calls_of[i] to calls_of[i + 1] are function i's
     uint32_t *calls_of;
     size_t ncalls;
+    RcJumpEdge *jumps; // sorted by caller, then block; jumps_of[i] to jumps_of[i + 1] are function i's
+    uint32_t *jumps_of;
+    size_t njumps;
+    uint32_t *into, *into_of; // whom function i calls or jumps to: into[into_of[i]] to into[into_of[i + 1]]
     uint32_t *scc; // of each function, bottom-up
     uint32_t nsccs;
     uint32_t *order; // the functions by scc, ascending

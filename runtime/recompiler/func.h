@@ -8,9 +8,11 @@
 //
 // What is in a function is decided by its direct edges alone: a jump, both sides of a branch, an
 // EXIT_IF to an address, the instruction after a call or a system call (where the guest goes on
-// when the callee returns), and where a run saw an indirect jump go (RcSource). A direct jump to another function's code (a tail call) makes that
-// code blocks of this function too: the same bytes may be blocks of several functions, and
-// running either copy is the same.
+// when the callee returns), and where a run saw an indirect jump go (RcSource). A jump to the entry of
+// another function of the program leaves the function (a tail call: the function returns what
+// that one returns). A jump into code that is no function's entry makes that code blocks of this
+// function too: the same bytes may be blocks of several functions, and running either copy is
+// the same.
 
 #include "../arch/ir/ir.h"
 
@@ -96,9 +98,12 @@ typedef struct RcFunc {
     int open;
 } RcFunc;
 
-// Builds the function at `entry`: at most max_blocks blocks. 0, or -1 when the entry itself does
+// Builds the function at `entry`: at most max_blocks blocks. `entries` (sorted; NULL: none) are
+// the entries of the program's functions: a direct jump to one that is not its own, and an
+// indirect jump seen to go to one, leaves the function there. 0, or -1 when the entry itself does
 // not lift or memory ran out (the function is then empty and needs no rc_func_destroy).
-int rc_func_build(RcFunc *f, const IrGuest *guest, uint64_t entry, const RcSource *source, size_t max_blocks);
+int rc_func_build(RcFunc *f, const IrGuest *guest, uint64_t entry, const RcSource *source, const uint64_t *entries, size_t nentries,
+                  size_t max_blocks);
 void rc_func_destroy(RcFunc *f);
 
 // The block that starts at pc, or NULL.

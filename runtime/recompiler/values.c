@@ -114,6 +114,20 @@ int rc_values_build(RcValues *v, const RcProgram *p, int flags_at_fault) {
                 if (shows && !f->call_shows[site]) f->call_shows[site] = 1, changed = 1;
             }
         }
+        // A function left by a jump to another returns where that one returns: who reads the flags
+        // after the one reads them after the other. (By a jump nobody knows the target of: anyone's.)
+        for (size_t e = 0; e < p->njumps; ++e)
+            if (v->funcs[p->jumps[e].caller].return_shows && !v->funcs[p->jumps[e].callee].return_shows)
+                v->funcs[p->jumps[e].callee].return_shows = 1, changed = 1;
+        for (size_t i = 0; !all_return && i < p->nfuncs; ++i) {
+            const RcFunc *fn = p->funcs[i];
+            for (size_t k = 0; v->funcs[i].return_shows && !all_return && k < fn->nblocks; ++k) {
+                const IrTerm *t = &fn->blocks[k]->term;
+                int away = t->kind == IR_TERM_JUMP_IND && t->hint == IR_HINT_NONE; // one of its switches is not
+                for (uint32_t e = fn->out[k]; away && e < fn->out[k + 1]; ++e) away = fn->edges[e].kind != RC_EDGE_SEEN;
+                if (away) all_return = 1, changed = 1;
+            }
+        }
         for (size_t i = 0; all_return && i < p->nfuncs; ++i)
             if (!v->funcs[i].return_shows) v->funcs[i].return_shows = 1, changed = 1;
     }

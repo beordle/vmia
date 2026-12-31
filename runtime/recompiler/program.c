@@ -28,6 +28,10 @@ void rc_program_destroy(RcProgram *p) {
     free(p->funcs);
     free(p->calls);
     free(p->calls_of);
+    free(p->jumps);
+    free(p->jumps_of);
+    free(p->into);
+    free(p->into_of);
     free(p->scc);
     free(p->order);
     free(p->summary);
@@ -72,7 +76,7 @@ static int functions(RcProgram *p, const uint64_t *entries, size_t nentries, con
             failed = 1;
             break;
         }
-        if (rc_func_build(f, p->guest, pc, source, max_blocks)) {
+        if (rc_func_build(f, p->guest, pc, source, NULL, 0, max_blocks)) {
             free(f);
             p->refused++;
             continue;
@@ -98,12 +102,24 @@ static int functions(RcProgram *p, const uint64_t *entries, size_t nentries, con
         }
     }
     free(w.pc);
+    // Which addresses are entries is known now: the functions again, each left where it jumps to
+    // another's entry. (What a function calls only gets less so, and whatever was only called from
+    // code that is another function's now is still called from there.)
+    uint64_t *all = malloc((p->nfuncs ? p->nfuncs : 1) * sizeof *all);
+    if (!all) return -1;
+    for (size_t i = 0; i < p->nfuncs; ++i) all[i] = p->funcs[i]->entry;
+    for (size_t i = 0; i < p->nfuncs && !failed; ++i) {
+        RcFunc again;
+        if (rc_func_build(&again, p->guest, all[i], source, all, p->nfuncs, max_blocks)) failed = 1;
+        else rc_func_destroy(p->funcs[i]), *p->funcs[i] = again;
+    }
+    free(all);
     return failed ? -1 : 0;
 }
 
 // ---- The call graph -----------------------------------------------------------------------------
 
-static int call_graph(RcProgram *p) {
+static int call_graph(RcProgram *p, const RcSource *source) {
     size_t n = 0;
     for (size_t i = 0; i < p->nfuncs; ++i)
         for (size_t k = 0; k < p->funcs[i]->ncalls; ++k) n += p->funcs[i]->calls[k].indirect ? p->funcs[i]->calls[k].nseen : 1;
@@ -126,6 +142,45 @@ static int call_graph(RcProgram *p) {
         }
     }
     p->calls_of[p->nfuncs] = (uint32_t)p->ncalls;
+    // The jumps to other functions (func.h: such a jump is no edge of the function).
+    size_t cap = 0;
+    p->jumps_of = calloc(p->nfuncs + 1, sizeof *p->jumps_of);
+    if (!p->jumps_of) return -1;
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        const RcFunc *f = p->funcs[i];
+        p->jumps_of[i] = (uint32_t)p->njumps;
+        for (size_t k = 0; k < f->nblocks; ++k) {
+            const IrTerm *t = &f->blocks[k]->term;
+            const uint64_t *targets = NULL;
+            size_t ntargets = 0;
+            if (t->hint == IR_HINT_CALL || t->hint == IR_HINT_RETURN) continue;
+            if (t->kind == IR_TERM_JUMP) targets = &t->pc, ntargets = 1;
+            else if (t->kind == IR_TERM_JUMP_IND && source->jump_targets) ntargets = source->jump_targets(source->ctx, f->blocks[k]->pc, &targets);
+            for (size_t x = 0; x < ntargets; ++x) {
+                uint32_t callee = rc_func_block(f, targets[x]) ? RC_NO_FUNC : rc_program_func(p, targets[x]);
+                if (callee == RC_NO_FUNC) continue;
+                if (p->njumps == cap) {
+                    cap = cap ? 2 * cap : 64;
+                    RcJumpEdge *q = realloc(p->jumps, cap * sizeof *q);
+                    if (!q) return -1;
+                    p->jumps = q;
+                }
+                p->jumps[p->njumps++] = (RcJumpEdge){(uint32_t)i, (uint32_t)k, callee, t->kind == IR_TERM_JUMP_IND};
+            }
+        }
+    }
+    p->jumps_of[p->nfuncs] = (uint32_t)p->njumps;
+    // Whom each function goes into, either way: what the components and the summaries follow.
+    p->into = malloc((p->ncalls + p->njumps + 1) * sizeof *p->into);
+    p->into_of = calloc(p->nfuncs + 1, sizeof *p->into_of);
+    if (!p->into || !p->into_of) return -1;
+    uint32_t n_into = 0;
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        p->into_of[i] = n_into;
+        for (uint32_t e = p->calls_of[i]; e < p->calls_of[i + 1]; ++e) p->into[n_into++] = p->calls[e].callee;
+        for (uint32_t e = p->jumps_of[i]; e < p->jumps_of[i + 1]; ++e) p->into[n_into++] = p->jumps[e].callee;
+    }
+    p->into_of[p->nfuncs] = n_into;
     return 0;
 }
 
@@ -146,17 +201,17 @@ static int components(RcProgram *p) {
         if (index[root] != UINT32_MAX) continue;
         uint32_t depth = 0;
         frame[depth] = root;
-        edge[root] = p->calls_of[root];
+        edge[root] = p->into_of[root];
         index[root] = low[root] = next++;
         stack[sp++] = root, on[root] = 1;
         for (;;) {
             uint32_t v = frame[depth];
-            if (edge[v] < p->calls_of[v + 1]) {
-                uint32_t to = p->calls[edge[v]++].callee;
+            if (edge[v] < p->into_of[v + 1]) {
+                uint32_t to = p->into[edge[v]++];
                 if (index[to] == UINT32_MAX) {
                     index[to] = low[to] = next++;
                     stack[sp++] = to, on[to] = 1;
-                    edge[to] = p->calls_of[to];
+                    edge[to] = p->into_of[to];
                     frame[++depth] = to;
                 } else if (on[to] && index[to] < low[v]) {
                     low[v] = index[to];
@@ -215,6 +270,11 @@ static void own_summary(const RcProgram *p, uint32_t i) {
         }
         if (b->term.kind == IR_TERM_SYSCALL) s->whole |= RC_WHOLE_SYSCALL;
     }
+    for (size_t k = 0; k < f->nblocks; ++k) { // a jump out of the function to code that is no function of the program
+        const IrTerm *t = &f->blocks[k]->term;
+        if (t->kind == IR_TERM_JUMP && t->hint == IR_HINT_NONE && !rc_func_block(f, t->pc) && rc_program_func(p, t->pc) == RC_NO_FUNC)
+            s->whole |= RC_WHOLE_UNKNOWN;
+    }
     for (size_t k = 0; k < f->ncalls; ++k) {
         const RcCall *c = &f->calls[k];
         if (c->indirect) s->whole |= RC_WHOLE_INDIRECT;
@@ -243,8 +303,8 @@ static int summaries(RcProgram *p) {
             for (size_t k = at; k < end; ++k) {
                 uint32_t i = p->order[k];
                 RcSummary *s = &p->summary[i];
-                for (uint32_t e = p->calls_of[i]; e < p->calls_of[i + 1]; ++e) {
-                    const RcSummary *c = &p->summary[p->calls[e].callee];
+                for (uint32_t e = p->into_of[i]; e < p->into_of[i + 1]; ++e) {
+                    const RcSummary *c = &p->summary[p->into[e]];
                     if (c->whole && !(s->whole & RC_WHOLE_CALLEE)) s->whole |= RC_WHOLE_CALLEE, changed = 1;
                     for (size_t w = 0; w < 2 * words; ++w) {
                         uint64_t all = s->reads[w] | c->reads[w];
@@ -262,7 +322,7 @@ int rc_program_build(RcProgram *p, const IrGuest *guest, const uint64_t *entries
                      size_t max_funcs, size_t max_blocks) {
     memset(p, 0, sizeof *p);
     p->guest = guest;
-    if (functions(p, entries, nentries, source, max_funcs, max_blocks) || call_graph(p) || components(p) || summaries(p)) {
+    if (functions(p, entries, nentries, source, max_funcs, max_blocks) || call_graph(p, source) || components(p) || summaries(p)) {
         rc_program_destroy(p);
         return -1;
     }
@@ -349,6 +409,9 @@ void rc_program_print(const RcProgram *p, const RcFacts *facts, FILE *out) {
         for (uint32_t e = p->calls_of[i]; e < p->calls_of[i + 1]; ++e)
             fprintf(out, " %" PRIx64 "%s", p->funcs[p->calls[e].callee]->entry, p->calls[e].seen ? "(seen)" : "");
         if (p->calls_of[i] == p->calls_of[i + 1]) fputs(" none", out);
+        if (p->jumps_of[i] != p->jumps_of[i + 1]) fputs("\n  jumps to:", out);
+        for (uint32_t e = p->jumps_of[i]; e < p->jumps_of[i + 1]; ++e)
+            fprintf(out, " %" PRIx64 "%s", p->funcs[p->jumps[e].callee]->entry, p->jumps[e].seen ? "(seen)" : "");
         fputs("\n  reads:", out);
         print_units(p, s->reads, out);
         fputs("\n  writes:", out);
