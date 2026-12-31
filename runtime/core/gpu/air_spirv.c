@@ -3713,7 +3713,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             }
         }
     }
-    int need_fn_ptrs = (use_cfg || has_any_alloca || has_i64 || has_sgm || mod->const_arr_count > 0u || stage == AIR_FUNC_VERTEX || stage == AIR_FUNC_FRAGMENT);
+    int need_fn_ptrs = (use_cfg || has_any_alloca || has_i64 || has_sgm || has_atomic || mod->const_arr_count > 0u || stage == AIR_FUNC_VERTEX || stage == AIR_FUNC_FRAGMENT);
     uint32_t id_ptr_fn_f32 = need_fn_ptrs ? next_id++ : 0;
     uint32_t id_ptr_fn_u32 = need_fn_ptrs ? next_id++ : 0;
     uint32_t id_ptr_fn_i32 = need_fn_ptrs ? next_id++ : 0;

@@ -6526,25 +6526,67 @@ static void vk_tess_decode_attr(const uint8_t *src, uint32_t fmt, uint32_t dst[4
     case 29u: memcpy(f, src, 8); memcpy(dst, f, 16); return;     // Float2
     case 30u: memcpy(f, src, 12); memcpy(dst, f, 16); return;    // Float3
     case 31u: memcpy(f, src, 16); memcpy(dst, f, 16); return;    // Float4
-    case 53u: f[0] = vk_f16_to_f32(*(const uint16_t *)src); memcpy(dst, f, 16); return; // Half
-    case 40u: {
+    case 53u: {
+        uint16_t h0 = 0u; memcpy(&h0, src, 2);
+        f[0] = vk_f16_to_f32(h0); memcpy(dst, f, 16); return;    // Half
+    }
+    case 25u: { // Half2
         uint16_t h[2]; memcpy(h, src, 4);
         f[0] = vk_f16_to_f32(h[0]); f[1] = vk_f16_to_f32(h[1]);
         memcpy(dst, f, 16); return;
     }
-    case 41u: {
+    case 26u: { // Half3
         uint16_t h[3]; memcpy(h, src, 6);
         f[0] = vk_f16_to_f32(h[0]); f[1] = vk_f16_to_f32(h[1]); f[2] = vk_f16_to_f32(h[2]);
         memcpy(dst, f, 16); return;
     }
-    case 42u: {
+    case 27u: { // Half4
         uint16_t h[4]; memcpy(h, src, 8);
         for (int k = 0; k < 4; ++k) f[k] = vk_f16_to_f32(h[k]);
         memcpy(dst, f, 16); return;
     }
-    case 3u: case 9u: // MTLVertexFormatUChar4Normalized (3) / MTLAttributeFormatUChar4Normalized (9)
+    case 7u: // UChar2Normalized
+        for (int k = 0; k < 2; ++k) f[k] = (float)src[k] / 255.0f;
+        memcpy(dst, f, 16); return;
+    case 8u: // UChar3Normalized
+        for (int k = 0; k < 3; ++k) f[k] = (float)src[k] / 255.0f;
+        memcpy(dst, f, 16); return;
+    case 9u: // UChar4Normalized
         for (int k = 0; k < 4; ++k) f[k] = (float)src[k] / 255.0f;
         memcpy(dst, f, 16); return;
+    case 42u: // UChar4Normalized_BGRA
+        f[0] = (float)src[2] / 255.0f; f[1] = (float)src[1] / 255.0f;
+        f[2] = (float)src[0] / 255.0f; f[3] = (float)src[3] / 255.0f;
+        memcpy(dst, f, 16); return;
+    case 19u: { // UShort2Normalized
+        uint16_t u[2]; memcpy(u, src, 4);
+        f[0] = (float)u[0] / 65535.0f; f[1] = (float)u[1] / 65535.0f;
+        memcpy(dst, f, 16); return;
+    }
+    case 21u: { // UShort4Normalized
+        uint16_t u[4]; memcpy(u, src, 8);
+        for (int k = 0; k < 4; ++k) f[k] = (float)u[k] / 65535.0f;
+        memcpy(dst, f, 16); return;
+    }
+    case 22u: { // Short2Normalized
+        int16_t s[2]; memcpy(s, src, 4);
+        for (int k = 0; k < 2; ++k) {
+            float v = (float)s[k] / 32767.0f;
+            f[k] = v < -1.0f ? -1.0f : v;
+        }
+        memcpy(dst, f, 16); return;
+    }
+    case 24u: { // Short4Normalized
+        int16_t s[4]; memcpy(s, src, 8);
+        for (int k = 0; k < 4; ++k) {
+            float v = (float)s[k] / 32767.0f;
+            f[k] = v < -1.0f ? -1.0f : v;
+        }
+        memcpy(dst, f, 16); return;
+    }
+    case 3u: // UChar4
+        for (int k = 0; k < 4; ++k) dst[k] = src[k];
+        return;
     case 32u: case 36u: memcpy(&dst[0], src, 4); return;
     case 33u: case 37u: memcpy(dst, src, 8); return;
     case 34u: case 38u: memcpy(dst, src, 12); return;
@@ -7987,10 +8029,28 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                    cur_pso->raw_vlayout_count > 0u && ib->mapped && c->cmd_bind_vbs && c->cmd_draw) {
                             // Zero-extension indexed [[barycentric_coord]]: expand PerVertex VBs into flat triangle list
                             // so gl_VertexIndex % 3 yields exact (1,0,0)/(0,1,0)/(0,0,1) corners for shared vertices.
+                            // Also honors primitive restart (0xFFFF / 0xFFFFFFFF) for indexed triangle strips.
                             uint32_t exp_mask = 0u;
                             uint32_t saved_bv = pc.v_base_vertex;
-                            uint32_t out_vc = bary_idx_strip ? ((di.index_count - 2u) * 3u) : di.index_count;
-                            for (uint32_t li = 0u; li < cur_pso->raw_vlayout_count; ++li) {
+                            const uint8_t *ib_ptr = (const uint8_t *)ib->mapped + di.index_buffer_offset;
+                            uint32_t restart_val = (di.index_type == 0u) ? 0xFFFFu : 0xFFFFFFFFu;
+                            uint32_t out_vc = di.index_count;
+                            if (bary_idx_strip) {
+                                uint32_t run_len = 0u, ntris_valid = 0u;
+                                for (uint32_t ii = 0u; ii < di.index_count; ++ii) {
+                                    uint32_t vidx = 0u;
+                                    if (di.index_type == 0u) {
+                                        uint16_t u16 = 0u; memcpy(&u16, ib_ptr + (size_t)ii * 2u, 2u); vidx = u16;
+                                    } else {
+                                        memcpy(&vidx, ib_ptr + (size_t)ii * 4u, 4u);
+                                    }
+                                    if (vidx == restart_val) { run_len = 0u; continue; }
+                                    run_len++;
+                                    if (run_len >= 3u) ntris_valid++;
+                                }
+                                out_vc = ntris_valid * 3u;
+                            }
+                            for (uint32_t li = 0u; li < cur_pso->raw_vlayout_count && out_vc > 0u; ++li) {
                                 uint32_t bi = cur_pso->raw_vlayouts[li].index & 15u;
                                 uint32_t sf = cur_pso->raw_vlayouts[li].step_function;
                                 uint32_t stride = cur_pso->raw_vlayouts[li].stride;
@@ -8006,26 +8066,53 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 const uint8_t *src_vb = (const uint8_t *)cur_vbs[bi]->mapped + cur_stage_boffs[VMIA_VK_SET_VERTEX][bi];
                                 uint64_t src_rem = (cur_vbs[bi]->length > cur_stage_boffs[VMIA_VK_SET_VERTEX][bi])
                                                        ? (cur_vbs[bi]->length - cur_stage_boffs[VMIA_VK_SET_VERTEX][bi]) : 0ull;
-                                const uint8_t *ib_ptr = (const uint8_t *)ib->mapped + di.index_buffer_offset;
-                                for (uint32_t oi = 0u; oi < out_vc; ++oi) {
-                                    uint32_t ii = oi;
-                                    if (bary_idx_strip) {
-                                        uint32_t t = oi / 3u, k = oi % 3u;
-                                        ii = (k == 0u) ? t : (((t & 1u) ? (3u - k) : k) + t);
+                                if (bary_idx_strip) {
+                                    uint32_t oi = 0u, run_len = 0u, run_v[2] = {0u, 0u};
+                                    for (uint32_t ii = 0u; ii < di.index_count && oi + 3u <= out_vc; ++ii) {
+                                        uint32_t vidx = 0u;
+                                        if (di.index_type == 0u) {
+                                            uint16_t u16 = 0u; memcpy(&u16, ib_ptr + (size_t)ii * 2u, 2u); vidx = u16;
+                                        } else {
+                                            memcpy(&vidx, ib_ptr + (size_t)ii * 4u, 4u);
+                                        }
+                                        if (vidx == restart_val) { run_len = 0u; continue; }
+                                        if (run_len == 0u) { run_v[0] = vidx; run_len = 1u; continue; }
+                                        if (run_len == 1u) { run_v[1] = vidx; run_len = 2u; continue; }
+                                        uint32_t t = run_len - 2u;
+                                        uint32_t tri_v[3] = {
+                                            run_v[0],
+                                            (t & 1u) ? vidx : run_v[1],
+                                            (t & 1u) ? run_v[1] : vidx,
+                                        };
+                                        for (uint32_t k = 0u; k < 3u; ++k) {
+                                            int64_t eff_v = (int64_t)tri_v[k] + (int64_t)di.base_vertex;
+                                            if (eff_v >= 0 && (uint64_t)(eff_v + 1) * (uint64_t)stride <= src_rem) {
+                                                memcpy(dst + (size_t)(oi + k) * stride, src_vb + (size_t)eff_v * stride, stride);
+                                            } else {
+                                                memset(dst + (size_t)(oi + k) * stride, 0, stride);
+                                            }
+                                        }
+                                        oi += 3u;
+                                        run_v[0] = run_v[1];
+                                        run_v[1] = vidx;
+                                        run_len++;
                                     }
-                                    uint32_t vidx = 0u;
-                                    if (di.index_type == 0u) {
-                                        uint16_t u16 = 0u;
-                                        memcpy(&u16, ib_ptr + (size_t)ii * 2u, 2u);
-                                        vidx = u16;
-                                    } else {
-                                        memcpy(&vidx, ib_ptr + (size_t)ii * 4u, 4u);
-                                    }
-                                    int64_t eff_v = (int64_t)vidx + (int64_t)di.base_vertex;
-                                    if (eff_v >= 0 && (uint64_t)(eff_v + 1) * (uint64_t)stride <= src_rem) {
-                                        memcpy(dst + (size_t)oi * stride, src_vb + (size_t)eff_v * stride, stride);
-                                    } else {
-                                        memset(dst + (size_t)oi * stride, 0, stride);
+                                } else {
+                                    for (uint32_t oi = 0u; oi < out_vc; ++oi) {
+                                        uint32_t vidx = 0u;
+                                        if (di.index_type == 0u) {
+                                            uint16_t u16 = 0u;
+                                            memcpy(&u16, ib_ptr + (size_t)oi * 2u, 2u);
+                                            vidx = u16;
+                                        } else {
+                                            memcpy(&vidx, ib_ptr + (size_t)oi * 4u, 4u);
+                                        }
+                                        int64_t eff_v = (int64_t)vidx + (int64_t)di.base_vertex;
+                                        if (eff_v >= 0 && (uint64_t)(eff_v + 1) * (uint64_t)stride <= src_rem) {
+                                            memcpy(dst + (size_t)oi * stride, src_vb + (size_t)eff_v * stride, stride);
+                                        } else {
+                                            memset(dst + (size_t)oi * stride, 0, stride);
+                                        }
                                     }
                                 }
                                 VkDeviceSize bo = eoff;
