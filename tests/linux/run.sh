@@ -281,6 +281,7 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 "${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot_memory.c" -o "$out/snapshot_memory"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit_calls_shared.c" -o "$out/jit_calls_shared"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rights.c" -o "$out/rights"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/../android/devices.c" -o "$out/android-devices"
@@ -1229,6 +1230,13 @@ for change in patch reload fixed; do
          [ \$(share_stat shadow-share-$change 2 shared_exits) = 0 ] &&
          [ \$(( \$(share_stat shadow-share-$change 1 shared_adopted) > \$(share_stat shadow-share-$change 3 shared_adopted) )) = $sharing ]"
 done
+# Code a program made calls the program's shared text two million times: linked, though its bank is the
+# process's own, so that few of the calls come back to the engine (allocate_bank, x86_64.c).
+expect share-reach-host 0 "$out/jit_calls_shared"
+expect shadow-share-reach 0 $run --debug shadow-trap-sites=1 --root / "$out/jit_calls_shared"
+expect_line shadow-share-reach stdout 'sum 2000000'
+share_check shadow-share-reach "the calls are linked" \
+    '[ "$(sed -n "s/.*trap-sites at .* s: \([0-9]*\) at .*/\1/p" "$out/shadow-share-reach.err" | head -n 1)" -lt 100000 ]'
 # A process that left sharing shares again after execve: it leaves twice.
 expect share-rejoin-host 0 "$out/share" rejoin first
 expect shadow-share-rejoin 0 $run --debug shadow-stats --root / "$out/share" rejoin first

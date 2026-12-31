@@ -180,17 +180,26 @@ static int commit_space(void *context, size_t index, size_t code, size_t cells) 
 
 static uintptr_t stub(const unsigned char *bank, size_t which) { return (uintptr_t)bank + which * X86_STUB_BYTES; }
 
-// Address space for a bank, preferably within +-1 GiB of guest address `hint` (0: anywhere), so
-// that RIP-relative operands keep a disp32; NULL when there is none.
-static void *allocate_bank(X86ShadowSpace *engine, uintptr_t hint) {
+// Address space for a bank at one of a few places from `from` on, less than 1 GiB above it; NULL
+// when they are all taken.
+static void *allocate_bank_after(X86ShadowSpace *engine, uintptr_t from) {
     void *mem = NULL;
-    if (hint) {
-        uintptr_t base = (hint + (64u << 20)) & ~(uintptr_t)((1u << 20) - 1);
-        for (int tries = 0; tries < 8 && !mem; ++tries) {
-            uintptr_t candidate = base + (uintptr_t)tries * (128u << 20);
-            if (candidate < UINT64_C(0x00007fff00000000)) mem = engine->host.allocate_code(candidate, X86_BANK_BYTES);
-        }
+    uintptr_t base = (from + (1u << 20) - 1) & ~(uintptr_t)((1u << 20) - 1);
+    for (int tries = 0; tries < 8 && !mem; ++tries) {
+        uintptr_t candidate = base + (uintptr_t)tries * (128u << 20);
+        if (candidate < UINT64_C(0x00007fff00000000)) mem = engine->host.allocate_code(candidate, X86_BANK_BYTES);
     }
+    return mem;
+}
+
+// Address space for a bank, preferably within +-1 GiB of guest address `hint` (0: anywhere), so
+// that RIP-relative operands keep a disp32; else within reach of the shared banks, where there are
+// any, so that its code links to theirs (link_block: a direct branch out of a `jmp rel32`'s reach
+// comes back to the engine each time it is taken); else anywhere. NULL when there is none.
+static void *allocate_bank(X86ShadowSpace *engine, uintptr_t hint) {
+    void *mem = hint ? allocate_bank_after(engine, hint + (64u << 20)) : NULL;
+    if (!mem && engine->share.count)
+        mem = allocate_bank_after(engine, engine->share.base + engine->share.count * X86_BANK_BYTES);
     return mem ? mem : engine->host.allocate_code(0, X86_BANK_BYTES);
 }
 
