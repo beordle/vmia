@@ -148,6 +148,7 @@ int cloudfs_remote_read(const CloudfsRemote *remote, CloudfsWanted *wanted, size
                         int (*each)(void *context, uint64_t tag, const unsigned char *block), void *context) {
     // One request takes frames up to TOGETHER bytes, and what lies between two of them up to GAP.
     enum { TOGETHER = 4 << 20, GAP = 64 << 10, FRAME_BYTES = CLOUDFS_FRAME_BLOCKS * CLOUDFS_BLOCK };
+    if (!count) return 0; // and `wanted` may be NULL
     qsort(wanted, count, sizeof(*wanted), by_place);
     unsigned char *frame = malloc(FRAME_BYTES), *stored = NULL;
     size_t capacity = 0;
