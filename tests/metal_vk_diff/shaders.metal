@@ -46061,3 +46061,56 @@ kernel void cs_w127_unpack_vtx(W127PackedIn in [[stage_in]],
     out_v[gid].pos = float4(x, y, in.pos.z, 1.0f);
     out_v[gid].col = in.col;
 }
+
+// ---------- Wave 128: [[barycentric_coord]] & Deferred Store Actions ----------
+struct W128VIn {
+    float3 pos [[attribute(0)]];
+    float3 col [[attribute(1)]];
+};
+
+struct W128VOut {
+    float4 pos [[position]];
+    float3 col;
+};
+
+vertex W128VOut vs_w128_persp(W128VIn in [[stage_in]],
+                              constant float4x4 &mvp [[buffer(1)]]) {
+    W128VOut o;
+    o.pos = mvp * float4(in.pos, 1.0f);
+    o.col = in.col;
+    return o;
+}
+
+fragment float4 fs_w128_bary_persp(W128VOut in [[stage_in]],
+                                   float3 bary [[barycentric_coord]]) {
+    return float4(saturate(bary), 1.0f);
+}
+
+fragment float4 fs_w128_bary_nopersp_wire(W128VOut in [[stage_in]],
+                                          float3 bp [[barycentric_coord]],
+                                          float3 bnp [[barycentric_coord, center_no_perspective]]) {
+    float edge = min(min(bnp.x, bnp.y), bnp.z);
+    float wire = (edge < 0.08f) ? 1.0f : 0.0f;
+    float3 fill = float3(bp.x * 0.8f + 0.1f, bp.y * 0.7f + 0.15f, bnp.z * 0.9f);
+    float3 col = mix(fill, float3(1.0f, 0.95f, 0.2f), wire);
+    return float4(saturate(col), 1.0f);
+}
+
+fragment float4 fs_w128_bary_cube_wire(W128VOut in [[stage_in]],
+                                       float3 bary [[barycentric_coord]]) {
+    float d = min(min(bary.x, bary.y), bary.z);
+    float wire = smoothstep(0.03f, 0.09f, d);
+    float3 col = mix(float3(0.05f, 0.05f, 0.08f), in.col * (0.45f + 0.55f * bary.x), wire);
+    return float4(saturate(col), 1.0f);
+}
+
+vertex W128VOut vs_w128_simple_2d(W128VIn in [[stage_in]]) {
+    W128VOut o;
+    o.pos = float4(in.pos, 1.0f);
+    o.col = in.col;
+    return o;
+}
+
+fragment float4 fs_w128_solid(W128VOut in [[stage_in]]) {
+    return float4(saturate(in.col), 1.0f);
+}

@@ -1041,6 +1041,8 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.is_flat = 1;
         } else if (slen == 18 && memcmp(s, "air.no_perspective", 18) == 0) {
             desc.is_noperspective = 1;
+        } else if (slen == 21 && memcmp(s, "air.barycentric_coord", 21) == 0) {
+            desc.kind = AIR_BIND_BARYCENTRIC_COORD; has_kind = 1;
         } else if (slen == 17 && memcmp(s, "air.arg_type_name", 17) == 0 && i + 1 < n) {
             unsigned tlen = 0;
             const char *tn = ops[i + 1] ? g_llvm.md_string(ops[i + 1], &tlen) : NULL;

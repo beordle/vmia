@@ -825,6 +825,11 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
             matched = 1;
         } else if (strcmp(s, "air.flat") == 0) {
             b.is_flat = 1;
+        } else if (strcmp(s, "air.no_perspective") == 0) {
+            b.is_noperspective = 1;
+        } else if (strcmp(s, "air.barycentric_coord") == 0) {
+            b.kind = AIR_BIND_BARYCENTRIC_COORD;
+            matched = 1;
         } else if (strcmp(s, "air.position") == 0) {
             b.kind = AIR_BIND_POSITION_OUT;
             matched = 1;
