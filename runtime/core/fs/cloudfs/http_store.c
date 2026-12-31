@@ -305,9 +305,9 @@ static int sign(const CloudfsHttpStore *store, const CloudfsCredentials *credent
     char host[300], stamp[20], day[12];
     const time_t now = time(NULL);
     struct tm utc;
-    if (fetch_session_authority(store->objects, host, sizeof(host)) || !gmtime_r(&now, &utc)) return -LINUX_EINVAL;
-    strftime(stamp, sizeof(stamp), "%Y%m%dT%H%M%SZ", &utc);
-    strftime(day, sizeof(day), "%Y%m%d", &utc);
+    if (fetch_session_authority(store->objects, host, sizeof(host)) || !gmtime_r(&now, &utc) ||
+        !strftime(stamp, sizeof(stamp), "%Y%m%dT%H%M%SZ", &utc) || !strftime(day, sizeof(day), "%Y%m%d", &utc))
+        return -LINUX_EINVAL;
     const char *token = credentials->session_token;
     const char *signed_headers = *token ? "host;x-amz-content-sha256;x-amz-date;x-amz-security-token" : "host;x-amz-content-sha256;x-amz-date";
 

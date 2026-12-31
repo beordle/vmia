@@ -26,6 +26,8 @@ typedef struct CloudfsServers CloudfsServers;
 // in `message`.
 int cloudfs_servers_open(CloudfsServers **out, const char *store, char *message, size_t capacity);
 
+void cloudfs_servers_close(CloudfsServers *servers); // or NULL
+
 const char *cloudfs_servers_session(const CloudfsServers *servers);
 // Tells the session from every other, wherever that is kept.
 void cloudfs_servers_identity(const CloudfsServers *servers, unsigned char out[CLOUDFS_DIGEST_BYTES]);

@@ -377,6 +377,7 @@ static int apply_file(CloudfsImage *image, Reader *in, const CloudfsFrame *frame
             (frame && (slot > CLOUDFS_FRAME_BLOCKS || count > CLOUDFS_FRAME_BLOCKS - slot)))
             return -LINUX_EIO;
         if (first + count > file->block_count && (error = resize(file, first + count))) return error;
+        if (count && !file->places) return -LINUX_EIO;
         for (uint32_t i = 0; i < count; ++i)
             file->places[first + i] = frame ? (CloudfsPlace){frame->pack, frame->offset, load64(checksums + (size_t)i * 8),
                                                              frame->size, slot + i}

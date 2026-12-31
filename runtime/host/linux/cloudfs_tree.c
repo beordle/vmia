@@ -249,7 +249,10 @@ static int fill(const CloudfsRemote *remote, int root, const char **names) {
         const CloudfsFile *file = &image->files[i];
         if (i >> (64 - TAG_BLOCK_BITS) || file->block_count >> TAG_BLOCK_BITS) error = -LINUX_EFBIG;
         for (uint64_t block = 0; !error && S_ISREG(file->mode) && names[i] && block < file->block_count; ++block)
-            if (file->places[block].pack) wanted[next++] = (CloudfsWanted){file->places[block], (uint64_t)i << TAG_BLOCK_BITS | block};
+            if (file->places[block].pack) {
+                if (next == count) error = -LINUX_EIO; // more than the packs were counted to have
+                else wanted[next++] = (CloudfsWanted){file->places[block], (uint64_t)i << TAG_BLOCK_BITS | block};
+            }
     }
     Filling filling = {.image = image, .root = root, .names = names, .fd = -1};
     if (!error) error = cloudfs_remote_read(remote, wanted, next, fill_one, &filling);

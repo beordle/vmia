@@ -336,7 +336,9 @@ int cloudfs_remote_merge(CloudfsRemote *remote, const CloudfsSpool *spool) {
     for (size_t f = 0; !error && f < image->file_count; ++f)
         for (uint64_t block = 0; block < image->files[f].block_count; ++block) {
             const CloudfsPlace *place = &image->files[f].places[block];
-            if (place->pack && is_victim(ids, victims, place->pack)) wanted[next] = (CloudfsWanted){*place, next}, ++next;
+            if (!place->pack || !is_victim(ids, victims, place->pack)) continue;
+            if (next == moved) error = -LINUX_EIO; // more than the packs were counted to have
+            else wanted[next] = (CloudfsWanted){*place, next}, ++next;
         }
     if (!error) error = cloudfs_remote_read(remote, wanted, next, merge_one, &merge);
     if (!error) error = cloudfs_writer_end(&merge.writer);

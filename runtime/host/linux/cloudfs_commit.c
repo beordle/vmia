@@ -910,13 +910,22 @@ static int open_session(LinuxCloudfs *volume, const char *store, const char **wh
     return 0;
 }
 
+// One that was not opened: the process ends for it, and closes what it had open.
+static LinuxCloudfs *discard(LinuxCloudfs *volume, struct CloudfsCommitter *own, void *shared) {
+    if (shared != MAP_FAILED) munmap(shared, sizeof(CloudfsShared));
+    if (own) cloudfs_servers_close(own->servers);
+    free(own);
+    free(volume);
+    return NULL;
+}
+
 LinuxCloudfs *linux_cloudfs_open(const char *store, uint64_t limit, char *message, size_t capacity) {
     LinuxCloudfs *volume = volume_count < VOLUMES ? calloc(1, sizeof(*volume)) : NULL;
     struct CloudfsCommitter *own = calloc(1, sizeof(*own));
     void *shared = mmap(NULL, sizeof(CloudfsShared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (!volume || !own || shared == MAP_FAILED) {
         snprintf(message, capacity, "too many cloudfs volumes, or no memory for one");
-        return NULL;
+        return discard(volume, own, shared);
     }
     volume->shared = shared;
     volume->shared->limit = limit;
@@ -932,7 +941,7 @@ LinuxCloudfs *linux_cloudfs_open(const char *store, uint64_t limit, char *messag
         const char *said = *why ? why : own->servers ? cloudfs_servers_why(own->servers) : "";
         snprintf(message, capacity, "%s in %s: %s", what, store,
                  error == -LINUX_EPROTONOSUPPORT ? "a vmia of another version wrote it" : *said ? said : strerror(-error));
-        return NULL;
+        return discard(volume, own, shared);
     }
     // The broker and the first process part soon.
     if (own->servers) cloudfs_servers_rest(own->servers);

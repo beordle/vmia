@@ -45,9 +45,8 @@ static void wipe(void *data, size_t size) {
 static int read_settings(const char *path, const Setting *settings, size_t count, char *message, size_t capacity) {
     FILE *file = fopen(path, "re");
     if (!file) return -(int)linux_errno_from_posix(errno);
-    char line[VALUE_MAX + 64], unbuffered = 0;
-    setvbuf(file, &unbuffered, _IONBF, 0); // no copy but this one
-    int error = 0;
+    char line[VALUE_MAX + 64];
+    int error = setvbuf(file, NULL, _IONBF, 0) ? -LINUX_EIO : 0; // no copy but this one
     for (int number = 1; !error && fgets(line, sizeof(line), file); ++number) {
         const int whole = strchr(line, '\n') || feof(file);
         const char *word = line + strspn(line, " \t\r\n");
@@ -67,7 +66,7 @@ static int read_settings(const char *path, const Setting *settings, size_t count
         }
     }
     if (!error && ferror(file)) error = -LINUX_EIO;
-    fclose(file);
+    (void)fclose(file);
     wipe(line, sizeof(line));
     return error;
 }
@@ -251,6 +250,13 @@ static int configured(CloudfsServers *servers, const char *path, const char *sto
     return -LINUX_EINVAL;
 }
 
+void cloudfs_servers_close(CloudfsServers *servers) {
+    if (!servers) return;
+    cloudfs_http_store_close(&servers->store);
+    fetch_client_free(servers->client);
+    free(servers);
+}
+
 int cloudfs_servers_open(CloudfsServers **out, const char *store, char *message, size_t capacity) {
     char path[PATH_MAX + 16];
     *out = NULL;
@@ -270,9 +276,7 @@ int cloudfs_servers_open(CloudfsServers **out, const char *store, char *message,
                                         .prefix = servers->prefix};
     if (!servers->client || cloudfs_http_store_open(&servers->store, servers->client, servers->metadata_url, servers->objects_url)) {
         snprintf(message, capacity, "%s: %s", path, servers->client ? servers->store.why : "out of memory");
-        cloudfs_http_store_close(&servers->store);
-        fetch_client_free(servers->client);
-        free(servers);
+        cloudfs_servers_close(servers);
         return -LINUX_EINVAL;
     }
     servers->metadata = cloudfs_http_metadata(&servers->store);
