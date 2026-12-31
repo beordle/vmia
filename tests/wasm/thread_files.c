@@ -1,6 +1,6 @@
 // Threads of a native wasm32 program that work on files beside each other while its memory grows
 // (tests/wasm/native_wasm_thread_files.mjs): thread_files THREADS ROUNDS; or, with "through", that read
-// and write ROUNDS buffers of 64 KiB each, no two in the same place.
+// and write ROUNDS buffers of 64 KiB each, no two in the same place; then "held", beside a thread asleep.
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -92,16 +92,28 @@ static void *through(void *argument) {
     return NULL;
 }
 
+static void *asleep(void *argument) {
+    char byte = 0;
+    return read(*(int *)argument, &byte, 1) == 1 && byte == 'x' ? argument : NULL;
+}
+
 int main(int argc, char **argv) {
     void *(*job)(void *) = argc > 3 && !strcmp(argv[3], "through") ? through : work;
     int threads = argc > 2 ? atoi(argv[1]) : 0;
     if (threads < 1 || threads > 16) return 2;
     rounds = atoi(argv[2]);
-    pthread_t thread[16];
+    // "held": one more thread is asleep in the kernel, in a call that ends only after all the others.
+    int held = argc > 4 && !strcmp(argv[4], "held"), ends[2];
+    pthread_t thread[16], sleeper;
+    if (held && (pipe(ends) || pthread_create(&sleeper, NULL, asleep, &ends[0]))) return 1;
     for (int i = 1; i < threads; ++i)
         if (pthread_create(&thread[i], NULL, job, (void *)(size_t)i)) return 1;
     job(NULL);
     for (int i = 1; i < threads; ++i) pthread_join(thread[i], NULL);
+    if (held) {
+        void *right = NULL;
+        if (write(ends[1], "x", 1) != 1 || pthread_join(sleeper, &right) || !right) return 1;
+    }
     puts("files right");
     return 0;
 }

@@ -269,7 +269,9 @@ struct WasmProcess {
     _Atomic uint64_t native_wasm_mem_bytes;
     struct {
         KernelMutex lock;
+        KernelCond left;                // the last of `calls` left, or `most` grew
         uint32_t calls;                 // system calls that use the mirror now
+        uint32_t most;                  // chunks from which on a new call waits for those to leave
         _Atomic uint32_t chunks;        // set bits of `used`
         _Atomic uint32_t used[65536 / 32]; // the chunks a call touched since they were last let go
     } native_wasm_mirror;
@@ -4414,11 +4416,18 @@ uint32_t vmia_native_wasm_map(uint32_t proc, uint32_t bytes) {
 // (embed/js/guest_mirror.mjs): each copies in what it takes and out what it gives, and nobody reads
 // the mirror between two calls. So once it is larger than this, the last call to leave lets go of
 // it; else it would grow to all of the memory the guest ever read or wrote a file with.
-enum { NATIVE_WASM_MIRROR_CHUNKS = (4u << 20) >> WASM_CHUNK_SHIFT };
+//
+// The calls of several threads can overlap without end, so that none is ever the last: from that size
+// on a new call first waits for those that run to leave. One of them may be asleep in the kernel until
+// the very thread that waits does something, so that wait is short, and after one in vain the mirror
+// may be twice as large before the next.
+enum { NATIVE_WASM_MIRROR_CHUNKS = (4u << 20) >> WASM_CHUNK_SHIFT, NATIVE_WASM_MIRROR_WAIT_NS = 20000000 };
 
 static void native_wasm_mirror_reset(WasmProcess *self) {
     kernel_mutex_init(&self->native_wasm_mirror.lock);
+    kernel_cond_init(&self->native_wasm_mirror.left);
     self->native_wasm_mirror.calls = 0;
+    self->native_wasm_mirror.most = NATIVE_WASM_MIRROR_CHUNKS;
     atomic_store_explicit(&self->native_wasm_mirror.chunks, 0, memory_order_relaxed);
     memset((void *)self->native_wasm_mirror.used, 0, sizeof(self->native_wasm_mirror.used));
 }
@@ -4446,12 +4455,35 @@ static void native_wasm_mirror_let_go(WasmProcess *self) {
     atomic_store_explicit(&self->native_wasm_mirror.chunks, 0, memory_order_relaxed);
 }
 
+#ifdef __wasm_atomics__ // else one thread runs every guest thread, and nobody could leave meanwhile
+static uint32_t native_wasm_mirror_size(WasmProcess *self) {
+    return atomic_load_explicit(&self->native_wasm_mirror.chunks, memory_order_relaxed);
+}
+
+static void native_wasm_mirror_await_room_locked(WasmProcess *self) {
+    int64_t until = 0;
+    while (self->native_wasm_mirror.calls && native_wasm_mirror_size(self) > self->native_wasm_mirror.most) {
+        int64_t now = host_clock_monotonic_ns();
+        if (!until) until = now + NATIVE_WASM_MIRROR_WAIT_NS;
+        if (now < until) {
+            (void)kernel_cond_wait_ns(&self->native_wasm_mirror.left, &self->native_wasm_mirror.lock, until - now);
+            continue;
+        }
+        self->native_wasm_mirror.most = 2 * native_wasm_mirror_size(self);
+        kernel_cond_broadcast(&self->native_wasm_mirror.left);
+    }
+}
+#else
+static void native_wasm_mirror_await_room_locked(WasmProcess *self) { (void)self; }
+#endif
+
 // Around a system call: before its bytes are copied in, and after its results are copied out.
 WASM_EXPORT("vmia_native_wasm_mirror_enter")
 void vmia_native_wasm_mirror_enter(uint32_t proc) {
     WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
     if (!self || !self->native_wasm) return;
     kernel_mutex_lock(&self->native_wasm_mirror.lock);
+    native_wasm_mirror_await_room_locked(self);
     ++self->native_wasm_mirror.calls;
     kernel_mutex_unlock(&self->native_wasm_mirror.lock);
 }
@@ -4462,8 +4494,11 @@ void vmia_native_wasm_mirror_leave(uint32_t proc) {
     if (!self || !self->native_wasm) return;
     kernel_mutex_lock(&self->native_wasm_mirror.lock);
     if (self->native_wasm_mirror.calls && !--self->native_wasm_mirror.calls &&
-        atomic_load_explicit(&self->native_wasm_mirror.chunks, memory_order_relaxed) > NATIVE_WASM_MIRROR_CHUNKS)
+        atomic_load_explicit(&self->native_wasm_mirror.chunks, memory_order_relaxed) > NATIVE_WASM_MIRROR_CHUNKS) {
         native_wasm_mirror_let_go(self);
+        self->native_wasm_mirror.most = NATIVE_WASM_MIRROR_CHUNKS;
+        kernel_cond_broadcast(&self->native_wasm_mirror.left);
+    }
     kernel_mutex_unlock(&self->native_wasm_mirror.lock);
 }
 

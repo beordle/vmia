@@ -37,6 +37,7 @@ async function run(...args) { // the kernel's memory when the program is done: i
 }
 for (const threads of ['1', '2', '4', '8', '8', '8']) await run(threads, '100');
 // The kernel's copy of the guest's memory holds what the calls use now, not all that they ever used.
+await run('4', '100', 'through', 'held');
 const few = await run('4', '10', 'through'), many = await run('4', '600', 'through');
 if (many - few > 16 << 20) {
   console.error(`FAIL thread_files: 150 MiB read and written left ${(many - few) >> 20} MiB more in the kernel's memory`);
