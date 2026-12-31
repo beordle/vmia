@@ -3,12 +3,14 @@
 
 // A session as its owner sees it in the metadata engine and the object store: opening it, reading
 // its blocks, and committing a new version (refactor/63-cloudfs.md, section 5). It knows nothing of
-// working files or the log, and is used by one thread.
+// working files or the log, and is used by one thread; but others may read the version's blocks meanwhile: they
+// look at the image between cloudfs_remote_hold and _let_go, and call cloudfs_remote_read with what they found.
 //
 // No call here waits and tries again: an error other than -LINUX_ESTALE may pass, and the caller makes the
 // same call again when it likes.
 
 #include "core/fs/cloudfs/pack.h"
+#include "core/host_sync.h"
 
 typedef struct {
     const CloudfsMetadata *metadata;
@@ -18,12 +20,18 @@ typedef struct {
     uint64_t version;
     uint32_t next_pack; // the next pack's number in this term
     CloudfsImage image;
+    KernelMutex changing; // held while the image is, by a commit
 } CloudfsRemote;
 
 // Takes the session over (every earlier opener's commits are refused from here on) and reads its version.
 int cloudfs_remote_open(CloudfsRemote *remote, const CloudfsMetadata *metadata, const CloudfsObjects *objects,
                         const char *session);
 void cloudfs_remote_close(CloudfsRemote *remote);
+
+// The image does not change between the two. A place found in it may be gone from the store a commit later:
+// then the block is at another.
+void cloudfs_remote_hold(CloudfsRemote *remote);
+void cloudfs_remote_let_go(CloudfsRemote *remote);
 
 void cloudfs_pack_name(char out[CLOUDFS_OBJECT_NAME], const char *session, uint64_t pack);
 uint64_t cloudfs_remote_next_pack(const CloudfsRemote *remote);

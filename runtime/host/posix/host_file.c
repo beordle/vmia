@@ -58,6 +58,7 @@ typedef struct {
     uint32_t pipe_uid, pipe_gid;
     const KernelBlockHooks *block;
     int kind; // atomic: file_kind's answer, 0 before it is asked
+    uint64_t inode; // known with it
     // The instance's open file description, once it is one (bind_description), and this process's
     // wrapper of it (KernelFileOps.description_created), which the process's wrappers find by it.
     KernelObjects *objects;
@@ -107,52 +108,6 @@ static long waiting_call(long number, uint64_t a0, uint64_t a1, uint64_t a2) {
 
 enum { WAIT_READ = SYS_read, WAIT_WRITE = SYS_write, WAIT_FLOCK = SYS_flock, WAIT_FCNTL = SYS_fcntl };
 
-static int64_t file_read(void *object, void *buffer, size_t length, unsigned open_flags) {
-    (void)open_flags;
-    HostFile *file = object;
-    block_begin(file);
-    ssize_t count = waiting_call(WAIT_READ, (uint64_t)file->fd, (uint64_t)(uintptr_t)buffer, length);
-    int64_t result = result_of(count);
-    block_end(file);
-    if (result > 0) kernel_host_ready_refresh(&file->readiness);
-    return result;
-}
-
-static int64_t guarded_write(HostFile *file, const void *buffer, size_t length, int64_t offset);
-static int is_guarded(HostFile *file);
-
-static int64_t file_write(void *object, const void *buffer, size_t length, unsigned open_flags) {
-    (void)open_flags;
-    HostFile *file = object;
-    if (is_guarded(file)) {
-        block_begin(file);
-        int64_t written = guarded_write(file, buffer, length, -1);
-        block_end(file);
-        return written;
-    }
-    // The caller's open file reference keeps a registered readiness source alive across the
-    // host call. Check the first registration under the process lock.
-    int registered = file->readiness.local != NULL;
-    block_begin(file);
-    ssize_t count = waiting_call(WAIT_WRITE, (uint64_t)file->fd, (uint64_t)(uintptr_t)buffer, length);
-    int64_t result = result_of(count);
-    if (result > 0) {
-        if (!registered) {
-            // A concurrent epoll_ctl can register this file while the native write is in flight.
-            block_end(file);
-            if (!file->readiness.local) return result;
-            block_begin(file);
-        }
-        kernel_host_ready_refresh(&file->readiness);
-    }
-    block_end(file);
-    return result;
-}
-
-static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
-    return result_of(pread(((HostFile *)object)->fd, buffer, length, (off_t)offset));
-}
-
 // What the FD is, which never changes: looked at once (one fstat), for every question an open
 // file is asked about it (positioned I/O, its position's lock, a terminal, reads held).
 enum {
@@ -166,7 +121,7 @@ enum {
 // The FD's FILE_* kind, or a negative Linux errno from fstat. Asked by threads of a process at
 // once (KernelFileOps.concurrent): each finds the same answer.
 static int file_kind(HostFile *file) {
-    int kind = __atomic_load_n(&file->kind, __ATOMIC_RELAXED);
+    int kind = __atomic_load_n(&file->kind, __ATOMIC_ACQUIRE);
     if (!kind) {
         struct stat status;
         if (fstat(file->fd, &status) < 0) return (int)result_of(-1);
@@ -176,7 +131,8 @@ static int file_kind(HostFile *file) {
                : type == S_IFIFO || type == S_IFSOCK ? FILE_STREAM
                : type == S_IFCHR && isatty(file->fd) ? FILE_TERMINAL
                                                    : FILE_POSITIONED;
-        __atomic_store_n(&file->kind, kind, __ATOMIC_RELAXED);
+        __atomic_store_n(&file->inode, (uint64_t)status.st_ino, __ATOMIC_RELAXED);
+        __atomic_store_n(&file->kind, kind, __ATOMIC_RELEASE);
     }
     return kind;
 }
@@ -220,6 +176,82 @@ static int64_t guarded_write(HostFile *file, const void *buffer, size_t length, 
     return result;
 }
 
+// Reads at `offset`, or at the file's position (-1), which it moves then. -LINUX_EAGAIN, without `wait`, when
+// the bytes are to be waited for: nothing was read.
+static int64_t guarded_read(HostFile *file, void *buffer, size_t length, int64_t offset, int wait) {
+    if (!length) return 0;
+    const HostFileGuard *guard = file->guard;
+    HostFileRead asked = {.fd = file->fd, .inode = __atomic_load_n(&file->inode, __ATOMIC_RELAXED), .wait = wait};
+    for (;;) {
+        asked.offset = offset >= 0 ? offset : lseek(file->fd, 0, SEEK_CUR);
+        if (asked.offset < 0) return result_of(-1);
+        asked.length = length;
+        int error = guard->begin_read(guard->context, &asked);
+        if (error) return error;
+        int64_t result = result_of(offset >= 0 ? pread(file->fd, buffer, length, (off_t)offset) : read(file->fd, buffer, length));
+        if (result <= 0 || !guard->end_read(guard->context, &asked)) return result;
+        // The same bytes again: the position is past them.
+        offset = asked.offset;
+        length = (size_t)result;
+        asked.wait = 1;
+    }
+}
+
+// The same, letting the process's locks go only when there is something to wait for.
+static int64_t waiting_read(HostFile *file, void *buffer, size_t length, int64_t offset) {
+    int64_t result = guarded_read(file, buffer, length, offset, 0);
+    if (result != -LINUX_EAGAIN) return result;
+    block_begin(file);
+    result = guarded_read(file, buffer, length, offset, 1);
+    block_end(file);
+    return result;
+}
+
+static int64_t file_read(void *object, void *buffer, size_t length, unsigned open_flags) {
+    (void)open_flags;
+    HostFile *file = object;
+    if (is_guarded(file)) return waiting_read(file, buffer, length, -1);
+    block_begin(file);
+    ssize_t count = waiting_call(WAIT_READ, (uint64_t)file->fd, (uint64_t)(uintptr_t)buffer, length);
+    int64_t result = result_of(count);
+    block_end(file);
+    if (result > 0) kernel_host_ready_refresh(&file->readiness);
+    return result;
+}
+
+static int64_t file_write(void *object, const void *buffer, size_t length, unsigned open_flags) {
+    (void)open_flags;
+    HostFile *file = object;
+    if (is_guarded(file)) {
+        block_begin(file);
+        int64_t written = guarded_write(file, buffer, length, -1);
+        block_end(file);
+        return written;
+    }
+    // The caller's open file reference keeps a registered readiness source alive across the
+    // host call. Check the first registration under the process lock.
+    int registered = file->readiness.local != NULL;
+    block_begin(file);
+    ssize_t count = waiting_call(WAIT_WRITE, (uint64_t)file->fd, (uint64_t)(uintptr_t)buffer, length);
+    int64_t result = result_of(count);
+    if (result > 0) {
+        if (!registered) {
+            // A concurrent epoll_ctl can register this file while the native write is in flight.
+            block_end(file);
+            if (!file->readiness.local) return result;
+            block_begin(file);
+        }
+        kernel_host_ready_refresh(&file->readiness);
+    }
+    block_end(file);
+    return result;
+}
+
+static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
+    if (is_guarded(object)) return waiting_read(object, buffer, length, offset);
+    return result_of(pread(((HostFile *)object)->fd, buffer, length, (off_t)offset));
+}
+
 // Around a change of another kind: begin_change's 0 goes with one end_change.
 static int begin_change(const HostFile *file, HostFileChangeKind kind, int64_t offset, HostFileChange *change) {
     *change = (HostFileChange){.kind = kind, .fd = file->fd, .offset = offset};
@@ -231,11 +263,10 @@ static int end_change(const HostFile *file, const HostFileChange *change, int64_
     return (int)result;
 }
 
-void host_file_note_mapping(const GuestFdResource *resource) {
-    if (!resource || resource->ops != &host_file_ops) return;
-    HostFileChange change;
-    if (is_guarded(resource->metadata) && !begin_change(resource->metadata, HOST_FILE_MAP, 0, &change))
-        end_change(resource->metadata, &change, 0);
+int host_file_prepare_mapping(const GuestFdResource *resource, int writable) {
+    if (!resource || resource->ops != &host_file_ops) return 0;
+    HostFile *file = resource->metadata;
+    return is_guarded(file) ? file->guard->map(file->guard->context, file->fd, writable) : 0;
 }
 
 #ifdef __linux__
@@ -253,7 +284,7 @@ static int64_t file_copy_range(void *object, int64_t *in_offset, void *out, int6
     return -LINUX_EXDEV;
 #else
     const HostFile *from = object, *to = out;
-    if (to->guard) return -LINUX_EXDEV; // core/ writes it, through the guard
+    if (from->guard || to->guard) return -LINUX_EXDEV; // core/ reads and writes them, through the guard
     loff_t in_at = in_offset ? *in_offset : 0, out_at = out_offset ? *out_offset : 0;
     long copied = syscall(SYS_copy_file_range, from->fd, in_offset ? &in_at : NULL, to->fd, out_offset ? &out_at : NULL,
                           length, 0u);
@@ -280,6 +311,10 @@ static int file_positioned_io(void *object) {
 // cannot write the buffer, having taken nothing, or returns what it read before it.
 static int file_read_held(void *object, void *buffer, size_t length, int64_t offset, int64_t *result) {
     HostFile *file = object;
+    if (is_guarded(file)) {
+        *result = guarded_read(file, buffer, length, offset, 0);
+        return *result != -LINUX_EAGAIN;
+    }
     if (offset >= 0) {
         *result = file_pread(object, buffer, length, offset);
         return 1;
@@ -300,6 +335,7 @@ static unsigned file_atomic_position(void *object) {
 // The page cache's pages, copy-on-write, of which the loader touches only those it reads: an
 // ELF file's headers, segments and symbols, not its debugging sections.
 static const unsigned char *file_view(void *object, size_t size) {
+    if (is_guarded(object)) return NULL; // the loader reads it
     void *view = mmap(NULL, size, PROT_READ, MAP_PRIVATE, ((HostFile *)object)->fd, 0);
     return view == MAP_FAILED ? NULL : view;
 }
@@ -464,6 +500,13 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
     }
     // SEEK_DATA and SEEK_HOLE are the host's, which knows the file's holes; their numbers are
     // Linux's (3, 4) on Linux, the other way round on Darwin.
+    if ((whence == KERNEL_SEEK_DATA || whence == KERNEL_SEEK_HOLE) && is_guarded(file)) {
+        // Some of its holes are bytes that are elsewhere: it is said to have none.
+        struct stat status;
+        if (fstat(file->fd, &status)) return result_of(-1);
+        int64_t found = kernel_seek_data_hole((int64_t)status.st_size, offset, whence);
+        return found < 0 ? found : result_of(lseek(file->fd, (off_t)found, SEEK_SET));
+    }
     if (whence == KERNEL_SEEK_DATA || whence == KERNEL_SEEK_HOLE) {
 #if defined(SEEK_DATA) && defined(SEEK_HOLE)
         whence = whence == KERNEL_SEEK_DATA ? SEEK_DATA : SEEK_HOLE;
@@ -1866,7 +1909,9 @@ const KernelSnapshotFileKind host_file_snapshot_kinds[2] = {
 // A host file's bytes are its own, from its start (KernelFileOps.backing).
 static int file_backing(void *obj, int64_t *host_file, uint64_t *offset, uint64_t *size) {
     struct stat status;
-    int fd = ((const HostFile *)obj)->fd;
+    HostFile *file = obj;
+    int fd = file->fd, error = is_guarded(file) ? file->guard->map(file->guard->context, fd, 0) : 0;
+    if (error) return error;
     if (fstat(fd, &status) || !S_ISREG(status.st_mode)) return -LINUX_ENODEV;
     *host_file = fd;
     *offset = 0;

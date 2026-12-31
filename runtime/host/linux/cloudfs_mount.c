@@ -69,14 +69,132 @@ static int enter(LinuxCloudfs *volume) {
     return -LINUX_EIO;
 }
 
-// Has the files counted again, which finds what was freed. Without the lock. The broker's process may be
-// ending: then nobody counts, and what is known stands.
-static void count_again(LinuxCloudfs *volume) {
+// Has the files counted again, which finds what was freed, and room made for `bytes` more. Without the lock.
+// The broker's process may be ending: then nobody counts, and what is known stands.
+static void count_again(LinuxCloudfs *volume, uint64_t bytes) {
     CloudfsShared *shared = volume->shared;
+    uint64_t room = atomic_load(&shared->room);
+    while (room < bytes && !atomic_compare_exchange_weak(&shared->room, &room, bytes)) {}
     uint32_t mine = cloudfs_ring(&shared->count_bell), done;
-    enum { TRIES = 100, TRY_MS = 20 };
-    for (int i = 0; i < TRIES && (int32_t)((done = atomic_load(&shared->counts_done)) - mine) < 0; ++i)
+    enum { TRIES = CLOUDFS_ROOM_MS / 20 + 100, TRY_MS = 20 };
+    for (int i = 0; i < TRIES && (int32_t)((done = atomic_load(&shared->counts_done)) - mine) < 0; ++i) {
+        if (kernel_current && kernel_signal_fatal_pending(kernel_current)) return;
         cloudfs_wait(&shared->counts_done, done, TRY_MS);
+    }
+}
+
+// ---- Pieces that are elsewhere (cloudfs_absent.h) ---------------------------------------------------
+
+static void mark_recent(LinuxCloudfs *volume, uint64_t inode, uint64_t piece) {
+    _Atomic unsigned char *recent = cloudfs_recent(volume->shared, inode, piece);
+    if (!atomic_load_explicit(recent, memory_order_relaxed)) atomic_store_explicit(recent, 1, memory_order_relaxed);
+}
+
+// Brings pieces [first, last] of a file: 0 once a look found each of them there. Without the lock, so one may be gone
+// again. The store may be away, and then this waits for it; a guest thread that is being killed does not.
+static int bring(LinuxCloudfs *volume, uint64_t inode, uint64_t first, uint64_t last) {
+    CloudfsShared *shared = volume->shared;
+    CloudfsAbsent *map = volume->absent;
+    for (uint64_t piece = first; piece <= last; ++piece) mark_recent(volume, inode, piece);
+    for (int asked = 0;; asked = 1) {
+        int news = 0;
+        const uint32_t seen = atomic_load(&shared->fetched);
+        CloudfsSpan *span;
+        cloudfs_lock(volume);
+        uint64_t piece = first, next = cloudfs_absent_next(map, inode, first, last, &span);
+        int error = next == CLOUDFS_NO_PIECE ? 0 : atomic_load(&shared->stopped) ? -LINUX_EIO : 1;
+        for (; error > 0 && next != CLOUDFS_NO_PIECE; piece = next + 1, next = piece > last ? CLOUDFS_NO_PIECE : cloudfs_absent_next(map, inode, piece, last, &span)) {
+            const int failed = cloudfs_piece_get(span->failed, next);
+            if (failed && asked) error = -atomic_load(&shared->fetch_error);
+            if (failed) cloudfs_piece_set(span->failed, next, 0);
+            if (error <= 0 || cloudfs_piece_get(span->wanted, next)) continue;
+            cloudfs_piece_set(span->wanted, next, 1);
+            news = 1;
+        }
+        cloudfs_unlock(volume);
+        if (error <= 0) return error;
+        if (kernel_current && kernel_signal_fatal_pending(kernel_current)) return -LINUX_EINTR;
+        enum { LOOK_MS = 200 };
+        if (news) cloudfs_ring(&shared->fetch_bell);
+        cloudfs_wait(&shared->fetched, seen, LOOK_MS);
+    }
+}
+
+// With the lock held, before a change of bytes from `from` on in a file of `size`: the pieces it touches, of those the
+// file has. 0 when they are there; 1 when the lock was let go of to bring them, and the caller looks again at what it
+// knew; or an error.
+static int have_pieces(LinuxCloudfs *volume, uint64_t inode, uint64_t size, uint64_t from, uint64_t end) {
+    if (from >= size || end <= from) return 0;
+    const uint64_t first = cloudfs_piece(from), last = cloudfs_piece((end < size ? end : size) - 1);
+    if (cloudfs_absent_next(volume->absent, inode, first, last, NULL) == CLOUDFS_NO_PIECE) return 0;
+    cloudfs_unlock(volume);
+    int error = bring(volume, inode, first, last);
+    cloudfs_lock(volume);
+    return error ? error : atomic_load(&volume->shared->stopped) ? -LINUX_EIO : 1;
+}
+
+// A file of `size` bytes grows to `end`. The new pieces are zeros; a process that was killed as it cut the file
+// shorter may have left them marked.
+static void grown(LinuxCloudfs *volume, uint64_t inode, uint64_t size, uint64_t end) {
+    const uint64_t last = cloudfs_piece(end - 1);
+    for (uint64_t piece = size ? cloudfs_piece(size - 1) + 1 : 0;
+         piece <= last && (piece = cloudfs_absent_next(volume->absent, inode, piece, last, NULL)) != CLOUDFS_NO_PIECE; ++piece)
+        cloudfs_absent_clear(volume->absent, inode, piece);
+}
+
+static uint64_t charge(uint64_t size) { return cloudfs_charge(S_IFREG, size); }
+
+// What a file of `size` bytes, all of whose pieces from `to` on go, gives back.
+static uint64_t cut_shorter(LinuxCloudfs *volume, uint64_t inode, uint64_t size, uint64_t to) {
+    const uint64_t absent = cloudfs_absent_bytes(volume->absent, inode, size);
+    if (absent) cloudfs_absent_forget(volume->absent, inode, to ? cloudfs_piece(to - 1) + 1 : 0);
+    return charge(size) - charge(to) - (absent - cloudfs_absent_bytes(volume->absent, inode, to));
+}
+
+static int guard_begin_read(void *context, HostFileRead *read) {
+    LinuxCloudfs *volume = context;
+    const uint64_t first = cloudfs_piece((uint64_t)read->offset);
+    const uint64_t last = read->length > (uint64_t)INT64_MAX - (uint64_t)read->offset
+                              ? cloudfs_piece(INT64_MAX)
+                              : cloudfs_piece((uint64_t)read->offset + read->length - 1);
+    mark_recent(volume, read->inode, first);
+    for (;;) {
+        read->seen = atomic_load(&volume->absent->moves);
+        if (!atomic_load_explicit(&volume->absent->count, memory_order_acquire)) return 0;
+        struct stat status;
+        if (fstat(read->fd, &status)) return failure();
+        if (status.st_size <= read->offset) return 0;
+        uint64_t end = cloudfs_piece((uint64_t)status.st_size - 1);
+        if (end > last) end = last;
+        if (cloudfs_absent_next(volume->absent, read->inode, first, end, NULL) == CLOUDFS_NO_PIECE) return 0;
+        if (!read->wait) return -LINUX_EAGAIN;
+        int error = bring(volume, read->inode, first, end);
+        if (error) return error;
+    }
+}
+
+static int guard_end_read(void *context, const HostFileRead *read) {
+    return atomic_load(&((LinuxCloudfs *)context)->absent->moves) != read->seen;
+}
+
+static int guard_map(void *context, int fd, int writable) {
+    LinuxCloudfs *volume = context;
+    CloudfsShared *shared = volume->shared;
+    struct stat status;
+    if (fstat(fd, &status)) return failure();
+    const uint64_t inode = status.st_ino;
+    // First pinned, so that what is brought stays.
+    cloudfs_lock(volume);
+    const uint32_t count = atomic_load(&shared->pinned_count);
+    uint32_t at = 0;
+    while (at < count && at < CLOUDFS_PINNED_MOST && shared->pinned[at] != inode) ++at;
+    if (at == count) {
+        if (at < CLOUDFS_PINNED_MOST) shared->pinned[at] = inode;
+        atomic_store(&shared->pinned_count, count + 1);
+    }
+    if (writable) note(volume, CLOUDFS_CHANGE_MAPPED, inode, 0, 0, NULL);
+    cloudfs_unlock(volume);
+    return status.st_size ? bring(volume, inode, 0, cloudfs_piece((uint64_t)status.st_size - 1)) : 0;
 }
 
 // Takes `bytes` of the volume's space, or less when `partly`: what it got. With the lock held, which it
@@ -88,7 +206,7 @@ static uint64_t take_space(LinuxCloudfs *volume, uint64_t bytes, int partly, int
     uint64_t left = used < shared->limit ? shared->limit - used : 0;
     if (bytes > left && !*counted) {
         cloudfs_unlock(volume);
-        count_again(volume);
+        count_again(volume, bytes);
         cloudfs_lock(volume);
         *counted = 1;
         return UINT64_MAX;
@@ -104,8 +222,6 @@ static void give_space(LinuxCloudfs *volume, uint64_t bytes) {
     atomic_store_explicit(used, now > bytes ? now - bytes : 0, memory_order_relaxed);
 }
 
-static uint64_t charge(uint64_t size) { return cloudfs_charge(S_IFREG, size); }
-
 // ---- Open files (HostFileGuard) ------------------------------------------------------------------
 
 static int begin_write(LinuxCloudfs *volume, HostFileChange *change, int *counted) {
@@ -116,6 +232,10 @@ static int begin_write(LinuxCloudfs *volume, HostFileChange *change, int *counte
     int64_t at = flags & O_APPEND ? status.st_size : change->offset >= 0 ? change->offset : lseek(change->fd, 0, SEEK_CUR);
     if (at < 0) return failure();
     if (change->length > (uint64_t)(INT64_MAX - at)) return -LINUX_EFBIG;
+    // A write past the end changes the piece the end is in.
+    const uint64_t from = (uint64_t)at >= size && size % CLOUDFS_PIECE ? size - 1 : (uint64_t)at;
+    int moved = have_pieces(volume, status.st_ino, size, from, (uint64_t)at + change->length);
+    if (moved) return moved;
     uint64_t end = (uint64_t)at + change->length, growth = end > size ? charge(end) - charge(size) : 0;
     if (growth) {
         uint64_t taken = take_space(volume, growth, 1, counted);
@@ -131,6 +251,8 @@ static int begin_write(LinuxCloudfs *volume, HostFileChange *change, int *counte
             change->length = end - (uint64_t)at;
         }
     }
+    if (end > size) grown(volume, status.st_ino, size, end);
+    mark_recent(volume, status.st_ino, cloudfs_piece((uint64_t)at));
     change->offset = at;
     change->synchronous = (flags & O_DSYNC) != 0; // O_SYNC has it too
     change->size = size;
@@ -145,11 +267,16 @@ static int begin_resize(LinuxCloudfs *volume, HostFileChange *change, int *count
     struct stat status;
     if (fstat(change->fd, &status)) return failure();
     uint64_t size = (uint64_t)status.st_size, to = (uint64_t)change->offset;
+    // The piece that is cut, or that zeros follow now, changes.
+    uint64_t edge = to < size ? to : size;
+    int moved = edge % CLOUDFS_PIECE ? have_pieces(volume, status.st_ino, size, edge - 1, edge) : 0;
+    if (moved) return moved;
     uint64_t growth = to > size ? charge(to) - charge(size) : 0;
     if (growth) {
         uint64_t taken = take_space(volume, growth, 0, counted);
         if (taken == UINT64_MAX) return 1;
         if (taken < growth) return -LINUX_ENOSPC;
+        grown(volume, status.st_ino, size, to);
     }
     change->size = size;
     change->reserved = growth;
@@ -161,7 +288,6 @@ static int guard_begin(void *context, HostFileChange *change) {
     LinuxCloudfs *volume = context;
     int error = enter(volume), counted = 0;
     if (error) return error;
-    struct stat status;
     switch (change->kind) {
     case HOST_FILE_WRITE:
         while ((error = begin_write(volume, change, &counted)) > 0) {}
@@ -170,10 +296,6 @@ static int guard_begin(void *context, HostFileChange *change) {
         while ((error = begin_resize(volume, change, &counted)) > 0) {}
         break;
     case HOST_FILE_ATTRIBUTES: note(volume, CLOUDFS_CHANGE_NAMES, 0, 0, 0, NULL); break;
-    case HOST_FILE_MAP:
-        if (fstat(change->fd, &status)) error = failure();
-        else note(volume, CLOUDFS_CHANGE_MAPPED, status.st_ino, 0, 0, NULL);
-        break;
     }
     if (error) cloudfs_unlock(volume);
     return error;
@@ -187,8 +309,10 @@ static void guard_end(void *context, const HostFileChange *change, int64_t resul
         if (kept < change->reserved) give_space(volume, change->reserved - kept);
     } else if (change->kind == HOST_FILE_RESIZE) {
         uint64_t to = (uint64_t)change->offset;
+        struct stat status;
         if (result < 0) give_space(volume, change->reserved);
-        else if (to < change->size) give_space(volume, charge(change->size) - charge(to));
+        else if (to < change->size && !fstat(change->fd, &status))
+            give_space(volume, cut_shorter(volume, status.st_ino, change->size, to));
     }
     cloudfs_unlock(volume);
 }
@@ -224,6 +348,9 @@ static int guard_sync(void *context, int fd) {
 
 static void guard_stat(void *context, KernelStat *status) {
     const CloudfsShared *shared = ((LinuxCloudfs *)context)->shared;
+    CloudfsAbsent *absent = ((LinuxCloudfs *)context)->absent;
+    if ((status->mode & KERNEL_S_IFMT) == KERNEL_S_IFREG)
+        status->blocks += cloudfs_absent_bytes(absent, status->ino, (uint64_t)status->size) / 512;
     if (!atomic_load_explicit(&shared->removed_count, memory_order_acquire) || !status->nlink) return;
     for (size_t i = 0; i < CLOUDFS_REMOVED_MOST; ++i)
         if (shared->removed[i] == status->ino) {
@@ -235,7 +362,7 @@ static void guard_stat(void *context, KernelStat *status) {
 static void guard_statfs(void *context, KernelStatfs *out) {
     LinuxCloudfs *volume = context;
     const CloudfsShared *shared = volume->shared;
-    if (atomic_load(&shared->changed)) count_again(volume);
+    if (atomic_load(&shared->changed)) count_again(volume, 0);
     uint64_t used = atomic_load(&shared->used);
     out->f_bsize = out->f_frsize = CLOUDFS_BLOCK;
     out->f_blocks = shared->limit / CLOUDFS_BLOCK;
@@ -249,15 +376,17 @@ static void guard_statfs(void *context, KernelStatfs *out) {
 // the files, removes it once it can have the file to itself (cloudfs_commit.c). Its inode number is
 // not another file's until then. With the lock held, before the change of the names; when that then
 // fails, the file has both names and the count drops this one.
-static void keep_removed(LinuxCloudfs *volume, KernelFsNode dir, const char *path) {
+// One with absent pieces is only removed so: whoever has it open may still read them. 0, or -LINUX_EBUSY when there is
+// no room to.
+static int keep_removed(LinuxCloudfs *volume, KernelFsNode dir, const char *path) {
     KernelStat status;
     if (dir_fs_ops.stat(&volume->directory, dir, path, 1, &status) || (status.mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR ||
         status.nlink != 1)
-        return;
+        return 0;
     // The number may be another file's soon, also when there is no room to keep this one.
     note(volume, CLOUDFS_CHANGE_GONE, status.ino, 0, 0, NULL);
     CloudfsShared *shared = volume->shared;
-    if ((status.mode & KERNEL_S_IFMT) != KERNEL_S_IFREG || !status.size) return;
+    if ((status.mode & KERNEL_S_IFMT) != KERNEL_S_IFREG || !status.size) return 0;
     for (size_t i = 0; i < CLOUDFS_REMOVED_MOST; ++i) {
         if (shared->removed[i]) continue;
         char name[32];
@@ -267,9 +396,11 @@ static void keep_removed(LinuxCloudfs *volume, KernelFsNode dir, const char *pat
         if (dir_fs_ops.link(&volume->directory, dir, path, (KernelFsNode){.handle = (uintptr_t)volume->removed_fd}, name, 0)) {
             shared->removed[i] = 0;
             atomic_fetch_sub_explicit(&shared->removed_count, 1, memory_order_release);
+            break;
         }
-        return;
+        return 0;
     }
+    return cloudfs_absent_bytes(volume->absent, status.ino, (uint64_t)status.size) ? -LINUX_EBUSY : 0;
 }
 
 // Before a change that makes a name: 0 with the lock held, and the file it may make counted.
@@ -323,7 +454,7 @@ static int try_open(LinuxCloudfs *volume, KernelFsNode dir, const char *path, ui
         if (dir_fs_ops.stat(fs, dir, path, nofollow, &again) || again.ino != status.ino) return leave(volume, 1);
         if (again.size) note(volume, CLOUDFS_CHANGE_SIZE, again.ino, 0, 0, NULL);
         error = dir_fs_ops.open(fs, dir, path, flags, mode, owner, out);
-        if (!error) give_space(volume, charge((uint64_t)again.size) - charge(0));
+        if (!error) give_space(volume, cut_shorter(volume, again.ino, (uint64_t)again.size, 0));
         return leave(volume, error);
     }
     error = dir_fs_ops.open(fs, dir, path, flags, mode, owner, out); // which may wait: a FIFO's
@@ -365,16 +496,16 @@ static int fs_symlink(void *fs, const char *target, KernelFsNode dir, const char
 static int fs_unlink(void *fs, KernelFsNode dir, const char *path, int remove_directory) {
     int error = enter_names(fs);
     if (error) return error;
-    if (!remove_directory) keep_removed(fs, dir, path);
-    return leave(fs, dir_fs_ops.unlink(fs, dir, path, remove_directory));
+    if (!remove_directory) error = keep_removed(fs, dir, path);
+    return leave(fs, error ? error : dir_fs_ops.unlink(fs, dir, path, remove_directory));
 }
 
 static int fs_rename(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
                      unsigned flags) {
     int error = enter_names(fs);
     if (error) return error;
-    if (!(flags & (KERNEL_RENAME_NOREPLACE | KERNEL_RENAME_EXCHANGE))) keep_removed(fs, to, to_path);
-    return leave(fs, dir_fs_ops.rename(fs, from, from_path, to, to_path, flags));
+    if (!(flags & (KERNEL_RENAME_NOREPLACE | KERNEL_RENAME_EXCHANGE))) error = keep_removed(fs, to, to_path);
+    return leave(fs, error ? error : dir_fs_ops.rename(fs, from, from_path, to, to_path, flags));
 }
 
 static int fs_link(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path, int follow) {
@@ -488,18 +619,21 @@ int linux_cloudfs_mount(LinuxCloudfs *volume, KernelProcessTable *processes, con
     int error = dir_fs_init(&volume->directory, volume->live, block);
     if (error) return error;
     volume->directory.cache = KERNEL_FS_CACHE_TRUST; // the committer changes no name
-    volume->guard = (HostFileGuard){volume, guard_begin, guard_end, guard_sync, guard_stat, guard_statfs};
+    volume->guard = (HostFileGuard){.context = volume, .begin = guard_begin, .end = guard_end, .begin_read = guard_begin_read,
+                                    .end_read = guard_end_read, .map = guard_map, .sync = guard_sync, .stat = guard_stat,
+                                    .statfs = guard_statfs};
     host_file_set_guard(&volume->directory, &volume->guard);
     return 0;
 }
 
 static int workspace_status(void *context, char *out, size_t capacity) {
     const CloudfsShared *shared = ((LinuxCloudfs *)context)->shared;
-    return snprintf(out, capacity, "ws=cloudfs rev=%llu term=%llu used=%llu limit=%llu dirty=%d state=%s",
+    return snprintf(out, capacity, "ws=cloudfs rev=%llu term=%llu used=%llu limit=%llu absent=%llu dirty=%d state=%s",
                     (unsigned long long)atomic_load(&shared->version), (unsigned long long)atomic_load(&shared->term),
                     (unsigned long long)atomic_load(&shared->used), (unsigned long long)shared->limit,
+                    (unsigned long long)atomic_load(&((LinuxCloudfs *)context)->absent->count) * CLOUDFS_PIECE,
                     atomic_load(&shared->changed) != 0,
-                    atomic_load(&shared->stopped) ? "lost" : atomic_load(&shared->failing) ? "retrying" : "ok");
+                    atomic_load(&shared->stopped) ? "lost" : atomic_load(&shared->failing) || atomic_load(&shared->fetch_failing) ? "retrying" : "ok");
 }
 
 static int workspace_commit(void *context) { return commit_now(context); }

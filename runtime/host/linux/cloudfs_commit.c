@@ -7,6 +7,7 @@
 //   log            the write log (core/fs/cloudfs/local_log.h)
 //   state          which file of the version each working file is, for the version it was written for;
 //                  state.new for one that may or may not have been made
+//   absent         which pieces of the files are not here, but only in the version (cloudfs_absent.h)
 //   lock           held by every process of the instance
 //   pack           the blocks of the commit under way
 // The version is kept by the servers that STORE/remote names, or, without one, in STORE itself. What is in
@@ -14,12 +15,8 @@
 // session's version, and else makes the files anew from the store.
 
 #include "core/fs/cloudfs/local_log.h"
-#include "core/fs/cloudfs/remote.h"
 #include "core/linux_errno.h"
-#include "host/linux/cloudfs_tree.h"
-#include "host/linux/cloudfs_volume.h"
-#include "host/posix/cloudfs_servers.h"
-#include "host/posix/cloudfs_store.h"
+#include "host/linux/cloudfs_committer.h"
 #include "host/posix/errno_map.h"
 
 #include <dirent.h>
@@ -42,11 +39,13 @@ enum {
     INTERVAL_MS = 30000,   // between the first change after a commit and the next commit
     RETRY_FIRST_MS = 100,  // between attempts at a store that fails, doubled up to the next
     RETRY_LAST_MS = 10000,
+    FIRST_BYTES = 16 << 20, // of the version are brought before the instance starts, the rest when it is wanted
+    DISK_FREE_LEAST = 5,    // percent
     FINISH_MS = 30000,     // how long the end of the instance waits for a store that fails
-    WORK_PATH = PATH_MAX + 64,
 };
 
 const DebugOptionInfo linux_cloudfs_debug_options[] = {
+    {"cloudfs-disk-free", "PERCENT", "take uploaded pieces away while the host disk has less than this free, instead of 5"},
     {"cloudfs-interval", "MS", "commit a cloudfs volume this long after a change, instead of 30000"},
     {NULL, NULL, NULL},
 };
@@ -61,54 +60,11 @@ static int64_t now_ms(void) {
 
 // ---- What the committer knows ----------------------------------------------------------------------
 
-// A working file that the version has: by its inode number, in order.
-typedef struct {
-    uint64_t inode, id;
-    uint64_t mapped; // it was mapped shared and writable: only its bytes tell whether they changed
-} KnownFile;
-
-// What the log says of a file since the last cut.
-typedef struct {
-    uint64_t inode;
-    uint64_t cut_to; // the version's bytes from here on are gone; UINT64_MAX: none
-    int mapped;
-    unsigned char *blocks; // a bit for each block that was written
-    uint64_t block_count;
-} DirtyFile;
-
-typedef struct {
-    DirtyFile *files;
-    size_t count, capacity;
-    int names, any;
-} Dirty;
-
-struct CloudfsCommitter {
-    LinuxCloudfs *volume;
-    char directory[PATH_MAX]; // STORE
-    CloudfsServers *servers;  // where the session is, or NULL: in `store`
-    CloudfsDirectoryStore store;
-    unsigned char identity[CLOUDFS_DIGEST_BYTES]; // the session's, of all that STORE/work may be of
-    CloudfsMetadata metadata;
-    CloudfsObjects objects;
-    CloudfsRemote remote;
-    char work[WORK_PATH + 8]; // and .new
-    int lock, pack; // descriptors
-    CloudfsSpool spool; // `pack`, as what a commit's blocks are made in
-    CloudfsTree tree; // as the last scan had it
-    KnownFile *known;
-    size_t known_count;
-    int scan_names; // the next cut looks at every name, whatever the log says
-    pthread_t commits, counts;
-    int started;
-    _Atomic int ending;
-    int64_t interval;
-};
-
 static LinuxCloudfs *volumes[VOLUMES];
 static size_t volume_count;
 static void (*end_the_instance)(void);
 
-static KnownFile *known_file(const struct CloudfsCommitter *own, uint64_t inode) {
+KnownFile *cloudfs_known_file(const struct CloudfsCommitter *own, uint64_t inode) {
     size_t low = 0, high = own->known_count;
     while (low < high) {
         size_t middle = low + (high - low) / 2;
@@ -198,19 +154,19 @@ static void keep_state(const struct CloudfsCommitter *own) {
 
 // ---- What changed ------------------------------------------------------------------------------------
 
-static void dirty_free(Dirty *dirty) {
+void cloudfs_dirty_free(Dirty *dirty) {
     for (size_t i = 0; i < dirty->count; ++i) free(dirty->files[i].blocks);
     free(dirty->files);
     *dirty = (Dirty){0};
 }
 
-static DirtyFile *dirty_file(const Dirty *dirty, uint64_t inode) {
+DirtyFile *cloudfs_dirty_file(const Dirty *dirty, uint64_t inode) {
     for (size_t i = dirty->count; i-- > 0;)
         if (dirty->files[i].inode == inode) return &dirty->files[i];
     return NULL;
 }
 
-static int is_dirty(const DirtyFile *file, uint64_t block) {
+int cloudfs_block_dirty(const DirtyFile *file, uint64_t block) {
     return block < file->block_count && (file->blocks[block / 8] >> (block % 8) & 1);
 }
 
@@ -225,10 +181,10 @@ static int replay_one(void *argument, const CloudfsChange *change) {
     if (change->kind == CLOUDFS_CHANGE_NAMES) dirty->names = 1;
     if (change->kind == CLOUDFS_CHANGE_ANY) dirty->any = dirty->names = 1;
     if (change->kind == CLOUDFS_CHANGE_NAMES || change->kind == CLOUDFS_CHANGE_ANY) return 0;
-    DirtyFile *file = dirty_file(dirty, change->file);
+    DirtyFile *file = cloudfs_dirty_file(dirty, change->file);
     if (change->kind == CLOUDFS_CHANGE_GONE) {
         // What has the number from now on is a file the version does not have.
-        KnownFile *known = known_file(replay->own, change->file);
+        KnownFile *known = cloudfs_known_file(replay->own, change->file);
         if (known) known->id = known->mapped = 0;
         if (file) {
             free(file->blocks);
@@ -263,10 +219,15 @@ static int replay_one(void *argument, const CloudfsChange *change) {
     return 0;
 }
 
+int cloudfs_dirty_read(struct CloudfsCommitter *own, Dirty *dirty) {
+    CloudfsLog *log = &own->volume->log;
+    return log->replay(log->context, own->remote.opening.log_position, replay_one, &(Replay){own, dirty});
+}
+
 // ---- Files without a name, and the count ----------------------------------------------------------------
 
 // Whether no process has the file open: a write lease is given for no other. It is let go of at once.
-static int unused(int directory, const char *name) {
+int cloudfs_unused(int directory, const char *name) {
     int fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         if (errno != EACCES || fchmodat(directory, name, 0600, 0)) return 1;
@@ -296,10 +257,12 @@ static uint64_t count_removed(LinuxCloudfs *volume) {
         snprintf(name, sizeof(name), "%" PRIu64, shared->removed[i]);
         int there = !fstatat(volume->removed_fd, name, &status, AT_SYMLINK_NOFOLLOW);
         // Two links: the change that would have taken its last name failed.
-        if (there && status.st_nlink == 1 && !unused(volume->removed_fd, name)) {
-            sum += cloudfs_charge(status.st_mode, (uint64_t)status.st_size);
+        if (there && status.st_nlink == 1 && !cloudfs_unused(volume->removed_fd, name)) {
+            sum += cloudfs_charge(status.st_mode, (uint64_t)status.st_size) -
+                   cloudfs_absent_bytes(volume->absent, status.st_ino, (uint64_t)status.st_size);
             continue;
         }
+        if (there && status.st_nlink == 1) cloudfs_absent_forget(volume->absent, status.st_ino, 0);
         if (there && unlinkat(volume->removed_fd, name, 0)) continue;
         shared->removed[i] = 0;
         atomic_fetch_sub(&shared->removed_count, 1);
@@ -311,7 +274,7 @@ static int count_files(LinuxCloudfs *volume) {
     CloudfsTree tree;
     int error = cloudfs_tree_scan(&tree, volume->live_fd);
     if (error) return error;
-    atomic_store(&volume->shared->used, cloudfs_tree_charge(&tree) + count_removed(volume));
+    atomic_store(&volume->shared->used, cloudfs_tree_charge(&tree, volume->absent) + count_removed(volume));
     cloudfs_tree_free(&tree);
     return 0;
 }
@@ -323,15 +286,19 @@ static void *count_thread(void *argument) {
     while (!atomic_load(&own->ending)) {
         uint32_t seen = atomic_load(&shared->count_bell);
         if (seen == atomic_load(&shared->counts_done)) {
-            // Files that are done with go on their own, a while after.
-            enum { LOOK_MS = 5000 };
-            cloudfs_wait(&shared->count_bell, seen, atomic_load(&shared->removed_count) ? LOOK_MS : -1);
+            // Files that are done with go on their own, a while after; and what the machine's other instances
+            // need of the disk.
+            enum { LOOK_MS = 5000, DISK_MS = 60000 };
+            cloudfs_wait(&shared->count_bell, seen, atomic_load(&shared->removed_count) ? LOOK_MS : DISK_MS);
+            if (seen == atomic_load(&shared->count_bell)) cloudfs_relieve_disk(own);
             if (seen == atomic_load(&shared->count_bell) && !atomic_load(&shared->removed_count)) continue;
         }
         seen = atomic_load(&shared->count_bell);
         cloudfs_lock(volume);
         (void)count_files(volume); // what was counted before stands
         cloudfs_unlock(volume);
+        const uint64_t room = atomic_exchange(&shared->room, 0);
+        if (room) (void)cloudfs_make_room(own, room); // who asked looks at what there is
         atomic_store(&shared->counts_done, seen - 1);
         cloudfs_ring(&shared->counts_done);
     }
@@ -383,6 +350,8 @@ static const unsigned char *read_block(BlockReader *in, uint64_t block, int *err
 // Puts into the cut what the version lacks of `entry`'s file.
 static int cut_file(struct CloudfsCommitter *own, Cut *cut, const CloudfsEntry *entry, KnownFile *known,
                     const DirtyFile *dirty, int any, BlockReader *reader) {
+    // Its removal may have been logged, and then not done.
+    if (!known->id) known->id = cloudfs_absent_id(own->volume->absent, entry->inode, entry->file.size);
     const CloudfsFile *old = known->id ? cloudfs_image_file(&own->remote.image, known->id) : NULL;
     if (!old) known->id = cut->next_file++;
     CloudfsFile file = entry->file;
@@ -397,9 +366,13 @@ static int cut_file(struct CloudfsCommitter *own, Cut *cut, const CloudfsEntry *
     reader->count = 0;
     uint64_t end = keep < blocks ? blocks : !dirty ? 0 : dirty->block_count < blocks ? dirty->block_count : blocks;
     for (uint64_t block = 0; !error && block < end; ++block) {
-        if (block < keep && !(dirty && is_dirty(dirty, block))) continue;
+        if (block < keep && !(dirty && cloudfs_block_dirty(dirty, block))) continue;
+        // What is absent is as the version has it.
+        if (cloudfs_absent_next(own->volume->absent, entry->inode, cloudfs_piece(block * CLOUDFS_BLOCK), cloudfs_piece(block * CLOUDFS_BLOCK), NULL) !=
+            CLOUDFS_NO_PIECE)
+            continue;
         if (reader->fd < 0) {
-            reader->fd = cloudfs_tree_open(own->volume->live_fd, entry);
+            reader->fd = cloudfs_tree_open(own->volume->live_fd, entry->path, O_RDONLY);
             if (reader->fd < 0) return reader->fd;
         }
         const unsigned char *bytes = read_block(reader, block, &error);
@@ -435,7 +408,7 @@ static int renew_known(struct CloudfsCommitter *own) {
     if (!known) return -LINUX_ENOMEM;
     size_t count = 0;
     for (size_t i = 0; i < own->tree.count; ++i) {
-        const KnownFile *had = known_file(own, own->tree.entries[i].inode);
+        const KnownFile *had = cloudfs_known_file(own, own->tree.entries[i].inode);
         known[count++] = had ? *had : (KnownFile){.inode = own->tree.entries[i].inode};
     }
     qsort(known, count, sizeof(*known), by_inode);
@@ -456,14 +429,13 @@ static int make_cut(struct CloudfsCommitter *own, Cut *cut, Dirty *dirty) {
     *cut = (Cut){.next_file = own->remote.image.next_file};
     cloudfs_writer_begin(&cut->blocks, &own->spool, cloudfs_remote_next_pack(&own->remote));
     int error = volume->log.cut(volume->log.context, &cut->position);
-    if (!error)
-        error = volume->log.replay(volume->log.context, own->remote.opening.log_position, replay_one, &(Replay){own, dirty});
+    if (!error) error = cloudfs_dirty_read(own, dirty);
     if (error) return error;
     int names = dirty->names || own->scan_names || !own->tree.count;
     if (names) {
         cloudfs_tree_free(&own->tree);
         if ((error = cloudfs_tree_scan(&own->tree, volume->live_fd)) || (error = renew_known(own))) return error;
-        atomic_store(&shared->used, cloudfs_tree_charge(&own->tree) + count_removed(volume));
+        atomic_store(&shared->used, cloudfs_tree_charge(&own->tree, volume->absent) + count_removed(volume));
     }
     BlockReader *reader = malloc(sizeof(*reader));
     CloudfsName *now = calloc(own->tree.count + 1, sizeof(*now));
@@ -472,8 +444,8 @@ static int make_cut(struct CloudfsCommitter *own, Cut *cut, Dirty *dirty) {
     cloudfs_index_begin(&cut->index, cloudfs_remote_next_pack(&own->remote), 0, 0);
     for (size_t i = 0; !error && i < own->tree.count; ++i) {
         CloudfsEntry *entry = &own->tree.entries[i];
-        KnownFile *known = known_file(own, entry->inode);
-        const DirtyFile *changed = dirty_file(dirty, entry->inode);
+        KnownFile *known = cloudfs_known_file(own, entry->inode);
+        const DirtyFile *changed = cloudfs_dirty_file(dirty, entry->inode);
         if (!known) {
             error = -LINUX_EIO; // the tree and what is known are of one scan
             break;
@@ -534,7 +506,7 @@ static int spool_read(void *context, uint64_t offset, void *buffer, size_t size)
 
 // ---- Commits --------------------------------------------------------------------------------------------
 
-static void say(const LinuxCloudfs *volume, const char *what, int error) {
+void cloudfs_say(const LinuxCloudfs *volume, const char *what, int error) {
     const struct CloudfsCommitter *own = volume->committer;
     const char *why = error && own->servers ? cloudfs_servers_why(own->servers) : "";
     fprintf(stderr, "vmia: cloudfs %s: %s%s%s\n", own->directory, what, error ? ": " : "",
@@ -548,7 +520,8 @@ static void lose(LinuxCloudfs *volume) {
     atomic_store(&volume->shared->stopped, 1);
     cloudfs_unlock(volume);
     cloudfs_ring(&volume->shared->commits_done);
-    say(volume, "another instance has opened the session; this one ends", 0);
+    cloudfs_ring(&volume->shared->fetched);
+    cloudfs_say(volume, "another instance has opened the session; this one ends", 0);
     if (!atomic_load(&volume->committer->ending)) end_the_instance();
 }
 
@@ -561,7 +534,7 @@ static int insist(struct CloudfsCommitter *own, int (*attempt)(struct CloudfsCom
         int error = attempt(own, argument);
         if (atomic_exchange(&volume->shared->failing, error && error != -LINUX_ESTALE ? -error : 0) == 0 && error &&
             error != -LINUX_ESTALE)
-            say(volume, "cannot commit, and tries again", error);
+            cloudfs_say(volume, "cannot commit, and tries again", error);
         if (!error || error == -LINUX_ESTALE) return error;
         if (atomic_load(&own->ending)) {
             if (!ending_since) ending_since = now_ms();
@@ -579,12 +552,18 @@ static int try_cut(struct CloudfsCommitter *own, void *argument) {
     cloudfs_lock(own->volume);
     int error = make_cut(own, cut, &dirty);
     cloudfs_unlock(own->volume);
-    dirty_free(&dirty);
+    cloudfs_dirty_free(&dirty);
     if (error) {
         cut_free(cut);
         own->scan_names = 1; // what it knew of the files may be half changed
     }
     return error;
+}
+
+// The next version does not have the files that were removed: what is absent of those still open is brought before.
+static int try_keep_removed(struct CloudfsCommitter *own, void *argument) {
+    (void)argument;
+    return cloudfs_bring_removed(own);
 }
 
 static int try_commit(struct CloudfsCommitter *own, void *argument) {
@@ -606,7 +585,8 @@ static int commit_files(struct CloudfsCommitter *own) {
     int error = insist(own, try_cut, &cut);
     if (error) return error;
     if (cut.has_changes) {
-        error = insist(own, try_commit, &cut);
+        error = insist(own, try_keep_removed, NULL);
+        if (!error) error = insist(own, try_commit, &cut);
         if (!error) {
             keep_state(own);
             atomic_store(&volume->shared->version, own->remote.version);
@@ -616,14 +596,18 @@ static int commit_files(struct CloudfsCommitter *own) {
     if (ftruncate(own->pack, 0)) {} // its space, until the next
     if (error) return error;
     // Without a difference no version says how far it holds the log; it is as far all the same.
-    volume->log.truncate(volume->log.context, cut.position);
+    // Under the lock, for who reads the log to tell what may go (cloudfs_pieces.c).
+    cloudfs_lock(volume);
     own->remote.opening.log_position = cut.position;
+    volume->log.truncate(volume->log.context, cut.position);
+    cloudfs_unlock(volume);
     if (cloudfs_remote_should_merge(&own->remote) && !atomic_load(&own->ending)) {
         error = insist(own, try_merge, NULL);
         if (!error) keep_state(own);
         if (ftruncate(own->pack, 0)) {}
         atomic_store(&volume->shared->version, own->remote.version);
     }
+    if (!error) cloudfs_relieve(own);
     return error;
 }
 
@@ -671,10 +655,11 @@ void linux_cloudfs_start(KernelProcessTable *processes, void (*end)(void)) {
         struct CloudfsCommitter *own = volume->committer;
         volume->processes = processes;
         srand((unsigned)getpid());
-        own->started = !pthread_create(&own->counts, NULL, count_thread, volume);
+        own->started = !pthread_create(&own->counts, &attributes, count_thread, volume) &&
+                       !pthread_create(&own->fetches, &attributes, cloudfs_fetch_thread, own);
         if (own->started && pthread_create(&own->commits, &attributes, commit_thread, volume)) own->started = 0;
         if (!own->started) {
-            say(volume, "cannot start its threads", -LINUX_EAGAIN);
+            cloudfs_say(volume, "cannot start its threads", -LINUX_EAGAIN);
             _exit(125);
         }
     }
@@ -688,12 +673,13 @@ CloudfsEnd linux_cloudfs_finish(void) {
         atomic_store(&volumes[i]->committer->ending, 1);
         cloudfs_ring(&volumes[i]->shared->bell);
         cloudfs_ring(&volumes[i]->shared->count_bell);
+        cloudfs_ring(&volumes[i]->shared->fetch_bell);
     }
     for (size_t i = 0; i < volume_count; ++i) {
         void *ended = NULL;
         pthread_join(volumes[i]->committer->commits, &ended);
         int error = (int)(intptr_t)ended;
-        if (error && error != -LINUX_ESTALE) say(volumes[i], "the last changes are on this machine alone", error);
+        if (error && error != -LINUX_ESTALE) cloudfs_say(volumes[i], "the last changes are on this machine alone", error);
         if (error == -LINUX_ESTALE) result = CLOUDFS_TAKEN_OVER;
         else if (error && result == CLOUDFS_KEPT) result = CLOUDFS_LEFT_HERE;
         close(volumes[i]->committer->lock);
@@ -784,6 +770,39 @@ static int open_directory(const char *path) {
     return fd < 0 ? failure() : fd;
 }
 
+// The map of absent pieces in own->work: a new one says that everything is there.
+static int open_absent(LinuxCloudfs *volume) {
+    char path[WORK_PATH + 48];
+    snprintf(path, sizeof(path), "%s/absent", volume->committer->work);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0 || ftruncate(fd, sizeof(CloudfsAbsent))) return failure();
+    void *memory = mmap(NULL, sizeof(CloudfsAbsent), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (memory == MAP_FAILED) return failure();
+    volume->absent = memory;
+    return 0;
+}
+
+// What the last instance's map says of files that are gone, or shorter now, when it ended between a change and its
+// record there.
+static int adopt_absent(LinuxCloudfs *volume) {
+    CloudfsAbsent *map = volume->absent;
+    cloudfs_absent_adopt(map);
+    if (!atomic_load(&map->count)) return 0;
+    CloudfsTree tree;
+    int error = cloudfs_tree_scan(&tree, volume->live_fd);
+    if (error) return error;
+    for (size_t i = 0; i < CLOUDFS_SPANS; ++i) {
+        const uint64_t inode = atomic_load_explicit(&map->spans[i].inode, memory_order_relaxed);
+        size_t at = 0;
+        while (inode && at < tree.count && tree.entries[at].inode != inode) ++at;
+        const uint64_t size = inode && at < tree.count ? tree.entries[at].file.size : 0;
+        if (inode) cloudfs_absent_forget(map, inode, size ? cloudfs_piece(size - 1) + 1 : 0);
+    }
+    cloudfs_tree_free(&tree);
+    return 0;
+}
+
 // The working directory's log and directories, in every process from here on.
 static int open_work(LinuxCloudfs *volume) {
     struct CloudfsCommitter *own = volume->committer;
@@ -801,7 +820,10 @@ static int open_work(LinuxCloudfs *volume) {
     if (own->pack < 0 || log < 0 || ftruncate(log, (off_t)CLOUDFS_LOG_BYTES)) return failure();
     void *memory = mmap(NULL, CLOUDFS_LOG_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, log, 0);
     close(log);
-    return memory == MAP_FAILED ? failure() : cloudfs_local_log_init(&volume->log, memory);
+    if (memory == MAP_FAILED) return failure();
+    int error = volume->absent ? 0 : open_absent(volume);
+    if (!error) error = adopt_absent(volume);
+    return error ? error : cloudfs_local_log_init(&volume->log, memory);
 }
 
 // Whether the working directory in own->work, of term `term`, goes on from the version: then own->known and
@@ -820,11 +842,13 @@ static int restore_work(LinuxCloudfs *volume, const char *work) {
     (void)remove_tree(AT_FDCWD, own->work);
     int error = make_work(own->work);
     if (!error && (own->lock = lock_work(own->work, 0)) < 0) error = -LINUX_EBUSY;
+    if (!error) error = open_absent(volume);
     char path[WORK_PATH + 48];
     snprintf(path, sizeof(path), "%s/files/live", own->work);
     int live = error ? error : open_directory(path);
     if (live < 0) return live;
-    error = cloudfs_tree_restore(&own->remote, live);
+    const uint64_t half = volume->shared->limit / 2;
+    error = cloudfs_tree_restore(&own->remote, live, volume->absent, half < FIRST_BYTES ? half : FIRST_BYTES);
     CloudfsTree tree = {0};
     if (!error) error = cloudfs_tree_scan(&tree, live);
     close(live);
@@ -935,6 +959,8 @@ LinuxCloudfs *linux_cloudfs_open(const char *store, uint64_t limit, char *messag
     const char *interval = debug_option("cloudfs-interval"), *what;
     own->interval = interval ? strtol(interval, NULL, 10) : INTERVAL_MS;
     if (own->interval < 1) own->interval = 1;
+    const char *free_least = debug_option("cloudfs-disk-free");
+    own->disk_free_least = free_least ? (unsigned)strtoul(free_least, NULL, 10) : DISK_FREE_LEAST;
     char why[PATH_MAX + 128] = "";
     int error = open_session(volume, store, &what, why, sizeof(why));
     if (error) {

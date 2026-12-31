@@ -5,6 +5,10 @@
 //   cloudfs left DIR    what `files` left, in an instance after it
 //   cloudfs write DIR   appends records until it is killed; says on stdout which are synced
 //   cloudfs check DIR   that the records are whole and in order; prints the last
+//   cloudfs large DIR   files larger than the volume's limit (16M), whose pieces go and come back
+//   cloudfs larger DIR  what `large` left, in an instance after it
+//   cloudfs churn DIR   writes blocks of such a file until it is killed; says on stdout how many are synced
+//   cloudfs churned DIR that the file is as it was after one of the writes; prints how many
 //   cloudfs own DIR     writes until writing fails, then checks that everything but reading does
 #include <errno.h>
 #include <fcntl.h>
@@ -88,9 +92,12 @@ static void files(void) {
     CHECK(waitpid(child, &ended, 0) == child && !ended && map[5000] == 77 && !msync((void *)map, 32768, MS_SYNC));
     close(fd);
 
-    // The limit. A removed file counts until it is closed; what is written over takes nothing.
+    // The limit, for a file that was mapped and so stays whole. A removed one counts until it is closed; what is
+    // written over takes nothing.
     unsigned long long before = available();
     fd = open("big", O_RDWR | O_CREAT, 0600);
+    void *keeps = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(keeps != MAP_FAILED);
     memset(block, 'b', sizeof(block));
     unsigned long long written = 0;
     for (;;) {
@@ -99,10 +106,11 @@ static void files(void) {
         written += (unsigned long long)size;
         CHECK(written <= 16 << 20);
     }
-    CHECK(errno == ENOSPC && written > before - (1 << 17) && written <= before);
+    CHECK(errno == ENOSPC && written > before - (1 << 17) && written <= before + (1 << 20));
     CHECK(pwrite(fd, block, sizeof(block), 0) == sizeof(block) && !fsync(fd));
     CHECK(!unlink("big") && !fstat(fd, &status) && !status.st_nlink && pread(fd, block, 1, 9) == 1 && block[0] == 'b');
     CHECK(open("another", O_WRONLY | O_CREAT, 0600) < 0 && errno == ENOSPC);
+    munmap(keeps, 4096);
     close(fd);
     put("another", "fits", 0);
 }
@@ -180,6 +188,159 @@ static void check_records(void) {
     printf("%u\n", second);
 }
 
+// ---- Files larger than the volume ---------------------------------------------------------------------
+
+enum { BLOCK = 4096, BLOCKS = 40 << 8 }; // 40 MiB
+
+static void fill_block(unsigned *block, unsigned number, unsigned write) {
+    block[0] = number + 1; // no block is zeros
+    block[1] = write;
+    // Bytes that do not compress to nothing.
+    for (unsigned i = 2, x = number * 7919 + write; i < BLOCK / sizeof(*block); ++i) block[i] = x = x * 1664525 + 1013904223;
+}
+
+static unsigned block_write(int fd, unsigned number) {
+    unsigned have[BLOCK / sizeof(unsigned)], want[BLOCK / sizeof(unsigned)];
+    CHECK(pread(fd, have, BLOCK, (off_t)number * BLOCK) == BLOCK);
+    fill_block(want, number, have[1]);
+    if (memcmp(have, want, BLOCK)) fprintf(stderr, "block %u says %u, write %u\n", number, have[0], have[1]);
+    CHECK(!memcmp(have, want, BLOCK));
+    return have[1];
+}
+
+static void write_block(int fd, unsigned number, unsigned write_) {
+    unsigned block[BLOCK / sizeof(unsigned)];
+    fill_block(block, number, write_);
+    CHECK(pwrite(fd, block, BLOCK, (off_t)number * BLOCK) == BLOCK);
+}
+
+static int make_large(const char *path, unsigned blocks) {
+    int fd = open(path, O_RDWR | O_CREAT, 0600);
+    CHECK(fd >= 0);
+    for (unsigned i = (unsigned)(lseek(fd, 0, SEEK_END) / BLOCK); i < blocks; ++i) write_block(fd, i, 0);
+    return fd;
+}
+
+// Mapped shared, with bytes changed through the mapping: a file that is brought whole, and stays.
+static void map_large(const char *path, unsigned write_) {
+    int fd = open(path, O_RDWR);
+    enum { SIZE = 512 * BLOCK };
+    char *map = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(fd >= 0 && map != MAP_FAILED);
+    for (unsigned i = 0; i < 512; ++i) CHECK(((unsigned *)(map + i * BLOCK))[0] == i + 1);
+    fill_block((unsigned *)(map + 300 * BLOCK), 300, write_);
+    CHECK(!msync(map, SIZE, MS_SYNC) && block_write(fd, 300) == write_);
+    munmap(map, SIZE);
+    close(fd);
+}
+
+static void large(void) {
+    struct stat status;
+    static char piece[3 << 20];
+    int fd = make_large("large", BLOCKS);
+    CHECK(!fsync(fd) && !fstat(fd, &status) && status.st_size == (off_t)BLOCKS * BLOCK);
+    CHECK(status.st_blocks >= (blkcnt_t)BLOCKS * 8);
+    struct timespec modified = status.st_mtim;
+    // One after the other, all over, and in reads larger than a piece.
+    for (unsigned i = 0; i < BLOCKS; ++i) CHECK(!block_write(fd, i));
+    for (unsigned i = 0; i < 400; ++i) CHECK(!block_write(fd, i * 7919 % BLOCKS));
+    CHECK(!lseek(fd, 0, SEEK_SET));
+    for (unsigned i = 0; i < 10; ++i)
+        CHECK(read(fd, piece, sizeof(piece)) == sizeof(piece) && ((unsigned *)piece)[0] == i * (sizeof(piece) / BLOCK) + 1 &&
+              ((unsigned *)(piece + sizeof(piece) - BLOCK))[0] == (i + 1) * (sizeof(piece) / BLOCK));
+    // What comes and goes is not a change of the file.
+    CHECK(!fstat(fd, &status) && status.st_mtim.tv_sec == modified.tv_sec && status.st_mtim.tv_nsec == modified.tv_nsec);
+    CHECK(lseek(fd, 100, SEEK_DATA) == 100 && lseek(fd, 100, SEEK_HOLE) == status.st_size);
+
+    // Changes where a piece may be elsewhere.
+    CHECK(pwrite(fd, "part", 4, 5000 * (off_t)BLOCK + 10) == 4);
+    CHECK(pread(fd, piece, BLOCK, 5000 * (off_t)BLOCK) == BLOCK && ((unsigned *)piece)[0] == 5001 && !memcmp(piece + 10, "part", 4));
+    write_block(fd, 5000, 3);
+
+    // Cut in the middle of a piece, and grown again.
+    int cut = make_large("cut", 2048);
+    CHECK(!fsync(cut));
+    for (unsigned i = 0; i < BLOCKS; i += 100) CHECK(block_write(fd, i) == (i == 5000 ? 3u : 0u));
+    CHECK(!ftruncate(cut, 700 * BLOCK + 1) && !ftruncate(cut, 2048 * BLOCK));
+    CHECK(!block_write(cut, 699) && pread(cut, piece, sizeof(piece), 700 * BLOCK) == sizeof(piece));
+    CHECK(((unsigned char *)piece)[0] == (701 & 0xff));
+    for (size_t i = 1; i < sizeof(piece); ++i) CHECK(!piece[i]);
+    for (unsigned i = 700; i < 2048; ++i) write_block(cut, i, 1);
+
+    // Removed while it is open, with a commit after that.
+    int gone = make_large("gone", 2048);
+    CHECK(!fsync(gone));
+    for (unsigned i = 0; i < BLOCKS; i += 64) block_write(fd, i);
+    CHECK(!unlink("gone") && !fsync(fd));
+    for (unsigned i = 0; i < 2048; ++i) CHECK(!block_write(gone, i));
+    close(gone);
+    // Its number is another's now, maybe.
+    for (unsigned i = 0; i < 20; ++i) {
+        char name[16];
+        snprintf(name, sizeof(name), "n%u", i);
+        put(name, name, O_TRUNC);
+        CHECK(holds(name, name) && !unlink(name));
+    }
+
+    close(make_large("mapped-large", 512));
+    CHECK(!fsync(fd));
+    for (unsigned i = 0; i < BLOCKS; i += 64) block_write(fd, i);
+    map_large("mapped-large", 9);
+
+    // Several processes at once, each reading what the others' reads take away.
+    for (unsigned child = 0; child < 4; ++child) {
+        pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (pid) continue;
+        for (unsigned i = 0; i < 1500; ++i) block_write(fd, (i * 37 + child * 2560) % BLOCKS);
+        _exit(0);
+    }
+    for (int result; wait(&result) > 0;) CHECK(!result);
+}
+
+static void larger(void) {
+    int fd = open("large", O_RDWR), cut = open("cut", O_RDONLY), mapped = open("mapped-large", O_RDONLY);
+    CHECK(fd >= 0 && cut >= 0 && mapped >= 0 && access("gone", F_OK));
+    for (unsigned i = 0; i < BLOCKS; ++i) CHECK(block_write(fd, i) == (i == 5000 ? 3u : 0u));
+    for (unsigned i = 0; i < 2048; ++i) CHECK(block_write(cut, i) == (i >= 700));
+    for (unsigned i = 0; i < 512; ++i) CHECK(block_write(mapped, i) == (i == 300 ? 9u : 0u));
+}
+
+// Write `n` goes to block target(n), so that a file's blocks say which writes it has.
+static unsigned target(unsigned n) { return n * 2654435761u % BLOCKS; }
+
+static unsigned check_churn(int fd, unsigned *last) {
+    unsigned count = 0;
+    for (unsigned i = 0; i < BLOCKS; ++i)
+        if ((last[i] = block_write(fd, i)) > count) count = last[i];
+    unsigned *want = calloc(BLOCKS, sizeof(*want));
+    for (unsigned n = 1; n <= count; ++n) want[target(n)] = n;
+    for (unsigned i = 0; i < BLOCKS; ++i) {
+        if (last[i] != want[i]) fprintf(stderr, "after %u writes, block %u has %u, not %u\n", count, i, last[i], want[i]);
+        CHECK(last[i] == want[i]);
+    }
+    free(want);
+    return count;
+}
+
+static void churn(int forever) {
+    static unsigned last[BLOCKS];
+    int fd = make_large("churn", BLOCKS);
+    unsigned count = check_churn(fd, last);
+    if (!forever) printf("%u\n", count);
+    while (forever) {
+        ++count;
+        write_block(fd, target(count), count);
+        last[target(count)] = count;
+        unsigned other = (count * 40503u) % BLOCKS;
+        CHECK(block_write(fd, other) == last[other]);
+        if (count % 200) continue;
+        CHECK(!fsync(fd));
+        printf("%u\n", count);
+        fflush(stdout);
+    }
+}
+
 static _Noreturn void own(void) {
     int fd = open("own", O_RDWR | O_CREAT, 0600);
     CHECK(fd >= 0 && write(fd, "mine", 4) == 4 && !fsync(fd));
@@ -198,6 +359,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "left")) left();
     else if (!strcmp(argv[1], "write")) write_records();
     else if (!strcmp(argv[1], "check")) check_records();
+    else if (!strcmp(argv[1], "large")) large();
+    else if (!strcmp(argv[1], "larger")) larger();
+    else if (!strcmp(argv[1], "churn")) churn(1);
+    else if (!strcmp(argv[1], "churned")) churn(0);
     else if (!strcmp(argv[1], "own")) own();
     else return 2;
     return 0;

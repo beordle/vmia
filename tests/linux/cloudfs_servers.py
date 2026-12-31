@@ -9,7 +9,9 @@ the objects, which are files of DIR/objects.
 
 It holds clients to the protocol: a request that is not signed right, or has no token, is refused. While
 DIR/down exists every answer is a 503; while DIR/lossy exists some requests are carried out and never
-answered, and some connections are closed after an answer without a word of it.
+answered, and some connections are closed after an answer without a word of it. DIR/latency, when it
+exists, is how many milliseconds an answer takes. While DIR/elsewhere exists the sessions' objects are in
+another store, and a commit's is not looked for here.
 """
 
 import datetime
@@ -22,6 +24,7 @@ import random
 import re
 import sys
 import threading
+import time
 import urllib.parse
 
 ACCESS, SECRET, TOKEN, SESSION_TOKEN, REGION = "AKTEST", "secret/of+tests", "metadata-token", "session-token", "test-1"
@@ -57,8 +60,9 @@ def metadata(method, path, query, body):
                 raise Refused(409, "stale_term")
             if int(asked["base_version"]) != session["version"]:
                 raise Refused(409, "stale_version")
-            size = os.path.getsize(object_path("brains/%s/%016x" % (name, int(asked["added"]["id"]))))
-            assert size == int(asked["added"]["size"]), "a commit names an object that is not there whole"
+            if not os.path.exists(os.path.join(root, "elsewhere")):
+                size = os.path.getsize(object_path("brains/%s/%016x" % (name, int(asked["added"]["id"]))))
+                assert size == int(asked["added"]["size"]), "a commit names an object that is not there whole"
             packs = [pack for pack in session["packs"] if pack["id"] not in asked["removed"]]
             session.update(packs=packs + [asked["added"]], version=session["version"] + 1, last=asked["commit"])
             session.update(committed_term=session["term"], log_position=int(asked["log_position"]))
@@ -138,6 +142,7 @@ def objects(method, key, query, headers, body):
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 2  # a connection that rests this long is closed, as servers do
+    disable_nagle_algorithm = True  # the head of an answer and its body are two writes
 
     def log_message(self, *arguments):
         pass
@@ -164,6 +169,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             text = json.dumps({"error": refused.error}).encode()
             if not path.startswith("/meta/"):
                 text = b"<Error><Code>%s</Code></Error>" % refused.error.encode()
+        if os.path.exists(os.path.join(root, "latency")):
+            with open(os.path.join(root, "latency")) as file:
+                time.sleep(int(file.read()) / 1000)
         lost = lossy and random.random() < 0.2
         with open(os.path.join(root, "requests"), "a") as log:
             log.write("%s %s %d %d%s\n" % (self.command, self.path, status, len(body) or len(text), " lost" if lost else ""))

@@ -6,11 +6,17 @@
 #   restore   what an instance leaves is there for the next, from the store alone
 #   kill      kill -9 of the whole instance loses no write while the machine stands, and what the store
 #             alone gives back is one moment, with every synced write
+#   large     files larger than the volume's limit: no more than it is on the disk, and every byte is there,
+#             also after kill -9 at any time
 #   takeover  an instance that opens the session ends the one that has it
 #   outage    a store that fails holds fsync up, and loses nothing once it is back
 # and with the session at servers (cloudfs_servers.py), where $store and $store.b are two machines' own:
 #   servers   the instance is killed and goes on at the other machine, while the servers lose answers and
 #             connections: every synced write is there
+#   apart     as large, with those servers, which are also away for a while as pieces are read
+#   s3        as large and servers, with a real object store and only the metadata proxy of those servers
+#             (cloudfs_s3.py says how it is named), or with VMIA_TEST_VERSITYGW, a program that is one
+#             (versitygw.sh makes it), started here. Neither: skipped, with status 77
 #   moved     as takeover, from the other machine; and as outage, with servers that refuse everything
 set -eu
 vmia=$1 guest=$2 store=$3/cloudfs-$4 case=$4
@@ -86,6 +92,32 @@ kill)
         [ "$have" -ge "$synced" ] || fail "round $round: $synced were synced, $have are there"
     done
     ;;
+large)
+    limit=16M
+    start large
+    most=0
+    while kill -0 $instance 2>/dev/null; do
+        now=$(du -sk "$store"/work/*/files 2>/dev/null | tail -1 | cut -f1) || true
+        [ "${now:-0}" -le $most ] || most=$now
+        sleep 0.1
+    done
+    wait $instance || fail "$(cat "$store.err")"
+    # What is brought for a file that was removed while open may be more: 8 MiB here.
+    [ $most -gt 8192 ] && [ $most -le 25600 ] || fail "the working files took $most KiB"
+    run larger
+    rm -rf "$store/work"
+    run larger
+    for round in 1 2 3 4; do
+        start churn
+        wait_for "$store.out" 00
+        sleep 0.$((round * 2))
+        kill_all
+        synced=$(last "$store.out")
+        [ $((round % 2)) = 1 ] || rm -rf "$store/work"
+        have=$(run churned)
+        [ "$have" -ge "$synced" ] || fail "round $round: $synced were synced, $have are there"
+    done
+    ;;
 takeover)
     limit=16M
     start own
@@ -135,6 +167,71 @@ servers)
     done
     grep -q 'lost$' "$servers/requests" || fail "no answer was lost"
     [ ! -s "$servers/err" ] || fail "$(cat "$servers/err")"
+    ;;
+apart)
+    servers
+    limit=16M
+    : >"$servers/lossy"
+    run large
+    elsewhere run larger
+    rm "$servers/lossy"
+    start churn
+    wait_for "$store.out" 00
+    : >"$servers/down"
+    wait_for "$store.err" 'tries again'
+    sleep 1
+    before=$(last "$store.out")
+    rm "$servers/down"
+    i=0
+    until [ "$(last "$store.out")" -gt "$before" ]; do
+        i=$((i + 1))
+        [ $i -lt 600 ] || fail "nothing was synced after the servers came back"
+        sleep 0.05
+    done
+    kill_all
+    synced=$(last "$store.out")
+    have=$(elsewhere run churned)
+    [ "$have" -ge "$synced" ] || fail "$synced were synced, $have are there"
+    [ ! -s "$servers/err" ] || fail "$(cat "$servers/err")"
+    ;;
+s3)
+    [ -n "${VMIA_TEST_S3_URL:-}${VMIA_TEST_VERSITYGW:-}" ] || { echo "skipped: no VMIA_TEST_S3_URL or VMIA_TEST_VERSITYGW"; exit 77; }
+    s3="python3 $(dirname "$0")/cloudfs_s3.py"
+    prefix=vmia-test-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+    servers
+    : >"$servers/elsewhere"
+    # A bucket that was there before is left as it was; the one made here goes with the case's files.
+    trap 'kill $server; $s3 clean "$prefix"; rm -f "$store/credentials" "$store.b/credentials"' EXIT
+    if [ -z "${VMIA_TEST_S3_URL:-}" ]; then
+        mkdir -p "$servers/s3/test-bucket"
+        VMIA_TEST_S3_ACCESS_KEY=AKGATEWAY VMIA_TEST_S3_SECRET_KEY=$prefix VMIA_TEST_S3_REGION=local-1
+        port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+        VMIA_TEST_S3_URL=http://127.0.0.1:$port/test-bucket
+        export VMIA_TEST_S3_ACCESS_KEY VMIA_TEST_S3_SECRET_KEY VMIA_TEST_S3_REGION VMIA_TEST_S3_URL
+        ROOT_ACCESS_KEY=$VMIA_TEST_S3_ACCESS_KEY ROOT_SECRET_KEY=$VMIA_TEST_S3_SECRET_KEY \
+            "$VMIA_TEST_VERSITYGW" --port "127.0.0.1:$port" --region local-1 posix "$servers/s3" >"$servers/gateway" 2>&1 &
+        gateway=$!
+        trap 'kill $server $gateway' EXIT
+        wait_for "$servers/gateway" "$port"
+    fi
+    $s3 check "$prefix"
+    umask 077
+    $s3 remote "$prefix" <"$store/remote" >"$servers/remote"
+    $s3 credentials <"$store/credentials" >"$servers/credentials"
+    cp "$servers/remote" "$servers/credentials" "$store"
+    mv "$servers/remote" "$servers/credentials" "$store.b"
+    limit=16M
+    run large
+    elsewhere run larger
+    for round in 1 2 3; do
+        start churn
+        wait_for "$store.out" 00
+        sleep $round
+        kill_all
+        synced=$(last "$store.out")
+        have=$(elsewhere run churned)
+        [ "$have" -ge "$synced" ] || fail "round $round: $synced were synced, $have are there"
+    done
     ;;
 moved)
     servers

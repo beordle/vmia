@@ -76,6 +76,7 @@ static int read_index(CloudfsRemote *remote, CloudfsPack *pack) {
 int cloudfs_remote_open(CloudfsRemote *remote, const CloudfsMetadata *metadata, const CloudfsObjects *objects,
                         const char *session) {
     *remote = (CloudfsRemote){.metadata = metadata, .objects = objects, .next_pack = 1};
+    kernel_mutex_init(&remote->changing);
     if (strlen(session) >= sizeof(remote->session)) return -LINUX_ENAMETOOLONG;
     strcpy(remote->session, session);
     remote->image.next_file = 1;
@@ -94,6 +95,9 @@ int cloudfs_remote_open(CloudfsRemote *remote, const CloudfsMetadata *metadata, 
 }
 
 void cloudfs_remote_close(CloudfsRemote *remote) { cloudfs_image_free(&remote->image); }
+
+void cloudfs_remote_hold(CloudfsRemote *remote) { kernel_mutex_lock(&remote->changing); }
+void cloudfs_remote_let_go(CloudfsRemote *remote) { kernel_mutex_unlock(&remote->changing); }
 
 // ---- Reading -------------------------------------------------------------------------------------
 
@@ -239,6 +243,7 @@ static int commit(CloudfsRemote *remote, const CloudfsWriter *blocks, const Clou
     ++remote->next_pack;
     CloudfsImage *image = &remote->image;
     size_t kept = 0;
+    cloudfs_remote_hold(remote);
     for (size_t i = 0; i < image->pack_count; ++i) {
         size_t r = 0;
         while (r < removed_count && removed[r] != image->packs[i].ref.id) ++r;
@@ -248,6 +253,7 @@ static int commit(CloudfsRemote *remote, const CloudfsWriter *blocks, const Clou
     error = cloudfs_image_add_pack(image, &change.added);
     if (!error) error = cloudfs_image_apply(image, index->bytes, index->size);
     if (!error) error = cloudfs_image_count(image);
+    cloudfs_remote_let_go(remote);
     // The version is made: what went wrong here is this process's memory alone, and it can go on
     // from no image. It gives the session up, as another opener would make it.
     if (error) return -LINUX_ESTALE;

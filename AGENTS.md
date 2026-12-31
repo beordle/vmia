@@ -88,7 +88,7 @@ same file restores in the Windows x64 worker, and in the x86_64 slice of macOS's
 | `--root DIR[:MODE]` | host directory that is the guest's `/`; MODE: `ro`, `immutable`, `cache=trust\|revalidate\|none`. A file is a rootfs pack (`tools/pack_rootfs.py`, supported on Linux, macOS and Windows): changes stay in memory, `:ro` is the pack alone |
 | `--upper DIR` | writable upper directory over the root, directory or pack, which is then never written (overlay, `core/fs/root.h`) |
 | `-v HOST:GUEST[:ro]` | a host directory inside the guest |
-| `-v STORE:GUEST:cloudfs=SIZE` | a directory whose files are kept in STORE and outlive the machine's copy of them, of at most SIZE (`512M`, `2G`) here (Linux x86-64 hosts; `runtime/refactor/63-cloudfs.md`) |
+| `-v STORE:GUEST:cloudfs=SIZE` | a directory whose files are kept in STORE and outlive the machine's copy of them, of which at most SIZE (`512M`, `2G`) is here (Linux x86-64 hosts; `runtime/refactor/63-cloudfs.md`) |
 | `-w DIR`, `-e NAME[=VALUE]`, `--user UID[:GID]` | working directory, environment, identity |
 | `--name NAME` | the name `vmia exec`, `vmia snapshot` and `vmia stop` find the instance by |
 | `-t`, `--tty-size COLSxROWS` | a terminal for the guest: the caller's own, or where vmia makes one (WebAssembly) one of that size |

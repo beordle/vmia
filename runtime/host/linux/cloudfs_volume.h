@@ -6,6 +6,7 @@
 
 #include "core/fs/cloudfs/backend.h"
 #include "host/linux/cloudfs.h"
+#include "host/linux/cloudfs_absent.h"
 #include "host/posix/dir_fs.h"
 #include "host/posix/host_file.h"
 
@@ -17,6 +18,10 @@ enum {
     CLOUDFS_REMOVED_MOST = 256,
     // This many bytes changed are committed without waiting for the interval.
     CLOUDFS_DIRTY_MOST = 8 << 20,
+    // Files that were mapped, and so keep their pieces; more than these, and every file does.
+    CLOUDFS_PINNED_MOST = 256,
+    CLOUDFS_RECENT = 8192,
+    CLOUDFS_ROOM_MS = 30000, // how long who makes room waits for a commit, after which more can go
 };
 
 // In memory that every process of the instance maps. Fields without a comment of their own are changed
@@ -38,12 +43,26 @@ typedef struct {
     _Atomic uint32_t commits_wanted, commits_done;
     _Atomic uint32_t count_bell, counts_done;
 
+    // Who asks for pieces (cloudfs_absent.h) rings `fetch_bell`, and looks again when `fetched` changes.
+    _Atomic uint32_t fetch_bell, fetched;
+    _Atomic uint64_t room; // bytes that a count is to make room for, by taking pieces away
+    _Atomic uint32_t pinned_count;
+    uint64_t pinned[CLOUDFS_PINNED_MOST]; // inode numbers
+    // Set by who uses a piece, and taken back by who looks for one to take away: by cloudfs_recent. Without the lock.
+    _Atomic unsigned char recent[CLOUDFS_RECENT];
+
     _Atomic uint32_t removed_count;
     uint64_t removed[CLOUDFS_REMOVED_MOST]; // inode numbers; 0: free
 
     _Atomic uint64_t version, term; // to be shown
     _Atomic int failing;            // the last attempt to commit failed with this errno; 0: it did not
+    _Atomic int fetch_failing;      // the same of bringing pieces
+    _Atomic int fetch_error;        // why the last piece that is marked `failed` cannot be brought
 } CloudfsShared;
+
+static inline _Atomic unsigned char *cloudfs_recent(CloudfsShared *shared, uint64_t inode, uint64_t piece) {
+    return &shared->recent[((inode * UINT64_C(0x9e3779b97f4a7c15) >> 40) + piece) % CLOUDFS_RECENT];
+}
 
 struct LinuxCloudfs {
     DirFs directory; // a member's: first, so that a pointer to the volume is one to its file system
@@ -52,6 +71,7 @@ struct LinuxCloudfs {
     int live_fd, removed_fd; // that directory, and the one of files without a name (cloudfs_mount.c)
     CloudfsShared *shared;
     CloudfsLog log;
+    CloudfsAbsent *absent;
     KernelProcessTable *processes;
     HostFileGuard guard;
     struct CloudfsCommitter *committer; // the broker's alone

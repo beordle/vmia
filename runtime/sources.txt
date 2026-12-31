@@ -1124,8 +1124,10 @@ core/fs/cloudfs/remote.c
 core/util/json.c
 core/util/zstd_compress.c
 third_party/zstd/zstd_encoder.c
+host/linux/cloudfs_absent.c
 host/linux/cloudfs_commit.c
 host/linux/cloudfs_mount.c
+host/linux/cloudfs_pieces.c
 host/linux/cloudfs_tree.c
 host/posix/cloudfs_servers.c
 host/posix/cloudfs_store.c

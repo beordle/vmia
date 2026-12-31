@@ -173,20 +173,20 @@ void cloudfs_tree_free(CloudfsTree *tree) {
     *tree = (CloudfsTree){0};
 }
 
-uint64_t cloudfs_tree_charge(const CloudfsTree *tree) {
+uint64_t cloudfs_tree_charge(const CloudfsTree *tree, CloudfsAbsent *absent) {
     uint64_t sum = 0;
     for (size_t i = 0; i < tree->count; ++i) {
         const CloudfsEntry *entry = &tree->entries[i];
         int first = 1;
         if (entry->links > 1 && !S_ISDIR(entry->file.mode)) // hard links are few
             for (size_t j = 0; first && j < i; ++j) first = tree->entries[j].inode != entry->inode;
-        if (first) sum += cloudfs_charge(entry->file.mode, entry->file.size);
+        if (first) sum += cloudfs_charge(entry->file.mode, entry->file.size) - cloudfs_absent_bytes(absent, entry->inode, entry->file.size);
     }
     return sum;
 }
 
-// Opens `path` to read, lending what it and the directories on its way lack, from `at` in it on.
-static int open_lending(int root, const char *path, size_t at) {
+// Opens `path`, lending what it and the directories on its way lack, from `at` in it on.
+static int open_lending(int root, const char *path, int access, size_t at) {
     char prefix[PATH_MAX];
     const char *slash = strchr(path + at, '/');
     size_t length = slash ? (size_t)(slash - path) : strlen(path);
@@ -195,16 +195,16 @@ static int open_lending(int root, const char *path, size_t at) {
     memcpy(prefix, path, length);
     prefix[length] = 0;
     if (fstatat(root, prefix, &status, AT_SYMLINK_NOFOLLOW)) return failure();
-    int lent = lend(root, prefix, status.st_mode, slash ? 0100 : 0400);
-    int fd = slash ? open_lending(root, path, length + 1) : openat(root, path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int lent = lend(root, prefix, status.st_mode, slash ? 0100 : access == O_RDONLY ? 0400 : 0600);
+    int fd = slash ? open_lending(root, path, access, length + 1) : openat(root, path, access | O_NOFOLLOW | O_CLOEXEC);
     if (!slash && fd < 0) fd = failure();
     if (lent) take_back(root, prefix, status.st_mode);
     return fd;
 }
 
-int cloudfs_tree_open(int root, const CloudfsEntry *entry) {
-    int fd = openat(root, entry->path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    return fd >= 0 ? fd : errno == EACCES ? open_lending(root, entry->path, 0) : failure();
+int cloudfs_tree_open(int root, const char *path, int access) {
+    int fd = openat(root, path, access | O_NOFOLLOW | O_CLOEXEC);
+    return fd >= 0 ? fd : errno == EACCES ? open_lending(root, path, access, 0) : failure();
 }
 
 // ---- Making --------------------------------------------------------------------------------------
@@ -237,27 +237,69 @@ static int fill_one(void *context, uint64_t tag, const unsigned char *block) {
     return pwrite(filling->fd, block, size, (off_t)at) == (ssize_t)size ? 0 : failure();
 }
 
-// Holes stay holes.
-static int fill(const CloudfsRemote *remote, int root, const char **names) {
+typedef struct {
+    CloudfsWanted *blocks;
+    size_t count, capacity;
+} WantedBlocks;
+
+// Adds the blocks of one piece of file `index`. Holes stay holes.
+static int want_piece(WantedBlocks *wanted, const CloudfsImage *image, size_t index, uint64_t piece) {
+    enum { BLOCKS = CLOUDFS_PIECE / CLOUDFS_BLOCK };
+    const CloudfsFile *file = &image->files[index];
+    if (wanted->capacity - wanted->count < BLOCKS) {
+        size_t capacity = wanted->capacity * 2 + BLOCKS;
+        CloudfsWanted *blocks = realloc(wanted->blocks, capacity * sizeof(*blocks));
+        if (!blocks) return -LINUX_ENOMEM;
+        wanted->blocks = blocks;
+        wanted->capacity = capacity;
+    }
+    for (uint64_t block = piece * BLOCKS; block < file->block_count && block < (piece + 1) * BLOCKS; ++block)
+        if (file->places[block].pack)
+            wanted->blocks[wanted->count++] = (CloudfsWanted){file->places[block], (uint64_t)index << TAG_BLOCK_BITS | block};
+    return 0;
+}
+
+static int by_age(const void *a, const void *b) {
+    const CloudfsFile *left = *(CloudfsFile *const *)a, *right = *(CloudfsFile *const *)b;
+    return left->modified > right->modified ? -1 : left->modified < right->modified;
+}
+
+static uint64_t inode_of(int root, const char *path) {
+    struct stat status;
+    return fstatat(root, path, &status, AT_SYMLINK_NOFOLLOW) ? 0 : status.st_ino;
+}
+
+// The files, which are made, have holes for bytes. Marks them absent, and brings the first `most` bytes.
+static int fill(const CloudfsRemote *remote, int root, const char **names, CloudfsAbsent *absent, uint64_t most) {
     const CloudfsImage *image = &remote->image;
-    size_t count = 0, next = 0;
-    for (size_t i = 0; i < image->pack_count; ++i) count += (size_t)image->packs[i].live;
-    CloudfsWanted *wanted = malloc((count + 1) * sizeof(*wanted));
-    if (!wanted) return -LINUX_ENOMEM;
-    int error = 0;
-    for (size_t i = 0; !error && i < image->file_count; ++i) {
-        const CloudfsFile *file = &image->files[i];
-        if (i >> (64 - TAG_BLOCK_BITS) || file->block_count >> TAG_BLOCK_BITS) error = -LINUX_EFBIG;
-        for (uint64_t block = 0; !error && S_ISREG(file->mode) && names[i] && block < file->block_count; ++block)
-            if (file->places[block].pack) {
-                if (next == count) error = -LINUX_EIO; // more than the packs were counted to have
-                else wanted[next++] = (CloudfsWanted){file->places[block], (uint64_t)i << TAG_BLOCK_BITS | block};
-            }
+    const CloudfsFile **files = malloc((image->file_count + 1) * sizeof(*files));
+    WantedBlocks wanted = {0};
+    size_t count = 0;
+    int error = files ? 0 : -LINUX_ENOMEM;
+    for (size_t i = 0; !error && i < image->file_count; ++i)
+        if (S_ISREG(image->files[i].mode) && names[i] && image->files[i].block_count) files[count++] = &image->files[i];
+    if (count) qsort(files, count, sizeof(*files), by_age);
+    uint64_t taken = 0;
+    for (size_t i = 0; !error && i < count; ++i) {
+        const CloudfsFile *file = files[i];
+        const size_t index = (size_t)(file - image->files);
+        const uint64_t pieces = (file->block_count - 1) / (CLOUDFS_PIECE / CLOUDFS_BLOCK) + 1;
+        const uint64_t inode = inode_of(root, names[index]);
+        if (!inode || index >> (64 - TAG_BLOCK_BITS) || file->block_count >> TAG_BLOCK_BITS) error = -LINUX_EIO;
+        for (uint64_t piece = 0; !error && piece < pieces; ++piece) {
+            const uint64_t left = file->size - piece * CLOUDFS_PIECE, size = left < CLOUDFS_PIECE ? left : CLOUDFS_PIECE;
+            const int now = (!piece || piece == pieces - 1) && taken + size <= most;
+            // One the map has no room for is brought now, too.
+            if (!now && !cloudfs_absent_mark(absent, inode, file->id, piece)) continue;
+            taken += size;
+            error = want_piece(&wanted, image, index, piece);
+        }
     }
     Filling filling = {.image = image, .root = root, .names = names, .fd = -1};
-    if (!error) error = cloudfs_remote_read(remote, wanted, next, fill_one, &filling);
+    if (!error) error = cloudfs_remote_read(remote, wanted.blocks, wanted.count, fill_one, &filling);
     if (filling.fd >= 0) close(filling.fd);
-    free(wanted);
+    free(wanted.blocks);
+    free(files);
     return error;
 }
 
@@ -297,7 +339,7 @@ static int make(int root, const char *path, const CloudfsFile *file) {
     return error;
 }
 
-int cloudfs_tree_restore(const CloudfsRemote *remote, int root) {
+int cloudfs_tree_restore(const CloudfsRemote *remote, int root, CloudfsAbsent *absent, uint64_t most) {
     const CloudfsImage *image = &remote->image;
     // The first name of each file, by its place among them.
     const char **first = calloc(image->file_count + 1, sizeof(*first));
@@ -313,7 +355,7 @@ int cloudfs_tree_restore(const CloudfsRemote *remote, int root) {
             *made = name->path;
         }
     }
-    if (!error) error = fill(remote, root, first);
+    if (!error) error = fill(remote, root, first, absent, most);
     // From the last to the first: a directory after what is in it.
     for (size_t i = image->name_count; !error && i-- > 0;) {
         const CloudfsFile *file = cloudfs_image_file(image, image->names[i].file);

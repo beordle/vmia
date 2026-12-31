@@ -604,11 +604,12 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
             source.shared_no_write = 1;
         } else {
             source.writable = 1;
-            host_file_note_mapping(host);
         }
         source.object = kernel_object_host_file_key(&status);
     }
     if (source.host_file < 0) return -LINUX_ENODEV;
+    int error = host_backed ? host_file_prepare_mapping(host, source.writable) : 0;
+    if (error) return error;
     int64_t address = mm_map_backing(&call, args, &source);
     if (address >= 0 && !shared && host_backed) mapped_code(self, host, (uint64_t)address, args);
     if (address >= 0 && shared && host_backed && source.shared_no_write && self->space.memory.objects)
