@@ -36,8 +36,9 @@ typedef struct KernelDirLocks {
     struct {
         _Atomic uint32_t lock;
         _Atomic uint32_t version;
+        _Atomic uint32_t losses; // kernel_dir_losing
     } words[KERNEL_DIR_LOCKS];
-    _Atomic uint32_t taken_away; // kernel_dir_taken_away
+    _Atomic uint32_t lost; // kernel_dir_losing, of all
 } KernelDirLocks;
 
 // The locks a call holds. `table` is NULL when it holds none.
@@ -56,6 +57,9 @@ KernelDirLocks *kernel_dir_locks_current(void);
 void kernel_dir_lock(KernelDirLocks *table, const KernelNodeId *dirs, unsigned count, KernelDirHold *hold);
 // The holder is about to change what the locked directories have.
 void kernel_dir_changing(const KernelDirHold *hold);
+// The holder, which said that it is changing, is about to take a directory out of a locked one, or to put
+// another in its place: also when that fails after all.
+void kernel_dir_losing(const KernelDirHold *hold);
 // Lets go of what `hold` has, if anything.
 void kernel_dir_unlock(KernelDirHold *hold);
 // Whether the calling thread holds locks of `table`: then what it reads stays as it is, and it may
@@ -67,12 +71,14 @@ uint64_t kernel_dir_version(const KernelDirLocks *table, KernelNodeId dir);
 // Whether nothing changed in `dir` since `version` (never for 0).
 int kernel_dir_unchanged(const KernelDirLocks *table, KernelNodeId dir, uint64_t version);
 
-// A directory that merges layers was removed, or an attempt undone, by the lock's holder; and how
-// often that happened. For an answer about a whole path from a process that takes no part in the locks:
-// it stands when the count is as it was before and no change to a directory was under way at either end
-// (kernel_dcache_unsettled).
-void kernel_dir_taken_away(KernelDirLocks *table);
-uint32_t kernel_dir_taken_away_count(const KernelDirLocks *table);
+// The same for the directories in `dir` alone (kernel_dir_losing): while this is as it was, those that were
+// there still are, whatever files came and went.
+uint64_t kernel_dir_losses(const KernelDirLocks *table, KernelNodeId dir);
+int kernel_dir_lost_none(const KernelDirLocks *table, KernelNodeId dir, uint64_t losses);
+// How often any directory lost one. For an answer about a whole path from a process that takes no part
+// in the locks: it stands when this is as it was before and no change to a directory was under way at
+// either end (kernel_dcache_unsettled).
+uint32_t kernel_dir_lost(const KernelDirLocks *table);
 
 // In the child of a host fork: the locks other threads of the parent held are not the child's.
 void kernel_dir_locks_forked(void);

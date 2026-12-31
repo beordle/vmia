@@ -302,18 +302,18 @@ static int tree_redirect(const RootfsReply *reply, char *out) {
 // Otherwise the path is walked.
 typedef struct {
     uint64_t generation;
-    uint32_t taken_away;
+    uint32_t lost;
 } TreeMoment;
 
 static int tree_settled(TreeMoment *now) {
     int unsettled = kernel_dcache_unsettled(&now->generation);
-    now->taken_away = kernel_dir_taken_away_count(kernel_dir_locks_current());
+    now->lost = kernel_dir_lost(kernel_dir_locks_current());
     return !unsettled;
 }
 
 static int tree_stood(const TreeMoment *before) {
     TreeMoment now;
-    return tree_settled(&now) && now.generation == before->generation && now.taken_away == before->taken_away;
+    return tree_settled(&now) && now.generation == before->generation && now.lost == before->lost;
 }
 
 static int proxy_overlay_open_tree(void *opaque, const char *path, uint64_t kflags, KernelOpened *out, char *redirect) {

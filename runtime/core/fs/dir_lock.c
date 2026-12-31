@@ -66,6 +66,12 @@ void kernel_dir_changing(const KernelDirHold *hold) {
         atomic_fetch_add(&hold->table->words[hold->words[index]].version, 1);
 }
 
+void kernel_dir_losing(const KernelDirHold *hold) {
+    for (unsigned index = 0; index < hold->count; ++index)
+        atomic_fetch_add(&hold->table->words[hold->words[index]].losses, 1);
+    atomic_fetch_add(&hold->table->lost, 1);
+}
+
 void kernel_dir_unlock(KernelDirHold *hold) {
     if (!hold->table) return;
     assert(held == hold);
@@ -78,29 +84,43 @@ void kernel_dir_unlock(KernelDirHold *hold) {
     hold->table = NULL;
 }
 
-static uint64_t version_of(const KernelDirLocks *table, unsigned word) {
-    return UINT64_C(1) << 32 | atomic_load(&table->words[word].version);
-}
+// A count that a holder of the lock changes before its first step, 0 while another thread holds it. The
+// count before the lock: a change that this reads as made is either over, or its maker's lock shows.
+static uint64_t count_of(const _Atomic uint32_t *count) { return UINT64_C(1) << 32 | atomic_load(count); }
 
-// The version before the lock: a change whose version this reads as made is either over, or its
-// maker's lock shows.
-uint64_t kernel_dir_version(const KernelDirLocks *table, KernelNodeId dir) {
-    unsigned word = word_of(dir);
-    uint64_t version = version_of(table, word);
-    if (!atomic_load(&table->words[word].lock)) return version;
+static uint64_t settled_count(const KernelDirLocks *table, unsigned word, const _Atomic uint32_t *count) {
+    uint64_t value = count_of(count);
+    if (!atomic_load(&table->words[word].lock)) return value;
     const KernelDirHold *hold = hold_of(table);
     for (unsigned index = 0; hold && index < hold->count; ++index)
-        if (hold->words[index] == word) return version;
+        if (hold->words[index] == word) return value;
     return 0;
 }
 
-int kernel_dir_unchanged(const KernelDirLocks *table, KernelNodeId dir, uint64_t version) {
+static int same_count(const _Atomic uint32_t *count, uint64_t value) {
     atomic_thread_fence(memory_order_acquire); // after what was read since
-    return version && version_of(table, word_of(dir)) == version;
+    return value && count_of(count) == value;
 }
 
-void kernel_dir_taken_away(KernelDirLocks *table) { atomic_fetch_add(&table->taken_away, 1); }
-uint32_t kernel_dir_taken_away_count(const KernelDirLocks *table) { return atomic_load(&table->taken_away); }
+uint64_t kernel_dir_version(const KernelDirLocks *table, KernelNodeId dir) {
+    unsigned word = word_of(dir);
+    return settled_count(table, word, &table->words[word].version);
+}
+
+int kernel_dir_unchanged(const KernelDirLocks *table, KernelNodeId dir, uint64_t version) {
+    return same_count(&table->words[word_of(dir)].version, version);
+}
+
+uint64_t kernel_dir_losses(const KernelDirLocks *table, KernelNodeId dir) {
+    unsigned word = word_of(dir);
+    return settled_count(table, word, &table->words[word].losses);
+}
+
+int kernel_dir_lost_none(const KernelDirLocks *table, KernelNodeId dir, uint64_t losses) {
+    return same_count(&table->words[word_of(dir)].losses, losses);
+}
+
+uint32_t kernel_dir_lost(const KernelDirLocks *table) { return atomic_load(&table->lost); }
 
 void kernel_dir_locks_forked(void) {
     memset(&own_locks, 0, sizeof(own_locks));

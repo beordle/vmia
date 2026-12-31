@@ -645,6 +645,16 @@ static void test_removed_directory(void) {
     }
 }
 
+// An open that makes a missing file finds a link that is new since the path was resolved: it answers.
+static void test_open_finds_link(void) {
+    layers_init();
+    CHECK_EQ(OPS.lookup(&overlay, root, "up", &(KernelStat){0}, &held), 0);
+    CHECK_EQ(OPS.symlink(&overlay, "/nowhere/at all", held, "x", NULL), 0);
+    CHECK(held_create() < 0);
+    OPS.node_release(&overlay, held);
+    layers_destroy();
+}
+
 static int other_result;
 static void other_chmod(void) { other_result = OPS.chmod(&overlay, root, "d/x", 0644, 1); }
 static void other_unlink(void) { other_result = remove_name("d/x"); }
@@ -838,6 +848,7 @@ int main(void) {
     test_taken_twice();
     test_held_over_failed_rmdir();
     test_removed_directory();
+    test_open_finds_link();
     test_between_questions();
     test_opaque_markers();
     test_long_names();

@@ -1380,14 +1380,14 @@ static int64_t sys_linkat(KernelFiles *files, const GuestMemory *memory, const u
             return error;
         }
     }
-    int error = resolve_change(files, memory, args[0], args[1], follow ? KERNEL_PATH_FOLLOW : KERNEL_PATH_ENTRY, &from);
+    int error = resolve_change(files, memory, args[0], args[1], follow ? KERNEL_PATH_FOLLOW : 0, &from);
     if (error) return error;
     // As Linux's do_linkat: whether the old name is there (its lookup), then the new name's path and
     // the name itself (filename_create: EEXIST), then whether both are of one mount (EXDEV), then
     // protected_hardlinks on what the old name is (may_linkat), and only then whether the caller may
     // write the new name's directory (vfs_link's may_create).
     KernelStat existing, source;
-    error = stat_resolved(&from, !follow, &source);
+    error = stat_resolved(&from, !follow && !from.trailing_slash, &source);
     if (!error && from.trailing_slash && (source.mode & 0170000) != 0040000) error = -LINUX_ENOTDIR;
     if (!error) error = resolve_change(files, memory, args[2], args[3], KERNEL_PATH_ENTRY, &to);
     if (error) {

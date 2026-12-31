@@ -89,8 +89,60 @@ static void look_in(const char *what) {
     }
 }
 
+static void long_name(char name[256]) {
+    memset(name, 'n', 250);
+    name[250] = 0;
+}
+
+// A listing that was begun does not go on once the directory is removed.
+static void listed_in_part(const char *name) {
+    char text[4096];
+    int fd = open(name, O_RDONLY | O_DIRECTORY), left = 0;
+    long got = syscall(SYS_getdents64, fd, text, 32), first = got; // "." and no more
+    char path[64];
+    for (int i = 0; i < 4; ++i) left |= unlink(strcat(strcpy(path, name), (const char *[]){"/a", "/b", "/c", "/old"}[i]));
+    left |= rmdir(name);
+    got = syscall(SYS_getdents64, fd, text, sizeof text);
+    if (first <= 0 || left || got != -1 || errno != ENOENT) {
+        atomic_fetch_add(&shared->failures, 1);
+        printf("%s: the listing goes on: %ld, %d, %ld\n", name, first, left, got);
+    }
+    close(fd);
+}
+
+// An open that makes a file beside one that puts a link to nowhere in its place: it ends.
+static void open_beside_link(void) {
+    pid_t child = fork();
+    if (!child) {
+        for (int i = 0; i < 2000; ++i) {
+            (void)!symlink("/nowhere/at all", "between");
+            unlink("between");
+        }
+        _exit(0);
+    }
+    alarm(60);
+    for (int status; !waitpid(child, &status, WNOHANG);) {
+        int fd = open("between", O_WRONLY | O_CREAT, 0644);
+        if (fd >= 0) close(fd);
+    }
+    alarm(0);
+    unlink("between");
+}
+
 static void removed_directory(void) {
-    char here[4096];
+    char here[4096], name[256], up[256];
+    listed_in_part("part-a");
+    if (mkdir("part-b", 0755) || put("part-b/a", 0) || put("part-b/b", 0) || put("part-b/c", 0) || put("part-b/old", 0))
+        perror("part-b");
+    listed_in_part("part-b");
+    open_beside_link();
+    // A name to which hardly anything can be added, and other directories changed since.
+    long_name(name);
+    if (!getcwd(here, sizeof here) || chdir(name) || unlink("old") || rmdir(strcat(strcpy(up, "../"), name)) ||
+        mkdir("../other", 0755) || rename("../other", "../another"))
+        perror("a long name");
+    look_in("with a long name removed");
+    if (chdir(here)) perror(here);
     if (!getcwd(here, sizeof here) || chdir("gone-a") || unlink("old") || rmdir("../gone-a")) perror("gone-a");
     look_in("removed");
     if (chdir(here) || chdir("gone-b") || unlink("old") || rmdir("../gone-b") || mkdir("../gone-b", 0755) ||
@@ -192,6 +244,11 @@ static int make(int rounds) {
         snprintf(name, sizeof name, "%.6s", gone[i]);
         if (mkdir(name, 0755) || put(gone[i], 0)) return 1;
     }
+    char directory[256];
+    long_name(directory);
+    if (mkdir(directory, 0755) || chdir(directory) || put("old", 0) || chdir("..")) return 1;
+    if (mkdir("part-a", 0755) || put("part-a/a", 0) || put("part-a/b", 0) || put("part-a/c", 0) || put("part-a/old", 0))
+        return 1;
     return 0;
 }
 
