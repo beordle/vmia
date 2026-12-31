@@ -80,6 +80,18 @@ static void indexed(RcFrame *f, int64_t at, uint32_t step, int below) {
     f->indexed[f->nindexed] = at, f->step[f->nindexed] = step, f->below[f->nindexed++] = (uint8_t)below;
 }
 
+static void spanned(RcFrame *f, int64_t at, uint32_t bytes) {
+    for (size_t i = 0; i < f->nspans; ++i)
+        if (f->spans[2 * i] == at && f->spans[2 * i + 1] == at + (int64_t)bytes) return;
+    int64_t *p = realloc(f->spans, 2 * (f->nspans + 1) * sizeof *p);
+    if (!p) {
+        f->left_lost = 1;
+        return;
+    }
+    f->spans = p;
+    p[2 * f->nspans] = at, p[2 * f->nspans++ + 1] = at + (int64_t)bytes;
+}
+
 // Whether what the operation computes, read as a number with a sign, is known not to be below 0:
 // something narrower widened with zeros, or masked with a constant that has no top bit, and such a
 // thing of 32 bits or fewer times a small constant.
@@ -118,13 +130,14 @@ static int objects(RcFrame *out) {
     at[2 * n] = 0, at[2 * n++ + 1] = 2;
     qsort(at, n, 2 * sizeof *at, by_place);
     size_t m = 0;
-    for (size_t i = 0; i < n; ++i) { // once each, and none inside a cell
+    for (size_t i = 0; i < n; ++i) { // once each, and none inside a cell or a span
         int inside = 0;
         if (m && at[2 * (m - 1)] == at[2 * i]) {
             at[2 * (m - 1) + 1] |= at[2 * i + 1];
             continue;
         }
         for (size_t k = 0; k < out->ncells && !inside; ++k) inside = out->cells[k].at < at[2 * i] && at[2 * i] < out->cells[k].at + (int64_t)out->cells[k].bytes;
+        for (size_t k = 0; k < out->nspans && !inside; ++k) inside = out->spans[2 * k] < at[2 * i] && at[2 * i] < out->spans[2 * k + 1];
         if (!inside) at[2 * m] = at[2 * i], at[2 * m++ + 1] = at[2 * i + 1];
     }
     size_t nobj = 0;
@@ -311,6 +324,7 @@ static int frame(RcFrames *fr, size_t fi) {
                     if (by && ir_is_plain_const(by) && other->op == IR_MUL && by->imm && by->imm < 65536) step = (uint32_t)by->imm;
                     if (!ir_is_plain_const(other)) indexed(out, x.plus, step, !not_below(b, n == 0 ? op->b : op->a, 0));
                 }
+                if (n == 0 && (op->op == IR_LOAD_STATE || op->op == IR_STORE_STATE)) spanned(out, x.plus, ir_state_span_bytes(op->imm));
                 escape(out, x.plus);
             }
         }
@@ -483,7 +497,7 @@ int rc_frames_build(RcFrames *fr, const RcStack *s) {
 }
 
 void rc_frames_destroy(RcFrames *fr) {
-    for (size_t i = 0; fr->funcs && fr->s && i < fr->s->v->p->nfuncs; ++i) free(fr->funcs[i].cells), free(fr->funcs[i].left), free(fr->funcs[i].objects), free(fr->funcs[i].indexed), free(fr->funcs[i].step), free(fr->funcs[i].below);
+    for (size_t i = 0; fr->funcs && fr->s && i < fr->s->v->p->nfuncs; ++i) free(fr->funcs[i].cells), free(fr->funcs[i].left), free(fr->funcs[i].objects), free(fr->funcs[i].indexed), free(fr->funcs[i].spans), free(fr->funcs[i].step), free(fr->funcs[i].below);
     free(fr->funcs);
     memset(fr, 0, sizeof *fr);
 }

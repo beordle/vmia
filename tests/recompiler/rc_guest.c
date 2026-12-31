@@ -891,6 +891,11 @@ static void sys_make(void) {
 }
 
 static int read_frame_ours(uint64_t a) { return (a >= read_host0 && a < read_host1) || (a >= read_kept0 && a < read_kept1); }
+// Whether `at` is a word of the function's own beyond its frame: an argument it takes on the stack
+// (its text has it in a variable, and what it leaves there is not its caller's to read).
+static int read_argument(const RcReadingRun *r, uint64_t at) {
+    return at >= read_dead && at < read_dead + 64 * 8 && (r->stack >> (at - read_dead) / 8 & 1);
+}
 static int read_frame_pair(uint64_t ours, uint64_t theirs) { return read_frame_ours(ours) && theirs >= STACK && theirs < read_dead; }
 
 // The reading form's function asks for a system call: values[0] its number, then the arguments it
@@ -1077,7 +1082,7 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
         uint64_t stored = 0;
         for (size_t i = 0; i < n && !depends; q += rg[i].size, ++i)
             for (uint64_t o = 0; o < rg[i].size && !depends; ++o)
-                if (!(rg[i].at + o >= STACK && rg[i].at + o < dead) && q[o] != *(const unsigned char *)(uintptr_t)(rg[i].at + o)) depends = 1, stored = rg[i].at + o;
+                if (!(rg[i].at + o >= STACK && rg[i].at + o < dead) && !read_argument(r, rg[i].at + o) && q[o] != *(const unsigned char *)(uintptr_t)(rg[i].at + o)) depends = 1, stored = rg[i].at + o;
         free(mine);
         n_read_twice++;
         if (same_failure) depends = 0;
@@ -1108,7 +1113,7 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
         for (size_t i = 0; i < n && !what; p += rg[i].size, ++i)
             for (uint64_t o = 0; o < rg[i].size; ++o) {
                 uint64_t at = rg[i].at + o;
-                if (at >= STACK && at < dead) continue; // the frame, and what is below it
+                if ((at >= STACK && at < dead) || read_argument(r, at)) continue; // the frame, and what is below it; its arguments
                 if (p[o] == *(const unsigned char *)(uintptr_t)at) continue;
                 uint64_t ours, theirs, word = at & ~UINT64_C(7);
                 if (word >= rg[i].at && word + 8 <= rg[i].at + rg[i].size) {
@@ -1143,7 +1148,7 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
         const unsigned char *q = mine;
         for (size_t i = 0; i < n && !moved; q += rg[i].size, ++i)
             for (uint64_t o = 0; o + 8 <= rg[i].size && !moved; o += 8) {
-                if (rg[i].at + o >= STACK && rg[i].at + o < dead) continue;
+                if ((rg[i].at + o >= STACK && rg[i].at + o < dead) || read_argument(r, rg[i].at + o)) continue;
                 memcpy(&a, q + o, 8), memcpy(&b, (const void *)(uintptr_t)(rg[i].at + o), 8);
                 moved = a != b && !(read_frame_ours(a) && read_frame_ours(b));
             }
@@ -1160,7 +1165,7 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
             q = mine;
             for (size_t i = 0; i < n && !unset; q += rg[i].size, ++i)
                 for (uint64_t o = 0; o + 8 <= rg[i].size && !unset; o += 8) {
-                    if (rg[i].at + o >= STACK && rg[i].at + o < dead) continue;
+                    if ((rg[i].at + o >= STACK && rg[i].at + o < dead) || read_argument(r, rg[i].at + o)) continue;
                     memcpy(&a, q + o, 8), memcpy(&b, (const void *)(uintptr_t)(rg[i].at + o), 8);
                     unset = a != b && !(read_frame_ours(a) && read_frame_ours(b));
                 }

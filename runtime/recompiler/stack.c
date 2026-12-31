@@ -900,9 +900,12 @@ static void passes(RcStack *s) {
             const IrBlock *b = f->blocks[i];
             for (uint32_t k = 0; k < b->nops; ++k) {
                 const IrOp *op = &b->ops[k];
-                RcSp at = op->op == IR_LOAD && ssa->live[ssa->base[i] + k] ? st->of[ssa->base[i] + op->a] : not_sp;
-                if (at.kind == RC_SP_PLUS && at.base == sp && at.plus >= st->returns.plus && at.plus < st->returns.plus + 64 * 8)
-                    st->stack_takes |= UINT64_C(1) << ((at.plus - st->returns.plus) / 8);
+                // One of more than 8 bytes (a long double, into the state for a helper) is several.
+                int64_t bytes = op->op == IR_LOAD ? ir_type_bytes((IrType)op->ty) : op->op == IR_LOAD_STATE ? ir_state_span_bytes(op->imm) : 0;
+                RcSp at = bytes && ssa->live[ssa->base[i] + k] ? st->of[ssa->base[i] + op->a] : not_sp;
+                if (at.kind != RC_SP_PLUS || at.base != sp || at.plus < st->returns.plus) continue;
+                for (int64_t n = (at.plus - st->returns.plus) / 8; n < 64 && st->returns.plus + 8 * n < at.plus + bytes; ++n)
+                    st->stack_takes |= UINT64_C(1) << n;
             }
         }
         (void)nslots;

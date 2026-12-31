@@ -207,6 +207,8 @@ struct RcReadingRun {
     uint32_t alone;
     uint32_t passing; // bit i: it takes the i-th register arguments are passed in (rc_reading_passing[])
     uint32_t others;  // it takes something else: another register, or words of the stack
+    uint64_t stack;   // bit n: it takes the n-th word of the stack above where it returns to. The word is then the
+                      // function's own: what it leaves there is nothing its caller may read
 };
 
 #endif

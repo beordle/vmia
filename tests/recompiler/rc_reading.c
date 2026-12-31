@@ -6,7 +6,9 @@
 #include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 static unsigned char entered[1 << 16]; // the state the function was entered with
 static RcEnv no_env;
@@ -38,8 +40,10 @@ static int depth;
 // above where it was entered for the caller's side. What it holds before the function writes it
 // (the return address, words passed on the stack, cells never written) is kept nowhere either:
 // it is the chosen value, and the call is run twice.
-enum { DEPTHS = 48, STACK_BYTES = 1 << 15, STACK_ABOVE = 1 << 12 };
-static _Alignas(16) unsigned char stacks[DEPTHS][STACK_BYTES];
+enum { DEPTHS = 48, STACK_BYTES = 1 << 15, STACK_ABOVE = 1 << 12, STACK_GUARD = 1 << 20 };
+// Between pages nobody may touch: a function that runs off its stack stops there, and does not
+// change what the runner keeps beside it.
+static unsigned char (*stacks)[STACK_BYTES];
 static unsigned char fresh[DEPTHS + 2];
 static size_t placed; // how far below their usual place the stacks of called functions are
 void rc_reading_place(size_t lower) { placed = lower & ~(size_t)15; }
@@ -88,7 +92,13 @@ static void nobodys(const char *what, const char *name, uint64_t n) {
     poisoned = 1;
 }
 void rc_reading_stacks(uint64_t *from, uint64_t *to) {
-    *from = (uint64_t)(uintptr_t)stacks, *to = *from + sizeof stacks;
+    const size_t all = (size_t)DEPTHS * STACK_BYTES;
+    if (!stacks) {
+        unsigned char *at = mmap(NULL, all + 2 * STACK_GUARD, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (at == MAP_FAILED || mprotect(at + STACK_GUARD, all, PROT_READ | PROT_WRITE)) abort();
+        stacks = (unsigned char(*)[STACK_BYTES])(void *)(at + STACK_GUARD);
+    }
+    *from = (uint64_t)(uintptr_t)stacks, *to = *from + all;
 }
 // Where the stack pointer of the function running at this depth was when it was entered.
 static uint64_t stack_entered(void) {

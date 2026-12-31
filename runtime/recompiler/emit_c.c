@@ -1585,8 +1585,8 @@ void rc_emit_c_reading_run(FILE *out, const RcStack *st, const RcTypes *types, c
                 if (at < st->passing && at < 32) passing |= UINT32_C(1) << at;
                 else others = 1;
             }
-        fprintf(out, "    {UINT64_C(0x%" PRIx64 "), rc_run_%" PRIx64 ", %" PRIu32 "u, %u, %d, 0x%" PRIx32 ", %" PRIu32 "},", f->entry, f->entry, r, bytes,
-                alone ? run_callees(p, fi) ? 2 : 1 : 0, passing, others);
+        fprintf(out, "    {UINT64_C(0x%" PRIx64 "), rc_run_%" PRIx64 ", %" PRIu32 "u, %u, %d, 0x%" PRIx32 ", %" PRIu32 ", 0x%" PRIx64 "},", f->entry, f->entry, r, bytes,
+                alone ? run_callees(p, fi) ? 2 : 1 : 0, passing, others, fs->stack_takes);
         // Why not, the first that holds.
         const char *why = NULL;
         uint64_t callee = 0;
@@ -1697,6 +1697,17 @@ static int reading_vector(const Ctx *c) { return result_of(c, c->own) != UINT32_
 static int usable(const Ctx *c, const RcCell *cell);
 static const RcCell *variable(const Ctx *c, unsigned n);
 
+// Where the function does not know its frame at the end of the block, its stack pointer is a
+// variable, and the arguments it hands callee `to` on the stack are in memory above where that
+// variable is: the slot of the variable they are read through, or NULL.
+static int callee_starts(const Ctx *c, int64_t *at);
+static const Slot *stack_through(const Ctx *c, const RcFuncStack *to) {
+    int64_t at;
+    if (!to->stack_takes || to->returns.kind != RC_SP_PLUS || !c->own || callee_starts(c, &at)) return NULL;
+    const Slot *s = slot_at(c, c->f->guest->stack_offsets[0]);
+    return s && s->local && !hidden(c, s) ? s : NULL;
+}
+
 // Whether the frame's place `at` is the function's own argument n on the stack (stack.h's stack_takes).
 static int own_argument(const Ctx *c, int64_t at, unsigned *n) {
     if (!c->framed || c->own->returns.kind != RC_SP_PLUS || at < c->own->returns.plus || (at - c->own->returns.plus) % 8) return 0;
@@ -1713,6 +1724,21 @@ static int local_word(const Ctx *c, int64_t at) {
 }
 
 // The 8 bytes of the frame at `at`, as the reading form names them.
+// Whether the `bytes` at the address a are arguments of the function's on the stack, whole from
+// the start of argument *n on: those of more than 8 bytes (a long double, a vector) are several.
+static int own_arguments(const Ctx *c, IrValue a, uint32_t bytes, unsigned *n) {
+    int64_t at;
+    unsigned m;
+    if (!c->reading || !frame_at(c, a, &at) || !own_argument(c, at, n)) return 0;
+    for (uint32_t o = 8; o < bytes; o += 8)
+        if (!own_argument(c, at + o, &m)) return 0;
+    return 1;
+}
+// Argument n's first `bytes` bytes become the value written next, which has no more than those.
+static void own_argument_to(const Ctx *c, unsigned n, uint32_t bytes) {
+    fprintf(c->out, "    stack_%u = ", 8 * n);
+    if (bytes < 8) fprintf(c->out, "(stack_%u & ~0x%" PRIx64 "ull) | ", 8 * n, (UINT64_C(1) << 8 * bytes) - 1);
+}
 static void frame_word(const Ctx *c, int64_t at) {
     unsigned n;
     const RcObject *o = rc_frame_object(c->frames, c->fi, at);
@@ -1912,7 +1938,12 @@ static void reading_call(const Ctx *c, uint64_t target, int tail, int never) {
         if (!(fs->stack_takes >> k & 1)) continue;
         fputs(n++ ? ", " : "", out);
         if (callee_starts(c, &starts)) frame_word(c, starts + fs->returns.plus + 8 * (int64_t)k);
-        else fprintf(out, "rc_stack(%u)", k);
+        else if (stack_through(c, fs)) {
+            const Slot *sp = stack_through(c, fs);
+            fputs("mem64(", out);
+            var_number(c, sp, end_of(c, sp));
+            fprintf(out, " + %" PRId64 "ull)", fs->returns.plus + 8 * (int64_t)k);
+        } else fprintf(out, "rc_stack(%u)", k);
     }
     // The arguments after the callee's named ones (rest_passed).
     size_t passed = rest_passed(c, c->bi, fs);
@@ -2031,6 +2062,7 @@ static uint8_t *values_read(const Ctx *c) {
             RcValue w = c->own->pre[(size_t)i * n + q];
             int may = to && s->bytes == 8 && !s->v128 && (rc_stack_bit(to->maybe, s->offset) || (to->rest && rc_stack_bit(to->rest, s->offset)));
             if (w != RC_NO_VALUE && (rc_stack_hands(c->stack, &leave, s) || may)) read[w] = 1;
+            if (w != RC_NO_VALUE && to && to->stack_takes && s->offset == c->f->guest->stack_offsets[0]) read[w] = 1; // stack_through
         }
     }
     for (int more = 1; more;) { // the writers that meet in a value somebody reads
@@ -2453,10 +2485,10 @@ static void load_reading(const Ctx *c, uint32_t k) {
     const IrOp *op = &c->b->ops[k];
     FILE *out = c->out;
     IrType ty = (IrType)op->ty;
-    int64_t at;
     unsigned n, bit = 0;
     IrValue index;
-    if (frame_at(c, op->a, &at) && own_argument(c, at, &n) && is_int(ty)) {
+    if (ty == IR_V128 && own_arguments(c, op->a, 16, &n)) fprintf(out, "(IrV128){stack_%u, stack_%u}", 8 * n, 8 * n + 8);
+    else if (is_int(ty) && own_arguments(c, op->a, ir_type_bytes(ty), &n)) {
         if (ty == IR_I64) fprintf(out, "stack_%u", 8 * n);
         else fprintf(out, "u%u(stack_%u)", 8 * ir_type_bytes(ty), 8 * n);
     } else if (!held(c, op, &bit) && frame_named(c, op->a, ir_type_bytes(ty), &index)) {
@@ -2650,6 +2682,13 @@ static void operation(const Ctx *c, uint32_t k) {
             int64_t at;
             if (held(c, op, &bit)) return; // the register is kept in a variable, not here
             if (frame_at(c, op->a, &at) && rc_frame_cell(c->frames, c->fi, at) && rc_frame_cell(c->frames, c->fi, at)->link) return; // the call is it
+            unsigned n;
+            if (is_int((IrType)sty) && own_arguments(c, op->a, ir_type_bytes(sty), &n)) {
+                own_argument_to(c, n, ir_type_bytes(sty));
+                lo(c, op->b);
+                fputs(";\n", out);
+                return;
+            }
             IrValue index;
             if (frame_named(c, op->a, ir_type_bytes(sty), &index)) {
                 fputs("    ", out);
@@ -2717,6 +2756,11 @@ static void operation(const Ctx *c, uint32_t k) {
         fprintf(out, ", %u) & ir_mask(%s);\n", ir_type_bytes(ty), type_id(ty));
         return;
     case IR_LOAD_STATE:
+        if (own_arguments(c, op->a, ir_state_span_bytes(op->imm), &bit)) {
+            for (uint32_t o = 0, all = ir_state_span_bytes(op->imm); o < all; o += 8)
+                fprintf(out, "    rc_store(st + %" PRIu32 ", stack_%u, %" PRIu32 ");\n", ir_state_span_offset(op->imm) + o, 8 * bit + o, all - o < 8 ? all - o : 8);
+            return;
+        }
         barrier_before(c);
         access(c, k, ir_state_span_bytes(op->imm), 0, 0);
         fprintf(out, "    memcpy(st + %" PRIu32 ", p%" PRIu32 ", %" PRIu32 ");\n", ir_state_span_offset(op->imm), vn(c, k),
@@ -2731,6 +2775,14 @@ static void operation(const Ctx *c, uint32_t k) {
             fputs(") {\n", out);
         } else {
             fputs("    {\n", out);
+        }
+        if (own_arguments(c, op->a, ir_state_span_bytes(op->imm), &bit)) {
+            for (uint32_t o = 0, all = ir_state_span_bytes(op->imm); o < all; o += 8) {
+                own_argument_to(c, bit + o / 8, all - o < 8 ? all - o : 8);
+                fprintf(out, "rc_load(st + %" PRIu32 ", %" PRIu32 ");\n", ir_state_span_offset(op->imm) + o, all - o < 8 ? all - o : 8);
+            }
+            fputs("    }\n", out);
+            return;
         }
         access(c, k, ir_state_span_bytes(op->imm), 1, 1);
         fprintf(out, "    memcpy(p%" PRIu32 ", st + %" PRIu32 ", %" PRIu32 ");\n    }\n", vn(c, k), ir_state_span_offset(op->imm),
@@ -3213,6 +3265,8 @@ static int reading_live(const Ctx *c0, unsigned nheld, uint8_t *unread, uint8_t 
         for (unsigned k = 0; k < 64 && callee && callee->returns.kind == RC_SP_PLUS && callee_starts(&c, &starts); ++k) // its arguments on the stack
             if (callee->stack_takes >> k & 1 && local_word(&c, starts + callee->returns.plus + 8 * (int64_t)k) >= 0)
                 handed[i * n + c.nslots + (size_t)local_word(&c, starts + callee->returns.plus + 8 * (int64_t)k)] = 1;
+        const Slot *through = callee ? stack_through(&c, callee) : NULL;
+        if (through) handed[i * n + (size_t)(through - c.slots)] = 1;
     }
     for (int more = 1, last = 0; more || !last;) { // to a fixed point, then once more to say what is not written
         last = !more;

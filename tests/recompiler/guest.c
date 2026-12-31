@@ -352,6 +352,18 @@ __asm__(".text\n.globl root_of\nroot_of:\n pxor %xmm0, %xmm0\n cvtsi2sdq %rdi, %
         ".globl on_x87\non_x87:\n sub $24, %rsp\n call to_x87\n fnstsw 8(%rsp)\n fadd %st(0), %st\n fistpq (%rsp)\n mov (%rsp), %rax\n"
         " movzwl 8(%rsp), %ecx\n and $0x3800, %ecx\n add %rcx, %rax\n add $24, %rsp\n ret\n");
 
+// Arguments on the stack: handed over where the caller has moved its stack pointer by what the
+// text does not know; and a long double, which the called function changes where it is.
+u64 deepens(u64 v, u64 w);
+u64 long_twice(u64 v);
+__asm__(".text\n.globl weighs\nweighs:\n mov 8(%rsp), %rax\n imul 16(%rsp), %rax\n add %rdi, %rax\n ret\n"
+        ".globl deepens\ndeepens:\n push %rbp\n mov %rsp, %rbp\n mov %edi, %eax\n and $0x30, %eax\n sub %rax, %rsp\n"
+        " push %rsi\n push $7\n call weighs\n mov %rbp, %rsp\n pop %rbp\n ret\n"
+        ".globl twice_long\ntwice_long:\n fldt 8(%rsp)\n fadd %st(0), %st\n fstpt 8(%rsp)\n fldt 8(%rsp)\n fistpq 8(%rsp)\n"
+        " mov 8(%rsp), %rax\n ret\n"
+        ".globl long_twice\nlong_twice:\n push %rdi\n fildq (%rsp)\n pop %rdi\n sub $16, %rsp\n fstpt (%rsp)\n call twice_long\n"
+        " add $16, %rsp\n ret\n");
+
 // A system call that writes where the function's own frame is: the system's name (uname).
 NI u32 named(u32 k) {
     char name[390];
@@ -373,6 +385,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         u32 word[2] = {s, k + 9};
         s ^= (u32)(shifted(word, s) >> 32);
         s += (u32)passes_on(s & 0xffffff) + (u32)rounds_root(s >> 9) + (u32)on_x87(s >> 3);
+        s += (u32)deepens(s >> 5, k + 3) + (u32)long_twice(s >> 7);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);
