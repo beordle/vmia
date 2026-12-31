@@ -1,6 +1,7 @@
 // A snapshot laid out in the order a restore of it read it (tools/snapshot_slim.c --order;
 // refactor/43-lazy-snapshot-cos.md, section 5.2): what is read comes in one stretch, and the guest goes on
-// as natively, restored at once and lazily, with the memory it does not use taken from the pack too.
+// as natively, restored at once and lazily, with the memory it does not use taken from the pack too. So does
+// one laid out by what the guest touched page by page (--pages, section 5.2.2), of which less is read.
 // check V, tests/wasm/run.sh:
 //
 //   node tests/wasm/snapshot_order.mjs VMIA_WASM PACK WANT SNAPSHOT_SLIM DIRECTORY PROGRAM [ARG...]
@@ -115,3 +116,34 @@ for (const [name, share, options] of [['in order', 1, []], ['half of it in order
   }
   console.log(`wasm: ${program.join(' ')}: a snapshot laid out ${name}: ${known.length} of ${before.parts.size} parts, restored as natively`);
 }
+
+// By page: a snapshot whose every part is a page says which pages are touched, and laid out by them, a restore
+// reads no more of the guest's memory than those.
+const slimmed = (name, ...options) => {
+  execFileSync(slim, ['--zstd', '0', ...options, file(name)], {stdio: ['ignore', 'ignore', 'inherit']});
+  return new Uint8Array(readFileSync(file(name)));
+};
+const poolReads = (snapshot, reads) => {
+  const {pool} = layout(snapshot);
+  return new Map(reads.filter(([offset]) => offset >= pool.at && offset < pool.end));
+};
+const bytesOf = reads => [...reads.values()].reduce((sum, length) => sum + length, 0);
+const paged = slimmed('paged.snap', '--pages', file('first.snap'));
+const touched = await restore(paged, true, true);
+assert.equal(touched.out, after, touched.errors);
+const pages = poolReads(paged, touched.reads);
+assert.ok([...pages.values()].every(length => length === 4096), 'a part is not a page');
+assert.equal(new Set(layout(paged).parts.values()).size, layout(paged).parts.size, 'two pages are one part of the pool');
+assert.throws(() => execFileSync(slim, ['--pages', file('ordered.snap'), file('refused.snap')], {stdio: 'pipe'}),
+              /refers to a rootfs pack already/, 'what the pack holds would be missing from the trace');
+writeFileSync(file('pages'), touched.reads.map(read => `${read.join(' ')}\n`).join(''));
+const byPage = slimmed('by-page.snap', '--rootfs', packPath, '--order', file('pages'), file('paged.snap'));
+const again = await restore(byPage, true, true);
+assert.equal(again.out, after, again.errors);
+assert.equal((await restore(byPage, false)).out, after);
+const read = poolReads(byPage, again.reads);
+assert.ok(read.size < pages.size, `${read.size} parts for ${pages.size} pages: neighbours were not put together`);
+assert.ok(bytesOf(read) <= bytesOf(pages), `${bytesOf(read)} bytes read, and ${bytesOf(pages)} touched`);
+const end = Math.max(...[...read].map(([offset, length]) => offset + length)) - layout(byPage).pool.at;
+assert.ok(end <= bytesOf(pages), `what is read reaches ${end} into the pool, past the ${bytesOf(pages)} bytes touched`);
+console.log(`wasm: ${program.join(' ')}: a snapshot laid out by page: ${pages.size} pages touched, read in ${read.size} parts`);

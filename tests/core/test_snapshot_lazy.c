@@ -98,6 +98,37 @@ static void fill_pattern(unsigned char *buf, size_t len, unsigned seed) {
     for (size_t i = 0; i < len; ++i) buf[i] = (unsigned char)((i * 131u + seed) & 0xFFu);
 }
 
+// Shared memory that a process may write is there before any of them runs. A read-only root's file mapped
+// shared, which none can write, comes when it is read, if the host can serve that.
+static void test_shared_memory_is_eager(int lazy_images) {
+    enum { PAGE = 4096 };
+    const uint64_t base = 0x30000000ULL;
+    unsigned char backing[4 * PAGE], ram[4 * PAGE] = {0};
+    fill_pattern(backing, sizeof(backing), 5);
+    GuestMemory mem = {.page_size = PAGE};
+    CHECK_EQ(mm_record_map(&mem, base, 2 * PAGE, GUEST_READ | GUEST_SHARED | GUEST_SHARED_NO_WRITE | GUEST_IMAGE_COPY), 0);
+    CHECK_EQ(mm_record_map(&mem, base + 2 * PAGE, 2 * PAGE, GUEST_READ | GUEST_SHARED), 0);
+    CountingSource cs = {.data = backing, .size = sizeof(backing)};
+    SnapshotSource src = {.size = sizeof(backing), .read = counting_read, .context = &cs};
+    MockHost host = {.ram = ram, .base = base, .size = sizeof(ram)};
+    SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .fatal = mock_fatal, .lazy_images = lazy_images};
+    SnapshotLazy lazy;
+    snapshot_lazy_init(&lazy, &mem, &src, &ops, &host, 2 * PAGE);
+    CHECK_EQ(snapshot_lazy_add(&lazy, base, sizeof(backing), 0, sizeof(backing), SNAPSHOT_LAZY_CODEC_RAW, 1, NULL), 0);
+    CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
+    CHECK_EQ(host.arm_calls, 2);
+    CHECK_EQ(cs.read_bytes, lazy_images ? 2 * PAGE : 4 * PAGE);
+    CHECK_EQ(memcmp(ram + 2 * PAGE, backing + 2 * PAGE, 2 * PAGE), 0);
+    if (lazy_images) {
+        CHECK_EQ(ram[1], 0);
+        CHECK_EQ(snapshot_lazy_fault(&lazy, base + PAGE), 1);
+        CHECK_EQ(host.last_fill_perms, GUEST_READ);
+    }
+    CHECK_EQ(memcmp(ram, backing, sizeof(ram)), 0);
+    snapshot_lazy_destroy(&lazy);
+    guest_regions_dispose(&mem);
+}
+
 // ---- Test 1: splitting, fault, ready, mprotect perms, retries, SHA-256 --------------------------
 
 static void test_core_lazy_lifecycle(void) {
@@ -721,6 +752,91 @@ static void test_lazy_fork_zero_pull_and_unarm_on_drop(void) {
     snapshot_lazy_destroy(&plazy);
 }
 
+// A child's pager reads what the parent had not loaded from the same sources, also once the parent's is gone; a
+// source is closed when the last pager that has it goes.
+static int bases_closed;
+static void close_base(void *handle) { bases_closed += handle == &bases_closed; }
+
+static void test_fork_shares_the_sources(void) {
+    enum { PAGE = 4096 };
+    unsigned char first[PAGE], second[PAGE], pram[2 * PAGE] = {0}, cram[2 * PAGE] = {0};
+    fill_pattern(first, PAGE, 1);
+    fill_pattern(second, PAGE, 2);
+    SnapshotMemorySource mfirst, msecond;
+    SnapshotSource primary, base;
+    snapshot_source_memory_init(&primary, &mfirst, first, PAGE);
+    snapshot_source_memory_init(&base, &msecond, second, PAGE);
+    GuestRegion region = {.start = {0x200000}, .size = 2 * PAGE, .permissions = GUEST_READ | GUEST_WRITE};
+    GuestMemory memory = {.page_size = PAGE, .regions = &region, .region_count = 1};
+    MockHost phost = {.ram = pram, .base = 0x200000, .size = sizeof(pram)}, chost = phost;
+    chost.ram = cram;
+    SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .fatal = mock_fatal};
+    SnapshotLazy parent, child;
+    snapshot_lazy_init(&parent, &memory, &primary, &ops, &phost, PAGE);
+    CHECK_EQ(snapshot_lazy_set_primary_ref(&parent, "https://example.com/a", "v1"), 0);
+    int index = snapshot_lazy_add_base(&parent, "https://example.com/b", "v2", &base, &bases_closed, close_base);
+    CHECK_EQ(index, 1);
+    CHECK_EQ(snapshot_lazy_add(&parent, 0x200000, PAGE, 0, PAGE, SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(snapshot_lazy_add_from(&parent, (uint8_t)index, 0x200000 + PAGE, PAGE, 0, PAGE, SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(snapshot_lazy_arm_all(&parent), 0);
+    bases_closed = 0;
+    CHECK_EQ(snapshot_lazy_fork(&child, &parent, &memory, &ops, &chost), 1);
+    snapshot_lazy_destroy(&parent);
+    CHECK_EQ(bases_closed, 0);
+    CHECK_EQ(snapshot_lazy_arm_all(&child), 0);
+    SnapshotLazyMissing *missing;
+    size_t count;
+    CHECK_EQ(snapshot_lazy_missing(&child, &missing, &count), 0);
+    CHECK_EQ(count, 2);
+    CHECK_EQ(strcmp(missing[0].url, "https://example.com/a") | strcmp(missing[0].etag, "v1"), 0);
+    CHECK_EQ(strcmp(missing[1].url, "https://example.com/b") | strcmp(missing[1].etag, "v2"), 0);
+    free(missing);
+    CHECK_EQ(snapshot_lazy_ready(&child, 0x200000, 2 * PAGE), 0);
+    CHECK_EQ(memcmp(cram, first, PAGE) | memcmp(cram + PAGE, second, PAGE), 0);
+    snapshot_lazy_destroy(&child);
+    CHECK_EQ(bases_closed, 1);
+}
+
+// Advice that discards private memory leaves a shared mapping's bytes to come, and a mapping it is refused for.
+static int take_advice(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice) {
+    (void)space, (void)start, (void)size, (void)advice;
+    return 0;
+}
+
+static void test_advice_discards_private_memory_only(void) {
+    enum { PAGE = 4096, DONTNEED = 4, FREE = 8, REMOVE = 9 };
+    static const struct { uint64_t advice; size_t left; } cases[] = {{REMOVE, 3}, {FREE, 2}, {DONTNEED, 1}};
+    unsigned char data[3 * PAGE], ram[3 * PAGE];
+    fill_pattern(data, sizeof(data), 3);
+    SnapshotMemorySource memory_source;
+    SnapshotSource source;
+    snapshot_source_memory_init(&source, &memory_source, data, sizeof(data));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        GuestMemory memory = {.page_size = PAGE};
+        CHECK_EQ(mm_record_map(&memory, 0x200000, PAGE, GUEST_READ | GUEST_SHARED | GUEST_SHARED_NO_WRITE | GUEST_IMAGE_COPY), 0);
+        CHECK_EQ(mm_record_map(&memory, 0x200000 + PAGE, PAGE, GUEST_READ), 0); // a file, private
+        CHECK_EQ(mm_record_map(&memory, 0x200000 + 2 * PAGE, PAGE, GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS), 0);
+        MockHost host = {.ram = ram, .base = 0x200000, .size = sizeof(ram)};
+        SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .unarm = mock_unarm, .lazy_images = 1};
+        SnapshotLazy lazy;
+        snapshot_lazy_init(&lazy, &memory, &source, &ops, &host, PAGE);
+        for (unsigned page = 0; page < 3; ++page)
+            CHECK_EQ(snapshot_lazy_add(&lazy, 0x200000 + page * PAGE, PAGE, page * PAGE, PAGE, SNAPSHOT_LAZY_CODEC_RAW, !page, NULL), 0);
+        CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
+        memory.lazy = &lazy;
+        const MmHost mm_host = {.advise = take_advice};
+        const MmSpace space = {.memory = &memory, .host = &mm_host, .low = 0x100000, .high = 0x400000};
+        CHECK_EQ(mm_advise(&space, 0x200000, 3 * PAGE, cases[i].advice), 0);
+        CHECK_EQ(atomic_load(&lazy.missing_count), cases[i].left);
+        memset(ram, 0, sizeof(ram));
+        CHECK_EQ(snapshot_lazy_ready(&lazy, 0x200000, PAGE), 0);
+        CHECK_EQ(memcmp(ram, data, PAGE), 0);
+        memory.lazy = NULL;
+        snapshot_lazy_destroy(&lazy);
+        guest_regions_dispose(&memory);
+    }
+}
+
 // What the host knows to be loaded is answered without the pager's lock, but only once the chunks are
 // armed (before, the host has no marks to go by); "not known" has the chunks looked at.
 static int asked_locks, asked_loaded, answer_loaded;
@@ -764,6 +880,10 @@ static void test_ready_asks_the_host_first(void) {
 
 int main(void) {
     test_ready_asks_the_host_first();
+    test_shared_memory_is_eager(0);
+    test_shared_memory_is_eager(1);
+    test_fork_shares_the_sources();
+    test_advice_discards_private_memory_only();
     test_core_lazy_lifecycle();
     test_sha256_verify();
     test_drop_and_split();

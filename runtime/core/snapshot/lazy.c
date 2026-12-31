@@ -112,6 +112,14 @@ void snapshot_lazy_init(SnapshotLazy *lazy, const GuestMemory *memory,
     atomic_store_explicit(&lazy->missing_count, 0, memory_order_relaxed);
 }
 
+static void base_release(SnapshotLazyBaseSource *base) {
+    if (atomic_fetch_sub_explicit(&base->references, 1, memory_order_acq_rel) != 1) return;
+    if (base->close) base->close(base->handle);
+    free(base->url);
+    free(base->etag);
+    free(base);
+}
+
 void snapshot_lazy_destroy(SnapshotLazy *lazy) {
     if (!lazy) return;
     free(lazy->chunks);
@@ -123,10 +131,8 @@ void snapshot_lazy_destroy(SnapshotLazy *lazy) {
     lazy->primary_url = NULL;
     lazy->primary_etag = NULL;
     for (unsigned i = 0; i < lazy->base_count; ++i) {
-        if (lazy->bases[i].close) lazy->bases[i].close(lazy->bases[i].handle);
-        free(lazy->bases[i].url);
-        free(lazy->bases[i].etag);
-        memset(&lazy->bases[i], 0, sizeof(lazy->bases[i]));
+        base_release(lazy->bases[i]);
+        lazy->bases[i] = NULL;
     }
     lazy->base_count = 0;
     atomic_store_explicit(&lazy->missing_count, 0, memory_order_release);
@@ -163,8 +169,7 @@ static int add_base(SnapshotLazy *lazy, const char *url, const char *etag, const
     if (!lazy || !url || !*url || !source || !source->read) return -LINUX_EINVAL;
     lazy_lock(lazy);
     for (unsigned i = 0; i < lazy->base_count; ++i) {
-        if (lazy->bases[i].url && !strcmp(lazy->bases[i].url, url) &&
-            (!etag || !*etag || (lazy->bases[i].etag && !strcmp(lazy->bases[i].etag, etag)))) {
+        if (!strcmp(lazy->bases[i]->url, url) && (!etag || !*etag || !strcmp(lazy->bases[i]->etag, etag))) {
             lazy_unlock(lazy);
             if (close) close(handle);
             return (int)(i + 1);
@@ -176,15 +181,19 @@ static int add_base(SnapshotLazy *lazy, const char *url, const char *etag, const
     }
     char *u = dup_str(url);
     char *e = etag ? dup_str(etag) : dup_str("");
-    if (!u || !e) {
+    SnapshotLazyBaseSource *base = malloc(sizeof(*base));
+    if (!u || !e || !base) {
         free(u);
         free(e);
+        free(base);
         lazy_unlock(lazy);
         return -LINUX_ENOMEM;
     }
-    unsigned idx = lazy->base_count++;
-    lazy->bases[idx] = (SnapshotLazyBaseSource){
+    *base = (SnapshotLazyBaseSource){
         .url = u, .etag = e, .source = *source, .handle = handle, .close = close, .local = local != 0};
+    atomic_init(&base->references, 1);
+    unsigned idx = lazy->base_count++;
+    lazy->bases[idx] = base;
     lazy_unlock(lazy);
     return (int)(idx + 1);
 }
@@ -201,7 +210,7 @@ int snapshot_lazy_add_local(SnapshotLazy *lazy, const char *name, const Snapshot
 static const SnapshotSource *lazy_chunk_source(const SnapshotLazy *lazy, uint8_t source_index) {
     if (source_index == 0) return lazy->source;
     unsigned idx = (unsigned)source_index - 1u;
-    if (idx < lazy->base_count) return &lazy->bases[idx].source;
+    if (idx < lazy->base_count) return &lazy->bases[idx]->source;
     return NULL;
 }
 
@@ -213,8 +222,8 @@ static void lazy_source_ref(const SnapshotLazy *lazy, uint8_t source_index,
         *url = lazy->primary_url;
         *etag = lazy->primary_etag ? lazy->primary_etag : "";
     } else if ((unsigned)(source_index - 1u) < lazy->base_count) {
-        *url = lazy->bases[source_index - 1u].url;
-        *etag = lazy->bases[source_index - 1u].etag ? lazy->bases[source_index - 1u].etag : "";
+        *url = lazy->bases[source_index - 1u]->url;
+        *etag = lazy->bases[source_index - 1u]->etag;
     }
 }
 
@@ -247,7 +256,7 @@ int snapshot_lazy_missing(SnapshotLazy *lazy, SnapshotLazyMissing **missing, siz
         }
         SnapshotLazyMissing *m = &list[(*count)++];
         *m = (SnapshotLazyMissing){.chunk = *c, .source = *source};
-        m->local = c->source_index && lazy->bases[c->source_index - 1u].local;
+        m->local = c->source_index && lazy->bases[c->source_index - 1u]->local;
         if (!m->local) lazy_source_ref(lazy, c->source_index, &m->url, &m->etag);
     }
     lazy_unlock(lazy);
@@ -379,6 +388,13 @@ int snapshot_lazy_add(SnapshotLazy *lazy, uint64_t start, uint64_t length,
 
 static int fetch_and_fill_locked(SnapshotLazy *lazy, size_t idx, int reason, int report_fatal);
 
+// Whether the mapping at `address` holds a read-only image's bytes, which no process can change.
+static int immutable_at(const GuestMemory *memory, uint64_t address) {
+    size_t i = 0;
+    return memory && mm_find_region(memory, address, &i) &&
+           (guest_region_at(memory, i)->permissions & GUEST_IMAGE_COPY);
+}
+
 int snapshot_lazy_arm_all(SnapshotLazy *lazy) {
     if (!lazy || !lazy->ops || !lazy->ops->arm) return 0;
     lazy_lock(lazy);
@@ -392,8 +408,11 @@ int snapshot_lazy_arm_all(SnapshotLazy *lazy) {
     // Shared mappings (MAP_SHARED: e.g. libdispatch/logd firehose buffers, IOSurfaces)
     // must be hydrated eagerly before the restore barrier opens so a later-faulting
     // process cannot overwrite live writes made by an earlier process with stale bytes.
+    // Of a file of a read-only root nobody writes them: where the host can serve that (lazy_images), they
+    // come when they are read, as private memory does.
     for (size_t i = 0; !err && i < lazy->count; ++i) {
-        if (lazy->chunks[i].state == SNAPSHOT_CHUNK_MISSING && lazy->chunks[i].shared)
+        if (lazy->chunks[i].state == SNAPSHOT_CHUNK_MISSING && lazy->chunks[i].shared &&
+            !(lazy->ops->lazy_images && immutable_at(lazy->memory, lazy->chunks[i].start)))
             err = fetch_and_fill_locked(lazy, i, 1 /* FILL_REASON_READY */, 0);
     }
     if (!err) lazy->armed = 1;
@@ -1038,7 +1057,14 @@ int snapshot_lazy_fork(SnapshotLazy *dst, SnapshotLazy *src, const GuestMemory *
     snapshot_lazy_init(dst, child_memory, src->source, ops, host, src->chunk_size);
     lazy_lock(src);
     int err = 0;
-    for (size_t i = 0; i < src->count; ++i) {
+    // The chunks name their sources by index, and a save of the child names the primary by its address.
+    for (unsigned i = 0; i < src->base_count; ++i) {
+        atomic_fetch_add_explicit(&src->bases[i]->references, 1, memory_order_relaxed);
+        dst->bases[dst->base_count++] = src->bases[i];
+    }
+    if ((src->primary_url && !(dst->primary_url = dup_str(src->primary_url))) ||
+        (src->primary_etag && !(dst->primary_etag = dup_str(src->primary_etag)))) err = -LINUX_ENOMEM;
+    for (size_t i = 0; !err && i < src->count; ++i) {
         const SnapshotLazyChunk *c = &src->chunks[i];
         if (c->state != SNAPSHOT_CHUNK_MISSING && c->state != SNAPSHOT_CHUNK_FETCHING) continue;
         size_t ridx = 0;

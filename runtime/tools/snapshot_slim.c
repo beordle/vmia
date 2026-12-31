@@ -2,6 +2,7 @@
 //
 // Usage:
 //   snapshot_slim [--rootfs PACK] [--zstd LEVEL] [--order READS] INPUT.snap OUTPUT.snap
+//   snapshot_slim --pages [--zstd LEVEL] INPUT.snap TRACED.snap
 //
 // Generic optimizations applied to SNAPSHOT_LAZY_TOC (v1) + SNAPSHOT_SESSION_COLD_POOL:
 //   1. Content-addressed back-referencing to `PACK` (ELFROOT1/2/3): 4 KiB pages that match a
@@ -16,7 +17,11 @@
 //      INPUT read comes first in the pool, in the order it was read, so that the next restore over a
 //      network reads on through one stretch. READS has a line `offset length` for each read, as the
 //      page's vmiaAotTraining() gives them (`order`). What it did not read follows, as it was;
-//      with --rootfs, only that is taken from the pack.
+//      with --rootfs, only that is taken from the pack. What was read of neighbouring pages at about the
+//      same time is one part, of up to 64 KiB; what was not read is in no part with what was.
+//   4. By page (`--pages`; section 5.2.2): each page is a part of its own, found nowhere else in the pool.
+//      Such a snapshot is larger and slower to restore, and what a restore of it reads is what the programs
+//      in it touch, whatever they are, page by page: the READS to lay TRACED itself out by.
 //
 // Build: cc -O2 runtime/tools/snapshot_slim.c -lzstd -o snapshot_slim
 //    or, without libzstd (--zstd 0 is the default then, and a pool that has Zstd is refused):
@@ -46,6 +51,12 @@ enum {
     CODEC_LZ4 = 2,
     CODEC_PACK = 3,
     PAGE_SIZE = 4096,
+    SEC_HEADER = 1,
+    SEC_REGION = 3,
+    PART_MAX = 65536, // of memory, in one part: what a restore brings at once
+    // Pages first read this many reads apart are not in one part: those of the second would come long before
+    // they are used.
+    PART_READS = 4096,
 };
 
 static inline uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
@@ -338,7 +349,12 @@ static int pool_grow(ColdPool *p) {
     return 0;
 }
 
-static int pool_intern(ColdPool *p, const uint8_t *data, uint32_t len, uint64_t rank, uint64_t *out_off) {
+// `apart`: not where the same bytes are already.
+static int pool_intern(ColdPool *p, const uint8_t *data, uint32_t len, uint64_t rank, int apart, uint64_t *out_off) {
+    if (apart) {
+        *out_off = p->buf.size;
+        return buf_put(&p->buf, data, len);
+    }
     if (!p->slots || (p->count + 1) * 2 > p->mask + 1) {
         if (pool_grow(p)) return -1;
     }
@@ -494,6 +510,135 @@ static int emit_toc_entry(Buf *toc, uint32_t *count, uint64_t start, uint32_t ra
     return 0;
 }
 
+// ---- The parts of a member's memory -------------------------------------------------------------
+
+// Pages that follow one another, gathered from the input's parts to be one of the output's.
+typedef struct {
+    uint64_t start, first, last; // the address; the first and the last read of any of it (UINT64_MAX: none)
+    uint32_t size;
+    uint8_t shared;
+    uint8_t bytes[PART_MAX];
+} Part;
+
+typedef struct {
+    const PackIndex *pack;
+    Zstd zstd;
+    int pages; // --pages
+    ColdPool pool;
+    Buf packed; // room for one part
+    uint64_t pack_bytes, raw_bytes;
+    // Of the member that is written now:
+    uint32_t page; // the guest's page: no part begins or ends within one
+    Buf toc;
+    uint32_t count;
+    uint64_t *mappings; // where they start, ascending: a part lies in one of them
+    size_t mapping_count, mapping_capacity;
+    Part part;
+} Writer;
+
+static int store(Writer *w, uint64_t start, const uint8_t *bytes, uint32_t size, uint64_t rank, uint8_t shared) {
+    uint32_t length = size;
+    uint8_t codec = CODEC_RAW;
+    uint64_t at;
+    w->packed.size = 0;
+    if (zstd_pack(&w->zstd, bytes, size, &w->packed)) {
+        bytes = w->packed.data;
+        length = (uint32_t)w->packed.size;
+        codec = CODEC_ZSTD;
+    }
+    w->raw_bytes += size;
+    return pool_intern(&w->pool, bytes, length, rank, w->pages, &at) ||
+           emit_toc_entry(&w->toc, &w->count, start, size, length, at, codec, shared) ? -1 : 0;
+}
+
+// Where the pack has the guest page at `page`, or UINT64_MAX.
+static uint64_t page_in(const Writer *w, const PackIndex *files, const uint8_t *page) {
+    uint64_t at = pack_index_find(files, page);
+    if (at == UINT64_MAX || w->page == PAGE_SIZE) return at;
+    return w->page <= files->size - at && !memcmp(files->base + at, page, w->page) ? at : UINT64_MAX;
+}
+
+// Writes the part, and leaves it empty. What is used stays in the pool, where it is read in one stretch: the pack is
+// as scattered as the pool was.
+static int part_flush(Writer *w) {
+    static const PackIndex none;
+    Part *part = &w->part;
+    const PackIndex *files = part->first == UINT64_MAX ? w->pack : &none;
+    for (uint32_t at = 0, size; at < part->size; at += size) {
+        uint64_t found = page_in(w, files, part->bytes + at);
+        for (size = w->page; at + size < part->size; size += w->page) {
+            const uint8_t *page = part->bytes + at + size;
+            if (found == UINT64_MAX ? page_in(w, files, page) != UINT64_MAX
+                                    : found + size + w->page > files->size || memcmp(files->base + found + size, page, w->page)) break;
+        }
+        if (found == UINT64_MAX) {
+            if (store(w, part->start + at, part->bytes + at, size, part->first, part->shared)) return -1;
+        } else {
+            if (emit_toc_entry(&w->toc, &w->count, part->start + at, size, 0, found, CODEC_PACK, part->shared)) return -1;
+            w->pack_bytes += size;
+        }
+    }
+    part->size = 0;
+    return 0;
+}
+
+static int starts_mapping(const Writer *w, uint64_t address) {
+    size_t low = 0, high = w->mapping_count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (w->mappings[middle] < address) low = middle + 1;
+        else high = middle;
+    }
+    return low < w->mapping_count && w->mappings[low] == address;
+}
+
+// Adds memory first read at `rank`; the part so far is written when this does not belong in it.
+static int part_add(Writer *w, uint64_t start, const uint8_t *bytes, uint32_t size, uint64_t rank, uint8_t shared) {
+    Part *part = &w->part;
+    if (part->size) {
+        uint64_t first = rank < part->first ? rank : part->first, last = rank > part->last ? rank : part->last;
+        int together = part->start + part->size == start && part->shared == shared && size <= PART_MAX - part->size &&
+                       (rank == UINT64_MAX) == (part->first == UINT64_MAX) && last - first < PART_READS &&
+                       !starts_mapping(w, start);
+        if (!together && part_flush(w)) return -1;
+    }
+    if (size > PART_MAX) { // larger than this tool makes them: in pieces, each a part
+        for (uint64_t at = 0; at < size; at += PART_MAX)
+            if (part_add(w, start + at, bytes + at, (uint32_t)(size - at < PART_MAX ? size - at : PART_MAX), rank, shared)) return -1;
+        return 0;
+    }
+    if (!part->size) *part = (Part){.start = start, .first = UINT64_MAX, .shared = shared};
+    memcpy(part->bytes + part->size, bytes, size);
+    part->size += size;
+    if (rank < part->first) part->first = rank;
+    if (rank > part->last) part->last = rank;
+    return 0;
+}
+
+static int by_address(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+// TOC entries by address, so that what is next to each other in memory comes one after the other.
+static int by_entry(const void *a, const void *b) {
+    const uint8_t *x = *(const uint8_t *const *)a, *y = *(const uint8_t *const *)b;
+    if (rd64(x) != rd64(y)) return rd64(x) < rd64(y) ? -1 : 1;
+    return x < y ? -1 : x > y;
+}
+
+static int mapping_add(Writer *w, uint64_t start) {
+    if (w->mapping_count == w->mapping_capacity) {
+        size_t capacity = w->mapping_capacity ? w->mapping_capacity * 2 : 256;
+        uint64_t *mappings = realloc(w->mappings, capacity * sizeof(*mappings));
+        if (!mappings) return -1;
+        w->mappings = mappings;
+        w->mapping_capacity = capacity;
+    }
+    w->mappings[w->mapping_count++] = start;
+    return 0;
+}
+
 static int write_all(int fd, const uint8_t *data, size_t size) {
     size_t done = 0;
     while (done < size) {
@@ -508,7 +653,8 @@ static int write_all(int fd, const uint8_t *data, size_t size) {
 }
 
 static void usage(void) {
-    fprintf(stderr, "usage: snapshot_slim [--rootfs PACK] [--zstd LEVEL] [--order READS] INPUT.snap OUTPUT.snap\n");
+    fprintf(stderr, "usage: snapshot_slim [--rootfs PACK] [--zstd LEVEL] [--order READS] INPUT.snap OUTPUT.snap\n"
+                    "       snapshot_slim --pages [--zstd LEVEL] INPUT.snap TRACED.snap\n");
 }
 
 int main(int argc, char **argv) {
@@ -519,6 +665,7 @@ int main(int argc, char **argv) {
     int zstd_level = 6;
 #endif
     const char *order_path = NULL;
+    int pages = 0;
     const char *in_path = NULL;
     const char *out_path = NULL;
 
@@ -529,6 +676,8 @@ int main(int argc, char **argv) {
             zstd_level = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--order") == 0 && i + 1 < argc) {
             order_path = argv[++i];
+        } else if (strcmp(argv[i], "--pages") == 0) {
+            pages = 1;
         } else if (!in_path) {
             in_path = argv[i];
         } else if (!out_path) {
@@ -538,7 +687,7 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (!in_path || !out_path) {
+    if (!in_path || !out_path || (pages && (order_path || rootfs_path))) {
         usage();
         return 2;
     }
@@ -549,7 +698,6 @@ int main(int argc, char **argv) {
     }
 
     PackIndex pack = {0};
-    const PackIndex no_pack = {0};
     int pfd = -1;
     uint8_t *pmap = NULL;
     uint64_t psize = 0;
@@ -607,18 +755,19 @@ int main(int argc, char **argv) {
     }
 
     Buf out = {0};
-    ColdPool out_pool = {0};
+    static Writer writer; // a part is too large for a stack
+    Writer *w = &writer;
+    w->pack = &pack;
+    w->pages = pages;
     if (buf_put(&out, imap, 16)) return 1;
 
-    Zstd zstd;
-    if (zstd_init(&zstd, zstd_level)) {
+    if (zstd_init(&w->zstd, zstd_level)) {
         fprintf(stderr, "snapshot_slim: no Zstd here (--zstd 0)\n");
         return 1;
     }
+    unsigned tocs = 0;
     uint8_t *raw_buf = NULL;
     size_t raw_cap = 0;
-    Buf packed = {0};
-    uint64_t pack_ref_bytes = 0, unmatched_raw_bytes = 0;
 
     for (uint64_t pos = 16; pos + 16 <= isize;) {
         uint32_t t = rd32(imap + pos);
@@ -629,10 +778,10 @@ int main(int argc, char **argv) {
 
         if (t == SEC_SESSION_COLD_POOL || t == SEC_END) continue; // rewritten at the end
         if (t == 15 /* SNAPSHOT_SESSION_OBJECT */ && fl == 1u /* SNAPSHOT_REQUIRED */ && ln >= 8192) {
-            packed.size = 0;
-            if (buf_put_u64(&packed, ln)) return 1;
-            if (zstd_pack(&zstd, pay, (size_t)ln, &packed) && packed.size < ln) {
-                if (buf_put_section(&out, t, fl | 0x100u, packed.data, packed.size)) return 1;
+            w->packed.size = 0;
+            if (buf_put_u64(&w->packed, ln)) return 1;
+            if (zstd_pack(&w->zstd, pay, (size_t)ln, &w->packed) && w->packed.size < ln) {
+                if (buf_put_section(&out, t, fl | 0x100u, w->packed.data, w->packed.size)) return 1;
                 continue;
             }
         }
@@ -646,6 +795,8 @@ int main(int argc, char **argv) {
         uint64_t msz = ln - 4;
         Buf mbuf = {0};
         if (buf_put_u32(&mbuf, pid) || buf_put(&mbuf, mimg, 16)) return 1;
+        w->mapping_count = 0;
+        w->page = PAGE_SIZE;
 
         for (uint64_t mp = 16; mp + 16 <= msz;) {
             uint32_t st = rd32(mimg + mp);
@@ -655,6 +806,12 @@ int main(int argc, char **argv) {
             mp += 16 + sln;
 
             uint32_t sver = sfl & 0xffffu;
+            if (st == SEC_HEADER && sln >= 6) w->page = rd32(spay + 2); // after the machine
+            if (w->page < PAGE_SIZE || w->page > PART_MAX || w->page & (w->page - 1)) {
+                fprintf(stderr, "snapshot_slim: a guest with pages of %u bytes\n", w->page);
+                return 1;
+            }
+            if (st == SEC_REGION && sln >= 8 && mapping_add(w, rd64(spay))) return 1;
             if (st != SEC_LAZY_TOC || sver != 1 || sln < 4) {
                 if (buf_put_section(&mbuf, st, sfl, spay, sln)) return 1;
                 continue;
@@ -664,12 +821,18 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "snapshot_slim: damaged LAZY_TOC\n");
                 return 1;
             }
-            Buf toc = {0};
-            uint32_t out_cnt = 0;
-            if (buf_put_u32(&toc, 0)) return 1; // placeholder for count
+            ++tocs;
+            if (w->mapping_count) qsort(w->mappings, w->mapping_count, sizeof(*w->mappings), by_address);
+            w->toc.size = 0;
+            w->count = 0;
+            if (buf_put_u32(&w->toc, 0)) return 1; // placeholder for count
 
+            const uint8_t **entries = malloc((cnt ? cnt : 1) * sizeof(*entries));
+            if (!entries) return 1;
+            for (uint32_t i = 0; i < cnt; ++i) entries[i] = spay + 4 + (size_t)i * 26;
+            qsort(entries, cnt, sizeof(*entries), by_entry);
             for (uint32_t i = 0; i < cnt; ++i) {
-                const uint8_t *e = spay + 4 + (size_t)i * 26;
+                const uint8_t *e = entries[i];
                 uint64_t estart = rd64(e);
                 uint32_t eraw = rd32(e + 8);
                 uint32_t ecomp = rd32(e + 12);
@@ -678,8 +841,14 @@ int main(int argc, char **argv) {
                 uint8_t eshared = e[25];
 
                 if (ecodec == CODEC_PACK) {
-                    if (emit_toc_entry(&toc, &out_cnt, estart, eraw, 0, erel, CODEC_PACK, eshared)) return 1;
-                    pack_ref_bytes += eraw;
+                    if (pages) { // a restore reads these from the pack: their use would not be seen
+                        fprintf(stderr, "snapshot_slim: %s refers to a rootfs pack already: --pages is of the snapshot before that\n",
+                                in_path);
+                        return 1;
+                    }
+                    if (part_flush(w) || emit_toc_entry(&w->toc, &w->count, estart, eraw, 0, erel, CODEC_PACK, eshared))
+                        return 1;
+                    w->pack_bytes += eraw;
                     continue;
                 }
                 if (!in_pool || erel > in_pool_size || ecomp > in_pool_size - erel) {
@@ -688,15 +857,12 @@ int main(int argc, char **argv) {
                 }
                 const uint64_t at = (uint64_t)(in_pool - imap) + erel;
                 const uint64_t rank = order.count ? order_rank(&order, at, at + ecomp) : UINT64_MAX;
-                // What is used stays in the pool, where it is read in one stretch: the pack is as scattered as
-                // the pool was.
-                const PackIndex *files = rank == UINT64_MAX ? &pack : &no_pack;
-                if (!files->slots && zstd.level <= 0) { // as it is
+                if (!pages && zstd_level <= 0 && ecodec != CODEC_RAW && (rank != UINT64_MAX || !pack.slots)) { // as it is
                     uint64_t kept = 0;
-                    if (pool_intern(&out_pool, in_pool + erel, ecomp, rank, &kept) ||
-                        emit_toc_entry(&toc, &out_cnt, estart, eraw, ecomp, kept, ecodec, eshared))
+                    if (part_flush(w) || pool_intern(&w->pool, in_pool + erel, ecomp, rank, 0, &kept) ||
+                        emit_toc_entry(&w->toc, &w->count, estart, eraw, ecomp, kept, ecodec, eshared))
                         return 1;
-                    unmatched_raw_bytes += eraw;
+                    w->raw_bytes += eraw;
                     continue;
                 }
                 if (eraw > raw_cap) {
@@ -714,7 +880,7 @@ int main(int argc, char **argv) {
                         return 1;
                     }
                 } else if (ecodec == CODEC_ZSTD) {
-                    if (zstd_unpack(&zstd, in_pool + erel, ecomp, raw_buf, eraw)) {
+                    if (zstd_unpack(&w->zstd, in_pool + erel, ecomp, raw_buf, eraw)) {
                         fprintf(stderr, "snapshot_slim: zstd decode failed\n");
                         return 1;
                     }
@@ -723,69 +889,32 @@ int main(int argc, char **argv) {
                     return 1;
                 }
 
-                // Partition pages into contiguous pack-matched runs vs unmatched runs.
-                uint32_t npages = eraw / PAGE_SIZE;
-                uint32_t p = 0;
-                while (p < npages) {
-                    uint64_t poff = pack_index_find(files, raw_buf + (size_t)p * PAGE_SIZE);
-                    if (poff != UINT64_MAX) {
-                        uint32_t run = 1;
-                        while (p + run < npages &&
-                               poff + (uint64_t)(run + 1) * PAGE_SIZE <= files->size &&
-                               memcmp(files->base + poff + (uint64_t)run * PAGE_SIZE,
-                                      raw_buf + (size_t)(p + run) * PAGE_SIZE, PAGE_SIZE) == 0) {
-                            run++;
-                        }
-                        uint32_t rbytes = run * PAGE_SIZE;
-                        if (emit_toc_entry(&toc, &out_cnt, estart + (uint64_t)p * PAGE_SIZE, rbytes, 0, poff,
-                                           CODEC_PACK, eshared))
-                            return 1;
-                        pack_ref_bytes += rbytes;
-                        p += run;
-                    } else {
-                        uint32_t run = 1;
-                        while (p + run < npages &&
-                               pack_index_find(files, raw_buf + (size_t)(p + run) * PAGE_SIZE) == UINT64_MAX) {
-                            run++;
-                        }
-                        uint32_t rbytes = run * PAGE_SIZE;
-                        const uint8_t *rsrc = raw_buf + (size_t)p * PAGE_SIZE;
-                        unmatched_raw_bytes += rbytes;
-
-                        const uint8_t *store_ptr = rsrc;
-                        uint32_t store_len = rbytes;
-                        uint8_t out_codec = CODEC_RAW;
-                        packed.size = 0;
-                        if (zstd_pack(&zstd, rsrc, rbytes, &packed)) {
-                            store_ptr = packed.data;
-                            store_len = (uint32_t)packed.size;
-                            out_codec = CODEC_ZSTD;
-                        }
-                        uint64_t pool_off = 0;
-                        if (pool_intern(&out_pool, store_ptr, store_len, rank, &pool_off)) return 1;
-                        if (emit_toc_entry(&toc, &out_cnt, estart + (uint64_t)p * PAGE_SIZE, rbytes, store_len,
-                                           pool_off, out_codec, eshared))
-                            return 1;
-                        p += run;
-                    }
-                }
+                if (eraw % w->page || estart % w->page) return 1;
+                for (uint64_t p = 0; pages && p < eraw; p += w->page)
+                    if (store(w, estart + p, raw_buf + p, w->page, UINT64_MAX, eshared)) return 1;
+                if (!pages && part_add(w, estart, raw_buf, eraw, rank, eshared)) return 1;
             }
-            wr32(toc.data, out_cnt);
-            if (buf_put_section(&mbuf, st, sfl, toc.data, toc.size)) return 1;
-            free(toc.data);
+            free(entries);
+            if (part_flush(w)) return 1;
+            wr32(w->toc.data, w->count);
+            if (buf_put_section(&mbuf, st, sfl, w->toc.data, w->toc.size)) return 1;
         }
 
         if (buf_put_section(&out, SEC_SESSION_MEMBER, fl, mbuf.data, mbuf.size)) return 1;
         free(mbuf.data);
     }
 
+    if ((pages || order.count) && !tocs) {
+        fprintf(stderr, "snapshot_slim: %s: no session with a cold pool, so no parts to lay out\n", in_path);
+        return 1;
+    }
     uint64_t used = 0;
-    if (order.count && pool_arrange(&out_pool, &out, &used)) {
+    if (order.count && pool_arrange(&w->pool, &out, &used)) {
         fprintf(stderr, "snapshot_slim: cannot lay the pool out\n");
         return 1;
     }
-    if (out_pool.buf.size > 0) {
-        if (buf_put_section(&out, SEC_SESSION_COLD_POOL, SEC_FLAG_REQUIRED, out_pool.buf.data, out_pool.buf.size))
+    if (w->pool.buf.size > 0) {
+        if (buf_put_section(&out, SEC_SESSION_COLD_POOL, SEC_FLAG_REQUIRED, w->pool.buf.data, w->pool.buf.size))
             return 1;
     }
     if (buf_put_section(&out, SEC_END, 0, NULL, 0)) return 1;
@@ -797,18 +926,20 @@ int main(int argc, char **argv) {
     }
 
     printf("snapshot_slim: %.1f MiB -> %.1f MiB (pack_refs=%.1f MiB raw, cold_pool=%.1f MiB from %.1f MiB raw, zstd=%d)\n",
-           isize / 1048576.0, out.size / 1048576.0, pack_ref_bytes / 1048576.0, out_pool.buf.size / 1048576.0,
-           unmatched_raw_bytes / 1048576.0, zstd_level);
+           isize / 1048576.0, out.size / 1048576.0, w->pack_bytes / 1048576.0, w->pool.buf.size / 1048576.0,
+           w->raw_bytes / 1048576.0, zstd_level);
 
     if (order.count)
         printf("snapshot_slim: of the pool, %.1f MiB are used, by %zu reads, and come first\n", used / 1048576.0, order.count);
     free(order.reads);
-    free(packed.data);
+    free(w->packed.data);
+    free(w->toc.data);
+    free(w->mappings);
     free(raw_buf);
-    zstd_destroy(&zstd);
+    zstd_destroy(&w->zstd);
     free(out.data);
-    free(out_pool.buf.data);
-    free(out_pool.slots);
+    free(w->pool.buf.data);
+    free(w->pool.slots);
     free(pack.slots);
     munmap(imap, isize);
     close(ifd);

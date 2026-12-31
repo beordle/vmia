@@ -112,4 +112,5 @@ void wasm_snapshot_lazy_host_init(WasmSnapshotLazyHost *host, const GuestMemory 
     ops->unarm = wasm_lazy_unarm;
     ops->loaded = wasm_lazy_loaded;
     ops->fatal = wasm_lazy_fatal;
+    ops->lazy_images = 1; // each process has marks of its own, and a page's goes once its bytes are there
 }

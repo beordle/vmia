@@ -1249,6 +1249,26 @@ static int discards(uint64_t advice) {
            advice == MADV_DONTNEED_LOCKED;
 }
 
+// What a lazy restore has not loaded is discarded where the advice discards it: private memory, and of that only
+// anonymous memory by MADV_FREE. A shared object keeps its bytes, and MADV_REMOVE is of shared memory alone.
+static void discard_missing(const GuestMemory *memory, uint64_t start, uint64_t size, uint64_t advice) {
+    if (!memory->lazy || advice == MADV_REMOVE) return;
+    uint64_t end = start + size;
+    const unsigned of = GUEST_SHARED | (advice == MADV_FREE ? GUEST_ANONYMOUS : 0);
+    const unsigned wanted = advice == MADV_FREE ? GUEST_ANONYMOUS : 0;
+    for (const GuestRegion *r = guest_region_overlapping(memory, start, end, NULL); r;
+         r = guest_region_overlapping(memory, start, end, r)) {
+        uint64_t from = r->start.value > start ? r->start.value : start;
+        uint64_t to = r->start.value + r->size < end ? r->start.value + r->size : end;
+        if ((r->permissions & of) == wanted) guest_memory_lazy_drop(memory, from, to - from);
+    }
+    const uint64_t low = memory->stack.start.value, high = low + memory->stack.size;
+    if (memory->stack.size && low < end && high > start) {
+        uint64_t from = low > start ? low : start;
+        guest_memory_lazy_drop(memory, from, (high < end ? high : end) - from);
+    }
+}
+
 int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t advice) {
     uint64_t mask = page_mask(space);
     if ((start & mask) || length > UINT64_MAX - mask) return -LINUX_EINVAL;
@@ -1263,7 +1283,7 @@ int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t ad
         return -LINUX_EINVAL;
     if (discards(advice)) {
         exec_invalidate(space->memory, start, (size_t)size);
-        guest_memory_lazy_drop(space->memory, start, size);
+        discard_missing(space->memory, start, size, advice);
     }
     unsigned flag = advice == MADV_DONTFORK || advice == MADV_DOFORK ? GUEST_DONTFORK :
                     advice == MADV_WIPEONFORK || advice == MADV_KEEPONFORK ? GUEST_WIPEONFORK : 0;

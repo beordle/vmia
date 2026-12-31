@@ -32,6 +32,10 @@ The first public development line. Everything below is new to users of this repo
 - A snapshot can be laid out in the order a restore of it reads it (`runtime/tools/snapshot_slim.c --order`,
   with the order the page gives after `?aot=train`), so that a page that restores it over the network
   reads one stretch from its beginning (`runtime/refactor/43-lazy-snapshot-cos.md`, section 5.2.1).
+  Opened once more page by page (`--pages`), it is laid out by the pages that were touched, so that a
+  restore fetches less (section 5.2.2).
+- On WebAssembly, a lazy restore no longer loads shared mappings of a read-only root's files before the
+  programs run: they come when they are read (section 5.2.3).
 - 32-bit Windows programs under Wine on WebAssembly (Node; the browser page runs the same module): its
   engine runs 32-bit code in 64-bit processes now, as the native one does (`runtime/refactor/37-ir.md`,
   section 6.1), and makes WebAssembly of it, while it runs or ahead of time, as of 64-bit code: about six
@@ -568,6 +572,8 @@ The first public development line. Everything below is new to users of this repo
 
 - WebAssembly: which code is translated while a program runs no longer depends on how soon the shipped
   translations arrive. On a slow first visit the page's shell never had its line editor translated.
+- After a lazy restore, a forked process reads memory that is stored in the root pack or in an earlier snapshot,
+  and `madvise` that is refused, or that is of a shared mapping, no longer loses what was not loaded yet.
 - A session saved in the browser page with a program that draws through the GPU opens on a Mac too. The
   default GPU baseline (`--gpu-caps virgl-es30-bc`) promised programs uniform blocks of 64 KiB, and
   browsers have 16 KiB there: `restore failed (-95): the programs were told of a GPU that can do more

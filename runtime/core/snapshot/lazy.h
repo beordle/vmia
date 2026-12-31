@@ -149,6 +149,10 @@ typedef struct SnapshotLazyOps {
     // Decompresses `src[0..src_len)` into `dst[0..dst_len)`. Returns 0 or negative Linux errno.
     int (*decompress)(void *host, uint8_t codec, const void *src, size_t src_len,
                       void *dst, size_t dst_len);
+    // Whether a missing part of a shared mapping that nobody can write (GUEST_IMAGE_COPY) may stay missing while
+    // the guest runs: whoever reads it, a thread or a forked child, waits for it, and never sees `fill` half done.
+    // Otherwise it is loaded with the rest of the shared memory, before the guest runs.
+    int lazy_images;
 } SnapshotLazyOps;
 
 typedef enum {
@@ -174,7 +178,9 @@ typedef struct SnapshotLazyChunk {
 
 enum { SNAPSHOT_LAZY_MAX_BASES = 8 };
 
+// A source beside the primary one. The pagers of a process and of its forked children share it.
 typedef struct {
+    atomic_uint references;
     char *url;
     char *etag;
     SnapshotSource source;
@@ -249,7 +255,7 @@ typedef struct SnapshotLazy {
     const SnapshotBudgetPolicy *budget;     // optional pluggable RSS/byte budget policy
     char *primary_url;                      // optional remote URL of source_index 0 (for an incremental save)
     char *primary_etag;                     // optional ETag of source_index 0
-    SnapshotLazyBaseSource bases[SNAPSHOT_LAZY_MAX_BASES];
+    SnapshotLazyBaseSource *bases[SNAPSHOT_LAZY_MAX_BASES];
     unsigned base_count;
     void (*on_drained)(void *context); // optional callback fired once when missing_count reaches 0
     void *on_drained_ctx;
@@ -262,7 +268,8 @@ typedef struct SnapshotLazy {
 int snapshot_lazy_set_primary_ref(SnapshotLazy *lazy, const char *url, const char *etag);
 
 // Adds an external base SnapshotSource (from SNAPSHOT_BASE_REF) and returns its source_index (1..N)
-// or a negative Linux errno. `close(handle)` is called in snapshot_lazy_destroy() when non-NULL.
+// or a negative Linux errno. `close(handle)`, when non-NULL, is called once this pager
+// and those forked from it are destroyed.
 int snapshot_lazy_add_base(SnapshotLazy *lazy, const char *url, const char *etag,
                            const SnapshotSource *source, void *handle, void (*close)(void *handle));
 // The same of a source that is no snapshot, but this instance's own, under `name`.
