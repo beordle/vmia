@@ -341,6 +341,7 @@ static int apply_file(CloudfsImage *image, Reader *in) {
         // A pack that is gone held only blocks that later indexes replace (cloudfs_image_count sees to it).
         if (of && (offset > of->ref.size || (uint64_t)count * CLOUDFS_BLOCK > of->ref.size - offset)) return -LINUX_EIO;
         if (first + count > file->block_count && (error = resize(file, first + count))) return error;
+        if (count && !file->places) return -LINUX_EIO;
         for (uint32_t i = 0; i < count; ++i)
             file->places[first + i] = pack ? (CloudfsPlace){pack, offset + (uint64_t)i * CLOUDFS_BLOCK,
                                                             load64(checksums + (size_t)i * 8)}
