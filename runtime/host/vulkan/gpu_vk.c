@@ -9649,6 +9649,15 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             .imageExtent = {bt.width, bt.height, bt.depth ? bt.depth : 1u},
                         };
                         c->cmd_copy_img_to_buf(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, db->buf, 1, &bic);
+                        if (c->cmd_barrier) {
+                            VkMemoryBarrier mb = {
+                                .sType = 46u,
+                                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                            };
+                            c->cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                           0, 1, &mb, 0, NULL, 0, NULL);
+                        }
                         vk_transition_image(c, cb, st, prev_layout ? prev_layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                         int dup = 0;
                         for (uint32_t bi = 0; bi < blit_out_n; ++bi) if (blit_out_bufs[bi] == db) dup = 1;
