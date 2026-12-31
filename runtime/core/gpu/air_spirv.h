@@ -175,6 +175,9 @@ typedef enum {
     AIR_BIND_RENDER_TARGET_ARRAY_INDEX = 34,
     AIR_BIND_VIEWPORT_ARRAY_INDEX = 35,
     AIR_BIND_AMP_ID = 36,
+    AIR_BIND_POSITION_IN_PATCH = 37,
+    AIR_BIND_PATCH_ID = 38,
+    AIR_BIND_PATCH_CP_INPUT = 39,
 } AirBindingKind;
 
 typedef struct {
@@ -259,6 +262,10 @@ typedef struct {
     uint32_t air_intrinsic_count;
     uint32_t llvm_intrinsic_count;
     uint8_t early_fragment_tests;
+    uint8_t patch_type;              // 0 = none, 1 = triangle, 2 = quad (from !air.patch)
+    uint8_t patch_cp_count;          // control points per patch (from !air.patch_control_point)
+    uint8_t patch_cp_attr_count;     // number of [[stage_in]] patch_control_point<T> attributes
+    uint8_t patch_cp_attr_locs[16];  // ordered Metal [[attribute(loc)]] for patch_control_point<T> fields
 } AirBcModule;
 
 // Decode a single LLVM Bitcode module (raw BC\xc0\xde or 0x0B17C0DE wrapper).
@@ -380,6 +387,10 @@ typedef struct {
     uint8_t frag_color_out_mask;       // bit c (0..3) => fragment shader declares color output Location c
     uint8_t dref_sampler_mask;         // bit s (0..7) => sampler slot s is used with OpImage*Dref* depth compare
     uint8_t has_vp_idx_out;            // 1 => vertex shader writes [[viewport_array_index]]
+    uint8_t patch_type;                // 0 = none, 1 = triangle, 2 = quad
+    uint8_t patch_cp_count;            // control points per patch
+    uint8_t patch_cp_attr_count;       // number of [[stage_in]] patch_control_point<T> attributes
+    uint8_t patch_cp_attr_locs[16];    // Metal [[attribute(loc)]] for each field in order
 } AirSpirvModule;
 
 // Pitfall 3: Unified varying location assignment shared by Route A and Route B.

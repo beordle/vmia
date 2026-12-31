@@ -514,9 +514,26 @@ static uint32_t lower_add_type(LlvmLowerCtx *lc, LLVMTypeRef ty) {
         break;
     case LLVM_TK_STRUCT: {
         at->kind = AIR_TY_STRUCT;
-        if (g_llvm.count_struct_elems) at->count = g_llvm.count_struct_elems(ty);
+        uint32_t nf = g_llvm.count_struct_elems ? g_llvm.count_struct_elems(ty) : 0u;
+        at->count = nf;
         const char *sn = g_llvm.struct_name(ty);
         if (sn && sn[0]) at->name = air_llvm_strdup(sn, strlen(sn));
+        if (nf > 0u && nf <= 16u && g_llvm.struct_elem_at) {
+            uint32_t subs[16];
+            int ok = 1;
+            for (uint32_t fi = 0u; fi < nf; ++fi) {
+                LLVMTypeRef ft = g_llvm.struct_elem_at(ty, fi);
+                if (!ft || g_llvm.type_kind(ft) == LLVM_TK_STRUCT) { ok = 0; break; }
+                subs[fi] = lower_add_type(lc, ft);
+            }
+            if (ok) {
+                uint32_t *arr = malloc(nf * sizeof(uint32_t));
+                if (arr) {
+                    memcpy(arr, subs, nf * sizeof(uint32_t));
+                    m->types[idx].subtypes = arr;
+                }
+            }
+        }
         break;
     }
     case LLVM_TK_FUNC: at->kind = AIR_TY_FUNC; break;
@@ -1075,6 +1092,28 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.kind = AIR_BIND_BASE_VERTEX; has_kind = 1;
         } else if (slen == 20 && memcmp(s, "air.amplification_id", 20) == 0) {
             desc.kind = AIR_BIND_AMP_ID; has_kind = 1;
+        } else if (slen == 21 && memcmp(s, "air.position_in_patch", 21) == 0) {
+            desc.kind = AIR_BIND_POSITION_IN_PATCH; has_kind = 1;
+        } else if (slen == 12 && memcmp(s, "air.patch_id", 12) == 0) {
+            desc.kind = AIR_BIND_PATCH_ID; has_kind = 1;
+        } else if (slen == 29 && memcmp(s, "air.patch_control_point_input", 29) == 0) {
+            desc.kind = AIR_BIND_PATCH_CP_INPUT; has_kind = 1;
+            for (unsigned j = i + 1; j < n; ++j) {
+                if (!ops[j] || g_llvm.is_const(ops[j])) continue;
+                unsigned sl2 = 0;
+                if (g_llvm.md_string(ops[j], &sl2)) continue;
+                unsigned sn = g_llvm.md_node_num(ops[j]);
+                if (sn >= 2 && sn <= 32) {
+                    LLVMValueRef sops[32];
+                    g_llvm.md_node_ops(ops[j], sops);
+                    unsigned klen = 0;
+                    const char *ks = sops[0] ? g_llvm.md_string(sops[0], &klen) : NULL;
+                    if (ks && klen == 18 && memcmp(ks, "air.location_index", 18) == 0 &&
+                        sops[1] && g_llvm.is_const(sops[1]) && m->patch_cp_attr_count < 16u) {
+                        m->patch_cp_attr_locs[m->patch_cp_attr_count++] = (uint8_t)g_llvm.const_int_zext(sops[1]);
+                    }
+                }
+            }
         } else if (slen == 27 && memcmp(s, "air.thread_position_in_grid", 27) == 0) {
             desc.kind = AIR_BIND_GLOBAL_INVOCATION_ID; has_kind = 1;
         } else if (slen == 34 && memcmp(s, "air.thread_position_in_threadgroup", 34) == 0) {
@@ -1161,12 +1200,12 @@ static void lower_parse_named_md(AirBcModule *m, LLVMModuleRef lmod, const char 
                 for (unsigned j = 0; j < in; ++j) lower_parse_air_md_node(m, ins[j], 0, is_frag, UINT32_MAX);
             }
         }
-        if (is_frag && g_llvm.md_string) {
+        if (g_llvm.md_string) {
             for (unsigned k = 3; k < en; ++k) {
                 if (!eops[k] || g_llvm.is_const(eops[k])) continue;
                 unsigned slen = 0;
                 const char *s = g_llvm.md_string(eops[k], &slen);
-                if (s && slen == 20 && memcmp(s, "early_fragment_tests", 20) == 0) {
+                if (is_frag && s && slen == 20 && memcmp(s, "early_fragment_tests", 20) == 0) {
                     m->early_fragment_tests = 1;
                 } else if (!s) {
                     unsigned sn = g_llvm.md_node_num(eops[k]);
@@ -1177,8 +1216,16 @@ static void lower_parse_named_md(AirBcModule *m, LLVMModuleRef lmod, const char 
                             if (!sops[j] || g_llvm.is_const(sops[j])) continue;
                             unsigned sslen = 0;
                             const char *ss = g_llvm.md_string(sops[j], &sslen);
-                            if (ss && sslen == 20 && memcmp(ss, "early_fragment_tests", 20) == 0) {
+                            if (is_frag && ss && sslen == 20 && memcmp(ss, "early_fragment_tests", 20) == 0) {
                                 m->early_fragment_tests = 1;
+                            } else if (!is_frag && ss && sslen == 9 && memcmp(ss, "air.patch", 9) == 0 && j + 1 < sn && sops[j + 1]) {
+                                unsigned plen = 0;
+                                const char *ps = g_llvm.md_string(sops[j + 1], &plen);
+                                if (ps && plen == 8 && memcmp(ps, "triangle", 8) == 0) m->patch_type = 1u;
+                                else if (ps && plen == 4 && memcmp(ps, "quad", 4) == 0) m->patch_type = 2u;
+                            } else if (!is_frag && ss && sslen == 23 && memcmp(ss, "air.patch_control_point", 23) == 0 &&
+                                       j + 1 < sn && sops[j + 1] && g_llvm.is_const(sops[j + 1])) {
+                                m->patch_cp_count = (uint8_t)g_llvm.const_int_zext(sops[j + 1]);
                             }
                         }
                     }
