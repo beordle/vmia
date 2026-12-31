@@ -496,8 +496,10 @@ static int webs_build(Ctx *c) {
         for (uint32_t i = 0; i < c->f->nblocks; ++i)
             for (uint32_t k = 0; k < c->f->blocks[i]->nops; ++k)
                 if (c->f->blocks[i]->ops[k].op == IR_PUT && ssa->live[ssa->base[i] + k]) count[c->web[ssa->base[i] + k]]++;
-        // What a call leaves is written only for its result's register: what else it changes is
-        // no statement, and no writer here. (What a helper leaves, inside a block, counts.)
+        // What a call leaves is a writer for its result's register, and for any other register
+        // whose value after the call is needed: a variable that may hold such a value is no copy
+        // of another, whether or not reading_left() says the value (`rc_left`). What else it changes is no statement, and no
+        // writer here. (What a helper leaves, inside a block, counts.)
         for (size_t k = 0; k < ssa->ndefs; ++k) {
             const RcDef *d = &ssa->defs[k];
             if (d->kind != RC_DEF_AFTER || (before[k] != RC_NO_VALUE && rc_stack_carried(c->stack, c->fi, d))) continue;
@@ -507,7 +509,8 @@ static int webs_build(Ctx *c) {
             if (d->op == c->f->blocks[d->block]->nops) {
                 for (uint32_t i = 0; i < d->block; ++i) rc_stack_leave(c->stack, c->fi, i, &site, &leave);
                 if (rc_stack_leave(c->stack, c->fi, d->block, &site, &leave))
-                    written = vs->slots[d->slot].offset == (leave.callee != RC_NO_FUNC ? result_of(c, &c->stack->funcs[leave.callee]) : result);
+                    written = ssa->live[nops + k] ||
+                              vs->slots[d->slot].offset == (leave.callee != RC_NO_FUNC ? result_of(c, &c->stack->funcs[leave.callee]) : result);
             }
             count[c->web[nops + k]] += (uint32_t)written;
         }
@@ -1493,6 +1496,49 @@ void rc_emit_c_reading_run(FILE *out, const RcStack *st, const RcTypes *types, c
     fputs("const uint32_t rc_reading_passing[] = {", out);
     for (size_t i = 0; i < st->passing; ++i) fprintf(out, "%s%" PRIu32, i ? ", " : "", st->order[i]);
     fprintf(out, "%s};\nconst size_t rc_reading_passing_count = %zu;\n", st->passing ? "" : "0", st->passing);
+    // The registers no function of the program writes (the thread's own address, for one): whatever
+    // runs of the program, they are what they were when the first function was entered.
+    size_t nall = 0, ncalls = 0, call_cap = 0;
+    for (size_t fi = 0; fi < p->nfuncs; ++fi) nall += st->v->funcs[fi].slots.n;
+    RcSlot *all = calloc(nall + 1, sizeof *all);
+    const IrOp **calls = NULL;
+    int failed = !all;
+    nall = 0;
+    for (size_t fi = 0; !failed && fi < p->nfuncs; ++fi) {
+        const RcSlots *sl = &st->v->funcs[fi].slots;
+        for (size_t t = 0; t < sl->n; ++t) {
+            size_t k = 0;
+            while (k < nall && (all[k].offset != sl->slots[t].offset || all[k].bytes != sl->slots[t].bytes)) k++;
+            if (k == nall) all[nall] = sl->slots[t], all[nall++].local = 0; // local: written by somebody
+        }
+    }
+    for (size_t fi = 0; !failed && fi < p->nfuncs; ++fi)
+        for (size_t bi = 0; !failed && bi < p->funcs[fi]->nblocks; ++bi) {
+            const IrBlock *b = p->funcs[fi]->blocks[bi];
+            for (uint32_t k = 0; k < b->nops; ++k) {
+                const IrOp *op = &b->ops[k];
+                if (op->op == IR_PUT) {
+                    uint32_t from = (uint32_t)op->imm, to = from + ir_type_bytes((IrType)op->sty);
+                    for (size_t t = 0; t < nall; ++t) all[t].local |= all[t].offset < to && from < all[t].offset + all[t].bytes;
+                } else if (op->op == IR_CALL || op->op == IR_CALL_IF || op->op == IR_LOAD_STATE) {
+                    if (ncalls == call_cap) {
+                        call_cap = call_cap ? 2 * call_cap : 256;
+                        const IrOp **grown = realloc(calls, call_cap * sizeof *grown);
+                        if (!grown) { failed = 1; break; }
+                        calls = grown;
+                    }
+                    calls[ncalls++] = op;
+                }
+            }
+        }
+    for (size_t t = 0; !failed && t < nall; ++t)
+        for (size_t k = 0; !all[t].local && k < ncalls; ++k) all[t].local = rc_slot_written_by(&all[t], calls[k]) != 0;
+    fputs("const uint32_t rc_reading_unwritten[] = {", out);
+    size_t unwritten = 0;
+    for (size_t t = 0; !failed && t < nall; ++t)
+        if (!all[t].local) fprintf(out, "%s%" PRIu32, unwritten++ ? ", " : "", all[t].offset);
+    fprintf(out, "%s};\nconst size_t rc_reading_unwritten_count = %zu;\n", unwritten ? "" : "0", unwritten);
+    free(all), free(calls);
 }
 
 void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *types, const RcRecords *records, const RcGlobals *globals) {
@@ -1761,9 +1807,10 @@ static void reading_left(const Ctx *c, uint32_t result) {
         if (hidden(c, s) || (c->framed && c->alias && c->alias[c->web_slot[web]])) continue;
         // A variable that also has a value of the function's own (it writes it, or it is as it was
         // entered) is said here only where this very value is read (a GET reads it, or a block ends
-        // with it there): where the paths have met, the code knows which it came by, and saying it
-        // after every call it is dead after says nothing. One that only ever holds what calls left
-        // is said after each of them.
+        // with it there): saying it after every call it is not read after says nothing. One that
+        // only ever holds what calls left is said after each of them. (Where such a value is
+        // needed only through a meeting of paths it is not said, and the variable has no value on
+        // that path: 63-recompiler.md, section 0.57.)
         size_t own = 0;
         for (RcValue x = 0; x < nops + ssa->ndefs && !own; ++x) {
             if (c->web[x] != web) continue;

@@ -4,6 +4,7 @@
 #include "recompiler/reading.h"
 
 #include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 
 static unsigned char entered[1 << 16]; // the state the function was entered with
@@ -11,11 +12,39 @@ static RcEnv no_env;
 static uint64_t sp_entered, poison;
 static uint32_t sp_at;
 static int poisoned;
+static char first[96]; // the first thing read that nobody keeps
 static void (*needed)(const char *what);
+static const RcReadingRun *functions;
+static size_t nfunctions, npassing, nunwritten;
+static const uint32_t *passing_at, *unwritten_at;
+void rc_reading_functions(const RcReadingRun *table, size_t n, const uint32_t *passing, size_t count, const uint32_t *unwritten, size_t nu) {
+    functions = table, nfunctions = n, passing_at = passing, npassing = count, unwritten_at = unwritten, nunwritten = nu;
+}
+// A register no function of the program writes is, in a function called by another, what it was
+// when the first one was entered.
+static int unwritten(uint32_t offset) {
+    for (size_t i = 0; i < nunwritten; ++i)
+        if (unwritten_at[i] == offset) return 1;
+    return 0;
+}
 // How many functions of the reading form are running: 1 in the one that was called from the state.
 // The library is built with -finstrument-functions, which calls these two around every function.
 static int depth;
-void __cyg_profile_func_enter(void *fn, void *site) { (void)fn, (void)site, depth++; }
+// A function called by another has no stack pointer it was entered with: nobody keeps the
+// machine's stack between the reading form's functions. Where its text needs one (a frame that
+// is not known whole), each depth of calls has a stack of its own, deeper ones lower, with room
+// above where it was entered for the caller's side. What it holds before the function writes it
+// (the return address, words passed on the stack, cells never written) is kept nowhere either:
+// it is the chosen value, and the call is run twice.
+enum { DEPTHS = 48, STACK_BYTES = 1 << 15, STACK_ABOVE = 1 << 12 };
+static _Alignas(16) unsigned char stacks[DEPTHS][STACK_BYTES];
+static unsigned char fresh[DEPTHS + 2];
+static void *last; // the function entered last
+void *rc_reading_last(void) { return last; }
+void __cyg_profile_func_enter(void *fn, void *site) {
+    (void)site, last = fn;
+    if (++depth <= DEPTHS) fresh[depth] = 1;
+}
 void __cyg_profile_func_exit(void *fn, void *site) { (void)fn, (void)site, depth--; }
 
 unsigned char *const st = entered;
@@ -26,29 +55,49 @@ void rc_reading_enter(const unsigned char *state, size_t size, uint32_t sp_offse
     memset(&no_env, 0, sizeof no_env);
     sp_at = sp_offset;
     sp_entered = rc_run_u64(state, sp_offset);
-    poison = other, poisoned = 0;
+    poison = other, poisoned = 0, first[0] = 0;
     depth = 0;
     needed = needs;
 }
 
 // Only the function called from the state has the state it was entered with. A function it calls
-// was entered with what is kept nowhere: where its stack pointer was is needed and not there; any
+// was entered with what is kept nowhere: its stack pointer is that of its own stack above; any
 // other register reads as the value the caller chose, and the caller runs the call again with
 // another to see whether what is read so matters (rc_reading_poisoned).
 int rc_reading_poisoned(void) { return poisoned; }
+const char *rc_reading_first(void) { return first; }
+static void nobodys(const char *what, const char *name, uint64_t n) {
+    if (!poisoned) name ? snprintf(first, sizeof first, "%s %s, %d deep", what, name, depth) : snprintf(first, sizeof first, "%s %#llx, %d deep", what, (unsigned long long)n, depth);
+    poisoned = 1;
+}
+void rc_reading_stacks(uint64_t *from, uint64_t *to) {
+    *from = (uint64_t)(uintptr_t)stacks, *to = *from + sizeof stacks;
+}
+// Where the stack pointer of the function running at this depth was when it was entered.
+static uint64_t stack_entered(void) {
+    if (depth > DEPTHS) needed("calls deeper than the stacks kept for them");
+    unsigned char *mine = stacks[DEPTHS - depth];
+    if (fresh[depth]) {
+        for (size_t o = 0; o < STACK_BYTES; o += 8) memcpy(mine + o, &poison, 8);
+        fresh[depth] = 0;
+    }
+    nobodys("the stack of a called function", "", 0);
+    return (uint64_t)(uintptr_t)(mine + STACK_BYTES - STACK_ABOVE + 8); // as a call leaves it
+}
 uint64_t rc_frame(int64_t plus) {
-    if (depth > 1) needed("the stack pointer as a called function was entered with it");
-    return sp_entered + (uint64_t)plus;
+    if (depth <= 1) return sp_entered + (uint64_t)plus;
+    if (plus < -(int64_t)(STACK_BYTES - STACK_ABOVE - 64) || plus > STACK_ABOVE - 64) needed("more of a called function's stack than is kept for it");
+    return stack_entered() + (uint64_t)plus;
 }
 uint64_t rc_entry_u64(uint32_t offset) {
-    if (depth <= 1) return rc_run_u64(entered, offset);
-    if (offset == sp_at) needed("the stack pointer as a called function was entered with it");
-    poisoned = 1;
+    if (depth <= 1 || unwritten(offset)) return rc_run_u64(entered, offset);
+    if (offset == sp_at) return stack_entered();
+    nobodys("as entered, the register at", NULL, offset);
     return poison;
 }
 IrV128 rc_entry_v128(uint32_t offset) {
-    if (depth <= 1) return rc_run_v128(entered, offset);
-    poisoned = 1;
+    if (depth <= 1 || unwritten(offset)) return rc_run_v128(entered, offset);
+    nobodys("as entered, the register at", NULL, offset);
     return (IrV128){poison, poison};
 }
 
@@ -58,21 +107,15 @@ IrV128 rc_entry_v128(uint32_t offset) {
 // where the stack pointer is after such a call is needed and not there.
 uint64_t rc_left_u64(const char *name) {
     if (!strcmp(name, "rsp")) needed("where a call left the stack pointer");
-    poisoned = 1;
+    nobodys("as a call left it,", name, 0);
     return poison;
 }
-IrV128 rc_left_v128(const char *name) { return (void)name, poisoned = 1, (IrV128){poison, poison}; }
+IrV128 rc_left_v128(const char *name) { return nobodys("as a call left it,", name, 0), (IrV128){poison, poison}; }
 
 // A call by address is a call of the function of the reading form at that address, with the
 // arguments in the registers arguments are passed in. What the function takes besides (a register
 // past the arguments given, one arguments are not passed in, the stack) is kept nowhere, like a
 // register a called function reads as entered: it is the chosen value, and the call is run twice.
-static const RcReadingRun *functions;
-static size_t nfunctions, npassing;
-static const uint32_t *passing_at;
-void rc_reading_functions(const RcReadingRun *table, size_t n, const uint32_t *passing, size_t count) {
-    functions = table, nfunctions = n, passing_at = passing, npassing = count;
-}
 uint64_t rc_call_n(uint64_t pc, unsigned n, ...) {
     static size_t last;
     size_t i = last < nfunctions && functions[last].entry == pc ? last : 0;
@@ -89,10 +132,10 @@ uint64_t rc_call_n(uint64_t pc, unsigned n, ...) {
     }
     va_end(args);
     uint64_t given = n >= 32 ? ~UINT64_C(0) : (UINT64_C(1) << n) - 1;
-    if (f->others || (f->passing & ~given)) poisoned = 1;
+    if (f->others || (f->passing & ~given)) nobodys("an argument not given to the function called by address", NULL, pc);
     unsigned char result[16];
     memcpy(result, &poison, 8), memcpy(result + 8, &poison, 8);
-    if (!f->bytes) poisoned = 1; // it gives nothing: what the caller reads of it is not there
+    if (!f->bytes) nobodys("the result of a function called by address that gives none,", NULL, pc);
     f->run(state, result);
     uint64_t r;
     memcpy(&r, result, 8);

@@ -554,7 +554,11 @@ static void run_compiled(const RcEmitted *f, RcEnv *env, uint64_t limit, uint32_
 static sigjmp_buf trial_out;
 static volatile sig_atomic_t trial_armed;
 
-static void trial_broke(int sig) {
+static volatile int trial_signal;
+static void *volatile trial_address; // of the failed access, or of the instruction
+static void trial_broke(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    trial_signal = sig, trial_address = info ? info->si_addr : NULL;
     if (trial_armed) siglongjmp(trial_out, 1);
     signal(sig, SIG_DFL);
     raise(sig);
@@ -563,7 +567,7 @@ static void trial_broke(int sig) {
 static void trial_watch(void) {
     static char stack[1 << 16];
     stack_t alt = {.ss_sp = stack, .ss_size = sizeof stack};
-    struct sigaction sa = {.sa_handler = trial_broke, .sa_flags = SA_ONSTACK | SA_NODEFER};
+    struct sigaction sa = {.sa_sigaction = trial_broke, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER};
     const int signals[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGALRM};
     sigaltstack(&alt, NULL);
     for (size_t i = 0; i < sizeof signals / sizeof *signals; ++i) sigaction(signals[i], &sa, NULL);
@@ -814,7 +818,8 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
     // interpreter has an address of its own frames (below where the caller's begin), is the same
     // thing said in the other's addresses, not a difference.
     volatile char here = 0;
-    uint64_t host1 = (uint64_t)(uintptr_t)&here, host0 = host1 - READ_HOST_STACK;
+    uint64_t host1 = (uint64_t)(uintptr_t)&here, host0 = host1 - READ_HOST_STACK, kept0, kept1;
+    rc_reading_stacks(&kept0, &kept1);
     int broke = read_run(r, &cpu0, RC_POISON, result);
     if (broke != 2 && rc_reading_poisoned()) {
         // A function it called read a register as it was entered with it: again with another
@@ -823,7 +828,11 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
         if (!mine) die("out of memory", total);
         copy_out(mine, rg, n);
         copy_in(before, rg, n);
-        int broke2 = read_run(r, &cpu0, ~RC_POISON, result2), depends = broke || broke2 || memcmp(result, result2, sizeof result) != 0;
+        int broke2 = read_run(r, &cpu0, ~RC_POISON, result2), depends = broke || broke2 || memcmp(result, result2, r->bytes) != 0;
+        const char *in = broke ? "whether it runs at all: with the one value it fails in the host"
+                         : broke2 == 2 ? read_needs
+                         : broke2 ? "whether it runs at all: with the other value it fails in the host"
+                         : depends ? "its result" : "what it stores";
         const unsigned char *q = mine;
         for (size_t i = 0; i < n && !depends; q += rg[i].size, ++i)
             for (uint64_t o = 0; o < rg[i].size && !depends; ++o)
@@ -831,6 +840,10 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
         free(mine);
         n_read_twice++;
         if (depends) broke = 2, read_needs = "a register nobody keeps: as a called function was entered with it, or as a call left it";
+        Dl_info where = {0};
+        const char *last_name = dladdr(rc_reading_last(), &where) && where.dli_sname ? where.dli_sname : "?";
+        if (depends && !read_gave_up[ri])
+            fprintf(stderr, "rc_guest: the reading form of %#" PRIx64 " depends on what nobody keeps (%s; last in %s): %s\n", r->entry, in, last_name, rc_reading_first());
     }
     const char *what = NULL;
     uint64_t where = 0, had = 0, wanted = 0; // the 8 bytes around the first difference
@@ -850,7 +863,7 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
     } else if (r->bytes && memcmp(result, (const unsigned char *)&cpu1 + r->result, r->bytes)) {
         uint64_t ours, theirs;
         memcpy(&ours, result, 8), memcpy(&theirs, (const unsigned char *)&cpu1 + r->result, 8);
-        if (r->bytes == 8 && ours >= host0 && ours < host1 && theirs >= STACK && theirs < dead) n_read_addresses++;
+        if (r->bytes == 8 && ((ours >= host0 && ours < host1) || (ours >= kept0 && ours < kept1)) && theirs >= STACK && theirs < dead) n_read_addresses++;
         else what = "its result", had = ours, wanted = theirs;
     }
     if (!broke && !what) {
@@ -863,7 +876,7 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
                 uint64_t ours, theirs, word = at & ~UINT64_C(7);
                 if (word >= rg[i].at && word + 8 <= rg[i].at + rg[i].size) {
                     memcpy(&ours, (const void *)(uintptr_t)word, 8), memcpy(&theirs, p + (word - rg[i].at), 8);
-                    if (ours >= host0 && ours < host1 && theirs >= STACK && theirs < dead) {
+                    if (((ours >= host0 && ours < host1) || (ours >= kept0 && ours < kept1)) && theirs >= STACK && theirs < dead) {
                         n_read_addresses++;
                         o = word + 7 - rg[i].at;
                         continue;
@@ -1828,8 +1841,10 @@ int main(int argc, char **argv) {
         reading_count = *count;
         const uint32_t *passing = dlsym(lib, "rc_reading_passing");
         const size_t *npassing = dlsym(lib, "rc_reading_passing_count");
-        if (!passing || !npassing) die("the reading form's library does not say where arguments are passed", 0);
-        rc_reading_functions(reading, reading_count, passing, *npassing);
+        const uint32_t *unwritten = dlsym(lib, "rc_reading_unwritten");
+        const size_t *nunwritten = dlsym(lib, "rc_reading_unwritten_count");
+        if (!passing || !npassing || !unwritten || !nunwritten) die("the reading form's library does not say where arguments are passed", 0);
+        rc_reading_functions(reading, reading_count, passing, *npassing, unwritten, *nunwritten);
         reading_of = calloc((size_t)(text1 - text0), sizeof *reading_of);
         read_times = calloc(reading_count + 1, sizeof *read_times);
         read_same = calloc(reading_count + 1, 1), read_gave_up = calloc(reading_count + 1, 1);

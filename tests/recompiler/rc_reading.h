@@ -16,10 +16,18 @@
 // says after a run whether any was read.
 void rc_reading_enter(const unsigned char *state, size_t size, uint32_t sp_offset, uint64_t other, void (*needs)(const char *what));
 int rc_reading_poisoned(void);
+void *rc_reading_last(void); // the function of the reading form entered last: where a run failed, or near it
+const char *rc_reading_first(void); // the first such read of the last run, in words
+
+// Where the stacks of called functions are (rc_reading.c): an address in them that the reading
+// form stores outside a frame is an address of a frame.
+void rc_reading_stacks(uint64_t *from, uint64_t *to);
 
 // The functions of the reading form (its table), so that a call by address finds the one called,
 // and where in a state the registers arguments are passed in are, in their order.
 struct RcReadingRun;
-void rc_reading_functions(const struct RcReadingRun *table, size_t n, const uint32_t *passing, size_t count);
+// `unwritten`: where the registers no function of the program writes are.
+void rc_reading_functions(const struct RcReadingRun *table, size_t n, const uint32_t *passing, size_t count, const uint32_t *unwritten,
+                          size_t nunwritten);
 
 #endif

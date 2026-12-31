@@ -188,8 +188,16 @@ u64 gives_up(u64 v);
 // frame is known whole.
 u64 loops_back(u64 v);
 u64 kept_over(u64 v);
+// left_over keeps its second parameter in r14 over a call by address, then reads rdx where two
+// paths meet: on one it is that parameter again, on the other what the call left there. The
+// variable of rdx is not the parameter's: what a call left is no copy of anything.
+u64 left_over(u64 v, u64 q, void *f);
+u64 leaves_two(u64 v);
 u64 handed_to(void *f, u64 v, u64 three);
 __asm__(".text\n.globl handed_on\nhanded_on:\n sub $8, %rsp\n mov $3, %edx\n call *%rdi\n add $8, %rsp\n ret\n"
+        ".globl left_over\nleft_over:\n push %r14\n mov %rsi, %r14\n call *%rdx\n test $1, %al\n je 1f\n mov %r14, %rdx\n"
+        "1:\n lea (%rax,%rdx), %rdi\n call jumped_to\n add %r14, %rax\n pop %r14\n ret\n"
+        ".globl leaves_two\nleaves_two:\n lea 1(%rdi), %rax\n lea (%rdi,%rdi,2), %rdx\n ret\n"
         ".globl handed_to\nhanded_to:\n lea (%rdx,%rsi,2), %rax\n ret\n"
         ".globl handed_in\nhanded_in:\n sub $24, %rsp\n mov %rsi, 8(%rsp)\n lea 8(%rsp), %rdi\n call handed_read\n add $24, %rsp\n ret\n"
         "handed_read:\n mov (%rdi), %rax\n add %rax, %rax\n ret\n"
@@ -228,7 +236,7 @@ NI u32 round_(u8 *p, u64 n, u32 s) {
     used = 0;
     Node *t = 0;
     for (u32 i = 0; i < 300; i++) t = insert(t, (u32)(p[i * 7] << 8 | p[i * 7 + 1]) & 2047);
-    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h) + spread(h, s) + real(h, s) + relink(h ^ s) + (u32)handed_on(handed_to, h) + (u32)handed_in(h, s) + (u32)jumped_to(s) + (u32)jumps_on(h, s) + (u32)jumps_only(h) + (u32)clears_vector(s) + (u32)gives_up(h | 1) + (u32)loops_back(s | 1) + (u32)kept_over(h);
+    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h) + spread(h, s) + real(h, s) + relink(h ^ s) + (u32)handed_on(handed_to, h) + (u32)handed_in(h, s) + (u32)jumped_to(s) + (u32)jumps_on(h, s) + (u32)jumps_only(h) + (u32)clears_vector(s) + (u32)gives_up(h | 1) + (u32)loops_back(s | 1) + (u32)kept_over(h) + (u32)left_over(h, s, leaves_two);
 }
 
 NI void print(u32 k, u32 v) {
