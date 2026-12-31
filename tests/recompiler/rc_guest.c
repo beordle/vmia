@@ -1371,8 +1371,8 @@ int main(int argc, char **argv) {
     }
     uint32_t compare_runs = 0;
     int first;
-    if (argc >= 5 && !strcmp(argv[1], "emit") && argv[2][0] >= '0' && argv[2][0] <= '9' && !argv[2][1]) {
-        emit_level = (RcLevel)(argv[2][0] - '0');
+    if (argc >= 5 && !strcmp(argv[1], "emit") && argv[2][0] >= '0' && argv[2][0] <= '9' && strlen(argv[2]) <= 2 && strtoul(argv[2], NULL, 10) <= RC_LEVEL_NAMES) {
+        emit_level = (RcLevel)strtoul(argv[2], NULL, 10);
         emit_path = argv[3];
         first = 4;
     } else if (argc >= 5 && (!strcmp(argv[1], "run") || !strcmp(argv[1], "run-nocalls"))) {

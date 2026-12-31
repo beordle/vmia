@@ -63,7 +63,7 @@ printf '%s\n' 'void f(void) {' '    if (!(a)) {' '        x = 1;' '        if (b
 # Each level (recompiler/emit_c.h): the registers in the state, in C variables, and the flags
 # computed where they are needed. The compiler's flags are the ones the emitted C is written for
 # (63-recompiler.md, section 0.5).
-for level in 0 1 2 3 4 5 6 7 8 9; do
+for level in 0 1 2 3 4 5 6 7 8 9 10; do
     dir=$out/level$level
     mkdir -p "$dir"
     "$out/rc_guest" emit "$level" "$dir" "$out/guest" >"$out/interp.out" 2>"$out/emit.$level.log"
@@ -98,6 +98,10 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
     if [ "$level" -ge 6 ]; then # what the analysis of the stack says of calls and returns held each time
         grep -q '^rc_guest: [1-9][0-9]* checks of calls and returns, 0 failed$' "$out/run.$level.log" ||
             { cat "$out/run.$level.log"; exit 1; }
+    fi
+    if [ "$level" -ge 10 ]; then # the reading form's variables are held to the run: at each read of a register
+        grep -q 'if (wv_[0-9]*) rc_check(env, w_[0-9]* == r_' "$dir"/f_*.c || { echo "recompiler: level 10: no variable of the reading form is tested"; exit 1; }
+        grep -q ' w_[0-9]* = r_[a-z0-9]*; wv_[0-9]* = 1;' "$dir"/f_*.c || { echo "recompiler: level 10: no variable of the reading form is written"; exit 1; }
     fi
     if [ "$level" -ge 9 ]; then # local cells nobody else can see are variables, in the code that runs and in the one to read
         grep -q 'saved registers are private, [1-9][0-9]* of them and [1-9][0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables;' \

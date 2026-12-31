@@ -72,6 +72,13 @@
 // tested, the environment told), a load is the variable once it was stored in this run of the
 // function and the memory before. As the saved registers, they are written where that copy leaves
 // in its middle, and what differs is cells below the stack pointer once the function returned.
+// RC_LEVEL_NAMES is that with the reading form's variables held to the run. The reading form names
+// a register's values by variables: the writers that come together where paths meet are one, one
+// that only copies another is that other, a value put into one that has no other writer is
+// declared as it. The code that runs keeps a register a variable, and beside it what each of the
+// reading form's variables would hold, written where the reading form's text writes it; at each
+// read of a register the variable the reading form names there must hold what the register does
+// (rc_check). Nothing relies on it: a failed check only counts.
 typedef enum {
     RC_LEVEL_STATE,
     RC_LEVEL_LOCALS,
@@ -82,7 +89,8 @@ typedef enum {
     RC_LEVEL_CHECKED,
     RC_LEVEL_FRAME,
     RC_LEVEL_SIGNATURES,
-    RC_LEVEL_CELLS
+    RC_LEVEL_CELLS,
+    RC_LEVEL_NAMES
 } RcLevel;
 
 typedef struct RcEmitC {
