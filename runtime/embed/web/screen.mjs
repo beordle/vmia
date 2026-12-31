@@ -8,8 +8,11 @@
 //     `stride` bytes apart, read before upload returns; with `alpha` premultiplied (Wayland's
 //     ARGB8888), without it opaque whatever the A bytes are (XRGB8888)
 //   screen.remove(id)
-//   screen.draw(windows, width, height)  the canvas `width` x `height` device pixels, the windows
-//     bottom to top, each {id, x, y, width, height} in device pixels
+//   screen.draw(windows, width, height, background)  the canvas `width` x `height` device pixels, the
+//     windows bottom to top, each {id, x, y, width, height} in device pixels. A window drawn larger
+//     than its frame keeps its pixels' edges, one device pixel soft, so that letters and pixel art
+//     stay sharp at any size and no pixel is wider than its neighbour; one of the frame's own size
+//     is the frame, pixel by pixel
 //   screen.lost  a WebGPU or WebGL2 screen: a promise of {message} once what it draws with is gone
 //     (WebGPU's device.lost, WebGL2's webglcontextlost: a GPU process that crashed, a driver reset,
 //     a canvas the browser cannot composite). It draws nothing more, and its canvas keeps the
@@ -39,7 +42,7 @@ const WGSL = `
 struct Rect { at: vec4f, opaque: vec4f };  // x, y, width, height in clip space; opaque.x 1 for XRGB
 @group(0) @binding(0) var<uniform> rect: Rect;
 @group(0) @binding(1) var frame: texture_2d<f32>;
-@group(0) @binding(2) var nearest: sampler;
+@group(0) @binding(2) var linear: sampler;
 struct Out { @builtin(position) position: vec4f, @location(0) uv: vec2f };
 @vertex fn vertex(@builtin(vertex_index) index: u32) -> Out {
   let corner = vec2f(f32(index & 1u), f32(index >> 1u));
@@ -49,7 +52,10 @@ struct Out { @builtin(position) position: vec4f, @location(0) uv: vec2f };
   return out;
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
-  let color = textureSample(frame, nearest, in.uv);
+  let size = vec2f(textureDimensions(frame));
+  let at = in.uv * size;
+  let edge = floor(at + 0.5);
+  let color = textureSample(frame, linear, (edge + clamp((at - edge) / fwidth(at), vec2f(-0.5), vec2f(0.5))) / size);
   return select(color, vec4f(color.rgb, 1.0), rect.opaque.x > 0.5);
 }
 `;
@@ -110,7 +116,7 @@ async function webgpuScreen(canvas) {
     },
     primitive: {topology: 'triangle-strip'},
   });
-  const sampler = device.createSampler({magFilter: 'nearest', minFilter: 'nearest'});
+  const sampler = device.createSampler({magFilter: 'linear', minFilter: 'linear'});
   const textures = new Map(); // id -> {texture, uniform, group, width, height, owned}
   const ubuf = new Float32Array(8);
   const adapterInfo = adapter.info
@@ -196,12 +202,12 @@ async function webgpuScreen(canvas) {
       entry.uniform.destroy();
       textures.delete(id);
     },
-    draw(windows, width, height) {
+    draw(windows, width, height, background = BACKGROUND) {
       if (canvas.width !== width || canvas.height !== height) canvas.width = width, canvas.height = height;
       const encoder = device.createCommandEncoder();
       const pass = encoder.beginRenderPass({colorAttachments: [{
         view: context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store',
-        clearValue: {r: BACKGROUND[0], g: BACKGROUND[1], b: BACKGROUND[2], a: 1},
+        clearValue: {r: background[0], g: background[1], b: background[2], a: 1},
       }]});
       pass.setPipeline(pipeline);
       for (const window of windows) {
@@ -241,14 +247,15 @@ void main() {
   uv = corner;
 }`;
 const FRAGMENT = `#version 300 es
-precision mediump float;
+precision highp float;
 uniform sampler2D frame;
 uniform bool opaque;
 uniform bool swizzle;
 in vec2 uv;
 out vec4 color;
 void main() {
-  vec4 c = texture(frame, uv);
+  vec2 size = vec2(textureSize(frame, 0)), at = uv * size, edge = floor(at + 0.5);
+  vec4 c = texture(frame, (edge + clamp((at - edge) / fwidth(at), -0.5, 0.5)) / size);
   color = swizzle ? c.bgra : c;
   if (opaque) color.a = 1.0;
 }`;
@@ -290,8 +297,8 @@ function webgl2Screen(canvas) {
       if (!entry) {
         const texture = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, texture);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         entry = {texture, width: 0, height: 0};
@@ -321,8 +328,8 @@ function webgl2Screen(canvas) {
       if (!entry) {
         const texture = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, texture);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         entry = {texture, width: 0, height: 0, swizzle: false};
@@ -343,10 +350,10 @@ function webgl2Screen(canvas) {
       const entry = textures.get(id);
       if (entry) gl.deleteTexture(entry.texture), textures.delete(id);
     },
-    draw(windows, width, height) {
+    draw(windows, width, height, background = BACKGROUND) {
       if (canvas.width !== width || canvas.height !== height) canvas.width = width, canvas.height = height;
       gl.viewport(0, 0, width, height);
-      gl.clearColor(BACKGROUND[0], BACKGROUND[1], BACKGROUND[2], 1);
+      gl.clearColor(background[0], background[1], background[2], 1);
       gl.clear(gl.COLOR_BUFFER_BIT);
       for (const window of windows) {
         const entry = textures.get(window.id);
@@ -368,7 +375,6 @@ function canvas2dScreen(canvas) {
   const context = canvas.getContext('2d', {alpha: false});
   if (!context) return null;
   const frames = new Map(); // id -> {canvas, ctx, alpha}
-  const bg = `rgb(${BACKGROUND.map(c => Math.round(c * 255)).join(',')})`;
 
   return {
     kind: '2d',
@@ -441,13 +447,13 @@ function canvas2dScreen(canvas) {
       entry.ctx.putImageData(image, dx, dy);
     },
     remove(id) { frames.delete(id); },
-    draw(windows, width, height) {
+    draw(windows, width, height, background = BACKGROUND) {
       if (canvas.width !== width || canvas.height !== height) canvas.width = width, canvas.height = height;
       const covers = windows.length === 1 && windows[0].x <= 0 && windows[0].y <= 0 &&
         windows[0].width >= width && windows[0].height >= height &&
         frames.get(windows[0].id) && !frames.get(windows[0].id).alpha;
       if (!covers) {
-        context.fillStyle = bg;
+        context.fillStyle = `rgb(${background.map(c => Math.round(c * 255)).join(',')})`;
         context.fillRect(0, 0, width, height);
       }
       for (const window of windows) {

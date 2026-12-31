@@ -27,7 +27,7 @@
 const beforeLoaded = [];
 onmessage = ({data}) => beforeLoaded.push(data);
 const [
-  {Vmia, AotTier2Scheduler, compileRuntime, connectPostCopyWs, WispNetwork},
+  {Vmia, AotTier2Scheduler, compileRuntime, connectPostCopyWs, WispNetwork, fetchRange},
   {AotStore},
   {AppInstaller},
   {WebGL2Gl},
@@ -254,7 +254,7 @@ function follow(lost, prefer) {
       postMessage({type: 'drawn-with', kind: screen.kind, text: `${message}: now drawn with ${screen.kind}`});
       follow(screen, rest);
     } catch (error) {
-      postMessage({type: 'error', text: `vmia: ${message}, and then: ${error.message}`});
+      postMessage({type: 'error', text: `vmia: ${message}, and then: ${error.message}`, over: true});
     }
   });
 }
@@ -268,16 +268,8 @@ async function createCosRangeReader(rawUrl) {
   const etag = head.headers.get('etag') || '';
   if (!size) throw new Error(`${rawUrl}: missing Content-Length`);
 
-  const readRangeAsync = async (offset, length) => {
-    const headers = {Range: `bytes=${offset}-${offset + length - 1}`};
-    if (etag) headers['If-Match'] = etag;
-    const res = await fetch(url, {headers, cache: 'no-store'});
-    if (res.status !== 206) { // 200 is the whole file, from a server that does not know Range
-      res.body?.cancel().catch(() => {});
-      throw new Error(`${rawUrl}: HTTP ${res.status} for a range`);
-    }
-    return new Uint8Array(await res.arrayBuffer());
-  };
+  const readRangeAsync = (offset, length) =>
+    fetchRange(url, offset, offset + length, {headers: etag ? {'If-Match': etag} : {}, cache: 'no-store'});
   return {url, size, etag, readRangeAsync};
 }
 
@@ -565,7 +557,8 @@ onmessage = async ({data}) => {
     }
     vmia = await Vmia.load(wasm, output);
     if (desktop && data.width && data.height) {
-      desktop.input({type: 'screen', width: data.width, height: data.height, ratio: data.ratio || 1});
+      desktop.input({type: 'screen', width: data.width, height: data.height, ratio: data.ratio || 1, zoom: data.zoom});
+      if (data.zoom) setInterval(() => postMessage({type: 'frames', frames: desktop.frames}), 1000);
       vmia.screen(data.width, data.height);
     }
     const taking = aot.enabled && !data.postcopy ? takeImages(wasm, manifest) : null;
@@ -771,7 +764,7 @@ onmessage = async ({data}) => {
     postMessage({type: 'exit', status: await running});
   } catch (error) {
     console.error('vmia worker error:', error?.stack || error);
-    postMessage({type: 'error', text: `vmia: ${error.message}`, load: Boolean(data.load)});
+    postMessage({type: 'error', text: `vmia: ${error.message}`, load: Boolean(data.load), over: true});
   }
 };
 for (const data of beforeLoaded.splice(0)) onmessage({data});
@@ -789,12 +782,7 @@ async function createAsyncHttpRangeReader(rawUrl) {
     size,
     etag,
     blockSize: 65536,
-    asyncReadRange: async (off, len) => {
-      const end = Math.min(size - 1, off + len - 1);
-      const res = await fetch(url, {headers: {Range: `bytes=${off}-${end}`}});
-      if (!res.ok && res.status !== 206) throw new Error(`HTTP Range ${res.status} for ${url}`);
-      return new Uint8Array(await res.arrayBuffer());
-    },
+    asyncReadRange: (off, len) => fetchRange(url, off, Math.min(size, off + len)),
   };
 }
 

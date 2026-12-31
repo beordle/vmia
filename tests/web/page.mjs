@@ -428,6 +428,67 @@ async function desktop(browser, url, kind) {
   }
 }
 
+// A site that is one program's own (site.json's `app`, refactor/40-display.md section 4.1): the cover,
+// then wl_window's 240x160 as large as 900x640 has room for (900x600, 20 below the top), where a click
+// in either corner is the window's and one beside it is nobody's; the menu, whose Escape is not the
+// program's; and what the page says once the program ends.
+const APP = {name: 'A window', lang: 'en', keys: [{keys: ['A'], does: 'prints'}], starts: [
+  {id: 'none', name: 'Nothing', query: 'gui=/bin/true'},
+  {id: 'window', name: 'The window', note: 'Click it.', query: 'gui=/usr/local/bin/wl_window'}]};
+async function oneProgram(browser, url, kind) {
+  const context = await browser.newContext({viewport: {width: 900, height: 640}, deviceScaleFactor: 1});
+  const page = await context.newPage();
+  await watchPolicy(page);
+  const name = `app ${kind}`;
+  try {
+    await page.goto(`${url}?start=window&screen=${kind}`);
+    await page.waitForSelector('#cover .play', {timeout: 30000});
+    const cover = await page.evaluate(() => [document.title, document.querySelector('.ways [aria-current]').textContent,
+      document.querySelector('#cover .about').textContent, getComputedStyle(document.getElementById('bar')).display].join('|'));
+    if (cover === 'A window|The window|Click it.|none') ok(`${name}: cover`);
+    else failed(`${name}: cover`, cover);
+    await page.click('#appWindow');
+    await waitForPage(page, () => document.getElementById('cover').hidden, null, {timeout: 120000});
+    const colour = async (points, what) => {
+      let got;
+      for (const until = Date.now() + 10000; Date.now() < until; await page.waitForTimeout(100)) {
+        got = [];
+        for (const [x, y, want] of points) got.push([await pixel(page, x, y), want]);
+        if (got.every(([is, want]) => near(is, want))) return ok(`${name}: ${what}`);
+      }
+      failed(`${name}: ${what}`, JSON.stringify(got));
+    };
+    const corners = want => [[2, 23, want], [897, 617, want], [2, 10, [0, 0, 0]], [2, 630, [0, 0, 0]]];
+    await colour(corners(BLUE), 'the window fills the page');
+    await page.mouse.click(2, 630); // below the window
+    await page.mouse.click(2, 23); // each press on it changes its colour
+    await colour(corners(GREEN), 'a click in one corner');
+    await page.mouse.click(897, 617);
+    await colour(corners(BLUE), 'and in the other');
+    const clicks = (await screen(page)).match(/wl_window: button 272/g)?.length;
+    if (clicks === 2) ok(`${name}: clicks`);
+    else failed(`${name}: clicks`, `${clicks} buttons`);
+    await page.mouse.move(450, 20);
+    await page.click('#appMenuButton');
+    await page.locator('#appVolume').fill('30');
+    const menu = await page.evaluate(() => [!document.getElementById('appMenu').hidden, localStorage.getItem('vmia.volume')].join());
+    await page.keyboard.press('Escape');
+    const after = await page.evaluate(() => [document.getElementById('appMenu').hidden, document.activeElement.id].join());
+    if (menu === 'true,0.3' && after === 'true,screen') ok(`${name}: menu`);
+    else failed(`${name}: menu`, `${menu}; ${after}`);
+    await page.screenshot({path: join(out, `${prefix()}app-${kind}.png`)});
+    await page.keyboard.press('a');
+    await waitFor(page, text => text.includes('wl_window: key 30'), 30000, 'wl_window: key 30');
+    await page.keyboard.press('Escape');
+    await waitForPage(page, () => document.querySelector('#cover.stopped h1')?.textContent === 'The program has ended', null, {timeout: 30000});
+    ok(`${name}: the end`);
+  } catch (error) {
+    failed(name, error.message);
+  } finally {
+    await context.close();
+  }
+}
+
 // The instance's screen (?gui-settings=screen=WxH,wayland=off, refactor/40-display.md section 8):
 // tests/android/screen.c (/usr/local/bin/android-screen in SITE_DIR's root file system) paints
 // /dev/fb0 red and blue, the page shows it in the screen's window (where a first window goes), and a
@@ -1014,6 +1075,10 @@ try {
   writeFileSync(siteFile, JSON.stringify({wisp: ticketRelay.url, ticket: '/ticket', repo}));
   const ticketed = await startServer(['--no-isolation', '--ticket-secret-file', secretFile, '--site-json', siteFile]);
   servers.push(ticketed.child);
+  const appFile = join(out, 'site-app.json');
+  writeFileSync(appFile, JSON.stringify({app: APP}));
+  const app = await startServer(['--site-json', appFile]);
+  servers.push(app.child);
   const served = (await fetch(plain.url)).headers.get('content-security-policy') ?? '';
   if (/'wasm-unsafe-eval'/.test(served) && /frame-ancestors/.test(served)) ok('the page comes with its content security policy');
   else failed('the page comes with its content security policy', JSON.stringify(served));
@@ -1087,7 +1152,10 @@ try {
     // The desktop with each renderer, and its fallback when one is lost.
     const gpu = await type.launch(engine === 'chromium' ? {args: WEBGPU} : {});
     try {
-      for (const kind of ['webgpu', 'webgl2', '2d']) await desktop(gpu, isolated.url, kind);
+      for (const kind of ['webgpu', 'webgl2', '2d']) {
+        await desktop(gpu, isolated.url, kind);
+        await oneProgram(gpu, app.url, kind);
+      }
       for (const kind of ['webgpu', 'webgl2']) await screenLost(gpu, isolated.url, kind);
       await instanceScreen(gpu, isolated.url);
     } finally {

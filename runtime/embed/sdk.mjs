@@ -1,6 +1,7 @@
 // Public entry for @vmia/runtime and the static browser demo.
 import {Vmia} from './js/vmia.mjs';
 export {Vmia, AotTier2Scheduler} from './js/vmia.mjs';
+export {fetchRange} from './js/ranges.mjs';
 export {WispNetwork} from './wisp/client.mjs';
 export {connectPostCopyWs, connectPostCopyTcp, servePostCopyTcp} from './js/postcopy.mjs';
 export {connectPostCopyWebRTC, servePostCopyWebRTC} from './js/webrtc_postcopy.mjs';

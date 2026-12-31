@@ -26,11 +26,22 @@
 // ?restore=URL&lazy=1 is the older restore that reads it lazily with range requests.
 // Push Back (?push=URL) uploads the snapshot to a server instead (refactor/11-snapshot.md).
 //
+// A site that is one program's own says so (site.json's `app`), and the page is then that program's:
+// no bar, no terminal, its window as large as the page (app.mjs). ?view=desktop is the page as above,
+// with the same program in it.
+//
 // With ?gpu the guest has a GPU (vmia run --gpu; refactor/41-gpu.md): /dev/dri/renderD128, its
 // rendering on the worker's WebGL2.
 import {Terminal} from './vendor/xterm/xterm.mjs';
 import {FitAddon} from './vendor/xterm/addon-fit.mjs';
 import {WebAudioPlayer} from './audio.mjs';
+import {AppView, startOf} from './app.mjs';
+
+// What the page takes from the site it is on (tools/build_web.sh writes it).
+const site = await fetch('site.json', {cache: 'no-cache'}).then(r => (r.ok ? r.json() : {})).catch(() => ({}));
+// What is asked for: the page's address, over what the program's way in says.
+const {start, query} = site.app ? startOf(site.app, location.search) : {start: null, query: new URLSearchParams(location.search)};
+const asApp = Boolean(site.app) && query.has('gui') && query.get('view') !== 'desktop';
 
 const status = document.getElementById('status');
 const pushBackBtn = document.getElementById('pushBackBtn');
@@ -53,7 +64,7 @@ const tag = (name, props = {}, ...children) => {
   element.append(...children);
   return element;
 };
-if (intro && !new URLSearchParams(location.search).has('gui')) {
+if (intro && !query.has('gui')) {
   intro.append(tag('span', {className: 'lede'}, tag('b', {}, 'Linux in your browser tab.'),
     ' Save it, share a link, or open it again on your laptop.'));
   intro.hidden = false;
@@ -76,7 +87,6 @@ const terminal = new Terminal({
   scrollback: 5000,
   theme: {background: '#101010'},
 });
-const query = new URLSearchParams(location.search);
 const gui = query.has('gui')
   ? (query.get('gui') || '/usr/bin/weston --backend=wayland --renderer=pixman --fullscreen').split(' ').filter(Boolean)
   : null;
@@ -101,6 +111,13 @@ terminal.open(document.getElementById('terminal'));
 if (liveMigrated) terminal.options.convertEol = true;
 fit.fit();
 
+// The page as one program's own (app.mjs), which the terminal then is the log of.
+const app = asApp ? new AppView(site.app, start, {
+  audio: audioPlayer, screen: document.getElementById('screen'),
+  log: {element: document.getElementById('terminal'), shown: () => fit.fit()},
+}) : null;
+if (app) document.getElementById('terminal').hidden = true;
+
 // The worker of the session: a new one for each Load (an instance runs once, vmia.mjs).
 let worker = null;
 // The worker did not start: its own word when a module of it failed to load ('fatal', worker.mjs),
@@ -110,6 +127,7 @@ let worker = null;
 let workerStarted = false;
 function workerFailed(text) {
   say(`vmia: ${text}`, true);
+  app?.failed(text);
   globalThis.vmiaWorkerFailed = text;
 }
 
@@ -597,6 +615,7 @@ function fromWorker({data}) {
   case 'output': terminal.write(data.bytes); break;
   case 'status': say(data.text); break;
   case 'io': updateIoPill(data); break;
+  case 'frames': app?.frames(data.frames); break;
   case 'started': workerStarted = true; break;
   case 'fatal': workerFailed(data.text); break;
   case 'ready':
@@ -625,6 +644,8 @@ function fromWorker({data}) {
   case 'exit':
     pushing = false;
     if (pushBackBtn) pushBackBtn.disabled = true;
+    if (data.status === 125) app?.failed(); // vmia's own failure, which the log says
+    else app?.ended();
     live = false;
     installState.busy = false;
     controls();
@@ -645,6 +666,7 @@ function fromWorker({data}) {
       terminal.write(`\x1b[31m${data.text}\x1b[0m\r\n`);
       globalThis.vmiaLoaded = {error: data.text};
     }
+    if (data.over) app?.failed(data.text);
     controls();
     say(data.text, true);
     break;
@@ -678,7 +700,6 @@ function fromWorker({data}) {
 // are taken. ?dns=RULES is the shell's --dns (core/net/dns.h), in place of the relay's default.
 // The site's own relay takes a ticket the site mints (site.json's ticket, /ticket; 40-wisp.md 7.2):
 // the worker's Wisp client fetches one for each WebSocket. Another relay (?wisp=) gets none.
-const site = await fetch('site.json', {cache: 'no-cache'}).then(r => (r.ok ? r.json() : {})).catch(() => ({}));
 linkRepo(site.repo);
 const wisp = query.has('wisp') ? query.get('wisp') : site.wisp;
 const relay = typeof wisp === 'string' && /^wss?:\/\/[^\s]+$/i.test(wisp) ? wisp : undefined;
@@ -949,13 +970,13 @@ function startDesktop() {
   fit.fit();
   const element = document.getElementById('screen');
   element.tabIndex = 0;
-  const {width, height, ratio} = screenSize();
+  const {width, height, ratio, zoom} = screenSize();
   const canvas = offscreen(element.querySelector('canvas'));
   const prefer = query.get('screen') ? [query.get('screen'), 'webgpu', 'webgl2', '2d'] : undefined;
   // ?gui-settings=SETTINGS: --gui=SETTINGS (run_spec.h's run_gui_parse), as screen=480x800,wayland=off
   // for a guest that draws on the instance's screen (/dev/fb0) and reads its touchscreen.
   const guiSettings = query.get('gui-settings') || undefined;
-  worker.postMessage({type: 'start', gui, guiSettings, gpu, canvas, width, height, ratio, prefer, ...settings},
+  worker.postMessage({type: 'start', gui, guiSettings, gpu, canvas, width, height, ratio, zoom, prefer, ...settings},
                      [canvas]);
   let resizeTimer = 0;
   new ResizeObserver(() => {
@@ -1004,12 +1025,12 @@ function startDesktop() {
   element.addEventListener('keydown', key(true));
   element.addEventListener('keyup', key(false));
   element.addEventListener('blur', () => worker.postMessage({type: 'keys_up'})); // no keyup comes from here on
-  element.focus();
+  if (!app) element.focus();
 }
 function screenSize() {
   const element = document.getElementById('screen');
   return {width: Math.max(1, Math.round(element.clientWidth)), height: Math.max(1, Math.round(element.clientHeight)),
-          ratio: devicePixelRatio || 1};
+          ratio: devicePixelRatio || 1, zoom: asApp};
 }
 
 // A canvas of the screen's, handed to the worker, its size the screen's in device pixels.

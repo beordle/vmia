@@ -16,6 +16,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- The browser page can be one program's own: a site that describes the program (`build_web.sh --app`)
+  shows a cover while it starts, then its window as large as the page or the screen, sharp at any size,
+  with a menu for full screen, sound and keys.
 - Snapshots carry the TCP sockets of the instance's own loopback: a listener keeps its port and the
   connections waiting for it, and a connection between two of its programs goes on with the bytes not
   read yet. A connection to the outside is still reset.
@@ -563,6 +566,8 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- A page that runs from a snapshot or a root file system read lazily over HTTP no longer ends when one
+  request fails: it is made again, for up to five minutes.
 - In Safari the page's programs no longer stop when they wait for one another on several cores: its
   `Atomics.waitAsync` does not wake a worker that has nothing else to do.
 - A key held down reaches a graphical program once, not again at each repeat of the browser's or macOS's, and

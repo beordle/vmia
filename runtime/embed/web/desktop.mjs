@@ -9,6 +9,9 @@
 //     (a finger of a touchscreen, {id, phase: 'down'|'move'|'up'|'cancel', x, y}: it goes to the window
 //     it went down on, as a finger; the guest's side makes the first one the pointer of a window that
 //     takes no fingers, display/gui.c)
+//     A `screen` message with `zoom` is the page of one program (app.mjs): its window fills the screen
+//     (#layout), and the coordinates of the page's input are the screen's, which this turns into the guest's
+//   desktop.frames   how many frames the guest has shown
 //   desktop.replaceScreen(screen)   null when the screen was lost (screen.mjs, `lost`): the desktop
 //     draws nothing until it gets the next one, which it gives every window's last frame and draws
 //
@@ -22,12 +25,16 @@
 import {evdevKey} from './keys.mjs';
 
 const BTN = [0x110, 0x112, 0x111, 0x113, 0x114]; // a browser's buttons 0..4: left, middle, right, back, forward
+const ZOOM_MOST = 4; // a small dialog alone is not made a wall of pixels
+const BLACK = [0, 0, 0];
 const MOD_SHIFT = 1, MOD_LOCK = 2, MOD_CTRL = 4, MOD_ALT = 8, MOD_META = 64; // display_hal.h
 
 // Whether the guest says that a window has one size only (xdg_toplevel's least size is its greatest):
 // such a one is shown as it is, never made to fill the screen, which its program does not expect.
 const fixedSize = window => window.minWidth > 0 && window.minWidth === window.maxWidth &&
   window.minHeight > 0 && window.minHeight === window.maxHeight;
+
+const area = window => window.width * window.height;
 
 export class Desktop {
   #screen;
@@ -38,6 +45,8 @@ export class Desktop {
   #width = 800;
   #height = 600;
   #ratio = 1;
+  #zoom = false; // the screen message's `zoom`
+  #frames = 0;
   #hover = 0; // the window the pointer is in
   #pointer = {x: 0, y: 0};
   #keys = new Set(); // the keys held (evdev codes)
@@ -60,6 +69,51 @@ export class Desktop {
   }
 
   get kind() { return this.#screen?.kind ?? null; }
+  get frames() { return this.#frames; }
+
+  // Where the guest's coordinates are on the screen: (x, y) of the guest's at (left, top), `scale` to
+  // one. Without `zoom` they are the same. With it, the largest window as large as the screen lets it
+  // be, in its middle. A window that has one size (a game's) and holds a picture of the GPU's that is
+  // most of it is only that picture's frame: the picture fills the screen, and `frame` is not drawn.
+  #layout() {
+    const main = this.#zoom ? this.#main() : null;
+    if (!main) return {x: 0, y: 0, scale: 1, left: 0, top: 0, frame: 0};
+    let picture = main;
+    if (fixedSize(main)) {
+      for (const window of this.#windows.values()) {
+        if (window.shown && window.isGpuSubsurface && window.parent === main.id && area(window) * 4 >= area(main) * 3)
+          picture = window;
+      }
+    }
+    const scale = Math.min(this.#width / picture.width, this.#height / picture.height, ZOOM_MOST);
+    return {x: picture.x, y: picture.y, scale, frame: picture === main ? 0 : main.id,
+            left: (this.#width - picture.width * scale) / 2, top: (this.#height - picture.height * scale) / 2};
+  }
+
+  #main() {
+    let main = null;
+    for (const window of this.#windows.values())
+      if (window.shown && !window.parent && area(window) > (main ? area(main) : 0)) main = window;
+    return main;
+  }
+
+  #toGuest({x, y}) {
+    const at = this.#layout();
+    return {x: at.x + (x - at.left) / at.scale, y: at.y + (y - at.top) / at.scale};
+  }
+
+  #toScreen({x, y}) {
+    const at = this.#layout();
+    return {x: at.left + (x - at.x) * at.scale, y: at.top + (y - at.y) * at.scale};
+  }
+
+  // Where a dialog goes: the middle of the program's window where that is all there is to see, else
+  // the screen's; whole, so that its title bar can be reached.
+  #middle(width, height) {
+    const around = (this.#zoom && this.#main()) || {x: 0, y: 0, width: this.#width, height: this.#height};
+    return {x: Math.max(0, Math.round(around.x + (around.width - width) / 2)),
+            y: Math.max(0, Math.round(around.y + (around.height - height) / 2))};
+  }
 
   replaceScreen(screen) {
     this.#screen = screen;
@@ -135,8 +189,7 @@ export class Desktop {
       }
     } else if (this.#windows.size > 0) {
       // Center secondary toplevel dialogs/splash windows in the viewport so their titlebar is never clipped.
-      window.x = Math.max(0, Math.round((this.#width - width) / 2));
-      window.y = Math.max(0, Math.round((this.#height - height) / 2));
+      Object.assign(window, this.#middle(width, height));
     } else {
       const step = 32 * (this.#next++ % 8);
       window.x = Math.max(0, Math.min(this.#width - width, 48 + step));
@@ -232,7 +285,8 @@ export class Desktop {
       if (w && w.shown && !w.parent) { top = w; topIdx = i; break; }
     }
     if (!top) return;
-    const ox = Math.round(top.x || 0), oy = Math.round(top.y || 0);
+    const origin = this.#toScreen(top); // its place: an <iframe> is not made larger with the window
+    const ox = Math.round(origin.x || 0), oy = Math.round(origin.y || 0);
     if (ox !== this.#wvOriginX || oy !== this.#wvOriginY) {
       this.#wvOriginX = ox;
       this.#wvOriginY = oy;
@@ -269,11 +323,11 @@ export class Desktop {
   imeCursor(id, rect) {
     const window = this.#windows.get(id);
     if (!window || !rect) return null;
+    const {scale} = this.#layout();
     return {
-      x: window.x + (rect.x || 0),
-      y: window.y + (rect.y || 0),
-      width: Math.max(1, rect.width || 2),
-      height: Math.max(12, rect.height || 20),
+      ...this.#toScreen({x: window.x + (rect.x || 0), y: window.y + (rect.y || 0)}),
+      width: Math.max(1, (rect.width || 2) * scale),
+      height: Math.max(12, (rect.height || 20) * scale),
     };
   }
 
@@ -292,6 +346,7 @@ export class Desktop {
   present(id, pixels, {width, height, stride, scale, alpha, damage = null}) {
     const window = this.#windows.get(id);
     if (!window) return;
+    ++this.#frames;
     this.#keep(window, pixels, width, height, stride, alpha, damage);
     this.#screen?.upload(id, pixels, width, height, stride, alpha, damage);
     window.scale = scale || 1;
@@ -303,6 +358,7 @@ export class Desktop {
   presentGpu(id, resource, {width, height, scale, alpha}) {
     const window = this.#windows.get(id);
     if (!window) return;
+    ++this.#frames;
     if (window.parent) window.isGpuSubsurface = true;
     window.gpuFrame = {resource, width, height, scale: scale || 1, alpha};
     const texture = this.#gl?.getExportedTexture?.(resource);
@@ -338,6 +394,7 @@ export class Desktop {
     switch (message.type) {
     case 'screen': {
       this.#width = message.width, this.#height = message.height, this.#ratio = message.ratio || 1;
+      this.#zoom = Boolean(message.zoom);
       for (const window of this.#windows.values()) {
         if (window.parent) continue;
         if (window.state === 'maximize' ||
@@ -354,18 +411,28 @@ export class Desktop {
       this.#redraw();
       break;
     }
-    case 'pointer': this.#motion(message.x, message.y); break;
+    case 'pointer': {
+      const {x, y} = this.#toGuest(message);
+      this.#motion(x, y);
+      break;
+    }
     case 'relative_pointer': {
       const target = this.#grab || this.#focus || this.#hover;
-      if (target && typeof this.#vmia.relativePointer === 'function')
-        this.#vmia.relativePointer(target, message.dx || 0, message.dy || 0);
+      if (target && typeof this.#vmia.relativePointer === 'function') {
+        const {scale} = this.#layout();
+        this.#vmia.relativePointer(target, (message.dx || 0) / scale, (message.dy || 0) / scale);
+      }
       break;
     }
     case 'leave':
       if (this.#hover && !this.#pressed) this.#vmia.leave(this.#hover), this.#hover = 0;
       break;
     case 'button': this.#button(message.button, message.pressed); break;
-    case 'touch': this.#touch(message.id, message.phase, message.x, message.y); break;
+    case 'touch': {
+      const {x, y} = this.#toGuest(message);
+      this.#touch(message.id, message.phase, x, y);
+      break;
+    }
     case 'wheel': {
       const target = this.#grab || this.#hover || this.#focus;
       if (!target) break;
@@ -411,8 +478,7 @@ export class Desktop {
       }
       break;
     case 'drop_files': {
-      const x = Number(message.x) || 0;
-      const y = Number(message.y) || 0;
+      const {x, y} = this.#toGuest({x: Number(message.x) || 0, y: Number(message.y) || 0});
       const target = this.#under(x, y) || this.#focus || this.#hover;
       const uriList = String(message.uriList || '');
       if (target && uriList && typeof this.#vmia.dropFiles === 'function') {
@@ -555,15 +621,17 @@ export class Desktop {
     const draw = () => {
       this.#due = false;
       if (!this.#screen) return; // replaceScreen draws again
-      const ratio = this.#ratio;
+      const ratio = this.#ratio, at = this.#layout();
       const windows = [];
       for (const id of this.#order) {
         const window = this.#windows.get(id);
-        if (!window.shown) continue;
-        windows.push({id, x: Math.round(window.x * ratio), y: Math.round(window.y * ratio),
-                      width: Math.round(window.width * ratio), height: Math.round(window.height * ratio)});
+        if (!window.shown || id === at.frame) continue;
+        const {x, y} = this.#toScreen(window);
+        windows.push({id, x: Math.round(x * ratio), y: Math.round(y * ratio),
+                      width: Math.round(window.width * at.scale * ratio), height: Math.round(window.height * at.scale * ratio)});
       }
-      this.#screen.draw(windows, Math.round(this.#width * ratio), Math.round(this.#height * ratio));
+      this.#screen.draw(windows, Math.round(this.#width * ratio), Math.round(this.#height * ratio),
+                        this.#zoom ? BLACK : undefined);
     };
     // A timer, not requestAnimationFrame: in a worker that the guest keeps busy (vmia.mjs runs it
     // in turns of the event loop, back to back), Chromium gives a worker's animation frames once.

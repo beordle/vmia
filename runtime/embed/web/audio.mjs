@@ -7,6 +7,8 @@ export class WebAudioPlayer {
   #node = null;       // the AudioWorkletNode, once there is one
   #waiting = null;    // of the instance now: {early, ports}, while the page still listens to them
   #stats = {};
+  #volume = 1;
+  #gain = null;
 
   constructor() {
     const resume = () => this.#resume();
@@ -16,6 +18,13 @@ export class WebAudioPlayer {
 
   // What the mixer last said of itself, and the context's state.
   get stats() { return {...this.#stats, state: this.#context?.state ?? 'none'}; }
+
+  // How loud the page plays the guest's sound, 0 to 1: the guest is not told.
+  get volume() { return this.#volume; }
+  set volume(value) {
+    this.#volume = Math.min(1, Math.max(0, value));
+    if (this.#gain) this.#gain.gain.value = this.#volume;
+  }
 
   // A port for a new instance's worker (`output.audio` of vmia.mjs), whose sound takes the last one's place.
   connect() {
@@ -47,7 +56,10 @@ export class WebAudioPlayer {
     this.#resume();
     const node = await this.#mixer(this.#context);
     node.port.onmessage = ({data}) => { this.#stats = data; };
-    node.connect(this.#context.destination);
+    this.#gain = this.#context.createGain();
+    this.#gain.gain.value = this.#volume;
+    this.#gain.connect(this.#context.destination);
+    node.connect(this.#gain);
     this.#node = node;
     if (this.#waiting) this.#handOver();
   }

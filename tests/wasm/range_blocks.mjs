@@ -3,6 +3,8 @@
 //
 //   node range_blocks.mjs [VMIA.WASM ROOTFS]
 //
+// A request that fails for the moment is made again (ranges.mjs), by both kinds of reader.
+//
 // First the cache itself, with and without shared memory; then several threads that read the same
 // source through one, much smaller than the source: what each reads is the source's, and a block that
 // several want at once is fetched once. Then the read-ahead (read_ahead.mjs): which blocks it asks for,
@@ -21,6 +23,7 @@ import {isMainThread, parentPort, Worker, workerData} from 'node:worker_threads'
 
 const js = new URL('../../runtime/embed/js/', import.meta.url);
 const {RangeBlocks, rangeReader} = await import(new URL('blocks.mjs', js));
+const {fetchRange} = await import(new URL('ranges.mjs', js));
 const {ReadAhead, readAhead} = await import(new URL('read_ahead.mjs', js));
 
 // An HTTP server as a synchronous request sees it: Node has no XMLHttpRequest. `respond` is given the
@@ -207,11 +210,22 @@ if (!isMainThread && !workerData.handle) { // a helper of the instance `guest` m
   let answer;
   serve((...request) => answer(...request));
   const blocks = RangeBlocks.create(SIZE, BLOCK, 4);
-  const read = rangeReader('http://source/', blocks, 'one');
+  let hour = 0, naps = []; // the time is the test's own: patience is minutes long
+  const time = {now: () => hour, sleep: ms => { naps.push(ms); hour += ms; return true; }};
+  const read = rangeReader('http://source/', blocks, 'one', time);
   const last = new Uint8Array(123);
+  // For minutes, less and less often, and then no more: with no answer, and with the server's 500.
   answer = () => { throw new Error('no network'); };
   assert.equal(read(0n, 10, out), -5);
+  assert.deepEqual(naps.slice(0, 4), [250, 500, 1000, 2000]);
+  assert.ok(Math.max(...naps) === 10000 && hour >= 300000 && hour < 311000, `gave up after ${hour} ms`);
+  [hour, naps] = [0, []];
   answer = (from, to) => ({status: 500, bytes: part(from, to)});
+  assert.equal(read(0n, 10, out), -5);
+  assert.ok(hour >= 300000);
+  // Of what the server says of the file itself there is no second try.
+  naps = [];
+  answer = () => ({status: 404, bytes: part(0, 0)});
   assert.equal(read(0n, 10, out), -5);
   answer = (from, to) => ({status: 206, etag: 'two', bytes: part(from, to)});
   assert.equal(read(0n, 10, out), -116); // another version of the source
@@ -220,6 +234,31 @@ if (!isMainThread && !workerData.handle) { // a helper of the instance `guest` m
   answer = () => ({status: 200, etag: 'one', bytes: part(0, SIZE)});
   assert.equal(read(0n, 10, out), -5); // the whole file is not the block
   assert.equal(blocks.size, 0);
+  assert.deepEqual(naps, []);
+  // The line is cut off twice and the server busy once: the reader has the block all the same.
+  let bad = [() => { throw new Error('cut off'); }, () => { throw new Error('cut off'); }, () => ({status: 503, bytes: part(0, 0)})];
+  answer = (from, to) => bad.length ? bad.shift()() : {status: 206, etag: 'one', bytes: part(from, to)};
+  assert.ok(read(BigInt(7 * BLOCK), BLOCK, out) === 0 && same(out, 7 * BLOCK));
+  assert.equal(blocks.size, 1);
+  assert.deepEqual(naps, [250, 500, 1000]);
+  // The same of a reader that does not block.
+  const {fetch} = globalThis;
+  const reply = (status, bytes) => ({status, arrayBuffer: async () => bytes.buffer});
+  const replies = answers => { globalThis.fetch = async (url, {headers}) => answers.shift()(headers); };
+  [hour, naps] = [0, []];
+  replies([() => { throw new Error('no network'); }, () => ({status: 206, arrayBuffer: async () => { throw new Error('cut off'); }}),
+           () => reply(503, part(0, 0)), headers => {
+             assert.deepEqual(headers, {'If-Match': 'one', Range: 'bytes=100-199'});
+             return reply(206, part(100, 200));
+           }]);
+  assert.ok(same(await fetchRange('http://source/', 100, 200, {headers: {'If-Match': 'one'}}, time), 100));
+  assert.deepEqual(naps, [250, 500, 1000]);
+  for (const [status, size] of [[404, 0], [412, 0], [200, SIZE], [206, 99]]) {
+    replies([() => reply(status, part(0, size))]);
+    await assert.rejects(fetchRange('http://source/', 100, 200, {}, time), /^Error: http:/);
+  }
+  assert.equal(naps.length, 3);
+  globalThis.fetch = fetch;
   // The browser's cache has an old version, the server the right one: asked once more, past the cache.
   const matches = [];
   answer = (from, to, match) => {
@@ -231,7 +270,7 @@ if (!isMainThread && !workerData.handle) { // a helper of the instance `guest` m
   answer = (from, to) => ({status: 206, etag: null, bytes: part(from, to)}); // not shown to this origin
   assert.ok(read(BigInt(40 * BLOCK), 123, last) === 0 && same(last, 40 * BLOCK));
   assert.equal(read(BigInt(40 * BLOCK), 124, new Uint8Array(124)), -5); // past the end
-  assert.equal(blocks.size, 2);
+  assert.equal(blocks.size, 3);
 
   const threads = 4, rounds = 1500;
   const requests = new SharedArrayBuffer(12);

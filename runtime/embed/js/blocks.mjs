@@ -2,9 +2,12 @@
 // are read again: one cache for the instance, whichever of its workers fetched a block. The first
 // worker (vmia.mjs) and the helpers of vmia-mt.wasm (mt_worker.mjs) have it in one SharedArrayBuffer;
 // without shared memory it is the only worker's (refactor/43-lazy-snapshot-cos.md, section 4.1).
+import {requestRange} from './ranges.mjs';
 import {changed} from './turns.mjs';
 
-const WAIT_MS = 10000; // for another worker's fetch, before one of its own
+// For another worker's fetch, before one of its own: longer than a block takes on a slow line, where
+// a second request for it would only slow down the first.
+const WAIT_MS = 30000;
 
 // For each slot: the block in it, plus one (0: none); how many copy from it now, or BUSY while its
 // bytes change; when it was used last; whether it was read ahead and not used yet. The words of all
@@ -210,22 +213,15 @@ export class RangeBlocks {
 
 // Reads `blocks`' source, an HTTP server's `url`, synchronously, a block at a time, for a worker that
 // may block: (offset, length, dst) => 0, -5 (-EIO), or -116 (-ESTALE) when the server has another
-// version than `etag` by now.
-export function rangeReader(url, blocks, etag = '') {
+// version than `etag` by now. A request that fails for the moment is made again (ranges.mjs, to
+// which `time` goes).
+export function rangeReader(url, blocks, etag = '', time = {}) {
   const {blockSize, sourceSize} = blocks;
   // `fresh`: from the server itself. A request with If-Match does not get what the browser's cache has.
   const fetchBlock = (block, fresh = false) => {
     const start = block * blockSize, end = Math.min(sourceSize, start + blockSize);
-    const xhr = new XMLHttpRequest();
-    try {
-      xhr.open('GET', url, false);
-      xhr.responseType = 'arraybuffer';
-      xhr.setRequestHeader('Range', `bytes=${start}-${end - 1}`);
-      if (fresh) xhr.setRequestHeader('If-Match', etag);
-      xhr.send(null);
-    } catch {
-      return -5;
-    }
+    const xhr = requestRange(url, start, end, fresh ? {'If-Match': etag} : {}, time);
+    if (!xhr) return -5;
     if (xhr.status === 412) return -116; // another version (If-Match)
     if (xhr.status !== 206 && xhr.status !== 200) return -5;
     // Null too where the server does not let this origin see it (CORS).

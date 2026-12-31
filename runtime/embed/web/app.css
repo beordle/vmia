@@ -1,0 +1,79 @@
+/* The page as one program's own (app.mjs). */
+body.app { --ink: #fff; --dim: rgb(255 255 255 / .74); --glass: rgb(18 26 34 / .86); --line: rgb(255 255 255 / .16); --go: #ff8a1f; --go-deep: #d9610a;
+  display: block; overflow: hidden; background: #000; color: var(--ink);
+  font: 16px/1.55 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", "Segoe UI", sans-serif; }
+.app #bar, .app #intro, .app #hint, .app #share, .app #installCard, .app #io-pill { display: none !important; }
+.app #screen { position: fixed; inset: 0; width: 100%; height: 100%; }
+.app [hidden] { display: none !important; }
+.app button { font: inherit; color: inherit; cursor: pointer; }
+.app :focus-visible:not(#screen) { outline: 3px solid #fff; outline-offset: 2px; }
+.app h1, .app h2, .app p, .app dl, .app dd { margin: 0; }
+.app .icon svg { display: block; width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+#cover { position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column; justify-content: flex-end; font-size: clamp(16px, 1vw, 21px); transition: opacity .4s ease; }
+#cover.gone { opacity: 0; pointer-events: none; }
+/* Where the program's own picture will be, so that nothing moves when it takes the poster's place. */
+#cover .poster { position: absolute; inset: 0; background: #000 center/contain no-repeat; transition: opacity .6s ease; }
+#cover.live .poster { opacity: 0; }
+#cover::before { content: ""; position: absolute; inset: 0; z-index: 1;
+  background: linear-gradient(to top, rgb(8 14 20 / .98), rgb(8 14 20 / .94) 22%, rgb(8 14 20 / .6) 42%, transparent 70%); }
+#cover.stopped::before { background: rgb(8 14 20 / .86); }
+#cover .inner { position: relative; z-index: 2; display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 24px 48px;
+  padding: 0 max(5vw, 20px) 28px; }
+#cover .main { flex: 1 1 420px; min-width: 0; }
+#cover h1 { font-size: clamp(38px, 5.2vw, 68px); font-weight: 800; line-height: 1.08; text-shadow: 0 2px 18px rgb(0 0 0 / .45); }
+#cover .note { color: var(--dim); font-size: 1.1em; margin-top: 6px; overflow-wrap: anywhere; }
+#cover .about { color: var(--dim); max-width: 34em; min-height: 1.55em; }
+#cover .warning { color: #ffd27a; }
+.app .ways { display: flex; flex-wrap: wrap; gap: 8px; margin: 20px 0 10px; }
+.app .ways a { padding: 7px 16px; border-radius: 999px; border: 1px solid var(--line); background: rgb(255 255 255 / .08); color: var(--ink); text-decoration: none; }
+.app .ways a:hover { background: rgb(255 255 255 / .18); }
+#cover .ways a[aria-current] { background: #fff; color: #14202b; border-color: #fff; font-weight: 600; }
+#cover .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 18px; }
+#cover .play { min-width: 200px; min-height: 56px; padding: 0 34px; border: 0; border-radius: 14px; background: var(--go); color: #2a1200;
+  font-size: 1.25em; font-weight: 800; box-shadow: 0 4px 0 var(--go-deep); }
+#cover .play:hover:not(:disabled) { filter: brightness(1.07); }
+#cover .play:active:not(:disabled) { transform: translateY(3px); box-shadow: 0 1px 0 var(--go-deep); }
+#cover .play:disabled { cursor: default; background: #ffc48f; box-shadow: 0 4px 0 #c98a55; }
+#cover .quiet { min-height: 56px; padding: 0 22px; border-radius: 14px; border: 1px solid var(--line); background: rgb(255 255 255 / .1); }
+#cover .quiet:hover { background: rgb(255 255 255 / .2); }
+#cover.stopped .keys, #cover.stopped .progress, #cover.stopped .ways, #cover.stopped .about { display: none; }
+
+.app .keys { display: grid; grid-template-columns: repeat(2, auto); gap: 10px 28px; }
+.app .keys div { display: flex; align-items: center; gap: 10px; }
+.app .keys dt { display: flex; gap: 4px; }
+.app .keys dd { color: var(--dim); }
+.app kbd { min-width: 30px; padding: 2px 8px; border-radius: 7px; background: #f5f7fa; color: #1b2733; border-bottom: 3px solid #b4bfca; text-align: center;
+  font: 600 14px/1.5 system-ui, sans-serif; }
+
+#cover .progress { position: relative; z-index: 2; padding: 0 max(5vw, 20px) 18px; font-size: .95em; }
+#cover .line { display: flex; justify-content: space-between; gap: 16px; margin-bottom: 8px; }
+#cover .fact { color: var(--dim); font-variant-numeric: tabular-nums; text-align: right; }
+#cover .bar { height: 6px; border-radius: 3px; background: rgb(255 255 255 / .2); overflow: hidden; }
+#cover .bar i { display: block; height: 100%; border-radius: 3px; background: var(--go); transform: scaleX(0); transform-origin: left; transition: transform .5s linear; }
+#cover.ready .bar i { background: #6fd36a; }
+
+#appMenuButton { position: fixed; z-index: 30; top: max(10px, env(safe-area-inset-top)); left: 50%; width: 64px; height: 44px; margin-left: -32px; display: grid; place-items: center;
+  border: 1px solid var(--line); border-radius: 14px; background: var(--glass); opacity: 0; transform: translateY(-60px); transition: opacity .2s ease, transform .2s ease; }
+#appMenuButton.near, #appMenuButton:focus-visible { opacity: 1; transform: none; }
+#appMenu { position: fixed; z-index: 30; top: 64px; left: 50%; transform: translateX(-50%); width: min(400px, calc(100vw - 24px)); max-height: calc(100% - 84px); overflow-y: auto; box-sizing: border-box;
+  padding: 16px; border: 1px solid var(--line); border-radius: 18px; background: rgb(18 26 34 / .96); box-shadow: 0 18px 50px rgb(0 0 0 / .5); }
+#appMenu header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 0 10px 10px; }
+#appMenu header b { font-size: 19px; }
+#appMenu .rate { color: var(--dim); font-size: 14px; font-variant-numeric: tabular-nums; }
+#appMenu .row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 46px; padding: 0 10px; border: 0; border-radius: 10px; background: none; text-align: left; box-sizing: border-box; }
+#appMenu button.row:hover { background: rgb(255 255 255 / .1); }
+#appMenu input[type=range] { flex: 1; min-width: 0; height: 30px; accent-color: var(--go); }
+#appMenu h2 { font-size: 15px; font-weight: 700; margin: 12px 10px 8px; }
+#appMenu .keys { padding: 0 10px 6px; }
+#appMenu .again p { color: var(--dim); font-size: 14px; padding: 0 10px; }
+#appMenu .again .ways { margin: 10px; }
+
+#appHint { position: fixed; z-index: 25; top: 64px; left: 50%; transform: translateX(-50%); padding: 8px 18px; border-radius: 999px; background: var(--glass); white-space: nowrap; pointer-events: none; font-size: 15px; }
+.app #terminal { position: fixed; z-index: 40; inset: auto 0 0 0; height: min(50%, 420px); box-sizing: border-box; padding: 12px 60px 12px 14px; background: #101418; border-top: 1px solid var(--line); }
+#appLogClose { position: absolute; top: 10px; right: 10px; width: 44px; height: 44px; display: grid; place-items: center; border: 0; border-radius: 10px; background: rgb(255 255 255 / .1); }
+
+@media (max-aspect-ratio: 1) { #cover .poster { background-size: cover; } }
+@media (max-width: 720px) { #cover .keys { display: none; } #cover .actions > * { flex: 1 1 100%; } }
+@media (max-height: 560px) { #cover .keys, #cover .about { display: none; } #cover h1 { font-size: 34px; } .app .ways { margin: 10px 0 6px; } }
+@media (prefers-reduced-motion: reduce) { .app *, #cover, #cover::before { transition: none !important; } }

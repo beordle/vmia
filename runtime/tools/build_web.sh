@@ -12,7 +12,7 @@
 #
 #   sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/ [--wisp-ticket PATH]]
 #       [--repo https://URL] [--aot-opt default|aggressive|max] [--wasm-opt PATH]
-#       [--single-file OUT.html] ROOTFS OUT_DIR
+#       [--app APP.json] [--single-file OUT.html] ROOTFS OUT_DIR
 #
 # --sdk DIR takes a prebuilt @vmia/runtime installation, skipping Zig and offline AOT.
 # Single-file HTML needs the source build.
@@ -23,6 +23,8 @@
 # takes from the site (refactor/39-terminals.md, section 6). --repo is the project's repository, which
 # the page's banner links to (GitHub, How it works: its README); default https://github.com/beordle/vmia,
 # the repository the installers download from (install.sh's REPO); --repo '' for no links.
+# --app makes the page one program's own: APP.json is site.json's `app` (refactor/40-display.md,
+# section 4.1). What it names (posters, snapshots) is for the caller to put into OUT_DIR.
 #
 # Needs zig (ZIG) and python3; for the code made ahead of time Node (NODE, default: node on PATH)
 # and a C compiler (CC), without which it says so and the page interprets everything (about a
@@ -35,6 +37,7 @@ sdk=
 relay=
 ticket=
 repo=https://github.com/beordle/vmia
+app=
 single_file=
 aot_opt=default
 wasm_opt=
@@ -52,6 +55,11 @@ while [ "$#" -gt 0 ]; do
         --wisp-ticket)
             [ "$#" -ge 2 ] || { printf '%s\n' 'build_web: --wisp-ticket requires a path' >&2; exit 2; }
             ticket=$2
+            shift 2
+            ;;
+        --app)
+            [ "$#" -ge 2 ] && [ -f "$2" ] || { printf '%s\n' 'build_web: --app requires a JSON file' >&2; exit 2; }
+            app=$2
             shift 2
             ;;
         --repo)
@@ -94,7 +102,7 @@ case "$aot_opt" in
     *) printf 'build_web: --aot-opt takes default, aggressive, or max, not %s\n' "$aot_opt" >&2; exit 2 ;;
 esac
 if [ "$#" -ne 2 ]; then
-    printf '%s\n' 'usage: sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/ [--wisp-ticket PATH]] [--repo https://URL] [--aot-opt default|aggressive|max] [--wasm-opt PATH] [--single-file OUT.html] ROOTFS OUT_DIR' >&2
+    printf '%s\n' 'usage: sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/ [--wisp-ticket PATH]] [--repo https://URL] [--aot-opt default|aggressive|max] [--wasm-opt PATH] [--app APP.json] [--single-file OUT.html] ROOTFS OUT_DIR' >&2
     exit 2
 fi
 if [ -n "$ticket" ] && [ -z "$relay" ]; then
@@ -148,7 +156,7 @@ else
     printf '%s\n' 'build_web: no Node (NODE): no code made ahead of time, the page interprets everything'
 fi
 cp "$runtime/embed/web/index.html" "$runtime/embed/web/mini_desktop.html" "$runtime/embed/web/page.mjs" "$runtime/embed/web/worker.mjs" \
-    "$runtime/embed/web/desktop.mjs" "$runtime/embed/web/screen.mjs" "$runtime/embed/web/keys.mjs" \
+    "$runtime/embed/web/app.mjs" "$runtime/embed/web/app.css" "$runtime/embed/web/desktop.mjs" "$runtime/embed/web/screen.mjs" "$runtime/embed/web/keys.mjs" \
     "$runtime/embed/web/gl.mjs" "$runtime/embed/web/gl_state.mjs" "$runtime/embed/web/gl_buffers.mjs" "$runtime/embed/web/gl_contents.mjs" "$runtime/embed/web/webgpu_gl.mjs" "$runtime/embed/web/webgpu_vk.mjs" "$runtime/embed/web/glsl2wgsl.wasm" "$runtime/embed/web/audio.mjs" "$runtime/embed/web/mixer.mjs" \
     "$runtime/embed/web/translator.mjs" "$runtime/embed/web/store.mjs" "$runtime/embed/web/installer.mjs" "$runtime/embed/web/workspace_store.mjs" "$out/"
 # The one-line installers of the native vmia (refactor/51-release.md): the page's site serves them
@@ -156,10 +164,11 @@ cp "$runtime/embed/web/index.html" "$runtime/embed/web/mini_desktop.html" "$runt
 cp "$runtime/../install.sh" "$runtime/../install.ps1" "$out/"
 # What the page takes from the site (page.mjs): each key only when it has a value.
 python3 -c 'import json, os, sys
-pairs = zip(sys.argv[2::2], sys.argv[3::2])
+pairs = zip(sys.argv[3::2], sys.argv[4::2])
+app = {"app": json.load(open(sys.argv[2], encoding="utf-8"))} if sys.argv[2] else {}
 packed = {"url": "rootfs.gzpack", "size": os.path.getsize(sys.argv[1])}
-print(json.dumps({**{key: value for key, value in pairs if value}, "packed": packed}, indent=1))' \
-    "$out/rootfs.pack" pack "$pack" wisp "$relay" ticket "$ticket" repo "$repo" >"$out/site.json"
+print(json.dumps({**{key: value for key, value in pairs if value}, "packed": packed, **app}, indent=1))' \
+    "$out/rootfs.pack" "$app" pack "$pack" wisp "$relay" ticket "$ticket" repo "$repo" >"$out/site.json"
 mkdir -p "$out/probe"
 cp "$runtime/embed/web/probe/index.html" "$runtime/embed/web/probe/probe.mjs" "$runtime/embed/web/probe/worker.mjs" \
     "$out/probe/"
