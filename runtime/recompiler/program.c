@@ -255,12 +255,15 @@ static void own_summary(const RcProgram *p, uint32_t i) {
             switch ((IrOpcode)op->op) {
             case IR_GET: mark(s->reads, op->imm, ir_type_bytes((IrType)op->ty)); break;
             case IR_PUT: mark(s->writes, op->imm, ir_type_bytes((IrType)op->sty)); break;
-            case IR_CALL: case IR_CALL_IF: { // a helper: what it says it touches, or any of the state
+            case IR_CALL: case IR_CALL_IF: { // a helper: what it says it touches (of this call, or of any), or any of the state
                 const IrHelper *h = (const IrHelper *)(uintptr_t)op->imm;
                 unsigned reads = h ? h->effects & IR_HELPER_READS_STATE : 1, writes = h ? h->effects & (IR_HELPER_WRITES_STATE | IR_HELPER_WRITES_SCRATCH) : 1;
-                if ((reads && !(h && h->reads)) || (writes && !(h && h->writes))) s->whole |= RC_WHOLE_HELPER;
-                for (const uint64_t *x = reads && h ? h->reads : NULL; x && *x; ++x) mark(s->reads, ir_state_span_offset(*x), ir_state_span_bytes(*x));
-                for (const uint64_t *x = writes && h ? h->writes : NULL; x && *x; ++x) mark(s->writes, ir_state_span_offset(*x), ir_state_span_bytes(*x));
+                IrHelperTouch touch;
+                int said = ir_call_touch(b, op, &touch);
+                const uint64_t *r = said ? touch.reads : h ? h->reads : NULL, *w = said ? touch.writes : h ? h->writes : NULL;
+                if ((reads && !r) || (writes && !w)) s->whole |= RC_WHOLE_HELPER;
+                for (const uint64_t *x = reads ? r : NULL; x && *x; ++x) mark(s->reads, ir_state_span_offset(*x), ir_state_span_bytes(*x));
+                for (const uint64_t *x = writes ? w : NULL; x && *x; ++x) mark(s->writes, ir_state_span_offset(*x), ir_state_span_bytes(*x));
                 break;
             }
             case IR_LOAD_STATE: mark(s->writes, ir_state_span_offset(op->imm), ir_state_span_bytes(op->imm)); break;

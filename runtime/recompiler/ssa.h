@@ -85,8 +85,15 @@ void rc_ssa_destroy(RcSsa *s);
 // without memory.
 int rc_ssa_live(RcSsa *s, const RcSees *sees);
 
+// Every read of a slot by an operation that reads the state on its own and says which of it
+// (rc_slots_said: a call of a helper): the operation, the slot, and the value it reads there, its
+// writer. What a GET reads is `reach`. 0, or -1 without memory.
+typedef void RcSaidRead(void *ctx, RcValue op, uint32_t slot, RcValue writer);
+int rc_ssa_said_reads(const RcSsa *s, RcSaidRead *read, void *ctx);
+
 // After rc_ssa_live: the slots that come into the function from outside and are read there, as
-// bits by slot index (words of rc_ssa_words): `entry`, those a needed GET reads as the function
+// bits by slot index (words of rc_ssa_words): `entry`, those a needed GET, or a call of a helper
+// that says what it reads, reads as the function
 // was entered with them (through PHIs); `after` (one such set for each of the function's calls, or
 // NULL), those it reads as that call left them. A slot a leave only shows is not read here. 0, or
 // -1 without memory.

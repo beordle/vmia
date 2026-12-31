@@ -334,6 +334,24 @@ __asm__(".text\n.globl digits\ndigits:\n xor %eax, %eax\n movsbl (%rdi), %ecx\n 
         " add %rbx, %rax\n pop %rbx\n ret\n");
 static char number[8] = "4071x";
 
+// A word of memory with bits that only 64 of them hold once it is shifted.
+NI u64 shifted(const u32 *p, u32 i) { return (u64)p[i & 1] << 29; }
+
+// Values only the front end's helpers read and write: a double that goes from one function into
+// the next through a caller that never names the register it is in; one that its caller only
+// hands to a helper; and one on the x87 stack, whose top, moved by the called function, the
+// caller reads after it.
+u64 passes_on(u64 v);
+u64 rounds_root(u64 v);
+u64 on_x87(u64 v);
+__asm__(".text\n.globl root_of\nroot_of:\n pxor %xmm0, %xmm0\n cvtsi2sdq %rdi, %xmm0\n sqrtsd %xmm0, %xmm0\n ret\n"
+        ".globl eighths\neighths:\n addsd %xmm0, %xmm0\n addsd %xmm0, %xmm0\n addsd %xmm0, %xmm0\n cvttsd2siq %xmm0, %rax\n ret\n"
+        ".globl passes_on\npasses_on:\n sub $8, %rsp\n call root_of\n call eighths\n add $8, %rsp\n ret\n"
+        ".globl rounds_root\nrounds_root:\n push %rbx\n mov %rdi, %rbx\n call root_of\n cvtsd2siq %xmm0, %rax\n add %rbx, %rax\n pop %rbx\n ret\n"
+        ".globl to_x87\nto_x87:\n push %rdi\n fildq (%rsp)\n pop %rdi\n ret\n"
+        ".globl on_x87\non_x87:\n sub $24, %rsp\n call to_x87\n fnstsw 8(%rsp)\n fadd %st(0), %st\n fistpq (%rsp)\n mov (%rsp), %rax\n"
+        " movzwl 8(%rsp), %ecx\n and $0x3800, %ecx\n add %rcx, %rax\n add $24, %rsp\n ret\n");
+
 // A system call that writes where the function's own frame is: the system's name (uname).
 NI u32 named(u32 k) {
     char name[390];
@@ -352,6 +370,9 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         s += shared(k, s) + padded(k);
         number[k % 4] = (char)('0' + (s + k) % 10);
         s += digits(number) + (u32)uses_two(s ^ k);
+        u32 word[2] = {s, k + 9};
+        s ^= (u32)(shifted(word, s) >> 32);
+        s += (u32)passes_on(s & 0xffffff) + (u32)rounds_root(s >> 9) + (u32)on_x87(s >> 3);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);

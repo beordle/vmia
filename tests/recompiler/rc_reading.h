@@ -23,6 +23,12 @@ int rc_reading_poisoned(void);
 // A function that asks for a system call (values[0] its number, then the n - 1 arguments it gives)
 // is given what `of` returns: the call is not made. Without one, it needs what is not there.
 void rc_reading_syscalls(uint64_t (*of)(unsigned n, const uint64_t *values));
+// The helpers the reading form calls by name: the guest's (IrGuest.helpers). One that touches the
+// state runs on the state the function was entered with, where the text put what it reads; one
+// that does not say what of the state it touches (IrHelper.reads, writes) is not run: the text
+// cannot have put it there. Without the table, a helper is something that is not there.
+struct IrHelper;
+void rc_reading_helpers(const struct IrHelper *const *table, uint32_t n);
 void *rc_reading_last(void); // the function of the reading form entered last: where a run failed, or near it
 const char *rc_reading_first(void); // the first such read of the last run, in words
 

@@ -1109,7 +1109,64 @@ static const uint64_t x86_helper_fp[] = {X86_HELPER_FP_SPAN, 0};
 // And RAX and RDX: the lengths of PCMPESTRI's and PCMPESTRM's strings.
 static const uint64_t x86_helper_sse_reads[] = {X86_HELPER_FP_SPAN, IR_STATE_SPAN(offsetof(X86CpuState, gpr) + 8 * X86_RAX, 8),
                                                 IR_STATE_SPAN(offsetof(X86CpuState, gpr) + 8 * X86_RDX, 8), 0};
-const IrHelper x86_sse_helper = {"sse", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_SSE, 3, x86_helper_sse_reads, x86_helper_fp};
+
+// What one call touches (IrHelper.touch): the registers its descriptor names, never the rest of
+// the floating-point state. An operation reads and writes its destination unless it is listed here.
+enum { USES_DST = 1, WRITES_DST = 2, USES_THIRD = 4, USES_LENGTHS = 8, WRITES_XMM0 = 16 };
+static unsigned uses(X86SseOp op) {
+    switch (op) {
+    // Every byte of the result is the source's.
+    case X86_SSE_MOV128: case X86_SSE_MOVSS_LOAD: case X86_SSE_MOVSD_LOAD: case X86_SSE_MOVD_ZX: case X86_SSE_MOVQ_ZX:
+    case X86_SSE_MOVDDUP: case X86_SSE_MOVSHDUP: case X86_SSE_MOVSLDUP:
+        return WRITES_DST;
+    // The result goes to a general register or the flags: of the source alone,
+    case X86_SSE_PEXTRB: case X86_SSE_PEXTRW: case X86_SSE_PEXTRD: case X86_SSE_PEXTRQ: case X86_SSE_EXTRACTPS:
+    case X86_SSE_PMOVMSKB: case X86_SSE_MOVMSKPS: case X86_SSE_MOVMSKPD: case X86_SSE_MOVD_OUT: case X86_SSE_MOVQ_OUT:
+    case X86_SSE_CVTSS2SI: case X86_SSE_CVTTSS2SI: case X86_SSE_CVTSD2SI: case X86_SSE_CVTTSD2SI: case X86_SSE_CRC32:
+    case X86_SSE_LDMXCSR:
+        return 0;
+    // or of both operands.
+    case X86_SSE_PTEST: case X86_SSE_UCOMISS: case X86_SSE_COMISS: case X86_SSE_UCOMISD: case X86_SSE_COMISD:
+    case X86_SSE_PCMPISTRI:
+        return USES_DST;
+    case X86_SSE_PCMPESTRI: return USES_DST | USES_LENGTHS;
+    case X86_SSE_PCMPISTRM: return USES_DST | WRITES_XMM0;
+    case X86_SSE_PCMPESTRM: return USES_DST | USES_LENGTHS | WRITES_XMM0;
+    case X86_SSE_PBLENDVB: case X86_SSE_BLENDVPS: case X86_SSE_BLENDVPD: case X86_SSE_FMA:
+        return USES_DST | WRITES_DST | USES_THIRD;
+    default: return USES_DST | WRITES_DST;
+    }
+}
+
+static int touch(uint64_t desc, uint64_t src_offset, uint64_t imm, IrHelperTouch *t) {
+    (void)imm;
+    unsigned op = (unsigned)desc & 0xffff, nr = 0, nw = 0;
+    if (op >= X86_SSE_OP_COUNT) return 0;
+    unsigned u = uses((X86SseOp)op);
+    int mmx = (desc & X86_SSE_MMX) != 0;
+    unsigned dst = (unsigned)(desc >> X86_SSE_DST_SHIFT) & (mmx ? 7u : X86_SSE_DST_MASK);
+    uint32_t d = mmx ? X86_SLOT_MM(dst) : X86_SLOT_XMM(dst), mxcsr = (uint32_t)offsetof(X86CpuState, fx) + X86_FX_MXCSR;
+    uint32_t xmm0 = X86_SLOT_XMM(0);
+    t->reads[nr++] = IR_STATE_SPAN(src_offset, mmx ? 8 : 16);
+    t->reads[nr++] = IR_STATE_SPAN(mxcsr, 4);
+    t->writes[nw++] = IR_STATE_SPAN(mxcsr, 4); // the sticky flags, or LDMXCSR's value
+    if (u & USES_DST) t->reads[nr++] = IR_STATE_SPAN(d, mmx ? 8 : 16);
+    if (u & WRITES_DST) t->writes[nw++] = IR_STATE_SPAN(d, 16);
+    if ((u & WRITES_DST) && mmx) { // an MMX register is an x87 one: all of them valid, the top the first
+        t->reads[nr++] = IR_STATE_SPAN(offsetof(X86CpuState, fx) + X86_FX_FSW, 4);
+        t->writes[nw++] = IR_STATE_SPAN(offsetof(X86CpuState, fx) + X86_FX_FSW, 4);
+    }
+    if (u & USES_THIRD) t->reads[nr++] = IR_STATE_SPAN(desc & X86_SSE_VEX ? X86_SLOT_VEX_THIRD + (desc & X86_SSE_HIGH ? 16u : 0u) : xmm0, 16);
+    if (u & USES_LENGTHS) {
+        t->reads[nr++] = IR_STATE_SPAN(X86_SLOT_GPR(X86_RAX), 8);
+        t->reads[nr++] = IR_STATE_SPAN(X86_SLOT_GPR(X86_RDX), 8);
+    }
+    if (u & WRITES_XMM0) t->writes[nw++] = IR_STATE_SPAN(xmm0, 16);
+    t->reads[nr] = t->writes[nw] = 0;
+    return 1;
+}
+const IrHelper x86_sse_helper = {"sse", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_SSE, 3, x86_helper_sse_reads, x86_helper_fp,
+                                 touch, 1 | 2};
 
 // The same with the descriptor and imm8 in one argument (desc | imm << 32), for CALL_IF, whose
 // helper has two.
@@ -1117,5 +1174,9 @@ static uint64_t helper_packed(void *state, uint64_t desc_imm, uint64_t src_offse
     (void)unused;
     return helper(state, (uint32_t)desc_imm, src_offset, desc_imm >> 32);
 }
+static int touch_packed(uint64_t desc_imm, uint64_t src_offset, uint64_t unused, IrHelperTouch *t) {
+    (void)unused;
+    return touch((uint32_t)desc_imm, src_offset, desc_imm >> 32, t);
+}
 const IrHelper x86_sse_exact_helper = {"sse_exact", helper_packed, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
-                                       X86_HELPER_SSE_EXACT, 2, x86_helper_sse_reads, x86_helper_fp};
+                                       X86_HELPER_SSE_EXACT, 2, x86_helper_sse_reads, x86_helper_fp, touch_packed, 1 | 2};

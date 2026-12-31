@@ -1694,6 +1694,32 @@ static uint64_t store_helper(void *state, uint64_t a, uint64_t b, uint64_t c) { 
 static const uint64_t x86_helper_fp[] = {X86_HELPER_FP_SPAN, 0};
 // And whether the guest is a 32-bit one (the segments FXSAVE notes).
 static const uint64_t x86_helper_x87_reads[] = {X86_HELPER_FP_SPAN, IR_STATE_SPAN(offsetof(X86CpuState, compat), sizeof(uint32_t)), 0};
-const IrHelper x86_x87_helper = {"x87", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_X87, 1, x86_helper_x87_reads, x86_helper_fp};
+
+// What one call touches (IrHelper.touch): an x87 instruction the x87 registers and words, the
+// scratch that holds its operand of more than 8 bytes, and the mode, which the image FNSAVE and
+// FNSTENV store depends on; never MXCSR or a vector register. FXSAVE and FXRSTOR touch them all:
+// the lists say.
+static int touch_spans(uint64_t a, IrHelperTouch *t, int commit) {
+    uint32_t fx = (uint32_t)offsetof(X86CpuState, fx), scratch = (uint32_t)offsetof(X86CpuState, scratch);
+    uint32_t scratch_bytes = (uint32_t)sizeof(((X86CpuState *)0)->scratch);
+    unsigned nr = 0, nw = 0;
+    if (a & X86_X87_FXSAVE) return 0;
+    t->reads[nr++] = IR_STATE_SPAN(fx, X86_FX_MXCSR); // FCW, FSW, FTW, FOP, FIP, FDP
+    t->reads[nr++] = IR_STATE_SPAN(fx + X86_FX_ST, X86_FX_XMM - X86_FX_ST);
+    t->reads[nr++] = IR_STATE_SPAN(scratch, scratch_bytes);
+    t->reads[nr++] = IR_STATE_SPAN(offsetof(X86CpuState, compat), sizeof(uint32_t));
+    if (commit) {
+        t->writes[nw++] = IR_STATE_SPAN(fx, X86_FX_MXCSR);
+        t->writes[nw++] = IR_STATE_SPAN(fx + X86_FX_ST, X86_FX_XMM - X86_FX_ST);
+    } else {
+        t->writes[nw++] = IR_STATE_SPAN(scratch, scratch_bytes); // what it stores
+    }
+    t->reads[nr] = t->writes[nw] = 0;
+    return 1;
+}
+static int touch(uint64_t a, uint64_t b, uint64_t c, IrHelperTouch *t) { return (void)b, (void)c, touch_spans(a, t, 1); }
+static int store_touch(uint64_t a, uint64_t b, uint64_t c, IrHelperTouch *t) { return (void)b, (void)c, touch_spans(a, t, 0); }
+const IrHelper x86_x87_helper = {"x87", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_X87, 1, x86_helper_x87_reads, x86_helper_fp,
+                                 touch, 1};
 const IrHelper x86_x87_store_helper = {"x87_store", store_helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH,
-                                      X86_HELPER_X87_STORE, 1, x86_helper_x87_reads, x86_helper_fp};
+                                      X86_HELPER_X87_STORE, 1, x86_helper_x87_reads, x86_helper_fp, store_touch, 1};

@@ -38,9 +38,22 @@ static void flags_from_outside(RcFuncValues *f, const RcFunc *fn) {
     }
 }
 
-// The flags the program's functions name, each once, where every function that names it agrees on it.
-static int carried_flags(RcSlots *out, const RcProgram *p) {
+static int append(RcSlots *out, size_t *cap, const RcSlot *slot) {
+    if (out->n == *cap) {
+        *cap = *cap ? *cap * 2 : 8;
+        RcSlot *q = realloc(out->slots, *cap * sizeof *q);
+        if (!q) return -1;
+        out->slots = q;
+    }
+    out->slots[out->n++] = *slot;
+    return 0;
+}
+
+// The flags and the vector registers the program's functions name, each once, where every function
+// that names it agrees on it; not the front end's scratch, which no call outlives.
+static int carried_slots(RcSlots *out, const RcProgram *p) {
     size_t cap = 0;
+    uint32_t scratch = p->guest->scratch_offset, scratch_end = scratch + p->guest->scratch_size;
     for (size_t i = 0; i < p->nfuncs; ++i) {
         RcSlots own;
         if (rc_slots_build(&own, p->funcs[i], NULL)) return -1;
@@ -48,16 +61,36 @@ static int carried_flags(RcSlots *out, const RcProgram *p) {
             const RcSlot *slot = &own.slots[t];
             int have = 0;
             for (size_t k = 0; k < out->n; ++k) have |= out->slots[k].offset == slot->offset && out->slots[k].bytes == slot->bytes;
-            if (!slot->flag || !slot->local || have) continue;
-            if (out->n == cap) {
-                cap = cap ? cap * 2 : 8;
-                RcSlot *q = realloc(out->slots, cap * sizeof *q);
-                if (!q) return rc_slots_destroy(&own), -1;
-                out->slots = q;
-            }
-            out->slots[out->n++] = *slot;
+            if (!(slot->flag || slot->v128) || !slot->local || have) continue;
+            if (slot->offset < scratch_end && scratch < slot->offset + slot->bytes) continue;
+            if (append(out, &cap, slot)) return rc_slots_destroy(&own), -1;
         }
         rc_slots_destroy(&own);
+    }
+    return 0;
+}
+
+static int touches(const uint64_t *bits, const RcSlot *slot) {
+    for (uint32_t unit = slot->offset / 8; unit <= (slot->offset + slot->bytes - 1) / 8; ++unit)
+        if (bits[unit / 64] >> (unit % 64) & 1) return 1;
+    return 0;
+}
+
+// Those of them function i carries whether it names them or not: every flag, and a vector register
+// one of its callees may write and one may read. What the one leaves there may be what the other is
+// called with, as in f(g(x)) of floating point, where the caller's code never names the register.
+// (An integer register is not carried so: nearly every one is written and read, saved and restored,
+// by any callee, and a result there is moved to where an argument goes, which names it.)
+static int carried_by(RcSlots *out, const RcProgram *p, const RcSlots *all, size_t i) {
+    size_t cap = 0;
+    memset(out, 0, sizeof *out);
+    for (size_t t = 0; t < all->n; ++t) {
+        int written = 0, read = 0;
+        for (uint32_t e = p->into_of[i]; e < p->into_of[i + 1]; ++e) {
+            written |= touches(p->summary[p->into[e]].writes, &all->slots[t]);
+            read |= touches(p->summary[p->into[e]].reads, &all->slots[t]);
+        }
+        if ((all->slots[t].flag || (written && read)) && append(out, &cap, &all->slots[t])) return rc_slots_destroy(out), -1;
     }
     return 0;
 }
@@ -68,11 +101,15 @@ int rc_values_build(RcValues *v, const RcProgram *p, int flags_at_fault) {
     v->flags_at_fault = flags_at_fault != 0;
     v->funcs = calloc(p->nfuncs ? p->nfuncs : 1, sizeof *v->funcs);
     if (!v->funcs) return -1;
-    if (carried_flags(&v->carried, p)) return rc_values_destroy(v), -1;
+    if (carried_slots(&v->carried, p)) return rc_values_destroy(v), -1;
     for (size_t i = 0; i < p->nfuncs; ++i) {
         RcFuncValues *f = &v->funcs[i];
         const RcFunc *fn = p->funcs[i];
-        if (rc_slots_build(&f->slots, fn, &v->carried) || rc_ssa_build(&f->ssa, fn, &f->slots)) return rc_values_destroy(v), -1;
+        RcSlots carried;
+        if (carried_by(&carried, p, &v->carried, i)) return rc_values_destroy(v), -1;
+        int failed = rc_slots_build(&f->slots, fn, &carried) || rc_ssa_build(&f->ssa, fn, &f->slots);
+        rc_slots_destroy(&carried);
+        if (failed) return rc_values_destroy(v), -1;
         size_t words = rc_ssa_words(&f->ssa), calls = fn->ncalls ? fn->ncalls : 1;
         f->entry_reads = calloc(words, sizeof *f->entry_reads);
         f->after_reads = calloc(calls * words, sizeof *f->after_reads);

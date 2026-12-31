@@ -149,7 +149,7 @@ static int carried(const RcStack *s, size_t fi, const RcDef *d) {
         const IrOp *op = &f->blocks[d->block]->ops[d->op];
         const IrHelper *helper = op->op == IR_CALL || op->op == IR_CALL_IF ? (const IrHelper *)(uintptr_t)op->imm : NULL;
         if (helper && !(helper->effects & IR_HELPER_WRITES_STATE)) return 1;
-        return !rc_slot_written_by(slot, op);
+        return !rc_slot_written_by(slot, f->blocks[d->block], op);
     }
     if (d->after == RC_AFTER_CALL)
         for (size_t site = 0; site < f->ncalls; ++site)
@@ -475,6 +475,10 @@ static int hands_known(const RcStack *s, const RcLeave *leave, const RcSlot *slo
            (leave->callee != RC_NO_FUNC && bit(s->funcs[leave->callee].maybe, slot->offset));
 }
 
+static void want_said(void *ctx, RcValue op, uint32_t slot, RcValue writer) { // a helper's call reads all of it
+    (void)op, (void)slot;
+    ((uint64_t *)ctx)[writer] = ~UINT64_C(0);
+}
 static void wants(const RcStack *s, size_t fi, uint64_t *bits, int unknown_too, RcHandBits *hand, void *ctx) {
     const RcFuncValues *fv = &s->v->funcs[fi];
     const RcSsa *ssa = &fv->ssa;
@@ -495,6 +499,8 @@ static void wants(const RcStack *s, size_t fi, uint64_t *bits, int unknown_too, 
                 bits[w] |= hand ? hand(ctx, fi, &leave, &fv->slots.slots[q]) : ~UINT64_C(0);
         }
     }
+    if (rc_ssa_said_reads(ssa, want_said, bits)) // without memory: every value is wanted
+        memset(bits, 0xff, (ssa->base[f->nblocks] + ssa->ndefs) * sizeof *bits);
     // A want of a register after something that kept it is a want of what it held before.
     for (int more = 1; more;) {
         more = 0;
@@ -812,7 +818,7 @@ static void passes(RcStack *s) {
                 if (s->funcs[to].returns.kind == RC_SP_UNSEEN) continue; // it never returns: nobody reads after it
                 for (size_t t = 0; t < fv->slots.n; ++t) {
                     const RcSlot *slot = &fv->slots.slots[t];
-                    if (!(fv->after_reads[site * words + t / 64] >> (t % 64) & 1) || slot->flag || slot->offset == sp) continue;
+                    if (!(fv->after_reads[site * words + t / 64] >> (t % 64) & 1) || slot->flag || slot->shared || slot->offset == sp) continue;
                     if (slot->bytes == 8 && !slot->v128 && (bit(keeps_of(s, to), slot->offset) || bit(s->guess_keeps, slot->offset))) continue;
                     if (bit(s->ambient, slot->offset)) continue;
                     add(s->funcs[to].gives, slot->offset);
@@ -853,7 +859,7 @@ static void passes(RcStack *s) {
         uint32_t nslots = (uint32_t)fv->slots.n;
         if (st->slot == UINT32_MAX) { // nothing is followed: what it reads as entered
             for (size_t t = 0; t < fv->slots.n; ++t)
-                if (fv->entry_reads[t / 64] >> (t % 64) & 1 && !fv->slots.slots[t].flag) add(st->takes, fv->slots.slots[t].offset);
+                if (fv->entry_reads[t / 64] >> (t % 64) & 1 && !fv->slots.slots[t].flag && !fv->slots.slots[t].shared) add(st->takes, fv->slots.slots[t].offset);
             continue;
         }
         // What is not followed (vectors, parts of registers): read as entered, unless every such
@@ -867,6 +873,8 @@ static void passes(RcStack *s) {
                 if (!ssa->live[ssa->base[i] + k] || rc_is_zero(op)) continue;
                 const IrValue operands[3] = {op->a, op->b, op->c};
                 RcSp at = op->a != IR_NONE ? st->of[ssa->base[i] + op->a] : not_sp;
+                for (size_t t = 0; t < fv->slots.n && rc_slots_said(op); ++t) // a helper's call reads it where it is
+                    if (rc_slot_read_by(&fv->slots.slots[t], b, op)) used[t / 64] |= UINT64_C(1) << (t % 64);
                 for (int n = 0; n < 3; ++n) {
                     const IrOp *get = operands[n] != IR_NONE ? &b->ops[operands[n]] : NULL;
                     const RcSlot *slot = get && get->op == IR_GET ? rc_slots_of(&fv->slots, get) : NULL;
@@ -882,7 +890,7 @@ static void passes(RcStack *s) {
         }
         for (size_t t = 0; t < fv->slots.n; ++t) {
             const RcSlot *slot = &fv->slots.slots[t];
-            if (fv->entry_reads[t / 64] >> (t % 64) & 1 && used[t / 64] >> (t % 64) & 1 && !slot->flag && (slot->bytes != 8 || slot->v128) &&
+            if (fv->entry_reads[t / 64] >> (t % 64) & 1 && used[t / 64] >> (t % 64) & 1 && !slot->flag && !slot->shared && (slot->bytes != 8 || slot->v128) &&
                 !bit(s->ambient, slot->offset))
                 add(st->takes, slot->offset);
         }

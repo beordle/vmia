@@ -203,6 +203,41 @@ static uint64_t avx_scratch(void *state, uint64_t desc, uint64_t x, uint64_t y) 
 }
 
 static const uint64_t x86_helper_fp[] = {X86_HELPER_FP_SPAN, 0};
-const IrHelper x86_avx_helper = {"avx", avx, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_AVX, 1, x86_helper_fp, x86_helper_fp};
+
+// What one call touches (IrHelper.touch): the staged operands and the register the descriptor
+// names. The XSAVE family, XGETBV and the masked stores do not say: the lists.
+static int touch(uint64_t desc, uint64_t x, uint64_t y, IrHelperTouch *t) {
+    (void)x, (void)y;
+    unsigned dst = (unsigned)(desc >> 8) & 15, nr = 0, nw = 0;
+    switch (desc & 0xff) {
+    case X86_AVX_PERMD: case X86_AVX_PERMQ:
+        if ((desc & 0xff) == X86_AVX_PERMD) t->reads[nr++] = IR_STATE_SPAN(X86_AVX_SLOT_A, 32);
+        t->reads[nr++] = IR_STATE_SPAN(X86_AVX_SLOT_B, 32);
+        t->writes[nw++] = IR_STATE_SPAN(X86_SLOT_XMM(dst), 16);
+        t->writes[nw++] = IR_STATE_SPAN(X86_SLOT_YMMH(dst), 16);
+        break;
+    default: return 0;
+    }
+    t->reads[nr] = t->writes[nw] = 0;
+    return 1;
+}
+static int scratch_touch(uint64_t desc, uint64_t x, uint64_t y, IrHelperTouch *t) {
+    (void)x, (void)y;
+    unsigned src = (unsigned)(desc >> 8) & 15, nr = 0, nw = 0;
+    switch (desc & 0xff) {
+    case X86_AVX_PDEP: case X86_AVX_PEXT: break; // of their arguments alone
+    case X86_AVX_CVTPS2PH:
+        t->reads[nr++] = IR_STATE_SPAN(X86_SLOT_XMM(src), 16);
+        t->reads[nr++] = IR_STATE_SPAN(X86_SLOT_YMMH(src), 16);
+        t->reads[nr++] = IR_STATE_SPAN(offsetof(X86CpuState, fx) + X86_FX_MXCSR, 4);
+        t->writes[nw++] = IR_STATE_SPAN(X86_AVX_SLOT_WINDOW, 16);
+        break;
+    default: return 0;
+    }
+    t->reads[nr] = t->writes[nw] = 0;
+    return 1;
+}
+const IrHelper x86_avx_helper = {"avx", avx, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_AVX, 1, x86_helper_fp, x86_helper_fp,
+                                 touch, 1};
 const IrHelper x86_avx_scratch_helper = {"avx_scratch", avx_scratch, IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH,
-                                         X86_HELPER_AVX_SCRATCH, 1, x86_helper_fp, x86_helper_fp};
+                                         X86_HELPER_AVX_SCRATCH, 1, x86_helper_fp, x86_helper_fp, scratch_touch, 1};

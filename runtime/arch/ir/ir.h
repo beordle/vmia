@@ -161,6 +161,7 @@ static inline uint32_t ir_state_span_bytes(uint64_t imm) { return (uint32_t)(imm
 
 // A function of the front end's that an operation calls: plain C, the same in every tier. `state`
 // is the guest state; absent operands are 0.
+struct IrHelperTouch;
 typedef struct IrHelper {
     const char *name;
     uint64_t (*fn)(void *state, uint64_t a, uint64_t b, uint64_t c);
@@ -174,7 +175,19 @@ typedef struct IrHelper {
     // any slot `effects` lets it. What says less than `effects` is for those who look at one slot
     // at a time (recompiler/); the tiers go by `effects`.
     const uint64_t *reads, *writes;
+    // What one call touches, where its arguments say more than the lists: `touch` fills *t and
+    // returns 1, or returns 0 (then the lists say). It looks at no argument outside `touch_args`
+    // (bit n: argument n), so one who knows those of a call as constants may ask before the call
+    // runs (ir_call_touch). NULL: the lists. Like them, for those who look at one slot at a time.
+    int (*touch)(uint64_t a, uint64_t b, uint64_t c, struct IrHelperTouch *t);
+    uint8_t touch_args;
 } IrHelper;
+
+// The spans (IR_STATE_SPAN) one call reads and writes, each list ended by 0.
+enum { IR_HELPER_TOUCH_SPANS = 7 };
+typedef struct IrHelperTouch {
+    uint64_t reads[IR_HELPER_TOUCH_SPANS + 1], writes[IR_HELPER_TOUCH_SPANS + 1];
+} IrHelperTouch;
 
 static inline int ir_helper_spans_touch(const uint64_t *spans, uint32_t offset, uint32_t bytes) {
     if (!spans) return 1;
@@ -485,6 +498,38 @@ IrValue ir_const(IrBlock *b, IrType ty, uint64_t imm);
 // the block runs (IR_CONST_PC).
 IrValue ir_const_pc(IrBlock *b, IrType ty, uint64_t address);
 static inline int ir_is_const_pc(const IrOp *op) { return op->op == IR_CONST && (op->aux & IR_CONST_PC); }
+
+// What the CALL or CALL_IF `op` of block `b` touches of the state: 1 and *t where its helper says
+// so of this call (the arguments it goes by are constants that are no address of the code), 0
+// where only the helper's lists say (ir_helper_reads, ir_helper_writes).
+static inline int ir_call_touch(const IrBlock *b, const IrOp *op, IrHelperTouch *t) {
+    const IrHelper *h = (const IrHelper *)(uintptr_t)op->imm;
+    if (!h || !h->touch) return 0;
+    // CALL_IF's first operand is its condition: the helper's arguments are the other two.
+    IrValue from[3] = {op->op == IR_CALL_IF ? op->b : op->a, op->op == IR_CALL_IF ? op->c : op->b, op->op == IR_CALL_IF ? IR_NONE : op->c};
+    uint64_t arg[3] = {0, 0, 0};
+    for (unsigned n = 0; n < 3; ++n) {
+        if (!(h->touch_args >> n & 1)) continue;
+        if (from[n] == IR_NONE) continue;
+        const IrOp *def = &b->ops[from[n]];
+        if (def->op != IR_CONST || ir_is_const_pc(def)) return 0;
+        arg[n] = def->imm;
+    }
+    return h->touch(arg[0], arg[1], arg[2], t);
+}
+// Whether that call may read, and may write, the `bytes` of the state at `offset`.
+static inline int ir_call_reads(const IrBlock *b, const IrOp *op, uint32_t offset, uint32_t bytes) {
+    const IrHelper *h = (const IrHelper *)(uintptr_t)op->imm;
+    IrHelperTouch t;
+    if (!h || !(h->effects & IR_HELPER_READS_STATE)) return !h;
+    return ir_call_touch(b, op, &t) ? ir_helper_spans_touch(t.reads, offset, bytes) : ir_helper_spans_touch(h->reads, offset, bytes);
+}
+static inline int ir_call_writes(const IrBlock *b, const IrOp *op, uint32_t offset, uint32_t bytes) {
+    const IrHelper *h = (const IrHelper *)(uintptr_t)op->imm;
+    IrHelperTouch t;
+    if (!h || !(h->effects & (IR_HELPER_WRITES_STATE | IR_HELPER_WRITES_SCRATCH))) return !h;
+    return ir_call_touch(b, op, &t) ? ir_helper_spans_touch(t.writes, offset, bytes) : ir_helper_spans_touch(h->writes, offset, bytes);
+}
 // A constant whose value does not depend on where the block runs.
 static inline int ir_is_plain_const(const IrOp *op) { return op->op == IR_CONST && !(op->aux & IR_CONST_PC); }
 // Whether a relocatable block can be generated to run at any address: every address it holds is

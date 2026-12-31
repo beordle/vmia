@@ -204,7 +204,19 @@ uint64_t rc_syscall_n(unsigned n, ...) {
     if (!syscall_of || !n) needed("a system call");
     return syscall_of(n < 8 ? n : 8, values);
 }
-uint64_t rc_helper(const char *name, uint64_t a, uint64_t b, uint64_t c) { return (void)name, (void)a, (void)b, (void)c, needed("a helper"), 0; }
+static const IrHelper *const *helpers;
+static uint32_t nhelpers;
+void rc_reading_helpers(const IrHelper *const *table, uint32_t n) { helpers = table, nhelpers = n; }
+uint64_t rc_helper(const char *name, uint64_t a, uint64_t b, uint64_t c) {
+    for (uint32_t i = 0; i < nhelpers; ++i) {
+        const IrHelper *h = helpers[i];
+        if (!h || !h->name || strcmp(h->name, name)) continue;
+        if ((h->effects & (IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE)) && !(h->reads && h->writes)) break;
+        return h->fn(st, a, b, c);
+    }
+    needed("a helper that does not say what of the state it touches");
+    return 0;
+}
 _Noreturn void rc_trap(unsigned trap, uint64_t pc) {
     (void)trap, (void)pc, needed("a trap");
     __builtin_unreachable();

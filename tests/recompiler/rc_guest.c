@@ -27,6 +27,9 @@
 //                                            function that leaves only by returning are also
 //                                            made of its reading form, by itself, and what it
 //                                            gives and stores is held against the interpreter's
+//   rc_guest read-I/N DIR COMPARE ELF…       the same of every Nth function, from the Ith on: N such
+//                                            runs at once try every function once. Outcomes go to
+//                                            DIR/reading_run.I.txt
 //
 // The guest's memory is the host's at the same addresses and its system calls are the host's, but
 // for memory, which it gets from regions set aside here. A test's tool: one thread, no signals.
@@ -47,6 +50,7 @@
 #include "recompiler/types.h"
 #include "recompiler/values.h"
 #include "rc_reading.h"
+#include "../arch/helper_touch.h"
 
 #include <dlfcn.h>
 #include <elf.h>
@@ -148,6 +152,7 @@ static uint64_t n_read_syscalls; // system calls a reading form's function asked
 static uint64_t n_read_other, n_read_refuted; // the interpreter did not return from the call; and of a function said to
 static const char **read_why; // by function: why its last call tried was not compared, or how it differed
 static uint32_t *read_compared, *read_differed; // by function: calls compared, and those that differed
+static unsigned share, shares = 1; // this run tries the functions i % shares == share only (read-I/N)
 static const char *read_dir;  // where the reading form is: its outcomes are written there (reading_run.txt)
 static uint8_t *read_same, *read_gave_up;   // by function: a call compared the same; no longer tried
 static struct { const char *what; uint64_t n; } read_needed_of[16]; // by what was needed
@@ -372,7 +377,8 @@ static void guest_exit(int status) {
         // Function by function: how many of its calls were compared and differed, and why its last
         // call tried was not compared.
         char path[4096];
-        snprintf(path, sizeof path, "%s/reading_run.txt", read_dir);
+        if (shares == 1) snprintf(path, sizeof path, "%s/reading_run.txt", read_dir);
+        else snprintf(path, sizeof path, "%s/reading_run.%u.txt", read_dir, share);
         FILE *by = fopen(path, "w");
         for (size_t i = 0; by && i < reading_count; ++i)
             fprintf(by, "function %" PRIx64 ": %" PRIu32 " calls compared, %" PRIu32 " differ%s%s\n", reading[i].entry, read_compared[i], read_differed[i],
@@ -523,33 +529,22 @@ static void interpret_run(const RcEmitted *f, RcEnv *env, IrExit *exit) {
 
 #define WINDOW (UINT64_C(1) << 40)
 
-// What a helper says it touches of the state (IrHelper.reads, IrHelper.writes), tested at each call
-// the compiled code makes of one that says: it is run on the state, and once more on a copy in which
-// every byte of the registers it says it does not read is another. It may have changed nothing
-// outside what it says it writes, and the two runs must give the same value and write the same.
-
-static int said(const uint64_t *spans, size_t at) {
-    for (; *spans; ++spans)
-        if (at >= ir_state_span_offset(*spans) && at < (size_t)ir_state_span_offset(*spans) + ir_state_span_bytes(*spans)) return 1;
-    return 0;
-}
+// What a helper says it touches of the state (of the call, IrHelper.touch, or of any call,
+// IrHelper.reads and IrHelper.writes), tested at each call the compiled code makes: run twice as
+// tests/arch/helper_touch.h runs it, every register of the guest the call is not said to read
+// being another the second time.
 
 static uint64_t helper_checked(RcEnv *env, const IrHelper *h, uint64_t a, uint64_t b, uint64_t c) {
-    if (!h->reads || !h->writes) return h->fn(env->state, a, b, c);
-    static X86CpuState before, other;
-    memcpy(&before, env->state, sizeof before);
-    other = before;
-    for (size_t at = 0; at < offsetof(X86CpuState, fx); ++at) // the registers that are no vector's or x87's
-        if (!said(h->reads, at)) ((unsigned char *)&other)[at] ^= 0x5a;
-    uint64_t value = h->fn(env->state, a, b, c), value2 = h->fn(&other, a, b, c);
-    int wrong = value != value2;
-    for (size_t at = 0; at < sizeof before && !wrong; ++at) {
-        unsigned char now = env->state[at];
-        if (said(h->writes, at)) wrong = now != ((unsigned char *)&other)[at];
-        else wrong = now != ((unsigned char *)&before)[at];
-    }
+    static const uint64_t registers[] = {IR_STATE_SPAN(0, offsetof(X86CpuState, exit_kind)), 0};
+    static unsigned char room[2 * sizeof(X86CpuState)];
+    uint64_t value;
+    size_t at = 0;
+    const char *wrong = helper_touch_check(h, a, b, c, env->state, sizeof(X86CpuState), registers, room, &value, &at);
     n_helper_calls++;
-    if (wrong && !n_helper_wrong++) helper_wrong = h->name;
+    if (wrong && !n_helper_wrong++) {
+        helper_wrong = h->name;
+        fprintf(stderr, "rc_guest: the helper %s(%#" PRIx64 ", %#" PRIx64 ", %#" PRIx64 "): %s (byte %zu of the state)\n", h->name, a, b, c, wrong, at);
+    }
     return value;
 }
 
@@ -1196,6 +1191,8 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
         fprintf(stderr, "rc_guest: the reading form of %#" PRIx64 " called from %#" PRIx64 " differs in %s (at %#" PRIx64 ": %#" PRIx64 " against %#" PRIx64 ")\n",
                 r->entry, ret, what, where, had, wanted);
     }
+    // One that keeps running to its watch has shown what it does; each more costs TRIAL_SECONDS.
+    if (broke == 1 && ++read_gave_up[ri] >= READ_TRIES) read_times[ri] = UINT32_MAX;
     copy_in(after, rg, n);
     cpu = cpu1;
     free(before), free(after);
@@ -2097,7 +2094,8 @@ int main(int argc, char **argv) {
         compare_runs = (uint32_t)strtoul(argv[3], NULL, 10);
         direct_calls = !argv[1][3];
         first = 4;
-    } else if (argc >= 5 && !strcmp(argv[1], "read")) {
+    } else if (argc >= 5 && (!strcmp(argv[1], "read") || sscanf(argv[1], "read-%u/%u", &share, &shares) == 2)) {
+        if (!shares || share >= shares) die("a share is I/N, I from 0 to N - 1", shares);
         compare_runs = (uint32_t)strtoul(argv[3], NULL, 10);
         first = 4;
     } else if (argc >= 3 && !strcmp(argv[1], "interp")) {
@@ -2145,7 +2143,7 @@ int main(int argc, char **argv) {
             }
         }
     }
-    if (!strcmp(argv[1], "read")) {
+    if (!strncmp(argv[1], "read", 4)) {
         char path[4096];
         read_dir = argv[2];
         snprintf(path, sizeof path, "%s/reading.so", argv[2]);
@@ -2164,6 +2162,7 @@ int main(int argc, char **argv) {
         if (!passing || !npassing || !unwritten || !nunwritten) die("the reading form's library does not say where arguments are passed", 0);
         reading_passing = passing, reading_npassing = *npassing, reading_unwritten = unwritten, reading_nunwritten = *nunwritten;
         rc_reading_functions(reading, reading_count, passing, *npassing, unwritten, *nunwritten);
+        rc_reading_helpers(x86_ir_guest.helpers, x86_ir_guest.helper_count);
         snprintf(path, sizeof path, "%s/reading_unset.so", argv[2]);
         void *other = access(path, F_OK) ? NULL : dlopen(path, RTLD_NOW | RTLD_LOCAL);
         const size_t *other_count = other ? dlsym(other, "rc_reading_run_count") : NULL;
@@ -2177,6 +2176,8 @@ int main(int argc, char **argv) {
         read_differed = calloc(reading_count + 1, sizeof *read_differed);
         if (!read_why || !read_compared || !read_differed) die("out of memory", 0);
         if (!reading_of || !read_times || !read_same || !read_gave_up) die("out of memory", 0);
+        for (size_t i = 0; i < reading_count; ++i)
+            if (i % shares != share) read_times[i] = UINT32_MAX; // another run's (read-I/N)
         for (size_t i = 0; i < reading_count; ++i)
             if (reading[i].entry >= text0 && reading[i].entry < text1) reading_of[reading[i].entry - text0] = (uint32_t)i + 1;
     }

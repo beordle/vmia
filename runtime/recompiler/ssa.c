@@ -197,7 +197,7 @@ int rc_ssa_build(RcSsa *s, const RcFunc *f, const RcSlots *slots) {
             if (slot) out[slot - slots->slots] = s->base[i] + k;
             if (!is_barrier(op)) continue;
             for (uint32_t t = 0; t < slots->n; ++t)
-                if (slots->slots[t].local && rc_slot_written_by(&slots->slots[t], op))
+                if (slots->slots[t].local && rc_slot_written_by(&slots->slots[t], b, op))
                     out[t] = def_new(s, (RcDef){.kind = RC_DEF_AFTER, .after = RC_AFTER_HELPER, .slot = t, .block = i, .op = k});
         }
         if (!ends_anew(b, &why)) continue;
@@ -296,7 +296,7 @@ int rc_ssa_live(RcSsa *s, const RcSees *sees) {
                 need(&m, base + k);
                 // It shows what it may read, and what it may write: it may write a part, or not.
                 for (uint32_t t = 0; t < slots->n; ++t)
-                    if (slots->slots[t].local && (rc_slot_read_by(&slots->slots[t], op) || rc_slot_written_by(&slots->slots[t], op)))
+                    if (slots->slots[t].local && (rc_slot_read_by(&slots->slots[t], b, op) || rc_slot_written_by(&slots->slots[t], b, op)))
                         need(&m, cur[t]);
                 for (after = afters(s, after, i, k); after < s->ndefs && is_after(&s->defs[after], i, k); ++after)
                     cur[s->defs[after].slot] = nops + (uint32_t)after;
@@ -360,26 +360,60 @@ int rc_ssa_live(RcSsa *s, const RcSees *sees) {
     return s->failed ? -1 : 0;
 }
 
+int rc_ssa_said_reads(const RcSsa *s, RcSaidRead *read, void *ctx) {
+    const RcFunc *f = s->f;
+    const RcSlots *slots = s->slots;
+    uint32_t nops = s->base[f->nblocks];
+    size_t n = slots->n, d = 0;
+    RcValue *now = malloc((n ? n : 1) * sizeof *now); // each slot's writer so far
+    if (!now) return -1;
+    for (uint32_t i = 0; i < f->nblocks; ++i) {
+        const IrBlock *b = f->blocks[i];
+        memcpy(now, s->in + (size_t)i * n, n * sizeof *now);
+        for (uint32_t k = 0; k < b->nops; ++k) {
+            const IrOp *op = &b->ops[k];
+            for (uint32_t t = 0; t < n && rc_slots_said(op); ++t)
+                if (now[t] != RC_NO_VALUE && slots->slots[t].local && rc_slot_read_by(&slots->slots[t], b, op)) read(ctx, s->base[i] + k, t, now[t]);
+            const RcSlot *put = op->op == IR_PUT ? rc_slots_of(slots, op) : NULL;
+            if (put) now[put - slots->slots] = s->base[i] + k;
+            for (d = afters(s, d, i, k); d < s->ndefs && is_after(&s->defs[d], i, k); ++d) now[s->defs[d].slot] = nops + (RcValue)d;
+        }
+    }
+    free(now);
+    return 0;
+}
+
+// Definitions to be looked at, each once.
+typedef struct Seen {
+    const RcSsa *s;
+    uint8_t *seen;
+    RcValue *work;
+    size_t n;
+} Seen;
+static void see(Seen *q, RcValue w) {
+    uint32_t nops = q->s->base[q->s->f->nblocks];
+    if (w != RC_NO_VALUE && w >= nops && !q->seen[w - nops]) q->seen[w - nops] = 1, q->work[q->n++] = w;
+}
+static void see_said(void *ctx, RcValue op, uint32_t slot, RcValue writer) {
+    Seen *q = ctx;
+    (void)slot;
+    if (q->s->live[op]) see(q, writer);
+}
+
 int rc_ssa_reads_outside(const RcSsa *s, uint64_t *entry, uint64_t *after) {
     const RcFunc *f = s->f;
     uint32_t nops = s->base[f->nblocks];
-    size_t words = rc_ssa_words(s), n = 0;
+    size_t words = rc_ssa_words(s);
     memset(entry, 0, words * sizeof *entry);
     if (after) memset(after, 0, (f->ncalls ? f->ncalls : 1) * words * sizeof *after);
-    // The definitions a needed GET may read, through PHIs (a PHI's writers are its slot's).
-    uint8_t *seen = calloc(s->ndefs ? s->ndefs : 1, 1);
-    RcValue *work = malloc((s->ndefs ? s->ndefs : 1) * sizeof *work);
-    if (!seen || !work) return free(seen), free(work), -1;
-    for (size_t i = 0; i < f->nblocks; ++i) {
-        const IrBlock *b = f->blocks[i];
-        for (uint32_t k = 0; k < b->nops; ++k) {
-            RcValue v = s->base[i] + k, w = s->reach[v];
-            if (w == RC_NO_VALUE || w < nops || !s->live[v] || seen[w - nops]) continue;
-            seen[w - nops] = 1, work[n++] = w;
-        }
-    }
-    while (n) {
-        const RcDef *d = &s->defs[work[--n] - nops];
+    // The definitions a needed GET, or a helper's call, may read, through PHIs (a PHI's writers
+    // are its slot's).
+    Seen q = {s, calloc(s->ndefs ? s->ndefs : 1, 1), malloc((s->ndefs ? s->ndefs : 1) * sizeof *q.work), 0};
+    if (!q.seen || !q.work || rc_ssa_said_reads(s, see_said, &q)) return free(q.seen), free(q.work), -1;
+    for (RcValue v = 0; v < nops; ++v)
+        if (s->live[v]) see(&q, s->reach[v]);
+    while (q.n) {
+        const RcDef *d = &s->defs[q.work[--q.n] - nops];
         if (d->kind == RC_DEF_ENTRY) entry[d->slot / 64] |= UINT64_C(1) << (d->slot % 64);
         if (d->kind == RC_DEF_AFTER && d->after == RC_AFTER_CALL && after) {
             size_t lo = 0, hi = f->ncalls; // the call of the block
@@ -390,13 +424,10 @@ int rc_ssa_reads_outside(const RcSsa *s, uint64_t *entry, uint64_t *after) {
             }
             if (lo < f->ncalls) after[lo * words + d->slot / 64] |= UINT64_C(1) << (d->slot % 64);
         }
-        for (uint32_t a = 0; d->kind == RC_DEF_PHI && a < d->nargs; ++a) {
-            RcValue w = s->phi_args[d->args + a];
-            if (w != RC_NO_VALUE && w >= nops && !seen[w - nops]) seen[w - nops] = 1, work[n++] = w;
-        }
+        for (uint32_t a = 0; d->kind == RC_DEF_PHI && a < d->nargs; ++a) see(&q, s->phi_args[d->args + a]);
     }
-    free(seen);
-    free(work);
+    free(q.seen);
+    free(q.work);
     return 0;
 }
 

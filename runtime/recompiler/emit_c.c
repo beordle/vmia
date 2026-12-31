@@ -347,6 +347,7 @@ static uint32_t value_slot(const Ctx *c, const Slot *s) {
     return UINT32_MAX;
 }
 
+static RcValue before_operation(const Ctx *c, uint32_t k, uint32_t t);
 static int web_register(const RcSlot *s) { return s->local && s->bytes == 8 && !s->v128 && !s->flag; }
 
 static void webs_destroy(Ctx *c) {
@@ -388,6 +389,19 @@ static int webs_build(Ctx *c) {
     if (!named) goto done;
     for (RcValue v = 0; v < nops; ++v)
         if (ssa->reach[v] != RC_NO_VALUE && ssa->reach[v] >= nops) named[ssa->reach[v] - nops] = 1;
+    for (uint32_t i = 0; i < c->f->nblocks; ++i) { // a helper is handed it (helper_before)
+        Ctx in = *c;
+        in.b = c->f->blocks[i], in.bi = i;
+        for (uint32_t k = 0; k < in.b->nops; ++k) {
+            const IrOp *op = &in.b->ops[k];
+            if ((op->op != IR_CALL && op->op != IR_CALL_IF) || !ssa->live[ssa->base[i] + k]) continue;
+            for (uint32_t t = 0; t < vs->n; ++t) {
+                if (to[t] == UINT32_MAX || !(rc_slot_read_by(&vs->slots[t], in.b, op) || rc_slot_written_by(&vs->slots[t], in.b, op))) continue;
+                RcValue w = before_operation(&in, k, t);
+                if (w != RC_NO_VALUE && w >= nops) named[w - nops] = 1;
+            }
+        }
+    }
     size_t at = 0;
     uint32_t result = program_result(c);
     for (uint32_t i = 0; i < c->f->nblocks; ++i) {
@@ -899,6 +913,38 @@ static int idle_operand(const Ctx *c, uint32_t k) {
     return -1;
 }
 
+static int native(const IrBlock *b, const IrOp *op);
+// How many bits the C type of the text of operand v has. Every value is a uint64_t but a load
+// written where it is read, which is an object of the size of the access: C computes with an int,
+// or with a uint32_t, where every operand is one.
+static int text_bits(const Ctx *c, IrValue v) {
+    int64_t at;
+    v = written_as(c->b, v);
+    if (v == IR_NONE || !c->folded || !c->folded[v] || frame_at(c, v, &at)) return 64;
+    const IrOp *op = &c->b->ops[v];
+    IrType ty = (IrType)op->ty;
+    if (op->op == IR_LOAD) return is_int(ty) ? ir_bits(ty) : 64;
+    if (ty != IR_I64 || !native(c->b, op) || rc_is_zero(op)) return 64; // u8, u16, u32 and (uint64_t) say so
+    int idle = idle_operand(c, v);
+    if (idle >= 0) return text_bits(c, idle ? op->a : op->b);
+    if (op->op == IR_SHR) return text_bits(c, op->a);
+    if (op->op != IR_AND && op->op != IR_OR && op->op != IR_XOR) return 64; // see widened()
+    int a = text_bits(c, op->a), b = text_bits(c, op->b);
+    return a > b ? a : b;
+}
+// Whether an operation of type ty whose result has bits its operands do not have (a sum, a shift
+// to the left) must be given its first operand as a uint64_t: the text of none is one, and C's own
+// arithmetic would lose bits of the result, or overflow an int.
+static int widened(const Ctx *c, const IrOp *op) {
+    IrOpcode o = (IrOpcode)op->op;
+    if (o != IR_ADD && o != IR_SUB && o != IR_MUL && o != IR_SHL && o != IR_NOT && o != IR_NEG) return 0;
+    int a = text_bits(c, op->a), b = o == IR_NOT || o == IR_NEG || o == IR_SHL ? 0 : text_bits(c, op->b);
+    if (a == 64 || b == 64) return 0;
+    if (op->ty == IR_I64) return 1;
+    if (a == 32 || b == 32) return 0; // a uint32_t's arithmetic, whose bits are all wanted
+    return (o == IR_MUL ? a + b : o == IR_SHL ? a + (int)c->b->ops[op->b].imm : 0) > 31;
+}
+
 // The operands of operation k that the reading form writes.
 static void operands_written(const Ctx *c, uint32_t k, IrValue operands[3]) {
     const IrOp *op = &c->b->ops[k];
@@ -994,12 +1040,12 @@ static void expression(const Ctx *c, IrValue v, int top) {
         fputs(top ? "" : ")", out);
         return;
     case IR_SHL:
-        fprintf(out, "%s%s", narrow(ty), top && ty == IR_I64 ? "" : "(");
+        fprintf(out, "%s%s%s", narrow(ty), top && ty == IR_I64 ? "" : "(", widened(c, op) ? "(uint64_t)" : "");
         lo(c, op->a);
         fprintf(out, " << %" PRIu64 "%s", c->b->ops[op->b].imm, top && ty == IR_I64 ? "" : ")");
         return;
     case IR_NOT: case IR_NEG:
-        fprintf(out, "%s(%s", narrow(ty), op->op == IR_NOT ? "~" : "-");
+        fprintf(out, "%s(%s%s", narrow(ty), op->op == IR_NOT ? "~" : "-", widened(c, op) ? "(uint64_t)" : "");
         lo(c, op->a);
         fputs(")", out);
         return;
@@ -1012,7 +1058,7 @@ static void expression(const Ctx *c, IrValue v, int top) {
             fprintf(out, "->f_%" PRIx64, c->b->ops[op->b].imm);
             return;
         }
-        fprintf(out, "%s%s", narrow(ty), top && ty == IR_I64 ? "" : "(");
+        fprintf(out, "%s%s%s", narrow(ty), top && ty == IR_I64 ? "" : "(", widened(c, op) ? "(uint64_t)" : "");
         lo(c, op->a);
         fprintf(out, " %s ", sign);
         lo(c, op->b);
@@ -1246,7 +1292,7 @@ static const char *out_(const Ctx *c) {
 
 // Before an operation that reads or writes the state on its own, and after it.
 static void barrier_before(const Ctx *c) {
-    if (c->reading) return; // the helper is written by its name, and what it reads and writes with it
+    if (c->reading) return; // helper_before
     if (c->slots) fprintf(c->out, "    { %s%s}\n", c->reading ? "RC_OUT(); " : out_(c), c->plan && flags_from_entry(c, c->at) ? "fl = 0; " : "");
 }
 
@@ -1580,7 +1626,7 @@ void rc_emit_c_reading_run(FILE *out, const RcStack *st, const RcTypes *types, c
     size_t nall = 0, ncalls = 0, call_cap = 0;
     for (size_t fi = 0; fi < p->nfuncs; ++fi) nall += st->v->funcs[fi].slots.n;
     RcSlot *all = calloc(nall + 1, sizeof *all);
-    const IrOp **calls = NULL;
+    struct { const IrBlock *b; const IrOp *op; } *calls = NULL;
     int failed = !all;
     nall = 0;
     for (size_t fi = 0; !failed && fi < p->nfuncs; ++fi) {
@@ -1602,16 +1648,16 @@ void rc_emit_c_reading_run(FILE *out, const RcStack *st, const RcTypes *types, c
                 } else if (op->op == IR_CALL || op->op == IR_CALL_IF || op->op == IR_LOAD_STATE) {
                     if (ncalls == call_cap) {
                         call_cap = call_cap ? 2 * call_cap : 256;
-                        const IrOp **grown = realloc(calls, call_cap * sizeof *grown);
+                        void *grown = realloc(calls, call_cap * sizeof *calls);
                         if (!grown) { failed = 1; break; }
                         calls = grown;
                     }
-                    calls[ncalls++] = op;
+                    calls[ncalls].b = b, calls[ncalls++].op = op;
                 }
             }
         }
     for (size_t t = 0; !failed && t < nall; ++t)
-        for (size_t k = 0; !all[t].local && k < ncalls; ++k) all[t].local = rc_slot_written_by(&all[t], calls[k]) != 0;
+        for (size_t k = 0; !all[t].local && k < ncalls; ++k) all[t].local = rc_slot_written_by(&all[t], calls[k].b, calls[k].op) != 0;
     fputs("const uint32_t rc_reading_unwritten[] = {", out);
     size_t unwritten = 0;
     for (size_t t = 0; !failed && t < nall; ++t)
@@ -1889,6 +1935,65 @@ static void reading_call(const Ctx *c, uint64_t target, int tail, int never) {
     if (!tail && !never) reading_left(c, into || r == unnamed_result(c) ? r : UINT32_MAX);
 }
 
+// To be read, a helper is called by its name, and works on the state: the variables it may read or
+// write are put there before the call, and those it may have written that are read afterwards are
+// taken from there after it. (Which they are is what the helper says of itself, IrHelper.reads and
+// writes: of every call of it alike.)
+static RcValue before_operation(const Ctx *c, uint32_t k, uint32_t t) {
+    const RcSsa *ssa = &c->values->ssa;
+    RcValue w = ssa->in[(size_t)c->bi * c->values->slots.n + t], nops = ssa->base[c->f->nblocks];
+    uint32_t at = 0; // one more than the operation that wrote it last
+    for (uint32_t j = 0; j < k; ++j) {
+        const RcSlot *slot = c->b->ops[j].op == IR_PUT ? rc_slots_of(&c->values->slots, &c->b->ops[j]) : NULL;
+        if (slot && (uint32_t)(slot - c->values->slots.slots) == t) w = ssa->base[c->bi] + j, at = j + 1;
+    }
+    for (size_t d = 0; d < ssa->ndefs; ++d) {
+        const RcDef *def = &ssa->defs[d];
+        if (def->kind == RC_DEF_AFTER && def->after == RC_AFTER_HELPER && def->block == c->bi && def->slot == t && def->op < k && def->op + 1 > at)
+            w = nops + (RcValue)d, at = def->op + 1;
+    }
+    return w;
+}
+static void helper_before(const Ctx *c, uint32_t k) {
+    const IrOp *op = &c->b->ops[k];
+    for (size_t i = 0; i < c->nslots; ++i) {
+        const Slot *s = &c->slots[i];
+        if (!s->local || hidden(c, s) || !(rc_slot_read_by(s, c->b, op) || rc_slot_written_by(s, c->b, op))) continue;
+        uint32_t t = value_slot(c, s);
+        if (s->v128) fprintf(c->out, "    rc_store_v128(st + %" PRIu32 ", %s);\n", s->offset, s->name);
+        else {
+            fprintf(c->out, "    rc_store(st + %" PRIu32 ", ", s->offset);
+            if (web_register(s) && c->web && t != UINT32_MAX) var_number(c, s, before_operation(c, k, t));
+            else fputs(s->name, c->out);
+            fprintf(c->out, ", %" PRIu32 ");\n", s->bytes);
+        }
+        if (c->named) c->named[i] = 1;
+    }
+}
+static void helper_after(const Ctx *c, uint32_t k) {
+    const RcSsa *ssa = &c->values->ssa;
+    RcValue nops = ssa->base[c->f->nblocks];
+    for (size_t d = 0; d < ssa->ndefs; ++d) {
+        const RcDef *def = &ssa->defs[d];
+        if (def->kind != RC_DEF_AFTER || def->after != RC_AFTER_HELPER || def->block != c->bi || def->op != k || !ssa->live[nops + d]) continue;
+        const RcSlot *reg = &c->values->slots.slots[def->slot];
+        const Slot *s = NULL;
+        for (size_t i = 0; i < c->nslots && !s; ++i)
+            if (c->slots[i].local && c->slots[i].offset == reg->offset && c->slots[i].bytes == reg->bytes) s = &c->slots[i];
+        if (!s || hidden(c, s)) continue;
+        if (s->v128) {
+            fprintf(c->out, "    %s = rc_load_v128(st + %" PRIu32 ");\n", s->name, s->offset);
+            if (c->named) c->named[s - c->slots] = 1;
+            continue;
+        }
+        if (web_register(s) && c->web && !c->web[nops + d]) continue;
+        fputs("    ", c->out);
+        if (web_register(s) && c->web) var_target(c, s, nops + (RcValue)d);
+        else fputs(s->name, c->out);
+        fprintf(c->out, " = rc_load(st + %" PRIu32 ", %" PRIu32 ");\n", s->offset, s->bytes);
+    }
+}
+
 // After the call or the system call the block ends with: what it leaves in each register that is
 // read afterwards and that is neither kept by it (the variable it was) nor its result `result`
 // (the call's own statement gives that). The stack pointer after a callee that returns with it
@@ -1902,6 +2007,20 @@ static uint8_t *values_read(const Ctx *c) {
     if (!read) return NULL;
     for (RcValue x = 0; x < nops; ++x)
         if (ssa->reach[x] != RC_NO_VALUE && ssa->live[x]) read[ssa->reach[x]] = 1;
+    for (uint32_t i = 0; i < c->f->nblocks; ++i) { // what a helper is handed: helper_before
+        Ctx in = *c;
+        in.b = c->f->blocks[i], in.bi = i;
+        for (uint32_t k = 0; k < in.b->nops; ++k) {
+            const IrOp *op = &in.b->ops[k];
+            if ((op->op != IR_CALL && op->op != IR_CALL_IF) || !ssa->live[ssa->base[i] + k]) continue;
+            for (uint32_t t = 0; t < n; ++t) {
+                const RcSlot *slot = &c->values->slots.slots[t];
+                if (!slot->local || !(rc_slot_read_by(slot, in.b, op) || rc_slot_written_by(slot, in.b, op))) continue;
+                RcValue w = before_operation(&in, k, t);
+                if (w != RC_NO_VALUE) read[w] = 1;
+            }
+        }
+    }
     size_t site = 0;
     for (uint32_t i = 0; i < c->f->nblocks; ++i) { // what a leave is handed: by the rule of reading_live
         RcLeave leave;
@@ -2432,6 +2551,7 @@ static void operation(const Ctx *c, uint32_t k) {
         uint32_t id = helper_index(c->f->guest, (const IrHelper *)(uintptr_t)op->imm);
         IrType rty = ty == IR_VOID ? IR_I64 : ty;
         barrier_before(c);
+        if (c->reading) helper_before(c, k);
         if (ty != IR_VOID) define(c, k);
         else fputs("    (void)", out);
         if (ty == IR_V128) fputs("(IrV128){", out);
@@ -2465,6 +2585,7 @@ static void operation(const Ctx *c, uint32_t k) {
         fprintf(out, ") & ir_mask(%s)", type_id(rty));
         fputs(ty == IR_V128 ? ", 0};\n" : ";\n", out);
         barrier_after(c);
+        if (c->reading) helper_after(c, k);
         return;
     }
     case IR_EXIT_IF: {
@@ -3042,7 +3163,7 @@ static void reading_block(Ctx *c, size_t i, uint8_t *live, uint8_t *used, uint8_
             break;
         case IR_CALL: case IR_CALL_IF: case IR_LOAD_STATE: case IR_STORE_STATE: // they see the state: what they may touch is written first
             for (size_t x = 0; x < c->nslots; ++x)
-                live[x] |= c->slots[x].local && (rc_slot_read_by(&c->slots[x], op) || rc_slot_written_by(&c->slots[x], op));
+                live[x] |= c->slots[x].local && (rc_slot_read_by(&c->slots[x], c->b, op) || rc_slot_written_by(&c->slots[x], c->b, op));
             used_by(used, op->a, k), used_by(used, op->b, k), used_by(used, op->c, k);
             break;
         case IR_EXIT_IF: {
@@ -3237,6 +3358,10 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
         return -1;
     }
     c.slots = slots.slots, c.nslots = slots.n;
+    // A word of state everybody shares (RcSlot.shared) stays there in the reading form: a variable
+    // of this function's would be out of date after a call of one that changes it.
+    for (size_t i = 0; e->reading && i < slots.n; ++i)
+        if (slots.slots[i].shared) slots.slots[i].local = 0;
     // The plan wants the blocks in the order of their addresses, which is the function's. Without
     // one (no memory, or no block is entered pending) the function is as at RC_LEVEL_LOCALS.
     if (e->level >= RC_LEVEL_VALUES) c.values = values;

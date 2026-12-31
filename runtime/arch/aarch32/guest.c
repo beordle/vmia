@@ -142,7 +142,7 @@ static uint64_t helper_dsp(void *state, uint64_t a, uint64_t b, uint64_t c) {
                        (uint32_t)(c >> 16) & 0xffu);
 }
 
-static const IrHelper helper_dsp_def = {"aarch32_dsp", helper_dsp, 0, AARCH32_HELPER_DSP, 1, NULL, NULL};
+static const IrHelper helper_dsp_def = {"aarch32_dsp", helper_dsp, 0, AARCH32_HELPER_DSP, 1, NULL, NULL, NULL, 0};
 
 // ---- VFP and Advanced SIMD -------------------------------------------------------------------------
 // What they compute is AArch64's (arch/aarch64/advsimd.c): an instruction is lifted as the AArch64
@@ -177,9 +177,9 @@ static uint64_t helper_vcvt(void *state, uint64_t v, uint64_t how, uint64_t c) {
 }
 
 static const IrHelper helper_neon_def = {"aarch32_neon", helper_neon, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
-                                         AARCH32_HELPER_NEON, 1, NULL, NULL};
+                                         AARCH32_HELPER_NEON, 1, NULL, NULL, NULL, 0};
 static const IrHelper helper_vcvt_def = {"aarch32_vcvt", helper_vcvt, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
-                                         AARCH32_HELPER_VCVT, 1, NULL, NULL};
+                                         AARCH32_HELPER_VCVT, 1, NULL, NULL, NULL, 0};
 
 static uint64_t helper_counter(void *state, uint64_t which, uint64_t b, uint64_t c) {
     (void)b, (void)c;
@@ -189,7 +189,7 @@ static uint64_t helper_counter(void *state, uint64_t which, uint64_t b, uint64_t
 }
 
 static const IrHelper helper_counter_def = {"aarch32_counter", helper_counter, IR_HELPER_READS_STATE,
-                                            AARCH32_HELPER_COUNTER, 1, NULL, NULL};
+                                            AARCH32_HELPER_COUNTER, 1, NULL, NULL, NULL, 0};
 
 _Static_assert(AARCH64_HELPER_FP_OP == 1 && AARCH64_HELPER_SIMD_OP == 2 && AARCH64_HELPER_CRC32 == 3,
                "AArch32's table keeps AArch64's helpers under their numbers");

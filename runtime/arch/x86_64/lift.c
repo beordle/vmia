@@ -512,8 +512,8 @@ static uint64_t rcr_fn(void *state, uint64_t a, uint64_t info, uint64_t unused) 
     (void)state, (void)unused;
     return rotate_through_carry(a, info, 0);
 }
-static const IrHelper rcl_helper = {"rcl", rcl_fn, 0, X86_HELPER_RCL, 1, NULL, NULL};
-static const IrHelper rcr_helper = {"rcr", rcr_fn, 0, X86_HELPER_RCR, 1, NULL, NULL};
+static const IrHelper rcl_helper = {"rcl", rcl_fn, 0, X86_HELPER_RCL, 1, NULL, NULL, NULL, 0};
+static const IrHelper rcr_helper = {"rcr", rcr_fn, 0, X86_HELPER_RCR, 1, NULL, NULL, NULL, 0};
 
 // SHLD (left) and SHRD of dst by count with bits from src.
 static void double_shift(Lift *l, int left, IrValue count) {
@@ -769,14 +769,14 @@ static uint64_t cpuid_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
     return 0;
 }
 static const IrHelper cpuid_helper = {"cpuid", cpuid_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_CPUID,
-                                      1, NULL, NULL};
+                                      1, NULL, NULL, NULL, 0};
 
 static uint64_t rdtsc_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
     (void)a, (void)b, (void)c;
     const X86CpuState *s = state;
     return s->env && s->env->tsc ? s->env->tsc(s->env->ctx) : 0;
 }
-static const IrHelper rdtsc_helper = {"rdtsc", rdtsc_fn, IR_HELPER_READS_STATE, X86_HELPER_RDTSC, 1, NULL, NULL};
+static const IrHelper rdtsc_helper = {"rdtsc", rdtsc_fn, IR_HELPER_READS_STATE, X86_HELPER_RDTSC, 1, NULL, NULL, NULL, 0};
 
 // 1 when the guest's CPU is AMD's (x86_cpu_vendor), else 0: asked when the code runs, so that a
 // block lifted once (cached, or made ahead of time on another host) follows the guest it runs for,
@@ -786,7 +786,7 @@ static uint64_t vendor_amd_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
     return x86_cpu_vendor(state) == GUEST_CPU_VENDOR_AMD;
 }
 static const IrHelper vendor_amd_helper = {"vendor_amd", vendor_amd_fn, IR_HELPER_READS_STATE, X86_HELPER_VENDOR_AMD,
-                                           1, NULL, NULL};
+                                           1, NULL, NULL, NULL, 0};
 
 const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT] = {
     [X86_HELPER_RCL] = &rcl_helper,         [X86_HELPER_RCR] = &rcr_helper,

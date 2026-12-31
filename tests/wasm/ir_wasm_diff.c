@@ -129,15 +129,15 @@ static uint64_t bump_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
     memcpy(s + 8 + (b & 0x1f) * 8, &next, 8);
     return old;
 }
-static const IrHelper mix_helper = {"mix", mix_fn, 0, 1, 1, NULL, NULL};
-static const IrHelper bump_helper = {"bump", bump_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, 2, 1, NULL, NULL};
+static const IrHelper mix_helper = {"mix", mix_fn, 0, 1, 1, NULL, NULL, NULL, 0};
+static const IrHelper bump_helper = {"bump", bump_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, 2, 1, NULL, NULL, NULL, 0};
 static uint64_t scratch_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
     (void)b;
     (void)c;
     memcpy((unsigned char *)state + SCRATCH, &a, sizeof a);
     return 0;
 }
-static const IrHelper scratch_helper = {"scratch", scratch_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH, 3, 1, NULL, NULL};
+static const IrHelper scratch_helper = {"scratch", scratch_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH, 3, 1, NULL, NULL, NULL, 0};
 static const IrHelper *const small_helpers[] = {NULL, &mix_helper, &bump_helper, &scratch_helper};
 static const IrGuest small_guest = {
     .name = "small",
