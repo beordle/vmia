@@ -79,6 +79,8 @@ void host_file_note_mapping(const GuestFdResource *resource);
 void host_file_set_hostfs(GuestFdResource *resource, KernelHostfs *hostfs);
 const void *host_file_owner(const GuestFdResource *resource);
 int host_file_fd(const GuestFdResource *resource);
+// How coarse the file system of `fd` keeps change times (KernelFileOps.time_granularity).
+int64_t host_file_fd_time_granularity(int fd);
 // Performs get/set/list/remove extended attribute operations on host descriptor `fd`,
 // hiding VMIA's internal `user.vmia.*` attributes from the guest.
 int64_t host_file_fd_xattr(int fd, KernelXattrOperation op, const char *name, void *value, size_t size, unsigned flags);

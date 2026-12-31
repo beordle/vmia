@@ -4362,3 +4362,35 @@ int kernel_tmpfs_node_read(KernelTmpFs *fs, uint64_t ino, uint64_t offset, void 
     unlock(fs);
     return error;
 }
+
+int kernel_tmpfs_counter_add(KernelTmpFs *fs, const char *name) {
+    lock(fs);
+    int error = 0;
+    if (!find(fs, root_of(fs), name)) {
+        uint32_t index = node_new(fs, fs->mount + 1, MODE_REGULAR | 0444, 0, NULL);
+        // Whole before it has its name: who finds it can map and read it.
+        error = index ? resize(fs, index, sizeof(uint32_t)) : -LINUX_ENOSPC;
+        if (index) node_at(fs, index)->uid = node_at(fs, index)->gid = 0; // the kernel's, whoever looks
+        if (!error && !link_node(fs, root_of(fs), name, index)) error = -LINUX_ENOSPC;
+        if (index) node_unref(fs, index); // the directory's entry holds it
+    }
+    unlock(fs);
+    return error;
+}
+
+int kernel_tmpfs_counter_advance(KernelTmpFs *fs, const char *name) {
+    lock(fs);
+    uint32_t entry = find(fs, root_of(fs), name), index = entry ? entry_at(fs, entry)->node : 0;
+    unsigned char *view = NULL;
+    int error = 0;
+    if (index && is_type(node_at(fs, index), MODE_REGULAR) && node_at(fs, index)->size >= sizeof(uint32_t) &&
+        !(error = hold_view(fs, index, 0, sizeof(uint32_t), &view))) {
+        fetch(fs, index, 0, sizeof(uint32_t));
+        // One store: a guest thread reads it from its mapping without a lock.
+        __atomic_fetch_add((uint32_t *)(void *)view, 1, __ATOMIC_RELEASE);
+        publish(fs, index, 0, sizeof(uint32_t));
+        changed(node_at(fs, index));
+    }
+    unlock(fs);
+    return error;
+}

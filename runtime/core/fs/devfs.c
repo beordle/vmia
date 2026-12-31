@@ -192,6 +192,15 @@ static int defines(const KernelDevFs *fs, const char *name) {
 // directory handles, which point at a path.
 #define DEVFS_STORAGE_NODE UINT32_C(0x80000000)
 
+// /dev/sysgenid: how many times the instance was started from a snapshot, for programs that keep random
+// state of their own (refactor/11-snapshot.md). A file of the writable part, so that reads, shared
+// mappings and snapshots of it are tmpfs's; it is made when a program first looks for it.
+#define KERNEL_SYSGENID "sysgenid"
+
+int kernel_devfs_restored(KernelDevFs *fs) {
+    return fs->storage ? kernel_tmpfs_counter_advance(fs->storage, KERNEL_SYSGENID) : 0;
+}
+
 static int is_storage_node(KernelFsNode dir) { return (dir.aux & DEVFS_STORAGE_NODE) != 0; }
 
 static int reserved_name(const KernelDevFs *fs, const char *path) {
@@ -216,6 +225,10 @@ static int storage_path(KernelDevFs *fs, KernelFsNode *dir, const char **relativ
     int error = kernel_generated_path(*dir, *relative, name, KERNEL_PATH_MAX);
     if (error) return error;
     if (reserved_name(fs, name)) return -LINUX_EROFS;
+    if (!strcmp(name, KERNEL_SYSGENID)) {
+        error = kernel_tmpfs_counter_add(fs->storage, name);
+        if (error) return error;
+    }
     *dir = (KernelFsNode){0};
     *relative = name;
     return 0;

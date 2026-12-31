@@ -65,12 +65,19 @@ void kernel_control_serve(const ControlStream *stream, const ControlHost *host) 
 
 void kernel_control_serve_command(const ControlStream *stream, const char *line, const ControlHost *host) {
     char message[CONTROL_MESSAGE_BYTES] = "";
-    static const char same_cpu_word[] = " same-cpu";
-    size_t word = strcspn(line, " ");
-    int same_cpu = !strcmp(line + word, same_cpu_word);
-    int exits = (same_cpu || !line[word]) && word == 13 && !memcmp(line, "snapshot-exit", 13);
-    if (exits || ((same_cpu || !line[word]) && word == 8 && !memcmp(line, "snapshot", 8))) {
-        int error = host->take(host->host, same_cpu, emit_data, (void *)stream, message, sizeof(message));
+    static const char mappable_word[] = " mappable", same_cpu_word[] = " same-cpu";
+    size_t word = strcspn(line, " "), options = word;
+    int mappable = !strncmp(line + options, mappable_word, sizeof(mappable_word) - 1);
+    if (mappable) options += sizeof(mappable_word) - 1;
+    int same_cpu = !strcmp(line + options, same_cpu_word), known = same_cpu || !line[options];
+    int exits = known && word == 13 && !memcmp(line, "snapshot-exit", 13);
+    if (exits || (known && word == 8 && !memcmp(line, "snapshot", 8))) {
+        if (mappable && !host->take_mappable) {
+            answer(stream, -LINUX_ENOTSUP, "this host has no mappable snapshots");
+            return;
+        }
+        int error = (mappable ? host->take_mappable : host->take)(host->host, same_cpu, emit_data, (void *)stream,
+                                                                  message, sizeof(message));
         if (error && !*message) snprintf(message, sizeof(message), "the snapshot failed (%d)", error);
         answer(stream, error, message);
         // The instance ends only once the client says the file is whole.

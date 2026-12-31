@@ -16,6 +16,15 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- `vmia snapshot --mappable NAME FILE` writes a snapshot to start many instances from: `vmia restore`
+  maps its memory instead of reading it, and the instances share what they do not write
+  (`runtime/refactor/11-snapshot.md`).
+- On Linux, instances of one program run the translated code kept from an earlier run from its one
+  file, instead of each holding a copy, and instances restored from one snapshot file do too
+  (`runtime/refactor/27-shared-translations.md`, section 17).
+- `/dev/sysgenid` counts how many times an instance was started from a snapshot, so that a program
+  can tell and renew random state of its own, which instances of one snapshot otherwise share.
+  AWS-LC uses it as it is; Node needs a few lines in the program (`runtime/refactor/11-snapshot.md`).
 - `vmia run -v STORE:GUEST:cloudfs=SIZE` (x86-64 Linux hosts): a directory whose files are kept in STORE as
   versions, apart from this machine's working copy. What was synced is in the store, an instance that is killed
   loses no write, the next one that opens STORE takes over, and SIZE is the most the working copy may take. The

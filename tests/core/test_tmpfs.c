@@ -112,6 +112,31 @@ static void test_smoke_sequence(void) {
     CHECK_EQ(count_entries("/tmp"), 2);
 }
 
+// /dev/sysgenid (core/fs/kernfs.h): there for whoever looks, and one more after a restore.
+static uint32_t read_generation(int64_t fd) {
+    uint32_t value = UINT32_MAX;
+    CHECK_EQ(pread_text(fd, (char *)&value, sizeof(value), 0), (int64_t)sizeof(value));
+    return value;
+}
+
+static void test_sysgenid(void) {
+    LinuxStatX86_64 status;
+    CHECK_EQ(kernel_devfs_restored(&vfs.dev), 0); // nobody has looked: nothing to tell
+    CHECK_EQ(stat_path("/dev/sysgenid", &status), 0);
+    CHECK_EQ(status.st_mode, 0100444);
+    CHECK_EQ(status.st_uid, 0);
+    CHECK_EQ(status.st_size, 4);
+    int64_t fd = open_path("/dev/sysgenid", KOPEN_RDONLY, 0);
+    CHECK(fd >= 0);
+    CHECK_EQ(read_generation(fd), 0);
+    CHECK_EQ(kernel_devfs_restored(&vfs.dev), 0);
+    CHECK_EQ(read_generation(fd), 1); // the open file's
+    close_fd(fd);
+    fd = open_path("/dev/sysgenid", KOPEN_RDONLY, 0);
+    CHECK_EQ(read_generation(fd), 1);
+    close_fd(fd);
+}
+
 static void test_links_and_unlinked_files(void) {
     LinuxStatX86_64 first, second, by_fd;
     int64_t result;
@@ -537,6 +562,7 @@ int main(void) {
     kernel_identity_configure(&(KernelIdentity){.uid = 1000, .gid = 1000});
     setup();
     test_smoke_sequence();
+    test_sysgenid();
     test_links_and_unlinked_files();
     test_symbolic_links();
     test_rename();

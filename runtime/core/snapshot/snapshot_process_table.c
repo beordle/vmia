@@ -812,10 +812,26 @@ KernelPidTable *kernel_snapshot_process_table_new(const KernelPidTable *like, co
     return spare;
 }
 
+// Copies what `from` holds over `to`, which is zero but for what `from` holds too: the parts that are
+// zero in `from` are left alone, so that a table's free slots stay pages the instance does not have
+// (core/instance/instance.h, "Zeroed is empty").
+static void take_held(void *to, const void *from, size_t size) {
+    static const unsigned char empty[4096];
+    for (size_t at = 0; at < size; at += sizeof(empty)) {
+        size_t part = size - at < sizeof(empty) ? size - at : sizeof(empty);
+        if (memcmp((const unsigned char *)from + at, empty, part))
+            memcpy((unsigned char *)to + at, (const unsigned char *)from + at, part);
+    }
+}
+
 void kernel_snapshot_process_table_take(KernelPidTable *table, const KernelPidTable *from,
                                         const KernelPtableSnapshot *codec) {
     uint64_t offset = table->personality_area;
-    memcpy(table, from, sizeof(*table));
+    take_held(table, from, sizeof(*table));
+    // The settings a worker gives a table before any process is in it, which `from` may not have.
+    memcpy(table->hostname, from->hostname, sizeof(table->hostname));
+    memcpy(table->nofile, from->nofile, sizeof(table->nofile));
+    table->nofile_given = from->nofile_given;
     table->personality_area = offset;
     if (codec_of(from, codec) && codec->version(from))
         memcpy((unsigned char *)table + offset, (const unsigned char *)from + from->personality_area, codec->area_size);
