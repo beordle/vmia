@@ -68,7 +68,18 @@ typedef struct RcProgram {
     size_t state_words;
     size_t refused; // entries and callees that did not lift
     int truncated;  // max_funcs was reached
+    RcRange *image; // RcSource.image
+    size_t images;
 } RcProgram;
+
+// Whether the constant `a`, added to a value, is an address of something of the program's, and the
+// value what counts from there; else the value may be the address, and `a` the distance of a field.
+// Where nobody said where the program lies: any an object of a process can have.
+static inline int rc_program_address(const RcProgram *p, uint64_t a) {
+    for (size_t i = 0; i < p->images; ++i)
+        if (a >= p->image[i].from && a < p->image[i].to) return 1;
+    return !p->images && a >= 0x10000 && a < (UINT64_C(1) << 47);
+}
 
 // Builds the program of `entries`: at most max_funcs functions of at most max_blocks blocks. 0, or
 // -1 without memory (the program is then empty and needs no rc_program_destroy).

@@ -102,6 +102,9 @@ static int function(RcTypes *t, size_t fi, uint64_t *bits, uint8_t *address, uin
                     if (op->op == IR_GET && ssa->reach[v] != RC_NO_VALUE) more |= mark(flags, ssa->reach[v]);
                     if (op->op == IR_PUT && rc_slots_of(&fv->slots, op)) more |= mark(flags, operand(ssa, i, op->a));
                     if (n || op->ty != IR_I64 || (op->op != IR_ADD && op->op != IR_SUB) || op->a == IR_NONE || op->b == IR_NONE) continue;
+                    // What is added to where something of the program's is counts from there.
+                    if (op->op == IR_ADD && ((ir_is_plain_const(&b->ops[op->b]) && rc_program_address(p, b->ops[op->b].imm)) ||
+                                             (ir_is_plain_const(&b->ops[op->a]) && rc_program_address(p, b->ops[op->a].imm)))) continue;
                     if (ir_is_plain_const(&b->ops[op->b])) more |= mark(flags, operand(ssa, i, op->a));
                     else if (op->op == IR_ADD && ir_is_plain_const(&b->ops[op->a])) more |= mark(flags, operand(ssa, i, op->b));
                     else if (op->op == IR_ADD && counts(&b->ops[op->b]) != counts(&b->ops[op->a])) // an address and what counts from it

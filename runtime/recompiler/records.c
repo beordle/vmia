@@ -40,7 +40,7 @@ static uint32_t block_of(const RcSsa *s, RcValue v) {
 
 // The value v, as a value that is no copy and no sum with a constant, plus *d: through GETs to
 // their writers, through PUTs to what they store.
-static RcValue origin(const RcSsa *s, RcValue v, int64_t *d) {
+static RcValue origin(const RcRecords *r, const RcSsa *s, RcValue v, int64_t *d) {
     uint32_t nops = s->base[s->f->nblocks];
     for (unsigned steps = 0; v != RC_NO_VALUE && v < nops && steps < 4096; ++steps) {
         uint32_t i = block_of(s, v);
@@ -57,6 +57,9 @@ static RcValue origin(const RcSsa *s, RcValue v, int64_t *d) {
         }
         if (op->ty != IR_I64 || (op->op != IR_ADD && op->op != IR_SUB)) return v;
         const IrOp *x = &b->ops[op->a], *y = &b->ops[op->b];
+        // What is added to where something of the program's is counts from there: the sum is the address.
+        if (op->op == IR_ADD && ((ir_is_plain_const(y) && rc_program_address(r->s->v->p, y->imm)) ||
+                                 (ir_is_plain_const(x) && rc_program_address(r->s->v->p, x->imm)))) return v;
         if (ir_is_plain_const(y)) {
             *d += op->op == IR_ADD ? (int64_t)y->imm : -(int64_t)y->imm;
             v = s->base[i] + op->a;
@@ -94,7 +97,7 @@ static int address(const RcRecords *r, size_t fi, uint32_t block, uint32_t k, ui
     const IrOp *op = &s->f->blocks[block]->ops[k];
     if (op->op != IR_LOAD && op->op != IR_STORE) return 0;
     *d = 0;
-    RcValue v = origin(s, s->base[block] + op->a, d);
+    RcValue v = origin(r, s, s->base[block] + op->a, d);
     if (v == RC_NO_VALUE || is_const(s, v) || is_stack(r, fi, s, v)) return 0;
     *node = r->first[fi] + v;
     return 1;
@@ -300,12 +303,12 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                 int64_t d = 0;
                 int is = (of->kind == RC_SP_PLUS || of->kind == RC_SP_WEAK) && s->f->guest->stack_offset_count && of->base == s->f->guest->stack_offsets[0];
                 if (r->framed[r->first[i] + ndefs0 + k] || fv->slots.slots[def->slot].bytes != 8) continue;
-                if (!is && def->kind == RC_DEF_AFTER && rc_stack_carried(st, i, def)) is = is_stack(r, i, s, origin(s, before[k], &d));
+                if (!is && def->kind == RC_DEF_AFTER && rc_stack_carried(st, i, def)) is = is_stack(r, i, s, origin(r, s, before[k], &d));
                 if (!is && def->kind == RC_DEF_PHI) {
                     uint32_t n = 0;
                     is = 1;
                     for (uint32_t a = 0; a < def->nargs && is; ++a) {
-                        RcValue o = origin(s, s->phi_args[def->args + a], &d);
+                        RcValue o = origin(r, s, s->phi_args[def->args + a], &d);
                         if (o == ndefs0 + k) continue;
                         is = is_stack(r, i, s, o), n++;
                     }
@@ -317,7 +320,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
         uint32_t nops = s->base[s->f->nblocks];
         for (RcValue v = 0; v < nops; ++v) {
             int64_t d = 0;
-            RcValue o = origin(s, v, &d);
+            RcValue o = origin(r, s, v, &d);
             if (o != RC_NO_VALUE && o != v) join(r, r->first[i] + v, r->first[i] + o, d);
         }
         // What comes together where paths meet is one thing only where somebody reads it there: a
@@ -377,7 +380,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                 if (def->kind == RC_DEF_ENTRY || (def->kind == RC_DEF_AFTER && !kept)) x = self;
                 for (uint32_t a = 0; a < (kept ? 1u : def->kind == RC_DEF_PHI ? def->nargs : 0u); ++a) {
                     int64_t d = 0;
-                    RcValue w = kept ? before[k] : s->phi_args[def->args + a], o = w == RC_NO_VALUE ? w : origin(s, w, &d), y;
+                    RcValue w = kept ? before[k] : s->phi_args[def->args + a], o = w == RC_NO_VALUE ? w : origin(r, s, w, &d), y;
                     if (w == RC_NO_VALUE || (!kept && from_unreached(st, i, s, w))) continue;
                     y = d || o == RC_NO_VALUE ? w : o >= nops ? is[o - nops] : o;
                     if (y == RC_NO_VALUE || y == self) continue;
@@ -407,7 +410,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
             if (is[k] != nops + (RcValue)k || jumps > 1) continue;
             for (uint32_t a = 0; a < def->nargs; ++a) {
                 int64_t d = 0;
-                RcValue o = origin(s, s->phi_args[def->args + a], &d);
+                RcValue o = origin(r, s, s->phi_args[def->args + a], &d);
                 // A loop's counter comes together with itself plus a step: that is no record.
                 if (o != RC_NO_VALUE && !d && !from_unreached(st, i, s, s->phi_args[def->args + a])) join(r, nops + (uint32_t)k + r->first[i], r->first[i] + o, 0);
             }
@@ -457,7 +460,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                     if (fv->slots.slots[t].offset != slot->offset || fv->slots.slots[t].bytes != 8 || !fv->slots.slots[t].local) continue;
                     int64_t d = 0, d1, d2;
                     if (unreached(st, i, f->calls[site].block)) continue;
-                    RcValue o = origin(s, st->funcs[i].pre[(size_t)f->calls[site].block * fv->slots.n + t], &d);
+                    RcValue o = origin(r, s, st->funcs[i].pre[(size_t)f->calls[site].block * fv->slots.n + t], &d);
                     if (o == RC_NO_VALUE || is_const(s, o) || is_stack(r, i, s, o) || d) continue;
                     uint32_t to = set_of(r, &b, find(r, r->first[i] + o, &d1));
                     uint32_t from = set_of(r, &b, find(r, r->first[callee] + cnops + (uint32_t)k, &d2));
@@ -482,7 +485,7 @@ int rc_records_build(RcRecords *r, const RcStack *st) {
                     const RcSlot *slot = &cv->slots.slots[ct];
                     if (slot->bytes != 8 || slot->v128 || !slot->local || !rc_stack_bit(st->funcs[callee].gives, slot->offset)) continue;
                     int64_t d = 0, d1, d2;
-                    RcValue o = origin(cs, st->funcs[callee].pre[(size_t)cb * cv->slots.n + ct], &d);
+                    RcValue o = origin(r, cs, st->funcs[callee].pre[(size_t)cb * cv->slots.n + ct], &d);
                     if (o == RC_NO_VALUE || is_const(cs, o) || is_stack(r, callee, cs, o) || d) continue;
                     for (size_t k = 0; k < s->ndefs; ++k) {
                         const RcDef *def = &s->defs[k];
@@ -638,7 +641,7 @@ int rc_records_pointer(const RcRecords *r, size_t fi, uint32_t block, uint32_t v
 int rc_records_value(const RcRecords *r, size_t fi, RcValue v, uint32_t *layout) {
     const RcSsa *s = &r->s->v->funcs[fi].ssa;
     int64_t d = 0, dr;
-    RcValue o = origin(s, v, &d);
+    RcValue o = origin(r, s, v, &d);
     if (o == RC_NO_VALUE || d || is_const(s, o) || is_stack(r, fi, s, o)) return 0;
     uint32_t root = find(r, r->first[fi] + o, &dr);
     if (r->record[root] == UINT32_MAX) return r->held && r->held[root] ? (*layout = r->held[root] - 1, 1) : 0;
@@ -850,7 +853,7 @@ static void field_round(RcRecords *r, uint32_t *held) {
                         if (!x->points) x->points = has + 1;
                         else if (x->points != has + 1) x->points = UINT32_MAX;
                     } else if (op->op == IR_LOAD && x->points) { // the loaded value: of that structure, when it has no record of its own
-                        RcValue o = origin(s, v, &d);
+                        RcValue o = origin(r, s, v, &d);
                         if (o == RC_NO_VALUE || d || is_const(s, o) || is_stack(r, i, s, o)) continue;
                         uint32_t root = find(r, r->first[i] + o, &dr);
                         if (r->record[root] != UINT32_MAX) continue;

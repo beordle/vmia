@@ -364,6 +364,43 @@ __asm__(".text\n.globl weighs\nweighs:\n mov 8(%rsp), %rax\n imul 16(%rsp), %rax
         ".globl long_twice\nlong_twice:\n push %rdi\n fildq (%rsp)\n pop %rdi\n sub $16, %rsp\n fstpt (%rsp)\n call twice_long\n"
         " add $16, %rsp\n ret\n");
 
+// Addresses and arguments a callee is handed by ways of their own: a local's address after the
+// named arguments of a function that takes a variable number, which writes there; and two words of
+// the stack written by one store of a vector register.
+NI u32 fills(u32 n, ...) {
+    __builtin_va_list l;
+    __builtin_va_start(l, n);
+    u32 s = 0;
+    for (u32 i = 0; i < n; i++) {
+        u32 *p = __builtin_va_arg(l, u32 *);
+        s += *p;
+        *p = s * 3 + i;
+    }
+    __builtin_va_end(l);
+    return s;
+}
+NI u32 has_filled(u32 a, u32 b) {
+    u32 x = a ^ 5, y = b + 1;
+    u32 s = fills(2, &x, &y);
+    return s ^ x ^ (y << 1);
+}
+u64 both_at_once(u64 v);
+__asm__(".text\n.globl both_at_once\nboth_at_once:\n sub $24, %rsp\n movq %rdi, %xmm0\n punpcklqdq %xmm0, %xmm0\n movups %xmm0, (%rsp)\n"
+        " call weighs\n add $24, %rsp\n ret\n");
+
+// A table of the program's, and what counts from where it is: from 0, which is no address.
+static const u8 folded[16] = "0123456789abcdef";
+NI u32 same_letters(const u8 *p, u32 n) {
+    u64 i = 0;
+    while (i < n && p[i] == folded[i]) i++;
+    return (u32)i * 2 + folded[(p[0] + n) & 15];
+}
+// A jump in place of a return, to a function that gives one of the two results and keeps the other.
+u64 both_results(u64 v);
+__asm__(".text\n.globl both_results\nboth_results:\n xor %eax, %eax\n call ends_there\n lea (%rax,%rdx,2), %rax\n push %rax\n mov $9, %edi\n call gives_one\n pop %rdi\n add %rdi, %rax\n ret\n"
+        ".globl ends_there\nends_there:\n lea 3(%rdi), %rdx\n lea 7(%rdi), %rdi\n jmp gives_one\n"
+        ".globl gives_one\ngives_one:\n lea 5(%rdi,%rdi,4), %rax\n ret\n");
+
 // A system call that writes where the function's own frame is: the system's name (uname).
 NI u32 named(u32 k) {
     char name[390];
@@ -386,6 +423,8 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         s ^= (u32)(shifted(word, s) >> 32);
         s += (u32)passes_on(s & 0xffffff) + (u32)rounds_root(s >> 9) + (u32)on_x87(s >> 3);
         s += (u32)deepens(s >> 5, k + 3) + (u32)long_twice(s >> 7);
+        s += has_filled(s, k) + (u32)both_at_once(s >> 9);
+        s += same_letters(k & 1 ? folded : (const u8 *)"01234x", 6) + (u32)both_results(s & 0xffff);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);

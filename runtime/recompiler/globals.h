@@ -37,7 +37,7 @@ void rc_globals_destroy(RcGlobals *g);
 
 // What the operation k of a block accesses, when it is a load or a store of that shape: the address
 // and, of an array's element, the value (of the block) that counts the elements, else IR_NONE.
-int rc_globals_access(const IrBlock *b, uint32_t k, uint64_t *at, uint32_t *bytes, IrValue *index);
+int rc_globals_access(const RcProgram *p, const IrBlock *b, uint32_t k, uint64_t *at, uint32_t *bytes, IrValue *index);
 
 // The declared variable such an access is of (a scalar access at an array's address is of its
 // element 0), or NULL.

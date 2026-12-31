@@ -466,6 +466,14 @@ int rc_stack_hands(const RcStack *s, const RcLeave *leave, const RcSlot *slot) {
            (leave->callee != RC_NO_FUNC && bit(s->funcs[leave->callee].through, slot->offset));
 }
 
+int rc_stack_may_hand(const RcStack *s, const RcLeave *leave, const RcSlot *slot) {
+    if (rc_stack_hands(s, leave, slot)) return 1;
+    if (!slot->local || slot->flag || slot->bytes != 8 || slot->v128 || leave->callee == RC_NO_FUNC) return 0;
+    const RcFuncStack *callee = &s->funcs[leave->callee];
+    return slot->offset != s->v->p->guest->stack_offsets[0] && bit(callee->maybe, slot->offset) && !bit(callee->keeps, slot->offset) &&
+           !bit(s->guess_keeps, slot->offset);
+}
+
 // As rc_stack_hands, of what the callee or the callers are said to use only: not what a callee
 // hands on to somebody unknown.
 static int hands_known(const RcStack *s, const RcLeave *leave, const RcSlot *slot) {

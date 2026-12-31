@@ -53,7 +53,13 @@ typedef struct RcSource {
     // made one there, or made one whoever answers does not know. NULL: nobody says. Without it a
     // system call is handed the registers as somebody unknown is (stack.h).
     int (*syscall_arguments)(void *ctx, uint64_t pc);
+    // Where the program itself lies as it is loaded, its code and its data: `images` ranges. A
+    // constant that is an address there is where something is, not a distance (rc_program_address).
+    // None: nobody says.
+    const struct RcRange { uint64_t from, to; } *image;
+    size_t images;
 } RcSource;
+typedef struct RcRange RcRange;
 #define RC_ON_MEMORY (UINT32_MAX - 1)
 #define RC_ON_LEAVING (UINT32_MAX - 2)
 #define RC_ON_CALLS (UINT32_MAX - 3)

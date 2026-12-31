@@ -35,6 +35,7 @@ void rc_program_destroy(RcProgram *p) {
     free(p->scc);
     free(p->order);
     free(p->summary);
+    free(p->image);
     memset(p, 0, sizeof *p);
 }
 
@@ -325,6 +326,12 @@ int rc_program_build(RcProgram *p, const IrGuest *guest, const uint64_t *entries
                      size_t max_funcs, size_t max_blocks) {
     memset(p, 0, sizeof *p);
     p->guest = guest;
+    if (source->images) {
+        p->image = malloc(source->images * sizeof *p->image);
+        if (!p->image) return -1;
+        memcpy(p->image, source->image, source->images * sizeof *p->image);
+        p->images = source->images;
+    }
     if (functions(p, entries, nentries, source, max_funcs, max_blocks) || call_graph(p, source) || components(p) || summaries(p)) {
         rc_program_destroy(p);
         return -1;

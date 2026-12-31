@@ -217,6 +217,7 @@ static void join(RcFrame *f) {
         int64_t end = b->at + (int64_t)b->bytes;
         if (end > a->at + (int64_t)a->bytes) a->bytes = (uint32_t)(end - a->at);
         a->loads += b->loads, a->stores += b->stores, a->mixed = 1;
+        a->passed |= b->passed, a->maybe_passed |= b->maybe_passed;
         if (a->saved != b->saved) a->saved = UINT32_MAX - 1; // not one register's
     }
     f->ncells = n + 1;
@@ -332,7 +333,7 @@ static int frame(RcFrames *fr, size_t fi) {
         if (!rc_stack_leave(s, fi, i, &site, &leave)) continue;
         for (size_t q = 0; q < nslots; ++q) {
             RcValue w = st->pre[i * nslots + q];
-            if (w == RC_NO_VALUE || !rc_sp_frame(s, st->of[w]) || !rc_stack_hands(s, &leave, &fv->slots.slots[q])) continue;
+            if (w == RC_NO_VALUE || !rc_sp_frame(s, st->of[w]) || !rc_stack_may_hand(s, &leave, &fv->slots.slots[q])) continue;
             escape(out, st->of[w].plus);
             if (ngiven == given_cap) {
                 size_t cap = given_cap ? 2 * given_cap : 8;

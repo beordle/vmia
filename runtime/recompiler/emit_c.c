@@ -266,6 +266,8 @@ static int field_at(const Ctx *c, uint32_t k, uint32_t *layout, int64_t *at, IrV
     for (;;) {
         const IrOp *op = &c->b->ops[v];
         if (op->ty != IR_I64 || (op->op != IR_ADD && op->op != IR_SUB)) break;
+        if (op->op == IR_ADD && ((ir_is_plain_const(&c->b->ops[op->b]) && rc_program_address(c->stack->v->p, c->b->ops[op->b].imm)) ||
+                                 (ir_is_plain_const(&c->b->ops[op->a]) && rc_program_address(c->stack->v->p, c->b->ops[op->a].imm)))) break;
         if (ir_is_plain_const(&c->b->ops[op->b])) sum += op->op == IR_ADD ? (int64_t)c->b->ops[op->b].imm : -(int64_t)c->b->ops[op->b].imm, v = op->a;
         else if (op->op == IR_ADD && ir_is_plain_const(&c->b->ops[op->a])) sum += (int64_t)c->b->ops[op->a].imm, v = op->b;
         else break;
@@ -1978,7 +1980,40 @@ static void reading_call_by_address(const Ctx *c, IrValue target, int never) {
 
 // A call of the program's function at `target`, or of code that is none: `x = f_...(a, b)`.
 static void reading_return(const Ctx *c);
-static int gives_all(const Ctx *c, const RcFuncStack *own, const RcFuncStack *its);
+static void reading_gives(const Ctx *c, const RcFuncStack *through);
+// Whether a jump to `to` in place of a return leaves the register at `offset`, which the function
+// gives its callers, as the function has it: `to` does not say it gives it, and keeps it.
+static int past(const Ctx *c, const RcFuncStack *to, uint32_t offset, uint32_t bytes) {
+    const uint64_t *keeps = to->returns.kind == RC_SP_NOT ? c->stack->guess_keeps : to->keeps;
+    return rc_stack_bit(c->own->gives, offset) && !rc_stack_bit(to->gives, offset) && rc_stack_bit(keeps, offset) &&
+           rc_stack_bit(keeps, offset + bytes - 8);
+}
+// The same of a leave of the function: read there, though `to` is not handed it.
+static int read_past(const Ctx *c, const RcLeave *leave, const RcSlot *s) {
+    return !leave->call && !leave->callers && leave->callee != RC_NO_FUNC && s->bytes >= 8 && past(c, &c->stack->funcs[leave->callee], s->offset, s->bytes);
+}
+// The end of a jump to `to` in place of a return, written after the call of it: the function's
+// result is `to`'s (`name`, the variable it was put in), one `to` gives beside its own, the
+// function's own where `to` keeps it, or what nobody says.
+static void reading_return_through(const Ctx *c, const RcFuncStack *to, const char *name) {
+    uint32_t r = result_of(c, c->own);
+    const Slot *s = r == UINT32_MAX ? NULL : slot_at(c, r);
+    if (!name && s && past(c, to, r, s->bytes)) {
+        reading_return(c);
+        return;
+    }
+    reading_gives(c, to);
+    if (r == UINT32_MAX) {
+        fputs("return;", c->out);
+        return;
+    }
+    uint32_t layout = result_layout(c->stack, c->types, c->records, c->fi);
+    fputs("return ", c->out);
+    if (layout != UINT32_MAX) fprintf(c->out, "S%" PRIu32 "(", layout);
+    if (name) fputs(name, c->out);
+    else fprintf(c->out, "rc_%s%s(%s)", rc_stack_bit(to->gives, r) ? "given" : "left", vector_at(c->stack, r) ? "_vector" : "", register_name(c, r));
+    fputs(layout != UINT32_MAX ? ");" : ";", c->out);
+}
 // `never`: the call does not return, so nothing is read of what it left.
 static void reading_call(const Ctx *c, uint64_t target, int tail, int never) {
     FILE *out = c->out;
@@ -1992,8 +2027,15 @@ static void reading_call(const Ctx *c, uint64_t target, int tail, int never) {
     uint32_t r = result_of(c, fs);
     const Slot *into = r == UINT32_MAX ? NULL : slot_at(c, r);
     int typed = 0;
-    // A jump there in place of a return: the function's result is the callee's when both have one.
-    int returns = tail && r != UINT32_MAX && result_of(c, c->own) != UINT32_MAX && gives_all(c, c->own, fs);
+    // A jump there in place of a return: the function's result is the callee's when both have it in
+    // the same register; what the function gives besides and the callee keeps is said between.
+    int same = tail && r != UINT32_MAX && result_of(c, c->own) == r, besides = 0;
+    for (uint32_t o = same ? next_register(c, c->own->gives, r + 8) : UINT32_MAX; o != UINT32_MAX; o = next_register(c, c->own->gives, o + 8))
+        besides |= slot_at(c, o) && past(c, fs, o, slot_at(c, o)->bytes);
+    int returns = same && !besides;
+    if (same && besides)
+        fprintf(out, "const %s = %s", vector_at(c->stack, r) ? "IrV128 its" : "uint64_t its",
+                result_layout(c->stack, c->types, c->records, fi) != UINT32_MAX ? "(uint64_t)" : "");
     if (returns) {
         uint32_t own = result_layout(c->stack, c->types, c->records, c->fi), its = result_layout(c->stack, c->types, c->records, fi);
         fputs("return ", out);
@@ -2047,8 +2089,7 @@ static void reading_call(const Ctx *c, uint64_t target, int tail, int never) {
     fputs(typed ? "));" : ");", out);
     if (tail && !returns) {
         fputs(" ", out);
-        if (result_of(c, c->own) == UINT32_MAX) fputs("return;", out);
-        else reading_return(c);
+        reading_return_through(c, fs, same ? "its" : NULL);
     }
     for (uint32_t o = r == UINT32_MAX ? r : next_register(c, fs->gives, r + 8); o != UINT32_MAX; o = next_register(c, fs->gives, o + 8))
         fprintf(out, " /* and gives %s */", register_name(c, o));
@@ -2183,7 +2224,7 @@ static uint8_t *values_read(const Ctx *c) {
             const RcSlot *s = &c->values->slots.slots[q];
             RcValue w = c->own->pre[(size_t)i * n + q];
             int may = to && s->bytes == 8 && !s->v128 && (rc_stack_bit(to->maybe, s->offset) || (to->rest && rc_stack_bit(to->rest, s->offset)));
-            if (w != RC_NO_VALUE && (rc_stack_hands(c->stack, &leave, s) || may)) read[w] = 1;
+            if (w != RC_NO_VALUE && (rc_stack_hands(c->stack, &leave, s) || may || read_past(c, &leave, s))) read[w] = 1;
             if (w != RC_NO_VALUE && to && to->stack_takes && s->offset == c->f->guest->stack_offsets[0]) read[w] = 1; // stack_through
         }
     }
@@ -2322,34 +2363,23 @@ static uint32_t reading_syscall(const Ctx *c) {
 // What the function gives beside its result (C returns one value): said before the return, each
 // by its register's name, and read by name where the call returned (reading_left).
 // (What is given is what was said since the function was entered: reading.h.)
-static void reading_gives(const Ctx *c) {
+// `through`: the function left with a jump there in place of a return, and says only what it keeps.
+static void reading_gives(const Ctx *c, const RcFuncStack *through) {
     uint32_t r = result_of(c, c->own);
     for (uint32_t o = r == UINT32_MAX ? r : next_register(c, c->own->gives, r + 8); o != UINT32_MAX; o = next_register(c, c->own->gives, o + 8)) {
         const Slot *s = slot_at(c, o);
         // One the function has no variable for it does not write: it is given by whom the function
         // left through (a jump in place of a return), who said so itself.
-        if (!s) continue;
-        if (vector_at(c->stack, o)) {
-            fprintf(c->out, "rc_give_vector(%s, %s); ", register_name(c, o), s->name);
-            continue;
-        }
-        fprintf(c->out, "rc_give(%s, ", register_name(c, o));
+        if (!s || (through && !past(c, through, o, s->bytes))) continue;
+        fprintf(c->out, "rc_give%s(%s, ", vector_at(c->stack, o) ? "_vector" : "", register_name(c, o));
         var_number(c, s, end_of(c, s));
         fputs("); ", c->out);
     }
 }
-// Whether everything function `own` gives beside its result the function `its` gives too: a jump
-// to `its` in place of a return can then be written as returning its result.
-static int gives_all(const Ctx *c, const RcFuncStack *own, const RcFuncStack *its) {
-    uint32_t r = result_of(c, own);
-    for (uint32_t o = r == UINT32_MAX ? r : next_register(c, own->gives, r + 8); o != UINT32_MAX; o = next_register(c, own->gives, o + 8))
-        if (!rc_stack_bit(its->gives, o)) return 0;
-    return 1;
-}
 static void reading_return(const Ctx *c) {
     uint32_t r = result_of(c, c->own);
     const Slot *s = r == UINT32_MAX ? NULL : slot_at(c, r);
-    reading_gives(c);
+    reading_gives(c, NULL);
     if (r == UINT32_MAX) fputs("return;", c->out);
     else if (s) {
         uint32_t gives = result_layout(c->stack, c->types, c->records, c->fi);
@@ -2576,7 +2606,7 @@ static int element_name(const Ctx *c, uint32_t k) {
     uint64_t at;
     uint32_t bytes;
     IrValue index;
-    const RcGlobal *g = c->globals && rc_globals_access(c->b, k, &at, &bytes, &index) ? rc_globals_at(c->globals, at, bytes) : NULL;
+    const RcGlobal *g = c->globals && rc_globals_access(c->stack->v->p, c->b, k, &at, &bytes, &index) ? rc_globals_at(c->globals, at, bytes) : NULL;
     if (g) {
         fprintf(c->out, "g_%" PRIx64, at);
         if (index != IR_NONE) fputs("[", c->out), inside(c, index), fputs("]", c->out);
@@ -3275,12 +3305,7 @@ static void reading_handed(const Ctx *c, const RcLeave *leave, uint32_t bi, uint
     for (size_t q = 0; q < c->nslots; ++q) {
         const Slot *s = &c->slots[q];
         if (!s->local || s->flag) continue;
-        // What a callee may use is handed to it too, but not what it also keeps for its caller: of
-        // such a register the reading is that it is saved and restored, and no more.
-        const RcFuncStack *callee = leave->callee != RC_NO_FUNC ? &c->stack->funcs[leave->callee] : NULL;
-        int may = callee && s->bytes == 8 && !s->v128 && rc_stack_bit(callee->maybe, s->offset) && !rc_stack_bit(callee->keeps, s->offset) &&
-                  !rc_stack_bit(c->stack->guess_keeps, s->offset);
-        if (rc_stack_hands(c->stack, leave, s) || may) live[q] = 1;
+        if (rc_stack_may_hand(c->stack, leave, s) || (c->reading && read_past(c, leave, s))) live[q] = 1;
     }
 }
 

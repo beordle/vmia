@@ -136,6 +136,10 @@ int rc_stack_leave(const RcStack *s, size_t fi, size_t block, size_t *site, RcLe
 // Whether what the slot holds there is handed over (to a callee: in what it takes or hands on to
 // somebody unknown).
 int rc_stack_hands(const RcStack *s, const RcLeave *leave, const RcSlot *slot);
+// The same, and what a callee may use besides (RcFuncStack.maybe: an argument after the named ones
+// among them), but for what it also keeps for its caller: such a register it saves and restores,
+// and no more. For whoever must not miss a use: an address so handed over has left.
+int rc_stack_may_hand(const RcStack *s, const RcLeave *leave, const RcSlot *slot);
 
 // The bits of each value of function fi somebody wants (bits.h), with the function's leaves as
 // above: bits[] of rc values (operations, then definitions), zeroed by the caller.
