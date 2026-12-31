@@ -133,7 +133,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .fuse_devices = &local->fuse_devices,
                      .unix_sockets = &local->unix_sockets, .wake = &local->wake,
                      .task_exits = &shared->task_exits, .keepers = &shared->keepers,
-                     .leases = &shared->leases, .dcache = &shared->dcache,
+                     .leases = &shared->leases, .dcache = &shared->dcache, .dir_locks = &shared->dir_locks,
                      .tmpfs = &shared->tmpfs, .tmpfs_rights_views = local->tmpfs_rights_views,
                      .sysv = &shared->sysv,
                      .objects = &local->objects, .images = &shared->images, .futexes = &local->futexes,
@@ -228,6 +228,7 @@ void kernel_local_instance_forked(KernelLocalInstance *local) {
     kernel_unix_forked(&local->unix_sockets);
     guest_description_files_forked(&local->description_files);
     kernel_dcache_forked();
+    kernel_dir_locks_forked();
 }
 
 // ---- Keepers (core/instance/instance.h) ------------------------------------------------------------------
@@ -348,6 +349,7 @@ static void release_process(Instance *instance, int64_t host, int32_t pid) {
     kernel_perf_process_gone(instance->perf, pid);
     if (instance->wake) kernel_wake_process_gone(instance->wake->area, pid);
     kernel_mount_space_process_gone(instance, pid);
+    kernel_dcache_process_gone(instance->dcache, pid);
 }
 
 // What the instance's objects do once their holders are gone: the descriptions, sockets and pipe

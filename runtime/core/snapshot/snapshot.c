@@ -1932,8 +1932,8 @@ static int put_path_file(KernelSnapshotSave *save, SnapshotWriter *out, const Gu
     // An overlay's merged directory past its first name is at a name's cookie, which version 0
     // read as the number of an entry: version 1 says so (path_kind), and a build that reads
     // version 0 alone refuses it. Elsewhere the two are one, and the record stays version 0.
-    KernelNodeId merged;
-    unsigned version = offset > 2 && kernel_overlayfs_directory_id(file, &merged) ? 1 : 0;
+    uint64_t backing_dev, backing_ino;
+    unsigned version = offset > 2 && kernel_overlayfs_directory_backing(file, &backing_dev, &backing_ino) ? 1 : 0;
     snapshot_put_u32(out, image ? KERNEL_SNAPSHOT_FILE_IMAGE : KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_PATH, version));
     snapshot_put_string(out, path);
     snapshot_put_u64(out, flags < 0 ? KOPEN_RDONLY : (uint64_t)flags);
@@ -3290,6 +3290,7 @@ static int share_core_file(Instance *instance, unsigned id, int image, GuestFdRe
     if (error) kernel_object_put(objects, object);
     else {
         adopted.mount_id = resource->mount_id; // the same file, at the same place
+        adopted.read_only = resource->read_only;
         guest_resource_close(*resource);
         *resource = adopted;
     }

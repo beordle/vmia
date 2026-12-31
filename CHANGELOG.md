@@ -485,6 +485,35 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- A file of a read-only root, a read-only `-v` or the root under `--upper` that a program opened to read can no
+  longer be changed through that descriptor on macOS, Windows and WebAssembly hosts: its mode, owner, times and
+  extended attributes answer `EROFS` there as well. On Linux hosts vmia refused already. Not run on macOS or
+  Windows yet (`runtime/refactor/63-overlay-objects.md`, section 7.5).
+- With `--upper` and in `vmia shell`, processes that change one name at once no longer undo or repeat
+  each other's change: of two renames or removals of a file one succeeds, a file removed while another
+  process changes it stays removed, and a directory is not removed from under a file just made in it
+  (`runtime/refactor/63-overlay-objects.md`, section 5.5).
+- With `--upper` and in `vmia shell`, a directory that was removed has no names any more for a process
+  that stands in it or has it open, also when another one has its name by then: files that the root
+  underneath has there showed again. A path walk that met the removal could find them too
+  (`runtime/refactor/63-overlay-objects.md`, section 6.1).
+- With `--upper`, two directories of the root that lie on two of the host's file systems and have one inode
+  number there, as the roots of two mounts often do, are no longer taken for each other: a file made in
+  one could be found in the other.
+- `open` with `O_CREAT` makes the file when another process removes it at that moment, where it could fail with
+  `ENOENT` under `--upper`.
+- `link` of a name that does not exist fails with `ENOENT`, as on Linux, whatever is wrong with the new name, and
+  of `file/` with `ENOTDIR`.
+- With `--upper` and in `vmia shell`, a file made in a directory while another process is copying that
+  directory to the upper layer no longer seems missing for a moment
+  (`runtime/refactor/63-overlay-objects.md`, section 5.4).
+- With `--upper`, making and removing files relative to an open directory or the working directory no
+  longer makes the instance forget every path it knew.
+- Setting or removing a directory's POSIX ACL takes effect at once for users who had walked through the
+  directory before, on the file systems whose names the instance keeps in its cache.
+- With `--upper` and in `vmia shell`, a file that was deleted no longer comes back when vmia is killed, or
+  the disk is full, in the middle of creating, renaming or removing something under its name
+  (`runtime/refactor/63-overlay-objects.md`, section 4).
 - On Linux hosts, `vmia` says what to raise when the host refuses an instance another thread or process:
   the limits of the container or service, of the user and of the machine. It said only "Resource
   temporarily unavailable" when it could not start, and nothing when a program inside met the limit.

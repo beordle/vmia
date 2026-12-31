@@ -495,7 +495,7 @@ static int64_t hostfs_readlink_op(void *fs_ptr, KernelFsNode dir, const char *pa
 
 static int hostfs_rename_op(void *fs_ptr, KernelFsNode from, const char *from_path, KernelFsNode to,
                             const char *to_path, unsigned flags) {
-    (void)flags;
+    if (flags & ~(unsigned)KERNEL_RENAME_NOREPLACE) return -LINUX_EINVAL; // no exchange
     WasmHostFs *fs = fs_ptr;
     char src[WASM_HOSTFS_PATH_MAX], dst[WASM_HOSTFS_PATH_MAX];
     size_t slen = 0, dlen = 0;
@@ -503,6 +503,12 @@ static int hostfs_rename_op(void *fs_ptr, KernelFsNode from, const char *from_pa
     if (rc != 0) return rc;
     rc = build_host_path(fs, to, to_path, dst, sizeof(dst), &dlen);
     if (rc != 0) return rc;
+    // The host's rename replaces: asked first. Where the instance runs on several workers
+    // (vmia-mt.wasm), another one may take the name in between.
+    uint64_t size = 0;
+    int32_t kind = 0;
+    int64_t mtime = 0;
+    if ((flags & KERNEL_RENAME_NOREPLACE) && !vmia_hostfs_stat(dst, dlen, &size, &kind, &mtime)) return -LINUX_EEXIST;
     return vmia_hostfs_rename(src, slen, dst, dlen) == 0 ? 0 : -LINUX_ENOENT;
 }
 

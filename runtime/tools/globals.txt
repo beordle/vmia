@@ -27,11 +27,12 @@ core/fd/files.c resolve_spares host  spare path resolutions, a cache
 core/fd/files.c threads host  which spare a thread starts at
 core/fd/owner.c owners host  a cache of owners' answers
 core/fs/dcache.c cache host  the path cache
-core/fs/dcache.c changing host  directory changes under way
 core/fs/dcache.c generation host  the path cache's generation
+core/fs/dcache.c own_changes host  changes under way, without an instance
 core/fs/dcache.c stripes host  the path cache's locks
 core/fs/dcache.c wide_changes host  the path cache's count of changes
 core/fs/indexfs.c reported host  a diagnostic said once
+core/fs/dir_lock.c own_locks host  directory locks, without an instance
 core/fs/overlayfs.c next_device host  device numbers this process hands out, unique in it
 core/fs/tmpfs.c next_device host  device numbers this process hands out, unique in it
 core/instance/control.c data host  the buffer a control session copies a snapshot's bytes through, one session at a time

@@ -20,6 +20,7 @@
 #include "core/instance/code_share.h"
 #include "core/ipc/sysvipc.h"
 #include "core/fs/dcache.h"
+#include "core/fs/dir_lock.h"
 #include "core/fd/fd_table.h"
 #include "core/fd/file_lock.h"
 #include "core/fs/fuse/conn.h"
@@ -222,6 +223,8 @@ struct Instance {
     // The journal of changes to names the directory entry cache keeps (core/fs/dcache.h), through
     // which a process hears of what the others changed.
     KernelDcacheJournal *dcache;
+    // The locks of the directories of its overlays (core/fs/dir_lock.h).
+    KernelDirLocks *dir_locks;
     // The instance's objects (core/instance/object.h), which its processes' shared mappings hold, and the
     // table where the futexes of those mappings wait (core/event/futex.h).
     KernelObjects *objects;
@@ -335,6 +338,7 @@ typedef struct {
     KernelLeaseTable leases;
     KernelTmpStore tmpfs;
     KernelDcacheJournal dcache; // host state too: what the directory entry caches forget
+    KernelDirLocks dir_locks;   // host state too: held within a call
     GuestHostCpu host_cpu;      // host state too: the host's CPU, read once (abi/cpu_model.h)
     KernelObjectTable objects;      // host state too: a snapshot records what a mapping maps
     KernelImageTable images;        // host state too: program images (core/task/image.h)

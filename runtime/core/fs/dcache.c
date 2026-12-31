@@ -6,6 +6,7 @@
 #include "core/fd/owner.h"
 #include "core/instance/instance.h"
 #include "core/task/task.h"
+#include "core/host_sync.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -78,8 +79,8 @@ static Stripe stripes[STRIPES];
 
 // Changes to what directories are, applied so far (kernel_dcache_generation).
 static _Atomic uint64_t generation;
-// Those under way: made or being made, and not yet reported (kernel_dcache_change_begin).
-static _Atomic uint32_t changing;
+// The changes under way of a process without a journal.
+static KernelDcacheChanges own_changes;
 // Changes that are not to one name, applied so far (kernel_dcache_changes); written under `lock`.
 static _Atomic uint64_t wide_changes;
 
@@ -168,7 +169,7 @@ static void unhash(KernelDentry *entry) {
     }
     stripe_unlock(stripe);
     recency_remove(entry);
-    entry->hashed = 0;
+    __atomic_store_n(&entry->hashed, 0, __ATOMIC_RELEASE);
     --cache.entries;
     ++cache.stats.invalidations;
 }
@@ -270,6 +271,82 @@ KernelDcacheJournal *kernel_dcache_current_journal(void) {
     return task ? task->process->instance->dcache : NULL;
 }
 
+// ---- Changes under way (dcache.h) ---------------------------------------------------------------
+
+static uint64_t change_owner(int32_t pid) { return UINT64_C(1) << 32 | (uint32_t)pid; }
+
+static unsigned change_group(KernelChangeKind kind, uint64_t hash) {
+    return kind < KERNEL_CHANGE_NAME ? (unsigned)kind
+                                     : KERNEL_CHANGE_NAME + (unsigned)(hash >> 32) % (KERNEL_CHANGE_GROUPS - KERNEL_CHANGE_NAME);
+}
+
+void kernel_dcache_changing(KernelDcacheJournal *journal, KernelChangeKind kind, KernelNodeId id, const char *name,
+                            KernelChange *change) {
+    KernelDcacheChanges *changes = journal ? &journal->changes : &own_changes;
+    uint64_t hash = kind == KERNEL_CHANGE_NAME ? kernel_dcache_name_hash(id, name, strlen(name)) : 0;
+    KernelTask *task = kernel_current;
+    uint64_t owner = change_owner(task ? task->process->pid : 0);
+    unsigned group = change_group(kind, hash);
+    change->table = changes;
+    uint64_t free_places = ~atomic_load_explicit(&changes->active[group], memory_order_relaxed);
+    for (; free_places; free_places &= free_places - 1) {
+        unsigned index = (unsigned)__builtin_ctzll(free_places);
+        KernelDcacheChange *place = &changes->places[group][index];
+        // The owner first: a process killed at any point after it leaves a place that says whose it is.
+        uint64_t nobody = 0;
+        if (!atomic_compare_exchange_strong(&place->owner, &nobody, owner)) continue;
+        atomic_store_explicit(&place->dev, id.dev, memory_order_relaxed);
+        atomic_store_explicit(&place->ino, id.ino, memory_order_relaxed);
+        atomic_store_explicit(&place->hash, hash, memory_order_relaxed);
+        // Seen by all before the effect.
+        atomic_fetch_or(&changes->active[group], UINT64_C(1) << index);
+        change->place = 1 + group * KERNEL_CHANGE_GROUP + index;
+        return;
+    }
+    // Killed now, a process would leave the count: then the caches only ask more than they must.
+    atomic_fetch_add(&changes->crowd, 1);
+    change->place = 0;
+}
+
+static void change_free(KernelDcacheChanges *changes, unsigned group, unsigned index) {
+    atomic_fetch_and(&changes->active[group], ~(UINT64_C(1) << index));
+    atomic_store(&changes->places[group][index].owner, 0);
+}
+
+void kernel_change_end(KernelChange *change) {
+    KernelDcacheChanges *changes = change->table;
+    if (!changes) return;
+    change->table = NULL;
+    if (!change->place) atomic_fetch_sub(&changes->crowd, 1);
+    else change_free(changes, (change->place - 1) / KERNEL_CHANGE_GROUP, (change->place - 1) % KERNEL_CHANGE_GROUP);
+}
+
+// Whether a change of `kind` to `id` (a name: with `hash`) is under way.
+static int under_way(const KernelDcacheChanges *changes, KernelChangeKind kind, KernelNodeId id, uint64_t hash) {
+    unsigned group = change_group(kind, hash);
+    for (uint64_t active = atomic_load(&changes->active[group]); active; active &= active - 1) {
+        const KernelDcacheChange *place = &changes->places[group][__builtin_ctzll(active)];
+        if (atomic_load_explicit(&place->ino, memory_order_relaxed) == id.ino &&
+            atomic_load_explicit(&place->dev, memory_order_relaxed) == id.dev &&
+            atomic_load_explicit(&place->hash, memory_order_relaxed) == hash)
+            return 1;
+    }
+    return 0;
+}
+
+static int any_under_way(const KernelDcacheChanges *changes) {
+    return atomic_load(&changes->active[KERNEL_CHANGE_ANY]) || atomic_load(&changes->crowd);
+}
+
+int kernel_dcache_unsettled(uint64_t *generation_out) {
+    KernelDcacheJournal *journal = kernel_dcache_current_journal();
+    const KernelDcacheChanges *changes = journal ? &journal->changes : &own_changes;
+    int unsettled = any_under_way(changes) || atomic_load(&changes->active[KERNEL_CHANGE_NODE]);
+    kernel_dcache_sync(journal);
+    *generation_out = kernel_dcache_generation();
+    return unsettled;
+}
+
 // ---- Policy -------------------------------------------------------------------------------------
 
 KernelFsCachePolicy kernel_dcache_policy(const KernelMount *mount, const KernelDcacheJournal *journal) {
@@ -291,6 +368,26 @@ static KernelDentry *find_locked(const void *fs, KernelNodeId dir, const char *n
     return NULL;
 }
 
+// Whether a TRUST entry the caller holds is still what the file system would say: no change to it is
+// under way, and none was reported since it was found. In this order (dcache.h, "Changes under way"):
+// a change that ended before the announcements were looked at is in the journal by then, and if this
+// process has read that far already, it took the entry out of the cache.
+static int holds(const KernelDentry *entry) {
+    KernelDcacheJournal *journal = kernel_dcache_current_journal();
+    const KernelDcacheChanges *changes = journal ? &journal->changes : &own_changes;
+    if (any_under_way(changes) || under_way(changes, KERNEL_CHANGE_NAME, entry->dir, entry->hash)) return 0;
+    for (KernelChangeKind kind = KERNEL_CHANGE_NODE; kind <= KERNEL_CHANGE_FILE; ++kind) {
+        if (under_way(changes, kind, entry->dir, 0)) return 0;
+        KernelNodeId file = kernel_node_id(&entry->status);
+        if (!entry->negative && under_way(changes, kind, file, 0)) return 0;
+    }
+    // The keys above were read before the journal is: a place may have passed from the change this was
+    // about to another one, and only the journal says so then.
+    kernel_fence(memory_order_acquire);
+    kernel_dcache_sync(journal);
+    return __atomic_load_n(&entry->hashed, __ATOMIC_ACQUIRE);
+}
+
 KernelDentry *kernel_dcache_find(const KernelMount *mount, KernelFsCachePolicy policy, KernelNodeId dir,
                                  KernelFsNode node, const char *name) {
     if (policy == KERNEL_FS_CACHE_NONE) return NULL;
@@ -307,6 +404,14 @@ KernelDentry *kernel_dcache_find(const KernelMount *mount, KernelFsCachePolicy p
         ++stripe->misses;
     }
     stripe_unlock(stripe);
+    if (entry && policy == KERNEL_FS_CACHE_TRUST && !holds(entry)) {
+        kernel_dcache_put(entry);
+        stripe_lock(stripe);
+        --stripe->hits;
+        ++stripe->misses;
+        stripe_unlock(stripe);
+        return NULL;
+    }
     if (!entry || policy != KERNEL_FS_CACHE_REVALIDATE) return entry;
     // Someone outside may have changed it: the file system says whether it is the same. Most of
     // the time it is, and the lookup takes no lock but its stripe's: lookups of a walk of many
@@ -465,7 +570,7 @@ static void apply(Graveyard *graves, uint64_t kind, KernelNodeId id, uint64_t ha
     for (KernelDentry *entry = cache.oldest, *newer; entry; entry = newer) {
         newer = entry->newer;
         int match = kind == EVENT_FLUSH || same_id(entry->dir, id) ||
-                    (!entry->negative && entry->status.dev == id.dev && entry->status.ino == id.ino);
+                    (!entry->negative && same_id(kernel_node_id(&entry->status), id));
         if (match) {
             count_node_gone(entry);
             bury(graves, entry);
@@ -484,12 +589,28 @@ static void publish(KernelDcacheJournal *journal, uint64_t kind, KernelNodeId id
     uint64_t number = atomic_fetch_add_explicit(&journal->head, 1, memory_order_acq_rel);
     KernelDcacheEvent *event = &journal->events[number % KERNEL_DCACHE_JOURNAL];
     atomic_store_explicit(&event->sequence, 0, memory_order_relaxed);
-    atomic_thread_fence(memory_order_release);
+    kernel_fence(memory_order_release);
     atomic_store_explicit(&event->kind, kind, memory_order_relaxed);
     atomic_store_explicit(&event->dev, id.dev, memory_order_relaxed);
     atomic_store_explicit(&event->ino, id.ino, memory_order_relaxed);
     atomic_store_explicit(&event->hash, hash, memory_order_relaxed);
     atomic_store_explicit(&event->sequence, number + 1, memory_order_release);
+}
+
+void kernel_dcache_process_gone(KernelDcacheJournal *journal, int32_t pid) {
+    if (!journal) return;
+    KernelDcacheChanges *changes = &journal->changes;
+    uint64_t owner = change_owner(pid);
+    int reported = 0;
+    for (unsigned group = 0; group < KERNEL_CHANGE_GROUPS; ++group) {
+        for (unsigned index = 0; index < KERNEL_CHANGE_GROUP; ++index) {
+            if (atomic_load(&changes->places[group][index].owner) != owner) continue;
+            // Whether it had its effect nobody can say. The report comes before the end, as always.
+            if (!reported) publish(journal, EVENT_FLUSH, (KernelNodeId){0}, 0);
+            reported = 1;
+            change_free(changes, group, index);
+        }
+    }
 }
 
 void kernel_dcache_sync(KernelDcacheJournal *journal) {
@@ -515,7 +636,7 @@ void kernel_dcache_sync(KernelDcacheJournal *journal) {
         KernelNodeId id = {atomic_load_explicit(&event->dev, memory_order_relaxed),
                            atomic_load_explicit(&event->ino, memory_order_relaxed)};
         uint64_t hash = atomic_load_explicit(&event->hash, memory_order_relaxed);
-        atomic_thread_fence(memory_order_acquire);
+        kernel_fence(memory_order_acquire);
         if (atomic_load_explicit(&event->sequence, memory_order_relaxed) != number + 1) {
             forget = 1;
             break;
@@ -563,10 +684,6 @@ void kernel_dcache_changed_node(KernelDcacheJournal *journal, KernelNodeId dir) 
     publish(journal, EVENT_NODE, dir, 0);
 }
 
-void kernel_dcache_change_begin(void) { atomic_fetch_add(&changing, 1); }
-void kernel_dcache_change_end(void) { atomic_fetch_sub(&changing, 1); }
-int kernel_dcache_changing(void) { return atomic_load(&changing) != 0; }
-
 uint64_t kernel_dcache_generation(void) { return atomic_load_explicit(&generation, memory_order_acquire); }
 
 void kernel_dcache_flush(KernelDcacheJournal *journal) {
@@ -597,7 +714,7 @@ void kernel_dcache_forked(void) {
     // Another parent thread may have been mid-mutation of buckets/recency lists at fork(),
     // so drop all inherited entries rather than merely clearing the spinlocks.
     memset(&cache, 0, sizeof(cache));
-    atomic_store(&changing, 0); // the threads that were changing something are the parent's
+    memset(&own_changes, 0, sizeof(own_changes)); // the threads that were changing something are the parent's
     atomic_flag_clear_explicit(&cache.lock, memory_order_release);
     for (unsigned index = 0; index < STRIPES; ++index) {
         stripes[index].hits = 0;

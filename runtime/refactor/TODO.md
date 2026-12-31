@@ -52,6 +52,9 @@
 - **gVisor 全量结果与 `x86_64-linux-worker-shadow` 期望文件对不上**（CI 的 Linux 机器，在 CI 的沙箱里以非特权用户跑；2026-12-14，`613f00cd`）。为挑检查 U 的 guard 子集（tests/external/README.md 第 6 节）跑了一次全量：本机通过、期望文件没列、worker 却没通过的有 562 个（最多的是 `socket_inet_loopback_test` 90、`proc_test` 70、`socket_ip_tcp_generic_loopback_test` 64、`socket_inet_loopback_isolated_test` 51、`socket_ip_udp_loopback_test` 42、`socket_ipv6_unbound_test` 32、`tcp_socket_test` 32、`exec_binary_test` 24 的 `ElfTest.*`），列为 fail 却通过的有 623 个（`socket_unix_pair_test` 102、`socket_unix_unbound_stream_test` 60、`socket_abstract_test` 54、`process_vm_read_write_test` 49 等）。期望文件是 2026-12-04 在别的环境生成的；要先分清哪些差别来自沙箱（非 root、`PrivateTmp`、`IPAddressDeny=link-local`），哪些是代码的变化，再在 CI 的环境里重新生成。另外 `wait_test` 在 worker 下有一批挂住，25 分钟内一个结果都没有（全量那次也没跑完；`suite.py --case 'wait_test:*'` 可复现），`timers_test` 有 9 个（如 `IntervalTimerTest.IsInitiallyStopped`、`MultipleTimers`、`OtherThreadGroup`）已经通过而期望文件整个列为 fail，3 个 CPU 时间上限的用例 90 s 超时。guard 子集选的用例跑了 5 次检查 U、再 3 个并行各 `--repeat 5`，没有一个失败或不一致，所以没有因不稳定剔除的用例。
 - **`memory-report-host` 在内存热添加过的虚拟机上必然失败**（原生 Linux 这一份，不是 vmia；2026-12-22，一台 `MemTotal` 16 GiB 的 microVM，内核 6.18）：`/proc/zoneinfo` 各区 `managed` 之和只有 8.9 GiB，测试断言它与 `MemTotal` 相差不过 1%（`tests/android/memory_report.c`）。这个等式不是 Linux 的保证，是多数机器上碰巧成立；vmia 自己的那一份通过。要把原生这一份的断言放宽成 Linux 真正保证的关系，没有做。
 - **`process-state-host` 偶发失败一次**（原生 Linux 这一份，不是 vmia；`--all-quick` 4 核满负载、load 7 以上时；2026-12）：`SIGCHLD's si_utime and si_stime count the child's CPU time`，即子进程烧了 300 ms 的线程 CPU 时间，SIGCHLD 里的 si_utime+si_stime 却不到 27 个时钟滴答。单独跑 6 次、L 单独跑都通过。内核按滴答采样再按 `sum_exec_runtime` 缩放，满负载下的偏差可能超过 10%。若再出现，考虑把门槛定成"大于 0 且不超过 rusage"，而不是 90%。
+- **`test_sched_mn` 在 ThreadSanitizer 构建里偶尔不结束**（2026-12-31，4 核的 x86-64 Linux）：main 上 24 次里 1 次，8 秒内没有结束；另有一次等了二十多分钟仍在
+  futex 里等，平时不到 1 秒。CI 上还没有见过，不带 ThreadSanitizer 的构建没有专门试过。没有查是丢了唤醒还是测试本身的问题；跑法：
+  `CC=gcc CFLAGS=-fsanitize=thread setarch x86_64 -R sh tests/core/run.sh OUT test_sched_mn`，再循环运行 `OUT/test_sched_mn`。
 
 ## 4. 还没有的功能
 
