@@ -45674,3 +45674,116 @@ kernel void cs_w123_vft_void(device uint *dst [[buffer(0)]],
                              uint lid [[thread_position_in_threadgroup]]) {
     vft[lid & 1u](dst, lid);
 }
+
+// ---------- Wave 124: Hardware Tessellation ----------
+struct W124VOut {
+    float4 pos [[position]];
+    float3 col;
+    float3 nrm;
+};
+
+[[patch(quad, 4)]]
+vertex W124VOut vs_w124_quad_wave(float2 uv [[position_in_patch]]) {
+    float x = (uv.x * 2.0f - 1.0f) * 0.78f;
+    float y = (uv.y * 2.0f - 1.0f) * 0.78f;
+    float h = 0.18f * sin(uv.x * 3.1415926f) * sin(uv.y * 3.1415926f);
+    float dhx = 0.18f * 3.1415926f * cos(uv.x * 3.1415926f) * sin(uv.y * 3.1415926f);
+    float dhy = 0.18f * 3.1415926f * sin(uv.x * 3.1415926f) * cos(uv.y * 3.1415926f);
+    W124VOut o;
+    o.pos = float4(x, y * 0.85f + h * 0.45f, 0.5f - h * 0.35f, 1.0f);
+    o.col = float3(0.25f + 0.70f * uv.x, 0.25f + 0.70f * uv.y, 0.45f + 0.50f * h * 4.0f);
+    o.nrm = normalize(float3(-dhx * 0.3f, -dhy * 0.3f, 1.0f));
+    return o;
+}
+
+[[patch(triangle, 3)]]
+vertex W124VOut vs_w124_tri_dome(float3 bary [[position_in_patch]]) {
+    float2 p0 = float2( 0.00f,  0.80f);
+    float2 p1 = float2(-0.82f, -0.68f);
+    float2 p2 = float2( 0.82f, -0.68f);
+    float2 xy = p0 * bary.x + p1 * bary.y + p2 * bary.z;
+    float dome = 27.0f * bary.x * bary.y * bary.z; // peaks at 1.0 at center
+    W124VOut o;
+    o.pos = float4(xy.x, xy.y + dome * 0.16f, 0.5f - dome * 0.25f, 1.0f);
+    o.col = float3(0.2f + 0.8f * bary.x, 0.2f + 0.8f * bary.y, 0.2f + 0.8f * bary.z);
+    o.nrm = normalize(float3(xy.x * 0.4f, xy.y * 0.4f, 0.8f + dome * 0.5f));
+    return o;
+}
+
+struct W124CPIn {
+    float3 pos [[attribute(0)]];
+    float4 col [[attribute(1)]];
+};
+
+struct W124PatchIn {
+    patch_control_point<W124CPIn> cp;
+};
+
+[[patch(quad, 4)]]
+vertex W124VOut vs_w124_stage_in_cp(W124PatchIn in [[stage_in]],
+                                    float2 uv [[position_in_patch]],
+                                    uint pid [[patch_id]]) {
+    float3 p0 = mix(in.cp[0].pos, in.cp[1].pos, uv.x);
+    float3 p1 = mix(in.cp[3].pos, in.cp[2].pos, uv.x);
+    float3 p  = mix(p0, p1, uv.y);
+    float4 c0 = mix(in.cp[0].col, in.cp[1].col, uv.x);
+    float4 c1 = mix(in.cp[3].col, in.cp[2].col, uv.x);
+    float4 c  = mix(c0, c1, uv.y);
+    float bump = 0.12f * sin(uv.x * 3.14159f) * sin(uv.y * 3.14159f) * (pid == 0u ? 1.0f : -1.0f);
+    W124VOut o;
+    o.pos = float4(p.x, p.y + bump, 0.5f - bump * 0.5f, 1.0f);
+    o.col = c.rgb;
+    o.nrm = normalize(float3((uv.x - 0.5f) * 0.5f, (uv.y - 0.5f) * 0.5f, 1.0f));
+    return o;
+}
+
+kernel void cs_w124_tess_factors(device MTLQuadTessellationFactorsHalf *tfs [[buffer(0)]],
+                                 uint tid [[thread_position_in_threadgroup]]) {
+    if (tid >= 4u) return;
+    // Patch 2 is culled (edge factor = 0.0h), others get adaptive factors 2, 4, 8
+    half f = (tid == 2u) ? half(0.0h) : half(2.0f * float(tid + 1u));
+    tfs[tid].edgeTessellationFactor[0] = f;
+    tfs[tid].edgeTessellationFactor[1] = f;
+    tfs[tid].edgeTessellationFactor[2] = f;
+    tfs[tid].edgeTessellationFactor[3] = f;
+    tfs[tid].insideTessellationFactor[0] = f;
+    tfs[tid].insideTessellationFactor[1] = f;
+}
+
+[[patch(quad, 4)]]
+vertex W124VOut vs_w124_grid_patches(float2 uv [[position_in_patch]],
+                                     uint pid [[patch_id]]) {
+    float cx = (pid & 1u) ? 0.42f : -0.42f;
+    float cy = (pid >= 2u) ? 0.42f : -0.42f;
+    float x = cx + (uv.x * 2.0f - 1.0f) * 0.34f;
+    float y = cy + (uv.y * 2.0f - 1.0f) * 0.34f;
+    float h = 0.08f * sin(uv.x * 3.14159f) * sin(uv.y * 3.14159f);
+    W124VOut o;
+    o.pos = float4(x, y + h, 0.5f - h, 1.0f);
+    o.col = float3((pid & 1u) ? 0.9f : 0.25f, (pid >= 2u) ? 0.85f : 0.35f, 0.3f + 0.6f * uv.x);
+    o.nrm = normalize(float3(uv.x - 0.5f, uv.y - 0.5f, 1.0f));
+    return o;
+}
+
+[[patch(quad, 4)]]
+vertex W124VOut vs_w124_instanced_patches(float2 uv [[position_in_patch]],
+                                          uint pid [[patch_id]],
+                                          uint iid [[instance_id]]) {
+    uint idx = (iid > 0u) ? (iid - 1u) : 0u;
+    float cx = (idx & 1u) ? 0.44f : -0.44f;
+    float cy = (idx >= 2u) ? 0.44f : -0.44f;
+    float x = cx + (uv.x * 2.0f - 1.0f) * 0.32f;
+    float y = cy + (uv.y * 2.0f - 1.0f) * 0.32f;
+    float dome = 0.10f * sin(uv.x * 3.14159f) * sin(uv.y * 3.14159f);
+    W124VOut o;
+    o.pos = float4(x, y + dome, 0.5f - dome, 1.0f);
+    o.col = float3(0.25f + 0.22f * float(iid), 0.25f + 0.7f * uv.y, 0.85f - 0.18f * float(idx + pid));
+    o.nrm = normalize(float3((uv.x - 0.5f) * 0.6f, (uv.y - 0.5f) * 0.6f, 1.0f));
+    return o;
+}
+
+fragment float4 fs_w124_tess_lit(W124VOut in [[stage_in]]) {
+    float3 n = normalize(in.nrm);
+    float ndl = max(dot(n, normalize(float3(0.45f, 0.65f, 0.75f))), 0.0f);
+    return float4(saturate(in.col * (0.40f + 0.60f * ndl)), 1.0f);
+}
