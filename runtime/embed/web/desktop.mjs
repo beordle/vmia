@@ -11,6 +11,7 @@
 //     takes no fingers, display/gui.c)
 //     A `screen` message with `zoom` is the page of one program (app.mjs): its window fills the screen
 //     (#layout), and the coordinates of the page's input are the screen's, which this turns into the guest's
+//   desktop.size   the size of the guest's screen, for vmia.screen: the page's, but SCREEN_LEAST at least
 //   desktop.frames   how many frames the guest has shown
 //   desktop.replaceScreen(screen)   null when the screen was lost (screen.mjs, `lost`): the desktop
 //     draws nothing until it gets the next one, which it gives every window's last frame and draws
@@ -27,6 +28,9 @@ import {evdevKey} from './keys.mjs';
 const BTN = [0x110, 0x112, 0x111, 0x113, 0x114]; // a browser's buttons 0..4: left, middle, right, back, forward
 const ZOOM_MOST = 4; // a small dialog alone is not made a wall of pixels
 const BLACK = [0, 0, 0];
+// A monitor is no smaller, whatever the page is: a program that asks for the mode every monitor has
+// (a full screen of 1280x720) finds none on a smaller one, and ends.
+const SCREEN_LEAST = {width: 1280, height: 720};
 const MOD_SHIFT = 1, MOD_LOCK = 2, MOD_CTRL = 4, MOD_ALT = 8, MOD_META = 64; // display_hal.h
 
 // Whether the guest says that a window has one size only (xdg_toplevel's least size is its greatest):
@@ -72,12 +76,18 @@ export class Desktop {
   get frames() { return this.#frames; }
 
   // Where the guest's coordinates are on the screen: (x, y) of the guest's at (left, top), `scale` to
-  // one. Without `zoom` they are the same. With it, the largest window as large as the screen lets it
+  // one. Without `zoom` they are the same, unless a window is larger than the page: then all of it is
+  // shown smaller, so that the window has room. With `zoom`, the largest window as large as the screen lets it
   // be, in its middle. A window that has one size (a game's) and holds a picture of the GPU's that is
   // most of it is only that picture's frame: the picture fills the screen, and `frame` is not drawn.
   #layout() {
     const main = this.#zoom ? this.#main() : null;
-    if (!main) return {x: 0, y: 0, scale: 1, left: 0, top: 0, frame: 0};
+    if (!main) {
+      let width = this.#width, height = this.#height;
+      for (const window of this.#windows.values())
+        if (window.shown && !window.parent) width = Math.max(width, window.width), height = Math.max(height, window.height);
+      return {x: 0, y: 0, scale: Math.min(this.#width / width, this.#height / height), left: 0, top: 0, frame: 0};
+    }
     let picture = main;
     if (fixedSize(main)) {
       for (const window of this.#windows.values()) {
@@ -235,7 +245,19 @@ export class Desktop {
 
   resize(id, width, height) {
     const window = this.#windows.get(id);
-    if (window) window.width = width, window.height = height, this.#redraw();
+    if (window) this.#sized(window, width, height), this.#redraw();
+  }
+
+  // A window's size, and where it is when it grew past the screen's edge: where all of it is seen.
+  #sized(window, width, height) {
+    const grew = width > window.width || height > window.height;
+    window.width = width, window.height = height;
+    if (!grew || window.parent || this.#zoom) return;
+    const {scale} = this.#layout();
+    window.lastX = window.x, window.lastY = window.y;
+    window.x = Math.max(0, Math.min(window.x, this.#width / scale - width));
+    window.y = Math.max(0, Math.min(window.y, this.#height / scale - height));
+    this.#follow(window);
   }
 
   move(id, x, y) { // a popup's place on its parent
@@ -350,8 +372,8 @@ export class Desktop {
     this.#keep(window, pixels, width, height, stride, alpha, damage);
     this.#screen?.upload(id, pixels, width, height, stride, alpha, damage);
     window.scale = scale || 1;
-    window.width = width / window.scale, window.height = height / window.scale;
     window.shown = true;
+    this.#sized(window, width / window.scale, height / window.scale);
     this.#redraw();
   }
 
@@ -383,8 +405,8 @@ export class Desktop {
       return;
     }
     window.scale = scale || 1;
-    window.width = width / window.scale, window.height = height / window.scale;
     window.shown = true;
+    this.#sized(window, width / window.scale, height / window.scale);
     this.#redraw();
   }
 
@@ -492,8 +514,9 @@ export class Desktop {
     }
   }
 
-  // The screen's size the guest is told of, for vmia.screen before it runs.
-  get size() { return {width: this.#width, height: this.#height}; }
+  get size() {
+    return {width: Math.max(this.#width, SCREEN_LEAST.width), height: Math.max(this.#height, SCREEN_LEAST.height)};
+  }
 
   #motion(x, y) {
     this.#pointer = {x, y};

@@ -551,7 +551,7 @@ onmessage = async ({data}) => {
     if (desktop && data.width && data.height) {
       desktop.input({type: 'screen', width: data.width, height: data.height, ratio: data.ratio || 1, zoom: data.zoom});
       if (data.zoom) setInterval(() => postMessage({type: 'frames', frames: desktop.frames}), 1000);
-      vmia.screen(data.width, data.height);
+      vmia.screen(desktop.size.width, desktop.size.height);
     }
     const taking = aot.enabled && !data.postcopy ? takeImages(wasm, manifest) : null;
     const skipWarm = data.noWarm === '1' || data.noWarm === 'true' || data.noWarm === true;

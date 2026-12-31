@@ -97,6 +97,8 @@ root=${VMIA_TEST_ROOTFS:-}
 "$node" "$repo/tests/web/site_unit.mjs" || exit 1
 # The page's mixer of the guest's sound (runtime/embed/web/mixer.mjs), on a clock of its own.
 "$node" "$repo/tests/web/mixer_unit.mjs" || exit 1
+# The desktop's layout (runtime/embed/web/desktop.mjs): the guest's screen, windows larger than the page.
+"$node" "$repo/tests/web/desktop_unit.mjs" || exit 1
 # What the deploy's sync sends, deletes, and keeps for the shared sessions (sync_r2.py).
 python3 "$repo/tests/web/sync_r2_unit.py" || exit 1
 

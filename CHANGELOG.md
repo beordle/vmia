@@ -593,6 +593,9 @@ The first public development line. Everything below is new to users of this repo
   request fails: it is made again, for up to five minutes.
 - In Safari the page's programs no longer stop when they wait for one another on several cores: its
   `Atomics.waitAsync` does not wake a worker that has nothing else to do.
+- On the browser page's desktop a program finds the display mode 1280x720 however small the page is, as on every
+  monitor: a game that asks for it no longer ends with an error on a laptop. A window larger than the page is shown
+  whole, smaller, where its edges were cut off.
 - A key held down reaches a graphical program once, not again at each repeat of the browser's or macOS's, and
   is let go of when the page's desktop loses the keyboard: a character no longer walks on by itself.
 - A snapshot of a program that was itself restored lazily holds the memory it has not loaded yet, read from
