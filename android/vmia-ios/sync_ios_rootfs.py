@@ -71,6 +71,7 @@ REQUIRED_SUBTREES: Tuple[str, ...] = (
     "System/Library/DefaultsConfigurations",
     "System/Library/PreferenceManifests",
     "System/Library/Preferences",
+    "System/Library/ControlCenter",
     "System/Library/SpringBoardPlugins",
     "System/Library/Snippets",
     "System/Library/Accounts",
@@ -129,6 +130,10 @@ VERIFY_PROBES: Tuple[Tuple[str, str], ...] = (
     (
         "System/Library/OnBoardingBundles/com.apple.onboarding.healthapp.bundle/Info.plist",
         "OnBoardingBundles (Health privacy bundle — prevents blank Health screen)",
+    ),
+    (
+        "System/Library/ControlCenter/Bundles/ConnectivityModule.bundle/Info.plist",
+        "ControlCenter Bundles (Connectivity/Display/MediaControls modules)",
     ),
 )
 
