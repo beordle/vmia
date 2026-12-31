@@ -128,6 +128,9 @@ async function waitFor(page, test, timeout, what) {
 
 // Types `command` and Enter, and waits for the next prompt: what the command printed.
 async function run(page, command, timeout = 60000) {
+  // The shell has to be waiting: on a terminal just made empty (a loaded snapshot) its prompt is still to
+  // come, and would be taken for the one after the command.
+  await waitFor(page, text => PROMPT.test(text.slice(text.lastIndexOf('\n') + 1)), timeout, `prompt before ${command}`);
   const before = prompts(await screen(page));
   await page.keyboard.type(command);
   await page.keyboard.press('Enter');
