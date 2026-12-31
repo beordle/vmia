@@ -8780,6 +8780,26 @@
       "stage": "comp",
       "words": 887
     },
+    "cs_w133_atomic_f32_sub_ls": {
+      "sha256": "eb42664e797888ef9085c854deb0cfabb4cc742670843dda875756b4315e5a94",
+      "stage": "comp",
+      "words": 998
+    },
+    "cs_w133_sgm_2x2_reg_tiled_gemm": {
+      "sha256": "79e781ac5caa9906627f6bccf2f780819055b8a56e83421a706551e8ddd6f742",
+      "stage": "comp",
+      "words": 3626
+    },
+    "cs_w133_sgm_tg_origin": {
+      "sha256": "18354b59e374b5b83495887e3fa4ddf70bbfee0c0da366f3d3a04bd99353a3c3",
+      "stage": "comp",
+      "words": 4082
+    },
+    "cs_w133_stage_in_1010102": {
+      "sha256": "b9143f7023d51635bce13397b5b6de7c2ff924db63619eece0c3e7cca608fdcb",
+      "stage": "comp",
+      "words": 1051
+    },
     "cs_w96_frustum_cull": {
       "sha256": "e8f8b31e8099293d8a3d232c475bf3f7c24df6efab899d6ad721283e09d7a981",
       "stage": "comp",

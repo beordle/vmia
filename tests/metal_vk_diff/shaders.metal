@@ -46488,3 +46488,98 @@ fragment float4 fs_w132_splat_heatmap(W128VOut in [[stage_in]],
     float b = clamp(0.15f + (1.0f - v) * 0.7f, 0.0f, 1.0f);
     return float4(r, g, b, 1.0f);
 }
+
+
+// ==================== Wave 133 (P5 #11): 3D Engine & Metal 3 Stress Suite ====================
+struct W133StageIn1010102 {
+    float4 sn [[attribute(0)]];
+    float4 un [[attribute(1)]];
+};
+
+kernel void cs_w133_stage_in_1010102(W133StageIn1010102 in [[stage_in]],
+                                     device uint *out_u32 [[buffer(2)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    if (gid < 16u) {
+        float s = (in.sn.x + 1.0f) * 100.0f + (in.sn.y + 1.0f) * 10.0f + (in.sn.z + 1.0f) * 3.0f + (in.sn.w + 1.0f);
+        float u = in.un.x * 50.0f + in.un.y * 20.0f + in.un.z * 5.0f + in.un.w * 2.0f;
+        out_u32[gid] = uint(rint((s + u) * 8.0f));
+    }
+}
+
+kernel void cs_w133_sgm_2x2_reg_tiled_gemm(device const float *A [[buffer(0)]],
+                                           device const float *B [[buffer(1)]],
+                                           device float *C [[buffer(2)]],
+                                           device uint *out_u32 [[buffer(3)]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+    // 16x16x16 GEMM using a 2x2 grid of 8x8 accumulators per simdgroup
+    simdgroup_float8x8 mC00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 mC01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 mC10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 mC11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint k = 0u; k < 16u; k += 8u) {
+        simdgroup_float8x8 mA0, mA1, mB0, mB1;
+        simdgroup_load(mA0, A, 16, ulong2(k, 0));
+        simdgroup_load(mA1, A, 16, ulong2(k, 8));
+        simdgroup_load(mB0, B, 16, ulong2(0, k));
+        simdgroup_load(mB1, B, 16, ulong2(8, k));
+        simdgroup_multiply_accumulate(mC00, mA0, mB0, mC00);
+        simdgroup_multiply_accumulate(mC01, mA0, mB1, mC01);
+        simdgroup_multiply_accumulate(mC10, mA1, mB0, mC10);
+        simdgroup_multiply_accumulate(mC11, mA1, mB1, mC11);
+    }
+    simdgroup_store(mC00, C, 16, ulong2(0, 0));
+    simdgroup_store(mC01, C, 16, ulong2(8, 0));
+    simdgroup_store(mC10, C, 16, ulong2(0, 8));
+    simdgroup_store(mC11, C, 16, ulong2(8, 8));
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = tid; i < 256u; i += 32u) {
+        out_u32[i] = as_type<uint>(C[i]);
+    }
+}
+
+kernel void cs_w133_sgm_tg_origin(device const float *A [[buffer(0)]],
+                                  device const float *B [[buffer(1)]],
+                                  device uint *out_u32 [[buffer(2)]],
+                                  threadgroup float *tg [[threadgroup(0)]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+    // tg holds two 12x12 tiles (144 floats each); matrix_origin=(2,2), stride=12
+    for (uint i = tid; i < 144u; i += 32u) {
+        tg[i] = A[i];
+        tg[144u + i] = B[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 mA, mB, mC;
+    simdgroup_load(mA, tg, 12, ulong2(2, 2));
+    simdgroup_load(mB, tg + 144u, 12, ulong2(2, 2));
+    simdgroup_multiply(mC, mA, mB);
+    simdgroup_store(mC, tg, 12, ulong2(2, 2));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 64u; i += 32u) {
+        uint r = i / 8u, c = i % 8u;
+        out_u32[i] = as_type<uint>(tg[(r + 2u) * 12u + (c + 2u)]);
+    }
+}
+
+kernel void cs_w133_atomic_f32_sub_ls(device atomic<float> *acc [[buffer(0)]],
+                                      device uint *out_u32 [[buffer(1)]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    if (tid == 0u) {
+        atomic_store_explicit(&acc[0], 100.0f, memory_order_relaxed);
+        atomic_store_explicit(&acc[1], 50.0f, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    // 64 threads: even threads add 0.5, odd threads subtract 0.25 -> net +32*0.5 - 32*0.25 = +8.0 -> 108.0
+    if ((tid & 1u) == 0u) {
+        atomic_fetch_add_explicit(&acc[0], 0.5f, memory_order_relaxed);
+    } else {
+        atomic_fetch_sub_explicit(&acc[0], 0.25f, memory_order_relaxed);
+    }
+    atomic_fetch_sub_explicit(&acc[1], 0.5f, memory_order_relaxed); // 50.0 - 32.0 = 18.0
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0u) {
+        float v0 = atomic_load_explicit(&acc[0], memory_order_relaxed);
+        float v1 = atomic_load_explicit(&acc[1], memory_order_relaxed);
+        out_u32[0] = as_type<uint>(v0);
+        out_u32[1] = as_type<uint>(v1);
+    }
+}
