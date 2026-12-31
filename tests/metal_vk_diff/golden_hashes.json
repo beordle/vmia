@@ -8715,6 +8715,31 @@
       "stage": "comp",
       "words": 1668
     },
+    "cs_w130_sgm_dyn_tg": {
+      "sha256": "2a0bdd0208c3684624b9618c6b24b25c13539a15bad36f01ac9e20a92ce45695",
+      "stage": "comp",
+      "words": 6116
+    },
+    "cs_w130_sgm_half_gemm16": {
+      "sha256": "c585e91f3cd2d30c82e76fb3d0189ad96fe296402ab01b998178ace838d2b311",
+      "stage": "comp",
+      "words": 2194
+    },
+    "cs_w130_sgm_mixed_f16_f32": {
+      "sha256": "cf5ccc7f0ae9d4c63b4e862fa418d48553af19aa39ec7dd7d023761d8ace38f1",
+      "stage": "comp",
+      "words": 1996
+    },
+    "cs_w130_sgm_origin_transpose": {
+      "sha256": "d8bfd162782cae28846c3d1f654e319ec5fc83b59f262cdc84c84fddf0340e04",
+      "stage": "comp",
+      "words": 1689
+    },
+    "cs_w130_texbuf_rw": {
+      "sha256": "58c644c1f8ed9652e35c4355ad71976906ba746ee22824b5bb9c43c9b8cecabc",
+      "stage": "comp",
+      "words": 771
+    },
     "cs_w96_frustum_cull": {
       "sha256": "e8f8b31e8099293d8a3d232c475bf3f7c24df6efab899d6ad721283e09d7a981",
       "stage": "comp",
@@ -19559,6 +19584,16 @@
       "sha256": "1a5e6e576ee5f8504e4384fb4a622321c2c46f81cc4c99c1f7bee79ab025038b",
       "stage": "frag",
       "words": 440
+    },
+    "fs_w130_sgm_bary_wire": {
+      "sha256": "1e34eefc78f0a971b413ac2c880c105d66792d07216e67dc83d1b151c05e1384",
+      "stage": "frag",
+      "words": 652
+    },
+    "fs_w130_texbuf_palette": {
+      "sha256": "e8d1035a5bf35876375bfe683e3cde1ed0c344d2640eb62c6a8ffc7c69dd7cec",
+      "stage": "frag",
+      "words": 726
     },
     "fs_w95_sample2d": {
       "sha256": "38cd53c1d7fd4a7f34df16c417ec4c2009a3062b9ce7c8e227cf594b1cd1d0ed",

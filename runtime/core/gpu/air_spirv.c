@@ -10266,7 +10266,12 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         } else {
                             uint32_t base_h = next_id++;
                             spv_op(&body, SPV_OP_SHIFT_LEFT_LOGICAL, 5); spv_push(&body, id_u32); spv_push(&body, base_h); spv_push(&body, bw); spv_push(&body, id_c_u32_one);
-                            if (pv->ptr_byte_rem >= 2u) {
+                            if (pv->ptr_byte_rem_id) {
+                                uint32_t hr = next_id++, bh = next_id++;
+                                spv_op(&body, SPV_OP_SHIFT_RIGHT_LOGICAL, 5); spv_push(&body, id_u32); spv_push(&body, hr); spv_push(&body, pv->ptr_byte_rem_id); spv_push(&body, id_c_u32_one);
+                                spv_op(&body, SPV_OP_IADD, 5); spv_push(&body, id_u32); spv_push(&body, bh); spv_push(&body, base_h); spv_push(&body, hr);
+                                base_h = bh;
+                            } else if (pv->ptr_byte_rem >= 2u) {
                                 uint32_t bh = next_id++;
                                 spv_op(&body, SPV_OP_IADD, 5); spv_push(&body, id_u32); spv_push(&body, bh); spv_push(&body, base_h); spv_push(&body, id_c_u32_one);
                                 base_h = bh;

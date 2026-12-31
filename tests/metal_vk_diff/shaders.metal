@@ -46233,3 +46233,110 @@ kernel void cs_w129_sgm_to_vtx(const device float *inM [[buffer(0)]],
         out_v[lidx].col = float4(saturate(tgOut[row + 3u]), saturate(tgOut[row + 4u]), saturate(tgOut[row + 5u]), 1.0f);
     }
 }
+
+// ---------- Wave 130: Metal 3 Quality, Edge Cases & E2E Combinations ----------
+kernel void cs_w130_sgm_mixed_f16_f32(const device half *A [[buffer(0)]],
+                                      const device half *B [[buffer(1)]],
+                                      device uint *out_u32 [[buffer(2)]],
+                                      device float *C [[buffer(3)]],
+                                      uint lidx [[thread_index_in_threadgroup]]) {
+    simdgroup_half8x8 mA, mB;
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(10.0f);
+    for (uint k = 0u; k < 16u; k += 8u) {
+        simdgroup_load(mA, A, 16, ulong2(k, 0), false);
+        simdgroup_load(mB, B, 8, ulong2(0, k), false);
+        simdgroup_multiply_accumulate(acc, mA, mB, acc);
+    }
+    simdgroup_store(acc, C, 8);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = lidx; i < 64u; i += 32u) {
+        out_u32[i] = uint(C[i] + 0.5f);
+    }
+}
+
+kernel void cs_w130_sgm_dyn_tg(const device float *A [[buffer(0)]],
+                               const device float *B [[buffer(1)]],
+                               device uint *out_u32 [[buffer(2)]],
+                               threadgroup float *tg [[threadgroup(0)]],
+                               uint lidx [[thread_index_in_threadgroup]]) {
+    for (uint i = lidx; i < 64u; i += 32u) {
+        tg[i] = A[i];
+        tg[64u + i] = B[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 mA, mB;
+    simdgroup_float8x8 mC = make_filled_simdgroup_matrix<float, 8, 8>(3.0f);
+    simdgroup_load(mA, tg, 8);
+    simdgroup_load(mB, tg + 64u, 8);
+    simdgroup_multiply_accumulate(mC, mA, mB, mC);
+    simdgroup_store(mC, tg + 128u, 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lidx; i < 64u; i += 32u) {
+        out_u32[i] = uint(tg[128u + i] + 0.5f);
+    }
+}
+
+kernel void cs_w130_sgm_half_gemm16(const device half *A [[buffer(0)]],
+                                    const device half *B [[buffer(1)]],
+                                    device uint *out_u32 [[buffer(2)]],
+                                    device half *C [[buffer(3)]],
+                                    uint2 tgid [[threadgroup_position_in_grid]],
+                                    uint lidx [[thread_index_in_threadgroup]]) {
+    uint row0 = tgid.y * 8u;
+    uint col0 = tgid.x * 8u;
+    simdgroup_half8x8 acc = make_filled_simdgroup_matrix<half, 8, 8>(half(0.0h));
+    for (uint k = 0u; k < 16u; k += 8u) {
+        simdgroup_half8x8 mA, mB;
+        simdgroup_load(mA, A, 16, ulong2(k, row0), false);
+        simdgroup_load(mB, B, 16, ulong2(col0, k), false);
+        simdgroup_multiply_accumulate(acc, mA, mB, acc);
+    }
+    simdgroup_store(acc, C, 16, ulong2(col0, row0), false);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = lidx; i < 64u; i += 32u) {
+        uint r = row0 + (i >> 3u);
+        uint c = col0 + (i & 7u);
+        out_u32[r * 16u + c] = uint(float(C[r * 16u + c]) + 0.5f);
+    }
+}
+
+kernel void cs_w130_sgm_origin_transpose(const device float *A [[buffer(0)]],
+                                         const device float *B [[buffer(1)]],
+                                         device uint *out_u32 [[buffer(2)]],
+                                         device float *C [[buffer(3)]],
+                                         uint lidx [[thread_index_in_threadgroup]]) {
+    simdgroup_float8x8 mA, mB;
+    simdgroup_float8x8 mC = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_load(mA, A, 16, ulong2(4, 2), true);
+    simdgroup_load(mB, B, 16, ulong2(2, 4), false);
+    simdgroup_multiply_accumulate(mC, mA, mB, mC);
+    simdgroup_store(mC, C, 8, ulong2(0, 0), false);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = lidx; i < 64u; i += 32u) {
+        out_u32[i] = uint(C[i] + 0.5f);
+    }
+}
+
+kernel void cs_w130_texbuf_rw(texture_buffer<float, access::read> in_tb [[texture(0)]],
+                              texture_buffer<float, access::write> out_tb [[texture(1)]],
+                              device uint *out_u32 [[buffer(0)]],
+                              uint gid [[thread_position_in_grid]]) {
+    float4 v = in_tb.read(gid);
+    float4 r = float4(v.x * 2.0f + 1.0f, v.y * 3.0f + 2.0f, v.z + v.w, 1.0f);
+    out_tb.write(r, gid);
+    out_u32[gid] = uint(r.x + 0.5f) + uint(r.y + 0.5f) * 100u + uint(r.z + 0.5f) * 10000u;
+}
+
+fragment float4 fs_w130_texbuf_palette(W126VOut in [[stage_in]],
+                                       texture_buffer<float, access::read> pal [[texture(0)]]) {
+    uint idx = clamp(uint((in.col.r + in.col.g) * 15.0f), 0u, 31u);
+    float4 pc = pal.read(idx);
+    return float4(saturate(pc.rgb * 0.7f + in.col * 0.3f), 1.0f);
+}
+
+fragment float4 fs_w130_sgm_bary_wire(W126VOut in [[stage_in]],
+                                      float3 bary [[barycentric_coord]]) {
+    float d = min(min(bary.x, bary.y), bary.z);
+    float wire = smoothstep(0.04f, 0.10f, d);
+    return float4(saturate(mix(float3(0.98f, 0.95f, 0.25f), in.col, wire)), 1.0f);
+}
