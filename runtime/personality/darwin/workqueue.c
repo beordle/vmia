@@ -599,7 +599,9 @@ static int64_t next_timer_deadline(const KernelProcess *process, int check_fd) {
     const DarwinWorkqueue *queue = &kernel_darwin_state(process)->workqueue;
     int64_t earliest = -1;
     if (queue->timer_count) {
-        if (queue->earliest_timer_ns > 0) {
+        if (queue->earliest_timer_ns == INT64_MAX) {
+            earliest = -1;
+        } else if (queue->earliest_timer_ns > 0) {
             earliest = queue->earliest_timer_ns;
         } else {
             size_t max_w = (queue->event_high_water + 63) >> 6;
@@ -749,16 +751,22 @@ static DarwinWorkqueueEvent *pending_event(KernelTask *task) {
     size_t max_w = (queue->event_high_water + 63) >> 6;
     if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
     if (queue->proc_watch_count) {
-        for (size_t w = 0; w < max_w; ++w) {
-            uint64_t bits = queue->proc_watch_bits[w];
-            while (bits) {
-                unsigned bit = (unsigned)__builtin_ctzll(bits);
-                bits &= bits - 1;
-                refresh_process_watch(process, &queue->events[(w << 6) | bit]);
+        DarwinAbiState *state = kernel_darwin_state(process);
+        KernelProcessTable *ptable = kernel_cred_table(process);
+        uint64_t pw_seq = ptable && ptable->records ? kernel_ptable_watch_seq(ptable) + 1 : 0;
+        if (!pw_seq || pw_seq != state->last_proc_watch_seq) {
+            for (size_t w = 0; w < max_w; ++w) {
+                uint64_t bits = queue->proc_watch_bits[w];
+                while (bits) {
+                    unsigned bit = (unsigned)__builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    refresh_process_watch(process, &queue->events[(w << 6) | bit]);
+                }
             }
+            if (pw_seq) state->last_proc_watch_seq = pw_seq;
         }
     }
-    if (queue->timer_count) {
+    if (queue->timer_count && queue->earliest_timer_ns != INT64_MAX) {
         int64_t now_mono = kernel_clock_monotonic_ns();
         if (queue->earliest_timer_ns <= 0 || now_mono >= queue->earliest_timer_ns) {
             int64_t earliest = -1;
@@ -774,7 +782,7 @@ static DarwinWorkqueueEvent *pending_event(KernelTask *task) {
                         earliest = tev->timer_deadline_ns;
                 }
             }
-            queue->earliest_timer_ns = earliest;
+            queue->earliest_timer_ns = (earliest > 0) ? earliest : INT64_MAX;
         }
     }
     if (queue->fd_watch_count) {

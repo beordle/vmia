@@ -910,12 +910,18 @@ typedef struct {
     VkDescriptorImageInfo smps[VMIA_VK_MAX_SAMPLERS];
     VkDescriptorImageInfo in_atts[4];
     VkDescriptorImageInfo simgs[VMIA_VK_MAX_STORAGE_IMAGES];
+    uint32_t buf_mask;
+    uint32_t img_mask;
+    uint32_t smp_mask;
+    uint8_t in_att_mask;
+    uint8_t simg_mask;
 } VkDescSetShadow;
 
 typedef struct {
     VkDescriptorPool pool;
     VkDescriptorSet sets[VMIA_VK_SET_COUNT][VMIA_VK_DS_PAGE_SIZE];
     VkDescSetShadow *shadows; // [VMIA_VK_SET_COUNT * VMIA_VK_DS_PAGE_SIZE]
+    uint16_t ds_used[VMIA_VK_SET_COUNT]; // high-water allocated slots per set in this page
 } VkDescPoolPage;
 
 typedef struct {
@@ -3076,30 +3082,81 @@ static void vk_desc_shadow_invalidate_buf(VkGpuCtx *c, VkBuffer buf) {
     for (uint32_t f = 0; f < VMIA_VK_FRAME_SLOTS; ++f) {
         VkFrameSlot *fs = &c->frame_slots[f];
         for (uint32_t p = 0; p < fs->ds_page_count; ++p) {
-            VkDescSetShadow *arr = fs->ds_pages[p].shadows;
+            VkDescPoolPage *pg = &fs->ds_pages[p];
+            VkDescSetShadow *arr = pg->shadows;
             if (!arr) continue;
-            for (uint32_t s = 0; s < VMIA_VK_SET_COUNT * VMIA_VK_DS_PAGE_SIZE; ++s) {
-                for (uint32_t i = 0; i < VMIA_VK_MAX_BUFFERS; ++i)
-                    if (arr[s].bufs[i].buffer == buf) arr[s].bufs[i].buffer = 0;
+            for (uint32_t set = 0; set < VMIA_VK_SET_COUNT; ++set) {
+                uint32_t used = pg->ds_used[set];
+                VkDescSetShadow *base = arr + set * VMIA_VK_DS_PAGE_SIZE;
+                for (uint32_t s = 0; s < used; ++s) {
+                    uint32_t m = base[s].buf_mask;
+                    while (m) {
+                        uint32_t i = (uint32_t)__builtin_ctz(m);
+                        m &= m - 1u;
+                        if (base[s].bufs[i].buffer == buf) {
+                            base[s].bufs[i].buffer = 0;
+                            base[s].buf_mask &= ~(1u << i);
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-static void vk_desc_shadow_invalidate_view(VkGpuCtx *c, VkImageView view) {
-    if (!c || !view) return;
+static void vk_desc_shadow_invalidate_views(VkGpuCtx *c, const VkImageView *views, uint32_t nviews) {
+    if (!c || !views || !nviews) return;
     for (uint32_t f = 0; f < VMIA_VK_FRAME_SLOTS; ++f) {
         VkFrameSlot *fs = &c->frame_slots[f];
         for (uint32_t p = 0; p < fs->ds_page_count; ++p) {
-            VkDescSetShadow *arr = fs->ds_pages[p].shadows;
+            VkDescPoolPage *pg = &fs->ds_pages[p];
+            VkDescSetShadow *arr = pg->shadows;
             if (!arr) continue;
-            for (uint32_t s = 0; s < VMIA_VK_SET_COUNT * VMIA_VK_DS_PAGE_SIZE; ++s) {
-                for (uint32_t i = 0; i < VMIA_VK_MAX_TEXTURES; ++i)
-                    if (arr[s].imgs[i].imageView == view) arr[s].imgs[i].imageView = 0;
-                for (uint32_t i = 0; i < 4u; ++i)
-                    if (arr[s].in_atts[i].imageView == view) arr[s].in_atts[i].imageView = 0;
-                for (uint32_t i = 0; i < VMIA_VK_MAX_STORAGE_IMAGES; ++i)
-                    if (arr[s].simgs[i].imageView == view) arr[s].simgs[i].imageView = 0;
+            for (uint32_t set = 0; set < VMIA_VK_SET_COUNT; ++set) {
+                uint32_t used = pg->ds_used[set];
+                VkDescSetShadow *base = arr + set * VMIA_VK_DS_PAGE_SIZE;
+                for (uint32_t s = 0; s < used; ++s) {
+                    VkDescSetShadow *sh = &base[s];
+                    uint32_t im = sh->img_mask;
+                    while (im) {
+                        uint32_t i = (uint32_t)__builtin_ctz(im);
+                        im &= im - 1u;
+                        VkImageView cur = sh->imgs[i].imageView;
+                        for (uint32_t v = 0; v < nviews; ++v) {
+                            if (cur == views[v]) {
+                                sh->imgs[i].imageView = 0;
+                                sh->img_mask &= ~(1u << i);
+                                break;
+                            }
+                        }
+                    }
+                    uint32_t am = sh->in_att_mask;
+                    while (am) {
+                        uint32_t i = (uint32_t)__builtin_ctz(am);
+                        am &= am - 1u;
+                        VkImageView cur = sh->in_atts[i].imageView;
+                        for (uint32_t v = 0; v < nviews; ++v) {
+                            if (cur == views[v]) {
+                                sh->in_atts[i].imageView = 0;
+                                sh->in_att_mask &= (uint8_t)~(1u << i);
+                                break;
+                            }
+                        }
+                    }
+                    uint32_t sm = sh->simg_mask;
+                    while (sm) {
+                        uint32_t i = (uint32_t)__builtin_ctz(sm);
+                        sm &= sm - 1u;
+                        VkImageView cur = sh->simgs[i].imageView;
+                        for (uint32_t v = 0; v < nviews; ++v) {
+                            if (cur == views[v]) {
+                                sh->simgs[i].imageView = 0;
+                                sh->simg_mask &= (uint8_t)~(1u << i);
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3110,11 +3167,23 @@ static void vk_desc_shadow_invalidate_sampler(VkGpuCtx *c, VkSampler smp) {
     for (uint32_t f = 0; f < VMIA_VK_FRAME_SLOTS; ++f) {
         VkFrameSlot *fs = &c->frame_slots[f];
         for (uint32_t p = 0; p < fs->ds_page_count; ++p) {
-            VkDescSetShadow *arr = fs->ds_pages[p].shadows;
+            VkDescPoolPage *pg = &fs->ds_pages[p];
+            VkDescSetShadow *arr = pg->shadows;
             if (!arr) continue;
-            for (uint32_t s = 0; s < VMIA_VK_SET_COUNT * VMIA_VK_DS_PAGE_SIZE; ++s) {
-                for (uint32_t i = 0; i < VMIA_VK_MAX_SAMPLERS; ++i)
-                    if (arr[s].smps[i].sampler == smp) arr[s].smps[i].sampler = 0;
+            for (uint32_t set = 0; set < VMIA_VK_SET_COUNT; ++set) {
+                uint32_t used = pg->ds_used[set];
+                VkDescSetShadow *base = arr + set * VMIA_VK_DS_PAGE_SIZE;
+                for (uint32_t s = 0; s < used; ++s) {
+                    uint32_t m = base[s].smp_mask;
+                    while (m) {
+                        uint32_t i = (uint32_t)__builtin_ctz(m);
+                        m &= m - 1u;
+                        if (base[s].smps[i].sampler == smp) {
+                            base[s].smps[i].sampler = 0;
+                            base[s].smp_mask &= ~(1u << i);
+                        }
+                    }
+                }
             }
         }
     }
@@ -3245,26 +3314,25 @@ static void vk_object_destroy_now(void *ctx, uint32_t kind, void *backend_obj) {
             pthread_mutex_unlock(&c->tex_mu);
         }
 #endif
+        VkImageView dead_views[20];
+        uint32_t ndead_views = 0;
         for (uint32_t lv = 0; lv < 16u; ++lv) {
             if (t->mip_fbs[lv] && t->mip_fbs[lv] != t->fb && c && c->device && c->destroy_fb)
                 c->destroy_fb(c->device, t->mip_fbs[lv], NULL);
-            if (t->mip_views[lv] && t->mip_views[lv] != t->view && c && c->device && c->destroy_img_view) {
-                vk_desc_shadow_invalidate_view(c, t->mip_views[lv]);
-                c->destroy_img_view(c->device, t->mip_views[lv], NULL);
-            }
+            if (t->mip_views[lv] && t->mip_views[lv] != t->view && c && c->device && c->destroy_img_view)
+                dead_views[ndead_views++] = t->mip_views[lv];
         }
         if (t->fb && c && c->device && c->destroy_fb) c->destroy_fb(c->device, t->fb, NULL);
-        if (t->storage_view && t->storage_view != t->view && c && c->device && c->destroy_img_view) {
-            vk_desc_shadow_invalidate_view(c, t->storage_view);
-            c->destroy_img_view(c->device, t->storage_view, NULL);
-        }
-        if (t->depth_sample_view && t->depth_sample_view != t->view && c && c->device && c->destroy_img_view) {
-            vk_desc_shadow_invalidate_view(c, t->depth_sample_view);
-            c->destroy_img_view(c->device, t->depth_sample_view, NULL);
-        }
-        if (t->view && c && c->device && c->destroy_img_view) {
-            vk_desc_shadow_invalidate_view(c, t->view);
-            c->destroy_img_view(c->device, t->view, NULL);
+        if (t->storage_view && t->storage_view != t->view && c && c->device && c->destroy_img_view)
+            dead_views[ndead_views++] = t->storage_view;
+        if (t->depth_sample_view && t->depth_sample_view != t->view && c && c->device && c->destroy_img_view)
+            dead_views[ndead_views++] = t->depth_sample_view;
+        if (t->view && c && c->device && c->destroy_img_view)
+            dead_views[ndead_views++] = t->view;
+        if (ndead_views) {
+            vk_desc_shadow_invalidate_views(c, dead_views, ndead_views);
+            for (uint32_t v = 0; v < ndead_views; ++v)
+                c->destroy_img_view(c->device, dead_views[v], NULL);
         }
         if (!t->is_view) {
             if (t->img && c && c->device && c->destroy_img) c->destroy_img(c->device, t->img, NULL);
@@ -5820,9 +5888,11 @@ static VkDescriptorSet vk_collect_stage_writes(VkGpuCtx *c, uint32_t set, uint32
     while (page_idx >= fs->ds_page_count) {
         if (!vk_desc_pool_grow(c)) return 0;
     }
-    VkDescriptorSet ds = fs->ds_pages[page_idx].sets[set][slot_idx];
-    VkDescSetShadow *sh = fs->ds_pages[page_idx].shadows
-        ? &fs->ds_pages[page_idx].shadows[set * VMIA_VK_DS_PAGE_SIZE + slot_idx]
+    VkDescPoolPage *pg = &fs->ds_pages[page_idx];
+    if (slot_idx + 1u > pg->ds_used[set]) pg->ds_used[set] = (uint16_t)(slot_idx + 1u);
+    VkDescriptorSet ds = pg->sets[set][slot_idx];
+    VkDescSetShadow *sh = pg->shadows
+        ? &pg->shadows[set * VMIA_VK_DS_PAGE_SIZE + slot_idx]
         : NULL;
     int force_all = (!sh);
     (*ds_cursor)++;
@@ -5831,8 +5901,10 @@ static VkDescriptorSet vk_collect_stage_writes(VkGpuCtx *c, uint32_t set, uint32
             sh->bufs[i].buffer != bufs[i].buffer ||
             sh->bufs[i].offset != bufs[i].offset ||
             sh->bufs[i].range != bufs[i].range)) {
-            if (vk_desc_batch_push_buf(c, ds, VMIA_VK_BIND_BUF_BASE + i, bufs[i]) && sh)
+            if (vk_desc_batch_push_buf(c, ds, VMIA_VK_BIND_BUF_BASE + i, bufs[i]) && sh) {
                 sh->bufs[i] = bufs[i];
+                sh->buf_mask |= (1u << i);
+            }
         }
     }
     for (uint32_t i = 0; i < VMIA_VK_MAX_TEXTURES; ++i) {
@@ -5845,8 +5917,10 @@ static VkDescriptorSet vk_collect_stage_writes(VkGpuCtx *c, uint32_t set, uint32
             sh->imgs[i].imageLayout != img_eff.imageLayout ||
             sh->imgs[i].sampler != img_eff.sampler)) {
             if (vk_desc_batch_push_img(c, ds, VMIA_VK_BIND_TEX_BASE + i,
-                                       VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, img_eff) && sh)
+                                       VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, img_eff) && sh) {
                 sh->imgs[i] = img_eff;
+                sh->img_mask |= (1u << i);
+            }
         }
     }
     uint32_t smp_base = (set == VMIA_VK_SET_COMPUTE) ? VMIA_VK_BIND_COMP_SMP_BASE : VMIA_VK_BIND_SMP_BASE;
@@ -5857,8 +5931,10 @@ static VkDescriptorSet vk_collect_stage_writes(VkGpuCtx *c, uint32_t set, uint32
         }
         if (smp_eff.sampler && (force_all || sh->smps[i].sampler != smp_eff.sampler)) {
             if (vk_desc_batch_push_img(c, ds, smp_base + i,
-                                       VK_DESCRIPTOR_TYPE_SAMPLER, smp_eff) && sh)
+                                       VK_DESCRIPTOR_TYPE_SAMPLER, smp_eff) && sh) {
                 sh->smps[i] = smp_eff;
+                sh->smp_mask |= (1u << i);
+            }
         }
     }
     if (set == VMIA_VK_SET_FRAGMENT && in_atts) {
@@ -5867,8 +5943,10 @@ static VkDescriptorSet vk_collect_stage_writes(VkGpuCtx *c, uint32_t set, uint32
                 sh->in_atts[i].imageView != in_atts[i].imageView ||
                 sh->in_atts[i].imageLayout != in_atts[i].imageLayout)) {
                 if (vk_desc_batch_push_img(c, ds, 40u + i,
-                                           VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, in_atts[i]) && sh)
+                                           VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, in_atts[i]) && sh) {
                     sh->in_atts[i] = in_atts[i];
+                    sh->in_att_mask |= (uint8_t)(1u << i);
+                }
             }
         }
     }
@@ -5879,8 +5957,10 @@ static VkDescriptorSet vk_collect_stage_writes(VkGpuCtx *c, uint32_t set, uint32
                 sh->simgs[i].imageView != simgs[i].imageView ||
                 sh->simgs[i].imageLayout != simgs[i].imageLayout)) {
                 if (vk_desc_batch_push_img(c, ds, simg_base + i,
-                                           VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, simgs[i]) && sh)
+                                           VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, simgs[i]) && sh) {
                     sh->simgs[i] = simgs[i];
+                    sh->simg_mask |= (uint8_t)(1u << i);
+                }
             }
         }
     }

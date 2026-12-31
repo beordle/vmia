@@ -2199,14 +2199,21 @@ static AArch64ShadowPage *share_keep_locked(AArch64ShadowSpace *engine, uint64_t
     AArch64ShadowPage *page = shadow_slab_alloc(&engine->page_pool, sizeof(*page));
     if (!page) return NULL;
     uint64_t gen = atomic_fetch_add_explicit(&engine->next_gen, 1, memory_order_acq_rel) + 1;
-    *page = (AArch64ShadowPage){
-        .guest_page = unit, .shadow_base = code, .shadow_bytes = meta->total_bytes,
-        .main_code_bytes = meta->main_code_bytes, .stub_pcs = stubs, .stub_pc_count = meta->stub_pc_count,
-        .immutable = 1, .bank = bank, .next_in_bank = atomic_load_explicit(&bank->pages, memory_order_relaxed),
-        .share_region = hit->fixed ? 0 : region, // no link from shared code to the image ("Made ahead of time")
-        .borrowed_meta = 1,
-        .no_digest = hit->fixed ? 0 : 1,
-    };
+    // Skip zeroing the 288-byte `page->compact` prefix: aarch64_page_borrow_offsets overwrites it
+    // immediately for compact maps (and leaves lookup_gen = FN_LOOKUP_GEN_NEVER otherwise).
+    memset(&page->guest_page, 0, sizeof(*page) - offsetof(AArch64ShadowPage, guest_page));
+    page->guest_page = unit;
+    page->shadow_base = code;
+    page->shadow_bytes = meta->total_bytes;
+    page->main_code_bytes = meta->main_code_bytes;
+    page->stub_pcs = stubs;
+    page->stub_pc_count = meta->stub_pc_count;
+    page->immutable = 1;
+    page->bank = bank;
+    page->next_in_bank = atomic_load_explicit(&bank->pages, memory_order_relaxed);
+    page->share_region = hit->fixed ? 0 : region; // no link from shared code to the image ("Made ahead of time")
+    page->borrowed_meta = 1;
+    page->no_digest = hit->fixed ? 0 : 1;
     if (hit->fixed) memcpy(page->digest, meta->digest, sizeof(page->digest));
     aarch64_page_borrow_offsets(page, aarch64_unit_offsets(meta->offsets, (void *)(uintptr_t)tables), gen);
     bank->live_bytes += page->shadow_bytes;
