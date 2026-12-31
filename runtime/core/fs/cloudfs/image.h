@@ -25,7 +25,7 @@ enum {
 typedef struct {
     uint64_t pack; // 0: a hole, which reads as zeros
     uint64_t offset;
-    uint32_t checksum;
+    uint64_t checksum;
 } CloudfsPlace;
 
 typedef struct {
@@ -66,7 +66,9 @@ void cloudfs_image_free(CloudfsImage *image);
 CloudfsFile *cloudfs_image_file(const CloudfsImage *image, uint64_t id); // or NULL
 CloudfsPack *cloudfs_image_pack(const CloudfsImage *image, uint64_t id); // or NULL
 
-uint32_t cloudfs_checksum(const void *data, size_t size); // CRC-32
+// Of a whole number of 32-byte stripes. 64 bits: that a block is the one a version has is told by this
+// alone, and there are enough blocks that 32 would mistake one now and then.
+uint64_t cloudfs_checksum(const void *data, size_t size);
 // Whether `block` (CLOUDFS_BLOCK bytes) is all zeros.
 int cloudfs_block_empty(const unsigned char *block);
 

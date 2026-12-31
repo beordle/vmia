@@ -12,18 +12,24 @@ enum { INDEX_NAMES = 2 }; // an index's flags, beside CLOUDFS_PACK_CHECKPOINT
 
 // ---- Checksums -----------------------------------------------------------------------------------
 
-uint32_t cloudfs_checksum(const void *data, size_t size) {
-    // CRC-32 (IEEE 802.3), four bits at a time: its table is a constant, made by no thread first.
-    static const uint32_t table[16] = {0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4,
-                                       0x4db26158, 0x5005713c, 0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
-                                       0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c};
+static uint64_t load64(const unsigned char *in);
+
+static uint64_t rotated(uint64_t value, unsigned by) { return value << by | value >> (64 - by); }
+
+// XXH64 with seed 0, of whole 32-byte stripes and then whole words: what cloudfs checks is blocks.
+uint64_t cloudfs_checksum(const void *data, size_t size) {
+    const uint64_t one = UINT64_C(0x9e3779b185ebca87), two = UINT64_C(0xc2b2ae3d27d4eb4f),
+                   three = UINT64_C(0x165667b19e3779f9), four = UINT64_C(0x85ebca77c2b2ae63);
     const unsigned char *at = data;
-    uint32_t crc = 0xffffffffu;
-    for (size_t i = 0; i < size; ++i) {
-        crc = (crc >> 4) ^ table[(crc ^ at[i]) & 15];
-        crc = (crc >> 4) ^ table[(crc ^ (at[i] >> 4)) & 15];
-    }
-    return ~crc;
+    uint64_t lane[4] = {one + two, two, 0, 0 - one};
+    for (size_t left = size; left >= 32; left -= 32, at += 32)
+        for (int i = 0; i < 4; ++i) lane[i] = rotated(lane[i] + load64(at + 8 * i) * two, 31) * one;
+    uint64_t sum = rotated(lane[0], 1) + rotated(lane[1], 7) + rotated(lane[2], 12) + rotated(lane[3], 18);
+    for (int i = 0; i < 4; ++i) sum = (sum ^ rotated(lane[i] * two, 31) * one) * one + four;
+    sum += size;
+    sum = (sum ^ sum >> 33) * two;
+    sum = (sum ^ sum >> 29) * three;
+    return sum ^ sum >> 32;
 }
 
 int cloudfs_block_empty(const unsigned char *block) {
@@ -204,7 +210,7 @@ void cloudfs_index_block(CloudfsIndex *index, uint64_t block, const CloudfsPlace
         put32(index, 0);
     }
     ++index->run_blocks;
-    if (place->pack) put32(index, place->checksum);
+    if (place->pack) put64(index, place->checksum);
 }
 
 void cloudfs_index_names(CloudfsIndex *index, const CloudfsName *names, size_t count) {
@@ -250,7 +256,9 @@ static uint32_t load32(const unsigned char *in) {
     return in ? (uint32_t)in[0] | (uint32_t)in[1] << 8 | (uint32_t)in[2] << 16 | (uint32_t)in[3] << 24 : 0;
 }
 
-static uint64_t load64(const unsigned char *in) { return in ? load32(in) | (uint64_t)load32(in + 4) << 32 : 0; }
+static uint64_t load64(const unsigned char *in) {
+    return in ? load32(in) | (uint64_t)load32(in + 4) << 32 : 0;
+}
 
 static uint32_t take32(Reader *in) { return load32(take(in, 4)); }
 static uint64_t take64(Reader *in) { return load64(take(in, 8)); }
@@ -324,7 +332,7 @@ static int apply_file(CloudfsImage *image, Reader *in) {
     while (runs--) {
         uint64_t first = take64(in), pack = take64(in), offset = take64(in);
         uint32_t count = take32(in);
-        const unsigned char *checksums = pack ? take(in, (size_t)count * 4) : NULL;
+        const unsigned char *checksums = pack ? take(in, (size_t)count * 8) : NULL;
         if (in->bad || first > blocks || count > blocks - first) return -LINUX_EIO;
         const CloudfsPack *of = pack ? cloudfs_image_pack(image, pack) : NULL;
         if (pack && (!of || offset > of->ref.size || (uint64_t)count * CLOUDFS_BLOCK > of->ref.size - offset))
@@ -332,7 +340,7 @@ static int apply_file(CloudfsImage *image, Reader *in) {
         if (first + count > file->block_count && (error = resize(file, first + count))) return error;
         for (uint32_t i = 0; i < count; ++i)
             file->places[first + i] = pack ? (CloudfsPlace){pack, offset + (uint64_t)i * CLOUDFS_BLOCK,
-                                                            load32(checksums + (size_t)i * 4)}
+                                                            load64(checksums + (size_t)i * 8)}
                                            : (CloudfsPlace){0};
     }
     return 0;

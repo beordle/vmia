@@ -157,7 +157,10 @@ int main(void) {
     static Store store;
     const CloudfsMetadata metadata = {&store, open_session, manifest, commit};
     const CloudfsObjects objects = {&store, put, get, drop, list};
-    CHECK_EQ(cloudfs_checksum("123456789", 9), 0xcbf43926u);
+    // XXH64's own answer for 32 bytes, so that another implementation of the format can use a library's.
+    unsigned char ramp[32];
+    for (int i = 0; i < 32; ++i) ramp[i] = (unsigned char)i;
+    CHECK(cloudfs_checksum(ramp, sizeof(ramp)) == UINT64_C(0xcbf59c5116ff32b4));
 
     CloudfsRemote one, two;
     CHECK_EQ(cloudfs_remote_open(&one, &metadata, &objects, "s"), 0);

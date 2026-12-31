@@ -92,10 +92,11 @@ typedef struct {
 
 typedef enum {
     CLOUDFS_CHANGE_DATA = 1, // [offset, offset + length) of `file` was written
-    CLOUDFS_CHANGE_SIZE,     // `file` became `offset` bytes long
+    CLOUDFS_CHANGE_SIZE,     // `file` changed its length: everything from `offset` on may differ
     CLOUDFS_CHANGE_NAMES,    // a name, or a file's attributes, changed
     CLOUDFS_CHANGE_GONE,     // `file` lost its last name: its number may be another file's from now on
     CLOUDFS_CHANGE_MAPPED,   // `file` is mapped shared and writable: its bytes change unseen
+    CLOUDFS_CHANGE_ANY,      // some change was not kept: anything may differ (replay's alone)
 } CloudfsChangeKind;
 
 typedef struct {
@@ -116,14 +117,14 @@ typedef enum {
 typedef struct {
     void *context;
     CloudfsDurability durability;
-    // `data` is what is written there (NULL: read it from the working file once it is). A log whose
-    // records outlive the working files keeps it; the local one does not.
+    // `data` is what is written there, of CLOUDFS_CHANGE_DATA. A log that outlives the working files
+    // keeps it; the local one does not, since the files have it.
     int (*append)(void *context, const CloudfsChange *change, const void *data);
     // Returns once every change up to `position` has the durability the log declares.
     int (*wait)(void *context, uint64_t position);
     // The position of the last change so far. The log may begin a new segment after it.
     int (*cut)(void *context, uint64_t *position);
-    // The changes after `after`, in any order.
+    // The changes after `after`, in order.
     int (*replay)(void *context, uint64_t after, int (*each)(void *argument, const CloudfsChange *change),
                   void *argument);
     // Forgets the changes up to `position`: a committed version holds them.
