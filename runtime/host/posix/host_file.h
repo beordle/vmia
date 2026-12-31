@@ -37,6 +37,42 @@ extern const KernelSnapshotFileKind host_file_snapshot_kinds[2];
 int host_file_open(int fd, const void *owner, const KernelBlockHooks *block, GuestFdResource *out);
 void host_file_set_owner_reader(GuestFdResource *resource, int (*read)(const void *, int, KernelOwner *));
 
+// Who hears of every change to the files of a file system before it is made, and may refuse it: for
+// one that keeps an account of them (host/linux/cloudfs.h). What changes them by path is the file
+// system's own to tell; an open file's changes are told here.
+typedef enum {
+    HOST_FILE_WRITE,      // `length` bytes at `offset`, or fewer: `begin` may make it less
+    HOST_FILE_RESIZE,     // to `offset` bytes
+    HOST_FILE_ATTRIBUTES, // its mode, owner, times or extended attributes
+    HOST_FILE_MAP,        // it is mapped shared and writable
+} HostFileChangeKind;
+
+typedef struct {
+    HostFileChangeKind kind;
+    int fd;
+    int64_t offset; // a write's; -1: where the file's position is, or its end for O_APPEND, filled in by `begin`
+    uint64_t length;
+    int synchronous; // a write's file is open with O_SYNC or O_DSYNC: `sync` follows it (`begin` says)
+    uint64_t size, reserved; // the guard's own, from `begin` to `end`
+} HostFileChange;
+
+typedef struct {
+    void *context;
+    // 0, after which no other change to the file system is made until `end`; or a negative Linux errno, and
+    // the change is not made.
+    int (*begin)(void *context, HostFileChange *change);
+    void (*end)(void *context, const HostFileChange *change, int64_t result); // the bytes written, 0, or an error
+    int (*sync)(void *context, int fd); // fsync, in place of the host's
+    void (*stat)(void *context, KernelStat *status); // corrects what the host said
+    void (*statfs)(void *context, KernelStatfs *status);
+} HostFileGuard;
+
+// Every file opened for `owner` from now on has `guard` (host_file_open). Set before the first; `guard`
+// lives as long as the process.
+void host_file_set_guard(const void *owner, const HostFileGuard *guard);
+// `resource`, a host file, is about to be mapped shared and writable.
+void host_file_note_mapping(const GuestFdResource *resource);
+
 // The owner and the host descriptor of a host file; NULL and -1 when `resource` is not one.
 // A host directory's open file: the hostfs over that directory (core/fs/hostfs.h), which its listing
 // asks before it reads records. NULL: none.

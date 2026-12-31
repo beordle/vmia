@@ -35,18 +35,10 @@ VMIA runs unmodified Linux ELF (and Wine PE via `binfmt_misc`) programs as ordin
 - `runtime/embed/web/worker.mjs` bridges `MessagePort` → `vmia.snapshotSourceAsync()` for sub-second browser-to-browser P2P migration.
 - In production over symmetric NAT (e.g. domestic CGNAT / Safari without loopback), configure a TURN server (Cloudflare Realtime TURN or self-hosted `coturn` with `use-auth-secret` time-limited HMAC credentials).
 
-### D. Transactional CoW Workspace (`CloudFs`) & Virtual Infinite Disk
-- Design doc: `runtime/refactor/46-workspace-cloudfs.md`.
-- **Domain split**:
-  - **Workspace** = persistent ownership, tenant-salted CAS blobs (`blobs/<key>`), D1 atomic `head_rev` + `lease_token`, O(1) Fork, 10ms Rollback, and optional strongly-bound `memory_blob`.
-  - **Sandbox** = ephemeral compute + Wisp egress policy + cross-device migration.
-- **Core engine**: `runtime/core/fs/cloudfs.{h,c}`:
-  - Fixed-size chunking (default 1 MiB) + tenant-salted SHA-256 (prevents cross-tenant dedup oracle).
-  - O(1) COW snapshot cut under lock (safe under `vmia-mt.wasm` concurrency).
-  - Two-phase crash-consistent commit: upload all immutable blobs first, then atomically flip `head_rev` (`409 Conflict` auto-forks an isolated conflict branch so offline edits are never lost).
-  - Rsync-style resumable async commit: `kernel_cloudfs_cut_commit()` (instant COW cut + `blobs_have` batch dedup) + `kernel_cloudfs_push_step()` (resumable after transient network drops).
-  - Dual sync modes: `CLOUDFS_SYNC_EXPLICIT` (edge weak networks: local write + explicit `vmia commit`) and `CLOUDFS_SYNC_WRITEBACK` (cloud VPC intranets: `dirty_soft_bytes` / `dirty_hard_bytes` backpressure returning `-LINUX_EAGAIN`).
-  - **Virtual infinite disk**: 1 PiB default `kernel_cloudfs_statfs()` quota + 64 MiB default clean-chunk LRU RAM eviction (`evict_clean_chunks_locked`, keeping `sha256` keys for transparent lazy reload).
+### D. cloudfs: a directory whose state lives outside the instance
+- `vmia run -v STORE:GUEST:cloudfs=SIZE` (Linux x86-64 hosts). Design, guarantees and what is not done: `runtime/refactor/63-cloudfs.md`.
+- `runtime/core/fs/cloudfs/`: the interfaces (`backend.h`: write log, metadata engine, object store), the pack format and the commit protocol. `runtime/host/linux/cloudfs_mount.c` is the guest processes' side, `cloudfs_commit.c` the broker's.
+- Product design of cloud workspaces (fork, rollback, sharing), of which only the browser client exists: `runtime/refactor/46-workspace-cloudfs.md`.
 - **Browser 3-tier cache & client**: `runtime/embed/web/workspace_store.mjs` (`OPFS → IndexedDB → Memory` auto-fallback for WeChat in-app browser compatibility; dirty blocks pinned against LRU eviction) + local R2/D1 simulator in `serve.mjs` (`/api/blobs/have`, `/api/blobs/:key`, `/api/ws/:id/(manifest|fork|rollback)`).
 
 ### E. Extensible Guest Control Plane (`/dev/vmia` + `/usr/bin/vmia`)

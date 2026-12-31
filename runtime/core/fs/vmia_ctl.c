@@ -1,7 +1,6 @@
 // Guest-to-core extensible control device (/dev/vmia, core/fs/vmia_ctl.h).
 
 #include "vmia_ctl.h"
-#include "cloudfs.h"
 #include "../gpu/virtgpu.h"
 #include "../instance/instance.h"
 #include "../linux_errno.h"
@@ -50,41 +49,20 @@ static void dispatch_cmd(VmiaCtlHandle *h, char *cmd) {
         ctl_reply(h, buf);
         return;
     }
-    if (strcmp(cmd, "status") == 0) {
-        int gpu_on = (h->instance && h->instance->gpu && kernel_gpu_online(h->instance->gpu)) ? 1 : 0;
-        KernelCloudFs *ws = h->instance ? h->instance->workspace : NULL;
-        char buf[384];
-        if (ws) {
-            uint64_t dirty = 0;
-            kernel_cloudfs_dirty_status(ws, &dirty);
-            snprintf(buf, sizeof(buf), "OK ws=%s rev=%llu dirty=%llu mode=%s gpu=%s\n",
-                     ws->ws_id, (unsigned long long)ws->head_rev, (unsigned long long)dirty,
-                     ws->sync_mode == CLOUDFS_SYNC_WRITEBACK ? "writeback" : "explicit",
-                     gpu_on ? "online" : "offline");
-        } else {
-            snprintf(buf, sizeof(buf), "OK ws=none rev=0 gpu=%s\n", gpu_on ? "online" : "offline");
-        }
-        ctl_reply(h, buf);
-        return;
-    }
-    if (strcmp(cmd, "commit") == 0 || strncmp(cmd, "commit ", 7) == 0) {
-        KernelCloudFs *ws = h->instance ? h->instance->workspace : NULL;
-        if (!ws) {
+    const InstanceWorkspace *workspace = h->instance && h->instance->workspace.status ? &h->instance->workspace : NULL;
+    if (strcmp(cmd, "status") == 0 || strcmp(cmd, "commit") == 0) {
+        int commits = cmd[0] == 'c';
+        char line[384] = "ws=none rev=0", buf[512];
+        if (commits && !workspace) {
             ctl_reply(h, "ERR no workspace attached\n");
             return;
         }
-        char conflict_ws[CLOUDFS_ID_MAX];
-        memset(conflict_ws, 0, sizeof(conflict_ws));
-        int rc = kernel_cloudfs_commit(ws, NULL, conflict_ws, sizeof(conflict_ws));
-        char buf[256];
-        if (rc == 0) {
-            snprintf(buf, sizeof(buf), "OK ws=%s rev=%llu\n", ws->ws_id, (unsigned long long)ws->head_rev);
-        } else if (rc == 1) {
-            snprintf(buf, sizeof(buf), "OK conflict_fork=%s rev=%llu\n",
-                     conflict_ws, (unsigned long long)ws->head_rev);
-        } else {
-            snprintf(buf, sizeof(buf), "ERR commit failed (%d)\n", rc);
-        }
+        int error = commits ? workspace->commit(workspace->context) : 0;
+        if (workspace) workspace->status(workspace->context, line, sizeof(line));
+        if (error) snprintf(buf, sizeof(buf), "ERR commit failed (%d)\n", error);
+        else if (commits) snprintf(buf, sizeof(buf), "OK %s\n", line);
+        else snprintf(buf, sizeof(buf), "OK %s gpu=%s\n", line,
+                      h->instance && h->instance->gpu && kernel_gpu_online(h->instance->gpu) ? "online" : "offline");
         ctl_reply(h, buf);
         return;
     }

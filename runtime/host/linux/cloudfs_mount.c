@@ -1,0 +1,509 @@
+// The members' side of a cloudfs volume (cloudfs.h): every change to its files, logged and counted
+// before it is made. The changes of open files come through host_file.h's guard; those by path through the
+// operations here, which are dir_fs.h's between two calls.
+
+#include "core/linux_errno.h"
+#include "host/linux/cloudfs_tree.h"
+#include "host/linux/cloudfs_volume.h"
+#include "host/posix/errno_map.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/futex.h>
+#include <sched.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+static int failure(void) { return -(int)linux_errno_from_posix(errno); }
+
+// ---- The lock and the bells ----------------------------------------------------------------------
+
+void cloudfs_wait(_Atomic uint32_t *word, uint32_t seen, int ms) {
+    struct timespec timeout = {ms / 1000, (long)(ms % 1000) * 1000000};
+    syscall(SYS_futex, (uint32_t *)word, FUTEX_WAIT, seen, ms < 0 ? NULL : &timeout, NULL, 0);
+}
+
+uint32_t cloudfs_ring(_Atomic uint32_t *word) {
+    uint32_t now = atomic_fetch_add(word, 1) + 1;
+    syscall(SYS_futex, (uint32_t *)word, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+    return now;
+}
+
+void cloudfs_lock(LinuxCloudfs *volume) {
+    _Atomic uint32_t *word = &volume->shared->lock;
+    // A change takes microseconds, and a cut may take many milliseconds: look, then sleep between
+    // looks. The holder wakes nobody, so that a change without contention makes no system call.
+    enum { LOOKS = 64, SLEEPS = 1000, SLEEP_MS = 2 };
+    for (int i = 0; i < LOOKS + SLEEPS; ++i) {
+        if (kernel_ptable_try_lock_member_word(volume->processes, word)) return;
+        uint32_t holder = atomic_load_explicit(word, memory_order_relaxed);
+        if (i < LOOKS) sched_yield();
+        else if (holder) cloudfs_wait(word, holder, SLEEP_MS);
+    }
+    // A holder that is gone for good is found by the table's own way of waiting.
+    kernel_ptable_wait_member_word(volume->processes, word);
+}
+
+void cloudfs_unlock(LinuxCloudfs *volume) { kernel_ptable_unlock_member_word(&volume->shared->lock); }
+
+// ---- Changes ---------------------------------------------------------------------------------------
+
+// With the lock held: logs `change`, and starts the interval at whose end it is committed.
+static void note(LinuxCloudfs *volume, CloudfsChangeKind kind, uint64_t file, uint64_t offset, uint64_t length,
+                 const void *data) {
+    CloudfsShared *shared = volume->shared;
+    volume->log.append(volume->log.context, &(CloudfsChange){kind, file, offset, length}, data);
+    uint64_t dirty = atomic_fetch_add_explicit(&shared->dirty, length, memory_order_relaxed);
+    if (!atomic_exchange_explicit(&shared->changed, 1, memory_order_relaxed) ||
+        (dirty < CLOUDFS_DIRTY_MOST && dirty + length >= CLOUDFS_DIRTY_MOST))
+        cloudfs_ring(&shared->bell);
+}
+
+static int enter(LinuxCloudfs *volume) {
+    cloudfs_lock(volume);
+    if (!atomic_load_explicit(&volume->shared->stopped, memory_order_relaxed)) return 0;
+    cloudfs_unlock(volume);
+    return -LINUX_EIO;
+}
+
+// Has the files counted again, which finds what was freed. Without the lock. The broker's process may be
+// ending: then nobody counts, and what is known stands.
+static void count_again(LinuxCloudfs *volume) {
+    CloudfsShared *shared = volume->shared;
+    uint32_t mine = cloudfs_ring(&shared->count_bell), done;
+    enum { TRIES = 100, TRY_MS = 20 };
+    for (int i = 0; i < TRIES && (int32_t)((done = atomic_load(&shared->counts_done)) - mine) < 0; ++i)
+        cloudfs_wait(&shared->counts_done, done, TRY_MS);
+}
+
+// Takes `bytes` of the volume's space, or less when `partly`: what it got. With the lock held, which it
+// lets go of to have the files counted again when there is not enough; the caller looks again at
+// what it knew.
+static uint64_t take_space(LinuxCloudfs *volume, uint64_t bytes, int partly, int *counted) {
+    CloudfsShared *shared = volume->shared;
+    uint64_t used = atomic_load_explicit(&shared->used, memory_order_relaxed);
+    uint64_t left = used < shared->limit ? shared->limit - used : 0;
+    if (bytes > left && !*counted) {
+        cloudfs_unlock(volume);
+        count_again(volume);
+        cloudfs_lock(volume);
+        *counted = 1;
+        return UINT64_MAX;
+    }
+    uint64_t taken = bytes <= left ? bytes : partly ? left / CLOUDFS_BLOCK * CLOUDFS_BLOCK : 0;
+    atomic_store_explicit(&shared->used, used + taken, memory_order_relaxed);
+    return taken;
+}
+
+static void give_space(LinuxCloudfs *volume, uint64_t bytes) {
+    _Atomic uint64_t *used = &volume->shared->used;
+    uint64_t now = atomic_load_explicit(used, memory_order_relaxed);
+    atomic_store_explicit(used, now > bytes ? now - bytes : 0, memory_order_relaxed);
+}
+
+static uint64_t charge(uint64_t size) { return cloudfs_charge(S_IFREG, size); }
+
+// ---- Open files (HostFileGuard) ------------------------------------------------------------------
+
+static int begin_write(LinuxCloudfs *volume, HostFileChange *change, int *counted) {
+    int flags = fcntl(change->fd, F_GETFL);
+    struct stat status;
+    if (flags < 0 || fstat(change->fd, &status)) return failure();
+    uint64_t size = (uint64_t)status.st_size;
+    int64_t at = flags & O_APPEND ? status.st_size : change->offset >= 0 ? change->offset : lseek(change->fd, 0, SEEK_CUR);
+    if (at < 0) return failure();
+    if (change->length > (uint64_t)(INT64_MAX - at)) return -LINUX_EFBIG;
+    uint64_t end = (uint64_t)at + change->length, growth = end > size ? charge(end) - charge(size) : 0;
+    if (growth) {
+        uint64_t taken = take_space(volume, growth, 1, counted);
+        if (taken == UINT64_MAX) return 1;
+        if (taken < growth) {
+            // What still fits: the rest of the last block the file has, and the blocks taken.
+            end = charge(size) - CLOUDFS_BLOCK + taken;
+            growth = taken;
+            if (end <= (uint64_t)at) {
+                give_space(volume, taken);
+                return -LINUX_ENOSPC;
+            }
+            change->length = end - (uint64_t)at;
+        }
+    }
+    change->offset = at;
+    change->synchronous = (flags & O_DSYNC) != 0; // O_SYNC has it too
+    change->size = size;
+    change->reserved = growth;
+    note(volume, CLOUDFS_CHANGE_DATA, status.st_ino, (uint64_t)at, change->length, NULL);
+    // The bytes between the old end and a write beyond it are zeros now, whatever a version had there.
+    if ((uint64_t)at > size) note(volume, CLOUDFS_CHANGE_SIZE, status.st_ino, size, 0, NULL);
+    return 0;
+}
+
+static int begin_resize(LinuxCloudfs *volume, HostFileChange *change, int *counted) {
+    struct stat status;
+    if (fstat(change->fd, &status)) return failure();
+    uint64_t size = (uint64_t)status.st_size, to = (uint64_t)change->offset;
+    uint64_t growth = to > size ? charge(to) - charge(size) : 0;
+    if (growth) {
+        uint64_t taken = take_space(volume, growth, 0, counted);
+        if (taken == UINT64_MAX) return 1;
+        if (taken < growth) return -LINUX_ENOSPC;
+    }
+    change->size = size;
+    change->reserved = growth;
+    note(volume, CLOUDFS_CHANGE_SIZE, status.st_ino, to < size ? to : size, 0, NULL);
+    return 0;
+}
+
+static int guard_begin(void *context, HostFileChange *change) {
+    LinuxCloudfs *volume = context;
+    int error = enter(volume), counted = 0;
+    if (error) return error;
+    struct stat status;
+    switch (change->kind) {
+    case HOST_FILE_WRITE:
+        while ((error = begin_write(volume, change, &counted)) > 0) {}
+        break;
+    case HOST_FILE_RESIZE:
+        while ((error = begin_resize(volume, change, &counted)) > 0) {}
+        break;
+    case HOST_FILE_ATTRIBUTES: note(volume, CLOUDFS_CHANGE_NAMES, 0, 0, 0, NULL); break;
+    case HOST_FILE_MAP:
+        if (fstat(change->fd, &status)) error = failure();
+        else note(volume, CLOUDFS_CHANGE_MAPPED, status.st_ino, 0, 0, NULL);
+        break;
+    }
+    if (error) cloudfs_unlock(volume);
+    return error;
+}
+
+static void guard_end(void *context, const HostFileChange *change, int64_t result) {
+    LinuxCloudfs *volume = context;
+    if (change->kind == HOST_FILE_WRITE && change->reserved) {
+        uint64_t end = result > 0 ? (uint64_t)(change->offset + result) : 0;
+        uint64_t kept = end > change->size ? charge(end) - charge(change->size) : 0;
+        if (kept < change->reserved) give_space(volume, change->reserved - kept);
+    } else if (change->kind == HOST_FILE_RESIZE) {
+        uint64_t to = (uint64_t)change->offset;
+        if (result < 0) give_space(volume, change->reserved);
+        else if (to < change->size) give_space(volume, charge(change->size) - charge(to));
+    }
+    cloudfs_unlock(volume);
+}
+
+// Every change made before this is committed when it returns 0. A guest thread that is being killed does
+// not wait for a store that is away.
+static int commit_now(LinuxCloudfs *volume) {
+    CloudfsShared *shared = volume->shared;
+    if (volume->log.durability == CLOUDFS_SURVIVES_MACHINE) {
+        uint64_t position;
+        cloudfs_lock(volume);
+        int error = volume->log.cut(volume->log.context, &position);
+        cloudfs_unlock(volume);
+        if (!error) error = volume->log.wait(volume->log.context, position);
+        return atomic_load(&shared->stopped) ? -LINUX_EIO : error;
+    }
+    uint32_t mine = atomic_fetch_add(&shared->commits_wanted, 1) + 1;
+    cloudfs_ring(&shared->bell);
+    for (;;) {
+        uint32_t done = atomic_load(&shared->commits_done);
+        if (atomic_load(&shared->stopped)) return -LINUX_EIO;
+        if ((int32_t)(done - mine) >= 0) return 0;
+        if (kernel_current && kernel_signal_fatal_pending(kernel_current)) return -LINUX_EINTR;
+        enum { LOOK_MS = 200 };
+        cloudfs_wait(&shared->commits_done, done, LOOK_MS);
+    }
+}
+
+static int guard_sync(void *context, int fd) {
+    (void)fd; // a version is of all the files: the ones that go with this one are whole beside it
+    return commit_now(context);
+}
+
+static void guard_stat(void *context, KernelStat *status) {
+    const CloudfsShared *shared = ((LinuxCloudfs *)context)->shared;
+    if (!atomic_load_explicit(&shared->removed_count, memory_order_acquire) || !status->nlink) return;
+    for (size_t i = 0; i < CLOUDFS_REMOVED_MOST; ++i)
+        if (shared->removed[i] == status->ino) {
+            --status->nlink; // the name in the other directory (keep_removed)
+            return;
+        }
+}
+
+static void guard_statfs(void *context, KernelStatfs *out) {
+    LinuxCloudfs *volume = context;
+    const CloudfsShared *shared = volume->shared;
+    if (atomic_load(&shared->changed)) count_again(volume);
+    uint64_t used = atomic_load(&shared->used);
+    out->f_bsize = out->f_frsize = CLOUDFS_BLOCK;
+    out->f_blocks = shared->limit / CLOUDFS_BLOCK;
+    out->f_bfree = out->f_bavail = used < shared->limit ? (shared->limit - used) / CLOUDFS_BLOCK : 0;
+}
+
+// ---- Changes by path -------------------------------------------------------------------------------
+
+// A file that loses its last name takes its space until nobody has it open, which no process here
+// can tell. So it gets a name in a directory of its own first, and the broker's process, which counts
+// the files, removes it once it can have the file to itself (cloudfs_commit.c). Its inode number is
+// not another file's until then. With the lock held, before the change of the names; when that then
+// fails, the file has both names and the count drops this one.
+static void keep_removed(LinuxCloudfs *volume, KernelFsNode dir, const char *path) {
+    KernelStat status;
+    if (dir_fs_ops.stat(&volume->directory, dir, path, 1, &status) || (status.mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR ||
+        status.nlink != 1)
+        return;
+    // The number may be another file's soon, also when there is no room to keep this one.
+    note(volume, CLOUDFS_CHANGE_GONE, status.ino, 0, 0, NULL);
+    CloudfsShared *shared = volume->shared;
+    if ((status.mode & KERNEL_S_IFMT) != KERNEL_S_IFREG || !status.size) return;
+    for (size_t i = 0; i < CLOUDFS_REMOVED_MOST; ++i) {
+        if (shared->removed[i]) continue;
+        char name[32];
+        snprintf(name, sizeof(name), "%llu", (unsigned long long)status.ino);
+        shared->removed[i] = status.ino;
+        atomic_fetch_add_explicit(&shared->removed_count, 1, memory_order_release);
+        if (dir_fs_ops.link(&volume->directory, dir, path, (KernelFsNode){.handle = (uintptr_t)volume->removed_fd}, name, 0)) {
+            shared->removed[i] = 0;
+            atomic_fetch_sub_explicit(&shared->removed_count, 1, memory_order_release);
+        }
+        return;
+    }
+}
+
+// Before a change that makes a name: 0 with the lock held, and the file it may make counted.
+static int enter_making(LinuxCloudfs *volume) {
+    int error = enter(volume), counted = 0;
+    if (error) return error;
+    uint64_t taken;
+    while ((taken = take_space(volume, CLOUDFS_BLOCK, 0, &counted)) == UINT64_MAX) {}
+    if (!taken) {
+        cloudfs_unlock(volume);
+        return -LINUX_ENOSPC;
+    }
+    note(volume, CLOUDFS_CHANGE_NAMES, 0, 0, 0, NULL);
+    return 0;
+}
+
+static int leave_making(LinuxCloudfs *volume, int error) {
+    if (error) give_space(volume, CLOUDFS_BLOCK);
+    cloudfs_unlock(volume);
+    return error;
+}
+
+static int enter_names(LinuxCloudfs *volume) {
+    int error = enter(volume);
+    if (!error) note(volume, CLOUDFS_CHANGE_NAMES, 0, 0, 0, NULL);
+    return error;
+}
+
+static int leave(LinuxCloudfs *volume, int error) {
+    cloudfs_unlock(volume);
+    return error;
+}
+
+// One try of an open that may make or cut the file, by what is there: 1 when another process changed that
+// meanwhile, and it is to be tried again.
+static int try_open(LinuxCloudfs *volume, KernelFsNode dir, const char *path, uint64_t flags, uint32_t mode,
+                    const KernelNewOwner *owner, KernelOpened *out) {
+    void *fs = &volume->directory;
+    int nofollow = (flags & KOPEN_NOFOLLOW) != 0;
+    KernelStat status = {0}, again;
+    uint64_t asked = flags;
+    int error = dir_fs_ops.stat(fs, dir, path, nofollow, &status);
+    if (error == -LINUX_ENOENT && (flags & KOPEN_CREAT)) {
+        if ((error = enter_making(volume))) return error;
+        error = leave_making(volume, dir_fs_ops.open(fs, dir, path, flags | KOPEN_EXCL, mode, owner, out));
+        return error == -LINUX_EEXIST && !(flags & KOPEN_EXCL) ? 1 : error;
+    }
+    if (!(flags & KOPEN_EXCL)) flags &= ~(uint64_t)KOPEN_CREAT; // it is there, and counted
+    if (!error && (flags & KOPEN_TRUNC) && (status.mode & KERNEL_S_IFMT) == KERNEL_S_IFREG) {
+        if ((error = enter(volume))) return error;
+        if (dir_fs_ops.stat(fs, dir, path, nofollow, &again) || again.ino != status.ino) return leave(volume, 1);
+        if (again.size) note(volume, CLOUDFS_CHANGE_SIZE, again.ino, 0, 0, NULL);
+        error = dir_fs_ops.open(fs, dir, path, flags, mode, owner, out);
+        if (!error) give_space(volume, charge((uint64_t)again.size) - charge(0));
+        return leave(volume, error);
+    }
+    error = dir_fs_ops.open(fs, dir, path, flags, mode, owner, out); // which may wait: a FIFO's
+    return error == -LINUX_ENOENT && status.ino && (asked & KOPEN_CREAT) ? 1 : error;
+}
+
+static int fs_open(void *fs, KernelFsNode dir, const char *path, uint64_t flags, uint32_t mode,
+                   const KernelNewOwner *owner, KernelOpened *out) {
+    if (!(flags & (KOPEN_CREAT | KOPEN_TRUNC)) || (flags & KOPEN_PATH))
+        return dir_fs_ops.open(fs, dir, path, flags, mode, owner, out);
+    enum { TRIES = 16 };
+    int result = 1;
+    for (int i = 0; result == 1 && i < TRIES; ++i) result = try_open(fs, dir, path, flags, mode, owner, out);
+    return result == 1 ? -LINUX_ENOENT : result;
+}
+
+static int fs_open_whole(void *fs, KernelFsNode dir, const char *path, uint64_t flags, KernelOpened *out,
+                         KernelFsLink *link) {
+    if (flags & KOPEN_TRUNC) return KERNEL_FS_WALK;
+    return dir_fs_ops.open_whole(fs, dir, path, flags, out, link);
+}
+
+static int fs_mkdir(void *fs, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner) {
+    int error = enter_making(fs);
+    return error ? error : leave_making(fs, dir_fs_ops.mkdir(fs, dir, path, mode, owner));
+}
+
+static int fs_mknod(void *fs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
+                    const KernelNewOwner *owner) {
+    int error = enter_making(fs);
+    return error ? error : leave_making(fs, dir_fs_ops.mknod(fs, dir, path, mode, device, owner));
+}
+
+static int fs_symlink(void *fs, const char *target, KernelFsNode dir, const char *path, const KernelNewOwner *owner) {
+    int error = enter_making(fs);
+    return error ? error : leave_making(fs, dir_fs_ops.symlink(fs, target, dir, path, owner));
+}
+
+static int fs_unlink(void *fs, KernelFsNode dir, const char *path, int remove_directory) {
+    int error = enter_names(fs);
+    if (error) return error;
+    if (!remove_directory) keep_removed(fs, dir, path);
+    return leave(fs, dir_fs_ops.unlink(fs, dir, path, remove_directory));
+}
+
+static int fs_rename(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
+                     unsigned flags) {
+    int error = enter_names(fs);
+    if (error) return error;
+    if (!(flags & (KERNEL_RENAME_NOREPLACE | KERNEL_RENAME_EXCHANGE))) keep_removed(fs, to, to_path);
+    return leave(fs, dir_fs_ops.rename(fs, from, from_path, to, to_path, flags));
+}
+
+static int fs_link(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path, int follow) {
+    int error = enter_names(fs);
+    return error ? error : leave(fs, dir_fs_ops.link(fs, from, from_path, to, to_path, follow));
+}
+
+static int fs_chmod(void *fs, KernelFsNode dir, const char *path, uint32_t mode, int nofollow) {
+    int error = enter_names(fs);
+    return error ? error : leave(fs, dir_fs_ops.chmod(fs, dir, path, mode, nofollow));
+}
+
+static int fs_chown(void *fs, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode, int nofollow) {
+    int error = enter_names(fs);
+    return error ? error : leave(fs, dir_fs_ops.chown(fs, dir, path, uid, gid, mode, nofollow));
+}
+
+static int fs_utimens(void *fs, KernelFsNode dir, const char *path, const KernelTimespec times[2], int nofollow) {
+    int error = enter_names(fs);
+    return error ? error : leave(fs, dir_fs_ops.utimens(fs, dir, path, times, nofollow));
+}
+
+static int fs_setxattr(void *fs, KernelFsNode dir, const char *path, int nofollow, const char *name, const void *value,
+                       size_t size, int flags) {
+    int error = enter_names(fs);
+    return error ? error : leave(fs, dir_fs_ops.setxattr(fs, dir, path, nofollow, name, value, size, flags));
+}
+
+static int fs_removexattr(void *fs, KernelFsNode dir, const char *path, int nofollow, const char *name) {
+    int error = enter_names(fs);
+    return error ? error : leave(fs, dir_fs_ops.removexattr(fs, dir, path, nofollow, name));
+}
+
+static int fs_set_dir_attribute(void *fs, KernelFsNode dir, unsigned attribute, uint32_t value, const char *label) {
+    int error = enter_names(fs);
+    return error ? error : leave(fs, dir_fs_ops.set_dir_attribute(fs, dir, attribute, value, label));
+}
+
+static int fs_set_file_flags(void *fs, KernelFsNode dir, const char *path, uint32_t value, int nofollow) {
+    int error = enter_names(fs);
+    return error ? error : leave(fs, dir_fs_ops.set_file_flags(fs, dir, path, value, nofollow));
+}
+
+static int fs_statfs(void *fs, KernelFsNode dir, const char *path, KernelStatfs *out) {
+    int error = dir_fs_ops.statfs(fs, dir, path, out);
+    if (!error) guard_statfs(fs, out);
+    return error;
+}
+
+static int fs_snapshot(void *fs, KernelFsSnapshot *out) {
+    (void)fs;
+    snprintf(out->identity, sizeof(out->identity), "a cloudfs volume, whose session goes on by itself");
+    return -LINUX_ENOTSUP;
+}
+
+// What hostfs asks of the files' records (KernelHostfsLower).
+static int write_record(void *fs, KernelFsNode dir, const char *path, const KernelOwner *record) {
+    int error = enter_names(fs);
+    return error ? error : leave(fs, dir_fs_hostfs.write_record(fs, dir, path, record));
+}
+
+static int create(void *fs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t flags, const KernelOwner *record,
+                  KernelOpened *out, int stage) {
+    int error = enter_making(fs);
+    if (error) return error;
+    error = dir_fs_hostfs.create(fs, dir, path, mode, flags, record, out, stage);
+    return leave_making(fs, error);
+}
+
+// The tables are dir_fs.h's with these in place, filled in before any thread uses them.
+static KernelFsOps operations;
+static KernelHostfsLower lower;
+
+static void fill_tables(void) {
+    operations = dir_fs_ops;
+    operations.open = operations.open_exclusive = fs_open;
+    if (operations.open_whole) operations.open_whole = fs_open_whole;
+    operations.mkdir = fs_mkdir;
+    operations.mknod = fs_mknod;
+    operations.symlink = fs_symlink;
+    operations.unlink = fs_unlink;
+    operations.rename = fs_rename;
+    operations.link = fs_link;
+    // A file that never had a name is in no version until it is linked, and nothing would count it.
+    operations.tmpfile = NULL;
+    operations.link_file = NULL;
+    operations.chmod = fs_chmod;
+    operations.chown = fs_chown;
+    operations.utimens = fs_utimens;
+    operations.setxattr = fs_setxattr;
+    operations.removexattr = fs_removexattr;
+    operations.set_dir_attribute = fs_set_dir_attribute;
+    operations.set_file_flags = fs_set_file_flags;
+    operations.statfs = fs_statfs;
+    operations.snapshot = fs_snapshot;
+    lower = dir_fs_hostfs;
+    lower.ops = &operations;
+    lower.write_record = write_record;
+    lower.create = create;
+}
+
+// ---- The mount ---------------------------------------------------------------------------------------
+
+const KernelHostfsLower *linux_cloudfs_lower(void) { return &lower; }
+const char *linux_cloudfs_directory(const LinuxCloudfs *volume) { return volume->files; }
+void *linux_cloudfs_fs(LinuxCloudfs *volume) { return &volume->directory; }
+
+int linux_cloudfs_mount(LinuxCloudfs *volume, KernelProcessTable *processes, const KernelBlockHooks *block) {
+    fill_tables();
+    volume->processes = processes;
+    int error = dir_fs_init(&volume->directory, volume->live, block);
+    if (error) return error;
+    volume->directory.cache = KERNEL_FS_CACHE_TRUST; // the committer changes no name
+    volume->guard = (HostFileGuard){volume, guard_begin, guard_end, guard_sync, guard_stat, guard_statfs};
+    host_file_set_guard(&volume->directory, &volume->guard);
+    return 0;
+}
+
+static int workspace_status(void *context, char *out, size_t capacity) {
+    const CloudfsShared *shared = ((LinuxCloudfs *)context)->shared;
+    return snprintf(out, capacity, "ws=cloudfs rev=%llu term=%llu used=%llu limit=%llu dirty=%d state=%s",
+                    (unsigned long long)atomic_load(&shared->version), (unsigned long long)atomic_load(&shared->term),
+                    (unsigned long long)atomic_load(&shared->used), (unsigned long long)shared->limit,
+                    atomic_load(&shared->changed) != 0,
+                    atomic_load(&shared->stopped) ? "lost" : atomic_load(&shared->failing) ? "retrying" : "ok");
+}
+
+static int workspace_commit(void *context) { return commit_now(context); }
+
+InstanceWorkspace linux_cloudfs_workspace(LinuxCloudfs *volume) {
+    return (InstanceWorkspace){volume, workspace_status, workspace_commit};
+}

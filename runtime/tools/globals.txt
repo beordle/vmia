@@ -87,6 +87,10 @@ host/linux/broker.c stop_latest instance  the time that deadline is never put of
 host/linux/broker.c stop_written instance  what the first process had written of its translations when the deadline was last put off
 host/linux/broker.c stop_host host  how the in-process broker stops its host process as a job
 host/linux/broker.c watch host  this process's connection to the instance's broker
+host/linux/cloudfs_commit.c volume_count instance  how many of volumes there are
+host/linux/cloudfs_commit.c volumes instance  the cloudfs volumes that the broker commits, opened before its first guest process
+host/linux/cloudfs_mount.c lower host  dir_fs's operations as cloudfs wraps them, filled in once
+host/linux/cloudfs_mount.c operations host  the file system's operations, hostfs's with cloudfs's own, filled in once
 host/linux/host_process.c keeper host  the keeper of this host process's address space, which the instance knows by host pid (KernelKeepers)
 host/linux/interp_x86_64.c engine host  the interpreter engine's settings
 host/linux/leak_check.c forked_stack host  the stack of the thread that forked, for the child's leak scan
@@ -122,6 +126,7 @@ host/common/gdb_rsp_host.c g_client_fd host  the debugger's connection, a host d
 host/common/gdb_rsp_host.c g_listen_fd host  the debugger's listening socket, a host descriptor
 host/posix/host_events.c file_fd host  how host events find a descriptor's host file
 host/posix/host_events.c registry host  the epoll instances of this host process, which every guest process's descriptor table names (KernelEpollRegistry); each call names its caller's table
+host/posix/host_file.c guards instance  who watches the writes of an owner's files (host_file_set_guard), set before the first guest process
 host/posix/host_file.c known host  host facts probed once
 host/posix/host_file.c missing host  host facts probed once
 host/posix/host_file.c serial_ports instance  the instance's serial ports (--serial), set once before its first process runs
