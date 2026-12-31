@@ -82,6 +82,13 @@ static int open_session(void *context, const char *session, CloudfsOpening *out)
     return 0;
 }
 
+// As open_session, but the session stays its owner's.
+static int look(void *context, const char *session, CloudfsOpening *out) {
+    int error = open_session(context, session, out);
+    --((Store *)context)->term;
+    return error;
+}
+
 static int64_t manifest(void *context, const char *session, uint64_t version, uint64_t first, CloudfsPackRef *out,
                         size_t capacity) {
     (void)session;
@@ -214,6 +221,13 @@ int main(void) {
             CHECK_EQ(cloudfs_remote_merge(&two), 0);
             ++merges;
         }
+        // Whatever packs a version is of by now, it opens: also when a pack that a checkpoint tells of is gone.
+        CloudfsRemote reader;
+        CloudfsMetadata peek = metadata;
+        peek.open = look;
+        CHECK_EQ(cloudfs_remote_open(&reader, &peek, &objects, "s"), 0);
+        CHECK_EQ(block_value(&reader, (uint64_t)i % 100), i + 1);
+        cloudfs_remote_close(&reader);
     }
     CHECK(merges > 0 && merges < 20);
     CHECK(two.image.pack_count <= CLOUDFS_PACKS_MOST);

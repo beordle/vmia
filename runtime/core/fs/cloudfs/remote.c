@@ -73,12 +73,9 @@ int cloudfs_remote_open(CloudfsRemote *remote, const CloudfsMetadata *metadata, 
     for (size_t i = first; !error && i < image->pack_count; ++i) error = read_index(remote, &image->packs[i]);
     // How much of a pack is blocks: all but its index, which is small beside them.
     for (size_t i = 0; !error && i < image->pack_count; ++i) image->packs[i].blocks = image->packs[i].ref.size / CLOUDFS_BLOCK;
-    if (error) {
-        cloudfs_remote_close(remote);
-        return error;
-    }
-    cloudfs_image_count(image);
-    return 0;
+    if (!error) error = cloudfs_image_count(image);
+    if (error) cloudfs_remote_close(remote);
+    return error;
 }
 
 void cloudfs_remote_close(CloudfsRemote *remote) { cloudfs_image_free(&remote->image); }
@@ -189,11 +186,11 @@ static int commit(CloudfsRemote *remote, const CloudfsSource *blocks, const Clou
     image->pack_count = kept;
     error = cloudfs_image_add_pack(image, &change.added);
     if (!error) error = cloudfs_image_apply(image, index->bytes, index->size);
+    if (!error) error = cloudfs_image_count(image);
     // The version is made: what went wrong here is this process's memory alone, and it can go on
     // from no image. It gives the session up, as another opener would make it.
     if (error) return -LINUX_ESTALE;
     image->packs[image->pack_count - 1].blocks = blocks->size / CLOUDFS_BLOCK;
-    cloudfs_image_count(image);
     for (size_t i = 0; i < removed_count; ++i) {
         cloudfs_pack_name(name, remote->session, removed[i]);
         (void)remote->objects->remove(remote->objects->context, name); // or a later opener's sweep does

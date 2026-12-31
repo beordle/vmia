@@ -98,7 +98,7 @@ int cloudfs_image_add_pack(CloudfsImage *image, const CloudfsPackRef *ref) {
     return error;
 }
 
-void cloudfs_image_count(CloudfsImage *image) {
+int cloudfs_image_count(CloudfsImage *image) {
     for (size_t i = 0; i < image->pack_count; ++i) image->packs[i].live = 0;
     CloudfsPack *pack = NULL;
     for (size_t i = 0; i < image->file_count; ++i) {
@@ -107,9 +107,11 @@ void cloudfs_image_count(CloudfsImage *image) {
             uint64_t id = file->places[block].pack;
             if (!id) continue;
             if (!pack || pack->ref.id != id) pack = cloudfs_image_pack(image, id);
-            if (pack) ++pack->live;
+            if (!pack) return -LINUX_EIO;
+            ++pack->live;
         }
     }
+    return 0;
 }
 
 // ---- Writing an index ----------------------------------------------------------------------------
@@ -336,8 +338,8 @@ static int apply_file(CloudfsImage *image, Reader *in) {
         const unsigned char *checksums = pack ? take(in, (size_t)count * 8) : NULL;
         if (in->bad || first > blocks || count > blocks - first) return -LINUX_EIO;
         const CloudfsPack *of = pack ? cloudfs_image_pack(image, pack) : NULL;
-        if (pack && (!of || offset > of->ref.size || (uint64_t)count * CLOUDFS_BLOCK > of->ref.size - offset))
-            return -LINUX_EIO;
+        // A pack that is gone held only blocks that later indexes replace (cloudfs_image_count sees to it).
+        if (of && (offset > of->ref.size || (uint64_t)count * CLOUDFS_BLOCK > of->ref.size - offset)) return -LINUX_EIO;
         if (first + count > file->block_count && (error = resize(file, first + count))) return error;
         for (uint32_t i = 0; i < count; ++i)
             file->places[first + i] = pack ? (CloudfsPlace){pack, offset + (uint64_t)i * CLOUDFS_BLOCK,

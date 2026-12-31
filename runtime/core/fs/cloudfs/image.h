@@ -101,8 +101,8 @@ void cloudfs_index_free(CloudfsIndex *index);
 // well formed: the image is then of no use.
 int cloudfs_image_apply(CloudfsImage *image, const unsigned char *index, size_t size);
 int cloudfs_image_add_pack(CloudfsImage *image, const CloudfsPackRef *ref);
-// Counts the blocks of each pack that the image uses.
-void cloudfs_image_count(CloudfsImage *image);
+// Counts the blocks of each pack that the image uses. -LINUX_EIO when it uses one it does not have.
+int cloudfs_image_count(CloudfsImage *image);
 
 // The trailer of a pack whose index is `index`, at `offset`; and *digest, the index's.
 void cloudfs_trailer_put(unsigned char out[CLOUDFS_PACK_TRAILER], uint64_t offset, const unsigned char *index,
