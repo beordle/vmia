@@ -329,7 +329,7 @@ def push_and_extract(adb: str, serial: Optional[str], local_tar: Path, dry_run: 
 def ensure_pkd_and_clear_lsd(
     adb: str, serial: Optional[str], clear_lsd: bool, dry_run: bool
 ) -> None:
-    print("  Ensuring com.apple.pluginkit.pkd.plist and com.apple.chronod.plist are enabled in /vmia-ui-daemons/...")
+    print("  Ensuring pkd, chronod, linkd, and siriactionsd are enabled in /vmia-ui-daemons/...")
     if not dry_run:
         run_adb(
             adb,
@@ -338,7 +338,7 @@ def ensure_pkd_and_clear_lsd(
             (
                 f"run-as {PACKAGE_NAME} sh -c '"
                 f"if [ -d {REMOTE_ROOTFS_REL}/vmia-ui-daemons ]; then "
-                f"for p in com.apple.pluginkit.pkd.plist com.apple.chronod.plist; do "
+                f"for p in com.apple.pluginkit.pkd.plist com.apple.chronod.plist com.apple.linkd.plist com.apple.siriactionsd.plist; do "
                 f"if [ -f {REMOTE_ROOTFS_REL}/System/Library/LaunchDaemons/$p ]; then "
                 f"cp {REMOTE_ROOTFS_REL}/System/Library/LaunchDaemons/$p {REMOTE_ROOTFS_REL}/vmia-ui-daemons/; fi; "
                 f"done; fi; "
@@ -433,8 +433,13 @@ def verify_device(adb: str, serial: Optional[str]) -> int:
             print(f"         missing: {rel}")
             failures += 1
 
-    # Check pkd and chronod in /vmia-ui-daemons if that directory exists.
-    for daemon_plist in ("com.apple.pluginkit.pkd.plist", "com.apple.chronod.plist"):
+    # Check pkd, chronod, linkd, and siriactionsd in /vmia-ui-daemons if that directory exists.
+    for daemon_plist in (
+        "com.apple.pluginkit.pkd.plist",
+        "com.apple.chronod.plist",
+        "com.apple.linkd.plist",
+        "com.apple.siriactionsd.plist",
+    ):
         res_d = run_adb(
             adb,
             serial,
