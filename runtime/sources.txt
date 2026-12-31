@@ -301,6 +301,7 @@ include host/nommu
 include host/wasm
 host/wasm/slices.c
 host/nommu/chunk_runs.c
+host/nommu/linear_memory.c
 core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
 
@@ -428,6 +429,7 @@ include host/wasm
 host/wasm/memory.c
 host/wasm/slices.c
 host/nommu/chunk_runs.c
+host/nommu/linear_memory.c
 host/wasm/host_net.c
 host/wasm/hostfs.c
 host/common/offline_net.c

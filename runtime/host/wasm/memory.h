@@ -17,9 +17,6 @@ enum {
 typedef NommuCodeWatch WasmCodeWatch;
 typedef NommuSpace WasmSpace;
 
-// Fresh zeroed pages from WebAssembly linear memory (memory.grow); never returned to the host.
-void *wasm_memory_fresh(size_t bytes);
-
 // Goes up whenever a window's read-only chunk is replaced by an equal one, so that threads drop the
 // host addresses they kept.
 uint64_t wasm_memory_dedup_gen(void);

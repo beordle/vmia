@@ -368,6 +368,8 @@ python3 -c 'import random, sys; random.seed(7); open(sys.argv[1], "wb").write(ra
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/written" "$out/written.pack"
 image=written pack=$out/written.pack
+# JavaScript's view of a memory that another thread grows (refactor/34-wasm.md, section 4).
+bounded "$script_limit" module_memory.mjs "$node" "$repo/tests/wasm/module_memory.mjs"
 bounded "$script_limit" aot_large_mapping.mjs "$node" "$repo/tests/wasm/aot_large_mapping.mjs" "$out/vmia.wasm" "$pack"
 bounded "$script_limit" aot_retire.mjs "$node" "$repo/tests/wasm/aot_retire.mjs" "$out/vmia.wasm" "$out/rootfs.pack"
 bounded "$script_limit" 'aot_retire.mjs aot_threads' "$node" "$repo/tests/wasm/aot_retire.mjs" "$out/vmia.wasm" "$pack" \

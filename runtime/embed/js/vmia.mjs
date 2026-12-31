@@ -80,7 +80,7 @@ import {describeGuestThread, newGuestThread, workerFactory} from './guest_thread
 import {endGuest, reasonOf} from './guest_exit.mjs';
 import {guestMirror, mirrorGrowth, mirrorRange, mirrorSyscall} from './guest_mirror.mjs';
 import {handleSharedFutex} from './shared_futex.mjs';
-import {refreshed, sharedMemoryUpTo} from './shared_memory.mjs';
+import {ModuleMemory, refreshed, sharedMemoryUpTo} from './shared_memory.mjs';
 import {nativeWasmSwapSyscall, openSwapBackend, swapImports} from './swap.mjs';
 import {RangeBlocks, rangeReader} from './blocks.mjs';
 
@@ -382,7 +382,7 @@ export class Vmia {
       const maxPages = Math.max(256, Math.min(65535, output.maxMemoryPages ?? 65535));
       vmia.#memory = new WebAssembly.Memory({initial: 256, maximum: maxPages, shared: true});
     }
-    const getMemory = () => vmia.#memory ?? vmia.#exports.memory;
+    const getMemory = () => vmia.#memoryNow();
     vmia.#swap = await openSwapBackend(output.swap);
     // The blocks' table: slot 0 is no block (arch/ir/wasm.h, IrWasmJump).
     vmia.#table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
@@ -415,11 +415,11 @@ export class Vmia {
       native_wasm_resume: (proc, tid, ret) => vmia.#nativeWasmResume(proc >>> 0, tid >>> 0, ret),
       native_wasm_drop: proc => vmia.#nativeWasmDrop(proc >>> 0),
       ...vmia.#displayImports(),
-      ...audioImports(output.audio, () => new Uint8Array(refreshed(getMemory()).buffer)),
-      ...netImports(output.network, () => refreshed(getMemory()).buffer, () => vmia.#poke()),
-      ...(hostfsConfig ? httpHostfsImports(hostfsConfig, () => refreshed(getMemory()))
-                       : hostfsImports(output.hostfs, () => refreshed(getMemory()))),
-      ...swapImports(vmia.#swap, () => refreshed(getMemory())),
+      ...audioImports(output.audio, () => new Uint8Array(getMemory().buffer)),
+      ...netImports(output.network, () => getMemory().buffer, () => vmia.#poke()),
+      ...(hostfsConfig ? httpHostfsImports(hostfsConfig, () => getMemory())
+                       : hostfsImports(output.hostfs, () => getMemory())),
+      ...swapImports(vmia.#swap, () => getMemory()),
     }};
     if (vmia.#memory) imports.env = {memory: vmia.#memory};
     const gpuWake = () => {
@@ -432,6 +432,8 @@ export class Vmia {
     const instance = await WebAssembly.instantiate(compiled, imports);
     vmia.#exports = instance.exports;
     vmia.#exports._initialize();
+    vmia.#memoryNow();
+    vmia.#own.counted(vmia.#exports.vmia_memory_pages_word());
     if (vmia.#paths && !vmia.#exports.vmia_jit_paths) throw new Error('worker does not support JIT edge profiles');
     if (!instance.exports.vmia_jit_record || !instance.exports.vmia_jit_replay) vmia.#jitCache = undefined;
     // Cross-instance return_call_indirect crashes iOS WebKit/JSC (refactor/39-aot.md §10.7);
@@ -448,6 +450,7 @@ export class Vmia {
 
   #exports;
   #memory = null; // SharedArrayBuffer-backed WebAssembly.Memory for vmia-mt.wasm
+  #own = null; // The module's memory, whichever of the two it is (ModuleMemory).
   #workers = [];  // M:N helper workers (Node worker_threads or browser Web Workers)
   #swap = null; // The backend of /dev/vmia-swap (swap.mjs), or null.
   #spawner = null; // thread_spawner.mjs, which starts the guests' threads: {post, terminate}, or null.
@@ -2245,10 +2248,12 @@ export class Vmia {
     this.#output = output;
   }
 
-  #bytes() { return new Uint8Array(refreshed(this.#memory ?? this.#exports.memory).buffer); }
+  // A helper may have grown it: its buffer is as long as the memory is now (shared_memory.mjs).
+  #memoryNow() { return (this.#own ??= new ModuleMemory(this.#memory ?? this.#exports.memory)).now(); }
+  #bytes() { return new Uint8Array(this.#memoryNow().buffer); }
   #viewed = null;
   #view() {
-    const {buffer} = refreshed(this.#memory ?? this.#exports.memory); // another when the memory has grown
+    const {buffer} = this.#memoryNow(); // another when the memory has grown
     if (this.#viewed?.buffer !== buffer) this.#viewed = new DataView(buffer);
     return this.#viewed;
   }
@@ -2502,7 +2507,7 @@ export class Vmia {
   }
 
   #onSnapshotBaseOpen(urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr) {
-    const buf = (this.#memory ?? this.#exports.memory).buffer;
+    const {buffer: buf} = this.#memoryNow();
     const mem = new Uint8Array(buf);
     const url = new TextDecoder().decode(mem.slice(urlPtr, urlPtr + urlLen));
     const etag = new TextDecoder().decode(mem.slice(etagPtr, etagPtr + etagLen));
@@ -2524,7 +2529,7 @@ export class Vmia {
     const entry = this.#openBases[handle];
     if (!entry) return -5;
     const len = length >>> 0;
-    const dst = new Uint8Array((this.#memory ?? this.#exports.memory).buffer, dstPtr >>> 0, len);
+    const dst = new Uint8Array(this.#memoryNow().buffer, dstPtr >>> 0, len);
     if (entry.asyncSource) {
       const s = entry.asyncSource;
       if (s.error) return -5; // -EIO
@@ -3972,7 +3977,7 @@ export class Vmia {
       display_present: (id, pixels, width, height, stride, scale, alpha, dx = 0, dy = 0, dw = width, dh = height) => {
         const partial = dw > 0 && dh > 0 && (dx > 0 || dy > 0 || dw < width || dh < height);
         return to('present', id,
-          new Uint8Array((this.#memory ?? this.#exports.memory).buffer, pixels >>> 0, stride * (height - 1) + width * 4),
+          new Uint8Array(this.#memoryNow().buffer, pixels >>> 0, stride * (height - 1) + width * 4),
           {width, height, stride, scale, alpha: alpha !== 0, damage: partial ? {x: dx, y: dy, width: dw, height: dh} : null});
       },
       display_present_gpu: (id, resource, width, height, scale, alpha) =>

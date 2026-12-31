@@ -8,6 +8,7 @@
 
 #include "core/host_sync.h"
 #include "core/linux_errno.h"
+#include "host/nommu/linear_memory.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -196,13 +197,6 @@ static HeapBlock *heap_large_free;
 static unsigned char *heap_slab_cur;
 static size_t heap_slab_rem;
 
-static unsigned char *wasm_pages_grow(size_t bytes) {
-    size_t pages = (bytes >> 16) + ((bytes & 65535u) != 0);
-    if (!pages) pages = 1;
-    size_t prev = __builtin_wasm_memory_grow(0, pages);
-    return prev == (size_t)-1 ? NULL : (unsigned char *)(prev << 16);
-}
-
 static int heap_find_bin(size_t size) {
     for (int i = 0; i < HEAP_NUM_BINS; ++i)
         if (size <= heap_bin_sizes[i]) return i;
@@ -257,10 +251,10 @@ static int heap_refill_slab_locked(size_t need) {
         }
         return 0;
     }
-    unsigned char *fresh = wasm_pages_grow(want_slab);
+    unsigned char *fresh = wasm_linear_grow(want_slab);
     size_t slab = want_slab;
     if (!fresh) {
-        fresh = wasm_pages_grow(need);
+        fresh = wasm_linear_grow(need);
         if (!fresh) return -1;
         slab = ((need + 65535u) & ~(size_t)65535u);
     }
@@ -321,7 +315,7 @@ static void *wasm_alloc_locked(size_t size) {
     }
     size_t total = HEAP_HDR_BYTES + want;
     if (total < want) return NULL;
-    unsigned char *fresh = wasm_pages_grow(total);
+    unsigned char *fresh = wasm_linear_grow(total);
     if (!fresh) return NULL;
     size_t actual = ((total + 65535u) & ~(size_t)65535u) - HEAP_HDR_BYTES;
     HeapBlock *blk = (HeapBlock *)fresh;

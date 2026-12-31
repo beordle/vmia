@@ -11,6 +11,7 @@
 #include "core/host_sync.h"
 #include "core/linux_errno.h"
 #include "host/nommu/chunk_runs.h"
+#include "host/nommu/linear_memory.h"
 #include "host/nommu/memory_object.h"
 #include "host/wasm/home.h"
 #include "host/wasm/slices.h"
@@ -77,13 +78,6 @@ static void pool_chunk_locked(uintptr_t chunk) {
     ++free_count;
 }
 
-void *wasm_memory_fresh(size_t bytes) {
-    enum { WASM_PAGE = 65536 };
-    size_t pages = bytes / WASM_PAGE + (bytes % WASM_PAGE != 0);
-    size_t old = __builtin_wasm_memory_grow(0, pages);
-    return old == (size_t)-1 ? NULL : (void *)(old * WASM_PAGE);
-}
-
 static void pool_chunk(uintptr_t chunk) {
     kernel_mutex_lock(&pool_lock);
     pool_chunk_locked(chunk);
@@ -95,8 +89,8 @@ static uintptr_t fresh_chunk_locked(void) {
         int count = 1;
         unsigned char *fresh = (unsigned char *)chunk_runs_take(&object_runs, 1); // what an object left first
         if (fresh) dirty[number((uintptr_t)fresh)] = (uint16_t)((1u << PAGES) - 1);
-        else fresh = wasm_memory_fresh((size_t)GROW_CHUNKS * WASM_CHUNK_BYTES), count = GROW_CHUNKS;
-        if (!fresh) fresh = wasm_memory_fresh(WASM_CHUNK_BYTES), count = 1;
+        else fresh = wasm_linear_grow((size_t)GROW_CHUNKS * WASM_CHUNK_BYTES), count = GROW_CHUNKS;
+        if (!fresh) fresh = wasm_linear_grow(WASM_CHUNK_BYTES), count = 1;
         if (!fresh) return 0;
         stat_total_chunks += (uint64_t)count;
         for (int i = 0; i < count; ++i) {
@@ -125,7 +119,7 @@ void *wasm_object_bytes(size_t size) {
     void *bytes = (void *)chunk_runs_take(&object_runs, size >> WASM_CHUNK_SHIFT);
     kernel_mutex_unlock(&pool_lock);
     if (bytes) return memset(bytes, 0, size);
-    return wasm_memory_fresh(size); // zeroes, which nothing has touched
+    return wasm_linear_grow(size); // zeroes, which nothing has touched
 }
 
 void wasm_object_bytes_free(void *bytes, size_t size) {
@@ -396,7 +390,7 @@ static void *wasm_alloc_tables(size_t bytes) {
         memset(tables, 0, sizeof(PooledTables));
         return tables;
     }
-    void *fresh = wasm_memory_fresh(bytes);
+    void *fresh = wasm_linear_grow(bytes);
     if (fresh) __atomic_fetch_add(&stat_table_bytes, (uint64_t)bytes, __ATOMIC_RELAXED);
     return fresh;
 }

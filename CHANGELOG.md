@@ -19,6 +19,7 @@ The first public development line. Everything below is new to users of this repo
 - Snapshots carry the TCP sockets of the instance's own loopback: a listener keeps its port and the
   connections waiting for it, and a connection between two of its programs goes on with the bytes not
   read yet. A connection to the outside is still reset.
+- In `vmia-mt.wasm`, reading the clock or drawing no longer interrupts every other thread.
 - The browser page waits for the GPU as a Linux driver does: a frame drawn is done when the GPU has done it,
   and what a program draws no longer stops its other threads. Where the GPU is slow, sound broke off for half
   a second at a time before (`runtime/refactor/41-gpu.md`, section 3.2).

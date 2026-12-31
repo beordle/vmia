@@ -13,6 +13,24 @@ export function refreshed(memory, end = Infinity) {
   return memory;
 }
 
+// The module's own memory. It counts its pages as they come (host/nommu/linear_memory.h), so once
+// counted(address) has said where, now() asks the engine only after the memory has grown; until then
+// it asks every time.
+export class ModuleMemory {
+  #memory;
+  #pages = null;
+
+  constructor(memory) { this.#memory = memory; }
+
+  counted(address) {
+    if (address && typeof SharedArrayBuffer !== 'undefined' && this.#memory.buffer instanceof SharedArrayBuffer)
+      this.#pages = new Int32Array(this.#memory.buffer, address >>> 0, 1);
+  }
+
+  // The memory, its buffer as long as what any thread has made of it by now.
+  now() { return refreshed(this.#memory, this.#pages ? (Atomics.load(this.#pages, 0) >>> 0) * 65536 : Infinity); }
+}
+
 // A memory that may grow to `maximum` pages, or as near to it as this host allows: an engine without
 // wasm guard pages sets the whole maximum aside at once, and a phone refuses what a desktop gives. A
 // module takes a memory with a smaller maximum than its own. {memory, maximum: what it got}.

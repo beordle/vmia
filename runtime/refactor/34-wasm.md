@@ -605,7 +605,7 @@ WKWebView）按页面碰过的内存结束页面（"此网页已刷新，因为�
 这一节写的是第 4.0 节之前的线性窗口：一块内存里每个进程一个 128 MiB 的窗口
 （`host/wasm/memory.h`）。在这个模型里，申请和复用是这样的：
 
-- **申请：不碰就不花钱。**新的页从 `memory.grow` 拿（`wasm_memory_fresh`），保证是零，不再 `calloc`（它会把整块
+- **申请：不碰就不花钱。**新的页从 `memory.grow` 拿（`wasm_linear_grow`，`host/nommu/linear_memory.h`），保证是零，不再 `calloc`（它会把整块
   写一遍零）。实例的共享状态（`KernelInstanceShared`）就是这样拿的："全零即为空"本来就是它的约定（`instance.h`）。
 - **复用：一个逻辑页池。**结束的进程的窗口不还给 malloc，而是进窗口池，下一个进程直接拿，连同每页"是不是零"的位图
   （`WasmSpace.zero`）。映射零页时只清零不是零的页；fork 只复制不是零的页（`MmHost.untouched`，判据就是内容全零：
@@ -631,6 +631,22 @@ WKWebView）按页面碰过的内存结束页面（"此网页已刷新，因为�
 碰过多少算多少）。真正的退还要第 4.1 节的形状：每个进程一块自己的 `WebAssembly.Memory`，进程结束整块丢掉，浏览器
 回收；加上第 4.4 节的软件页保护，guest 页经表映射到池里任意一页，munmap 和 `MADV_DONTNEED` 才能把页还回池子，
 fork 才能写时复制。那一步要改翻译出的代码的访存（multi-memory 或查表），是这里之后的方向。
+
+### 4.5.2 内存有多长：模块自己数（vmia-mt.wasm，已做）
+
+几个线程共用一块内存时，别的线程扩大了它，这个线程的 JavaScript 手里的 `memory.buffer` 可能还是旧的、短的那个。
+`memory.grow(0)` 能问到现在的长度，但 V8 为此拿一把全进程的锁，并打断每个线程（54-native-wasm-guest.md 有量到的数）。
+不知道要读到哪里的调用原来每次都问：时钟、交给 WebGL 的每个指针、声音、网络。
+
+现在模块自己数。扩大内存只有一处（`host/nommu/linear_memory.c` 的 `wasm_linear_grow`，块池和 malloc 都从这里拿页），
+它在交出新页之前把总页数记进一个原子字；`vmia_memory_pages_word` 说这个字在哪。JavaScript 一侧是 `ModuleMemory`
+（`embed/js/shared_memory.mjs`），第一个 worker 和帮手 worker 都用它：字上的页数超过手里的 buffer 时才问引擎。
+新页的地址只能在页数记下之后才传得出去，所以拿到地址的人一定看得到页数。
+
+量到的（4 核 Xeon 2.10 GHz，Chromium，冒险岛在地图里，开始 25 秒以后）：`memory.grow` 从每秒 2741 次降到 8 次，花在它上面的
+CPU 从每秒 23 毫秒降到不到 1 毫秒。首次打开到恢复正常的时间没有变（各三次，22.3 秒对 22.0 秒，在误差之内）。
+
+检查 V 的 `module_memory.mjs`：别人扩大之后读得到新的部分，没有扩大时一次也不问。没有在 Firefox 和 Safari 里量过。
 
 ### 4.6 编译成 wasm 的 guest 库（不在本期）
 

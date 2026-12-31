@@ -11,7 +11,7 @@ import {nextTurn, WakeWord} from './turns.mjs';
 import {workerWasi} from './wasi.mjs';
 import {endGuest, reasonOf} from './guest_exit.mjs';
 import {httpHostfsImports} from './hostfs_http.mjs';
-import {refreshed} from './shared_memory.mjs';
+import {ModuleMemory} from './shared_memory.mjs';
 import {nativeWasmSwapSyscall, openSwapBackend, swapImports} from './swap.mjs';
 
 let mainTimeOrigin = performance.timeOrigin;
@@ -50,9 +50,8 @@ function sourceReader({url, size, etag, blocks}) {
   return rangeReader(url, new RangeBlocks(blocks), etag);
 }
 
-function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hostfsConfig, swap, nativeWasmHooks, audio, output) {
-  const bytes = () => new Uint8Array(refreshed(memory).buffer);
-  const view = () => new DataView(refreshed(memory).buffer);
+function makeStubs(compiled, memory, own, aotCall, getImageRead, getSnapshotRead, hostfsConfig, swap, nativeWasmHooks, audio, output) {
+  const bytes = () => new Uint8Array(own.now().buffer);
   const wasi = workerWasi(memory, id => id === 0 ? realtimeNs() : monotonicNs(), output);
   const vmia = {
     aot_call: aotCall,
@@ -63,8 +62,8 @@ function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hos
       const dst = bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
       return reader(offset, length >>> 0, dst) | 0;
     },
-    ...httpHostfsImports(hostfsConfig, () => refreshed(memory)),
-    ...swapImports(swap, () => refreshed(memory)),
+    ...httpHostfsImports(hostfsConfig, () => own.now()),
+    ...swapImports(swap, () => own.now()),
     snapshot_read: (offset, length, dstPtr) => {
       const reader = getSnapshotRead();
       if (!reader) return -6;
@@ -279,14 +278,16 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
   };
 
   const swap = await openSwapBackend(swapSpec);
+  const own = new ModuleMemory(memory);
   const instance = await WebAssembly.instantiate(
     module,
-    makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead, () => snapshotRead, hostfsConfig, swap, nativeWasmHooks, audio,
+    makeStubs(module, memory, own, trampoline.instance.exports.call, () => imageRead, () => snapshotRead, hostfsConfig, swap, nativeWasmHooks, audio,
       (fd, bytes) => postMsg({type: 'output', fd, bytes})), // worker 0 has the streams
   );
   exports = instance.exports;
   if (exports.__stack_pointer) exports.__stack_pointer.value = stackTop;
   if (exports.__wasm_init_tls && tlsBase) exports.__wasm_init_tls(tlsBase);
+  own.counted(exports.vmia_memory_pages_word());
 
   const JIT_GATE = new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,

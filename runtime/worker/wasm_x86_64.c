@@ -116,6 +116,7 @@
 #include "worker/wasm_aot_rt.h"
 #include "worker/wasm_fast_path.h"
 #include "host/nommu/host_system.h"
+#include "host/nommu/linear_memory.h"
 #include "host/wasm/home.h"
 #include "host/wasm/slices.h"
 #include "host/wasm/net_look.h"
@@ -6947,7 +6948,7 @@ int instance_start(const RunSpec *spec) {
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
 
     // The instance: its state is this module's alone (zeroed is empty), and every process is here.
-    worker.shared = wasm_memory_fresh(sizeof(*worker.shared));
+    worker.shared = wasm_linear_grow(sizeof(*worker.shared));
     if (!worker.shared) return fail("no memory for the instance");
     if (kernel_local_instance_init(&worker.instance, worker.shared, 1, &wasm_process_table_host, kernel_wake_host(),
                                    &worker.inprocess.set))
@@ -7102,6 +7103,10 @@ void vmia_mt_set_workers(uint32_t count) {
     worker.mt_worker_count = count;
     host_wasm_set_online_cpus((int)count);
 }
+
+// Where the pages the memory has now are counted (host/nommu/linear_memory.h), for JavaScript's views of it.
+WASM_EXPORT("vmia_memory_pages_word")
+uint32_t vmia_memory_pages_word(void) { return (uint32_t)(uintptr_t)wasm_linear_pages(); }
 
 WASM_EXPORT("vmia_mt_alloc")
 uint32_t vmia_mt_alloc(uint32_t size) {
