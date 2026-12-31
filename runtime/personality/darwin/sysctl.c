@@ -107,6 +107,7 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
            OSRELEASETYPE, IOSSUPPORTVERSION,
            PAGE_SIZE, PAGE_SIZE_COMPAT, PAGE_SIZE_32, MAXPROC, HOSTNAME, HOSTID, BOOTTIME, BOOTSESSIONUUID, WQ_MAX_THREADS, NETBOOT, MEMPATH,
            MEMSIZE, HW_NCPU, HW_AVAILCPU, HW_LOGICALCPU, HW_PHYSICALCPU,
+           HW_LOGICALCPU_MAX, HW_PHYSICALCPU_MAX, HW_CACHELINE, HW_L1DCACHESIZE, HW_L2CACHESIZE,
            HW_MODEL, HW_MACHINE, HW_PRODUCT, HW_TARGET, HW_TARGETTYPE,
            HW_CPUTYPE, HW_CPUSUBTYPE, HW_CPU64BIT, HW_CPUFAMILY,
            HW_OPT_ARM64, HW_OPT_ATOMICS, SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
@@ -135,6 +136,9 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
         [MEMSIZE] = {{6, 24}, 2},  // CTL_HW, HW_MEMSIZE
         [HW_NCPU] = {{6, 3}, 2},   // CTL_HW, HW_NCPU
         [HW_AVAILCPU] = {{6, 25}, 2}, // CTL_HW, HW_AVAILCPU
+        [HW_CACHELINE] = {{6, 16}, 2}, // CTL_HW, HW_CACHELINE
+        [HW_L1DCACHESIZE] = {{6, 19}, 2}, // CTL_HW, HW_L1DCACHESIZE
+        [HW_L2CACHESIZE] = {{6, 20}, 2}, // CTL_HW, HW_L2CACHESIZE
         [HW_MODEL] = {{6, 2}, 2},  // CTL_HW, HW_MODEL
         [HW_MACHINE] = {{6, 1}, 2}, // CTL_HW, HW_MACHINE
         [HW_PRODUCT] = {{6, 0x10007}, 2}, // hw.product
@@ -163,6 +167,11 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
         [HW_AVAILCPU] = "hw.activecpu",
         [HW_LOGICALCPU] = "hw.logicalcpu",
         [HW_PHYSICALCPU] = "hw.physicalcpu",
+        [HW_LOGICALCPU_MAX] = "hw.logicalcpu_max",
+        [HW_PHYSICALCPU_MAX] = "hw.physicalcpu_max",
+        [HW_CACHELINE] = "hw.cachelinesize",
+        [HW_L1DCACHESIZE] = "hw.l1dcachesize",
+        [HW_L2CACHESIZE] = "hw.l2cachesize",
         [HW_MODEL] = "hw.model",
         [HW_MACHINE] = "hw.machine",
         [HW_PRODUCT] = "hw.product",
@@ -216,6 +225,11 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
         [HW_AVAILCPU] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
         [HW_LOGICALCPU] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
         [HW_PHYSICALCPU] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [HW_LOGICALCPU_MAX] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [HW_PHYSICALCPU_MAX] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [HW_CACHELINE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_QUAD, "Q"},
+        [HW_L1DCACHESIZE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_QUAD, "Q"},
+        [HW_L2CACHESIZE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_QUAD, "Q"},
         [HW_MODEL] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
         [HW_MACHINE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
         [HW_TARGET] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
@@ -386,6 +400,10 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
             uint64_t page_size = memory->page_size;
             length = sizeof(page_size);
             memcpy(output, &page_size, length);
+        } else if (i == HW_CACHELINE || i == HW_L1DCACHESIZE || i == HW_L2CACHESIZE) {
+            uint64_t v = i == HW_CACHELINE ? 64u : i == HW_L1DCACHESIZE ? 131072u : 4194304u;
+            length = sizeof(v);
+            memcpy(output, &v, length);
         } else if (i == VFS_VFSIDLIST) {
             KernelFiles *files = task->process->files;
             size_t max_entries = sizeof(output) / (2 * sizeof(int32_t));

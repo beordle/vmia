@@ -106,17 +106,20 @@ void kernel_darwin_commpage_fill(uint8_t *page, size_t size, uint64_t page_size)
     if (!page || size < 0x100) return;
     memset(page, 0, size);
     memcpy(page + 0x000, "commpage 64-bit", 15);
-    uint64_t caps64 = UINT64_C(0x0000000000000001); // kHasARMv8 / baseline 64-bit ARM
+    const uint8_t cpus = (uint8_t)kernel_online_cpus(); // 64 at most
+    // Baseline ARMv8.0 NEON/FMA capabilities + kNumCPUs in bits 16..23 (_COMM_PAGE_NCPUS at 0x022).
+    // Without kHasNeon (bit 8, page[0x021] & 1), vImage computes scalar temp buffer sizes while
+    // dispatching ARM64 NEON kernels, overflowing malloc'd temp buffers (e.g. SpringBoard Control Center).
+    uint64_t caps64 = UINT64_C(0x00000000000001c8) | ((uint64_t)cpus << 16);
     uint32_t caps32 = (uint32_t)caps64;
     uint16_t version = 3;
     uint16_t cache_line = 64;
     uint8_t page_shift = (uint8_t)(page_size == 16384 ? 14 : 12);
     uint64_t mem_size = (uint64_t)KERNEL_RAM_KB * 1024;
-    const uint8_t cpus = (uint8_t)kernel_online_cpus(); // 64 at most
     uint32_t cpufamily = 0x1b588bb3u; // CPUFAMILY_ARM_FIRESTORM_ICESTORM
     memcpy(page + 0x010, &caps64, sizeof(caps64));         // _COMM_PAGE_CPU_CAPABILITIES64
     memcpy(page + 0x01e, &version, sizeof(version));       // _COMM_PAGE_VERSION
-    memcpy(page + 0x020, &caps32, sizeof(caps32));         // _COMM_PAGE_CPU_CAPABILITIES
+    memcpy(page + 0x020, &caps32, sizeof(caps32));         // _COMM_PAGE_CPU_CAPABILITIES (incl. _COMM_PAGE_NCPUS at 0x022)
     page[0x024] = page_shift;                              // _COMM_PAGE_USER_PAGE_SHIFT_32
     page[0x025] = page_shift;                              // _COMM_PAGE_USER_PAGE_SHIFT_64
     memcpy(page + 0x026, &cache_line, sizeof(cache_line)); // _COMM_PAGE_CACHE_LINESIZE
