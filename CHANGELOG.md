@@ -291,6 +291,9 @@ The first public development line. Everything below is new to users of this repo
 - The browser page shows its first prompt sooner: the root file system comes compressed (3.5 MB in place
   of 8.0 for Alpine's), and the code made ahead of time comes while the shell already runs. On an
   emulated 50 Mbit/s connection in headless Chromium the first visit's prompt took 1.7 s in place of 3.0.
+- In WebAssembly, translated code finds memory whose pages differ in what they allow as whole runs of
+  pages, and compares first with the run the program uses most: filling an array in `awk` takes 29 % less
+  time, a counting loop in `sh` 9 % less (Node 22; `runtime/refactor/39-aot.md`, section 10.17).
 - In WebAssembly, starting a program and leaving one no longer goes through the whole address space:
   a shell script that runs small commands is about 2.5 times faster. Programs that map and unmap memory
   all the time are faster too (`awk` with an array by about 14%).

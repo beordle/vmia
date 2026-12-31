@@ -7,10 +7,12 @@
 // PROTECT 3 the threads map, write, protect and unmap until the main thread has forked FORKS
 // children, each of which writes memory it allocates and exits, and waited for each: their stacks
 // are memory each fork gives the child while they write it (34-wasm.md 4.0.1: a call's return
-// address the parent lost).
+// address the parent lost). With PROTECT 4 memory changes hands: the main thread gives it back (madvise) and hands it over by a
+// flag, and a thread, which makes no system call, must find zeroes there and the main thread later
+// what the thread wrote.
 //
 //   mm_churn [THREADS [PROTECT]]   (default 3 1; PROTECT 0: no mprotect; 2: readers and a flipper;
-//                                   3: churn beside forks)
+//                                   3: churn beside forks; 4: handed over)
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <pthread.h>
@@ -45,6 +47,62 @@ static int flip(void) {
     for (int i = 0; i < ROUNDS; ++i)
         if (mprotect(m + 129 * 4096, 4096, PROT_READ) || mprotect(m + 129 * 4096, 4096, PROT_READ | PROT_WRITE)) return 4;
     return 0;
+}
+
+// Memory of its own chunks, with nothing mapped on either side.
+static char *apart_from_all(void) {
+    enum { AROUND = 4 * SIZE };
+    char *m = mmap(NULL, 2 * AROUND + SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (m == MAP_FAILED) return NULL;
+    m = (char *)(((unsigned long)m + AROUND + SIZE - 1) & ~(SIZE - 1ul));
+    return mprotect(m, SIZE, PROT_READ | PROT_WRITE) ? NULL : m;
+}
+
+static struct { volatile char *memory; int turn, wrong; } hand[MAX_THREADS];
+static volatile unsigned long elsewhere[MAX_THREADS][512];
+
+// Whether both places are zero, and writes there: no loop, whose code looks at memory in its own way.
+__attribute__((noinline)) static int take(volatile char *m, char mark) {
+    int clean = !m[8] && !m[SIZE / 2 + 5000];
+    m[8] = mark, m[SIZE / 2 + 5000] = mark;
+    return clean;
+}
+__attribute__((noinline)) static int left(volatile char *m, char mark) { return m[8] == mark && m[SIZE / 2 + 5000] == mark; }
+
+static void *handed(void *arg) {
+    int me = (int)(long)arg;
+    for (int i = 1; i <= ROUNDS; ++i) {
+        for (unsigned long k = 0; __atomic_load_n(&hand[me].turn, __ATOMIC_ACQUIRE) != 2 * i - 1; ++k) ++elsewhere[me][k % 512];
+        if (!take(hand[me].memory, (char)(i | 1))) hand[me].wrong = i;
+        for (int k = 0; k < 60; ++k) // so that translated code knows where the memory is now
+            if (!left(hand[me].memory, (char)(i | 1))) hand[me].wrong = i;
+        __atomic_store_n(&hand[me].turn, 2 * i, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+
+static int hand_over(int threads) {
+    pthread_t t[MAX_THREADS];
+    for (int i = 0; i < threads; ++i) {
+        if (!(hand[i].memory = apart_from_all())) return 3;
+        if (pthread_create(&t[i], NULL, handed, (void *)(long)i)) return 7;
+    }
+    int status = 0;
+    for (int i = 1; i <= ROUNDS; ++i)
+        for (int k = 0; k < threads; ++k) {
+            while (__atomic_load_n(&hand[k].turn, __ATOMIC_ACQUIRE) != 2 * i - 2) ;
+            if (i > 1 && !left(hand[k].memory, (char)((i - 1) | 1))) status = 11;
+            if (madvise((void *)hand[k].memory, SIZE, MADV_DONTNEED)) status = 12;
+            __atomic_store_n(&hand[k].turn, 2 * i - 1, __ATOMIC_RELEASE);
+        }
+    for (int i = 0; i < threads; ++i) {
+        pthread_join(t[i], NULL);
+        if (hand[i].wrong) {
+            fprintf(stderr, "thread %d found old bytes in round %d\n", i, hand[i].wrong);
+            status = 13;
+        }
+    }
+    return status;
 }
 
 static void *churn(void *arg) {
@@ -86,6 +144,11 @@ int main(int argc, char **argv) {
     int threads = argc > 1 ? atoi(argv[1]) : 3;
     if (argc > 2) protect = atoi(argv[2]);
     if (threads < 0 || threads > MAX_THREADS) return 2;
+    if (protect == 4) {
+        int status = hand_over(threads);
+        if (!status) printf("MM_CHURN_OK %d\n", threads);
+        return status;
+    }
     pthread_t t[MAX_THREADS];
     if (protect == 2) {
         for (int i = 0; i < threads; ++i)

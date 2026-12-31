@@ -101,8 +101,11 @@ static void settle(GuestPaged *window, uint64_t chunk) {
     window->store[chunk] = direct && (all & RW) == RW && !copy ? slot : 0;
 }
 
-// Makes chunk `chunk` (which has a slot) the window's alone. 0 or -ENOMEM.
-static int own(GuestPaged *window, uint64_t chunk) {
+// Makes chunk `chunk` (which has a slot) the window's alone. 0 or -ENOMEM. `root` is the window whose
+// `moves` says so: `window`, or the one it is a band of. Other threads may read and write the window
+// meanwhile, so the count goes up when the tables give the new chunk and before anybody may write it:
+// who sees what was written there sees also that the old chunk is not it any more.
+static int own(GuestPaged *window, uint64_t chunk, GuestPaged *root) {
     uintptr_t slot = window->slot[chunk];
     if (!shared(window, slot)) { // the last one to hold it: the window's again, as it is
         settle(window, chunk);
@@ -110,10 +113,11 @@ static int own(GuestPaged *window, uint64_t chunk) {
     }
     uintptr_t copy = window->host->copy(window->host->context, slot);
     if (!copy) return -LINUX_ENOMEM;
-    let_go(window, slot);
     window->slot[chunk] = copy;
+    if (window->load[chunk]) window->load[chunk] = copy;
+    atomic_fetch_add_explicit(&root->moves, 1, memory_order_acq_rel);
+    let_go(window, slot); // whoever holds it alone now may write it in place
     settle(window, chunk);
-    atomic_fetch_add_explicit(&window->moves, 1, memory_order_release);
     return 0;
 }
 
@@ -128,7 +132,7 @@ static int needs_own(const GuestPaged *window, uint64_t chunk) {
     return (bits & GUEST_WINDOW_PAGE_COPY) != 0;
 }
 
-uint64_t guest_paged_own(GuestPaged *window, uint64_t start, uint64_t size) {
+static uint64_t own_range(GuestPaged *window, uint64_t start, uint64_t size, GuestPaged *root) {
     if (!size) return 0;
     if (start >= window->view.size) {
         if (!window->high_paged) return 0;
@@ -139,10 +143,7 @@ uint64_t guest_paged_own(GuestPaged *window, uint64_t start, uint64_t size) {
             if (!sub) break;
             uint64_t in_band = base + sub->view.size - (start + done);
             uint64_t piece = size - done < in_band ? size - done : in_band;
-            uint64_t moves = atomic_load_explicit(&sub->moves, memory_order_relaxed);
-            uint64_t owned = guest_paged_own(sub, start + done - base, piece);
-            if (atomic_load_explicit(&sub->moves, memory_order_relaxed) != moves)
-                atomic_fetch_add_explicit(&window->moves, 1, memory_order_release);
+            uint64_t owned = own_range(sub, start + done - base, piece, root);
             done += owned;
             if (owned < piece) break;
         }
@@ -151,12 +152,16 @@ uint64_t guest_paged_own(GuestPaged *window, uint64_t start, uint64_t size) {
     uint64_t shift = window->view.shift, owned = size;
     kernel_mutex_lock(&window->own_lock); // what another thread makes its own meanwhile is looked at after
     for (uint64_t chunk = start >> shift; size && chunk <= (start + size - 1) >> shift; ++chunk)
-        if (needs_own(window, chunk) && own(window, chunk)) {
+        if (needs_own(window, chunk) && own(window, chunk, root)) {
             owned = chunk << shift > start ? (chunk << shift) - start : 0;
             break;
         }
     kernel_mutex_unlock(&window->own_lock);
     return owned;
+}
+
+uint64_t guest_paged_own(GuestPaged *window, uint64_t start, uint64_t size) {
+    return own_range(window, start, size, window);
 }
 
 // The first two steps of making [start, start + size) (whole pages, mapped) read as zeroes: a chunk
@@ -169,7 +174,7 @@ static int own_ends(GuestPaged *window, uint64_t start, uint64_t size) {
         uint64_t low = chunk << shift;
         int whole = start <= low && end >= low + chunk_bytes(window);
         uintptr_t slot = window->slot[chunk];
-        if (!whole && slot && slot != window->host->zero && needs_own(window, chunk) && own(window, chunk))
+        if (!whole && slot && slot != window->host->zero && needs_own(window, chunk) && own(window, chunk, window))
             return -LINUX_ENOMEM;
     }
     return 0;
@@ -433,7 +438,7 @@ int guest_paged_fork(GuestPaged *child, GuestPaged *parent, uint64_t start, uint
             settle(child, chunk);
             settle(parent, chunk);
         } else { // the child has other memory in the chunk: a copy of the part
-            if (own(child, chunk)) return -LINUX_ENOMEM;
+            if (own(child, chunk, child)) return -LINUX_ENOMEM;
             uintptr_t at = child->slot[chunk] + (uintptr_t)(from - low);
             memcpy((void *)at, (const void *)(theirs + (uintptr_t)(from - low)), (size_t)(to - from));
             child->host->dirty(child->host->context, at, (size_t)(to - from));

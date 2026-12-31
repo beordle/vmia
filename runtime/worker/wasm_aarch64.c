@@ -392,6 +392,7 @@ static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *ex
     aot_running_thread = NULL;
     (void)raw_kind;
     int used = fuel - t->aot_ctx.fuel;
+    ir_wasm_ran(&t->aot_ctx, (uint32_t)used);
     *ran = used > 0 ? used : 1;
     ir_wasm_exit(&t->aot_ctx, t->s.pc, exit_out);
     if (exit_out->kind == IR_EXIT_FAULT) return -2; // fall back to interpreter for COW/cross-chunk/fault
@@ -421,6 +422,7 @@ static KernelProcess *live_process(void *ctx) { return &((WasmA64Process *)ctx)-
 
 // As the x86-64 worker's (wasm_x86_64.c).
 static void mappings_changed(WasmA64Process *self) {
+    guest_paged_changed(&self->space.paged); // for a thread that runs now: its code looks at `moves`
     atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
 }
 
@@ -988,7 +990,7 @@ static int fork_quiesce(KernelTask *task) {
 
 static void fork_resume(KernelTask *task) {
     WasmA64Thread *t = thread_of(task);
-    atomic_fetch_add_explicit(&t->process->generation, 1, memory_order_release);
+    mappings_changed(t->process);
     if (t->quiescing) wasm_quiesce_end(&t->process->quiesce);
     t->quiescing = 0;
 }
@@ -1007,10 +1009,9 @@ static const HostTask host_task = {
 // ---- Wasm embedder exports ------------------------------------------------------------------------
 
 WASM_EXPORT("vmia_jit_set_codegen")
-void vmia_jit_set_codegen(uint32_t access_template, uint32_t edge_regs) {
+void vmia_jit_set_codegen(uint32_t edge_regs) {
     uint32_t *flags = &worker.gcache.wasm_flags;
-    *flags &= ~(uint32_t)(IR_WASM_F_ACCESS_TEMPLATE | IR_WASM_F_EDGE_REGS);
-    if (access_template) *flags |= IR_WASM_F_ACCESS_TEMPLATE;
+    *flags &= ~(uint32_t)IR_WASM_F_EDGE_REGS;
     if (edge_regs) *flags |= IR_WASM_F_EDGE_REGS;
 }
 
