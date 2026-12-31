@@ -46949,3 +46949,118 @@ kernel void cs_w136_quad_and_simd_prefix(device uint *out_u32 [[buffer(0)]],
         out_u32[tid] = (qx << 24) | (qb << 16) | ((safe_qd & 0xFFu) << 8) | (safe_qu & 0xFFu);
     }
 }
+
+
+// ==================== Wave 137 (P5 #15): Complete simdgroup_matrix + Views + Dynamic Offsets + CAS ====================
+kernel void cs_w137_sgm_init_diag_f32(device const float *A [[buffer(0)]],
+                                      device float *C [[buffer(1)]],
+                                      device uint *out_u32 [[buffer(2)]],
+                                      constant float &diag_s [[buffer(3)]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    simdgroup_float8x8 mA;
+    simdgroup_load(mA, A, 8);
+    simdgroup_float8x8 mD(diag_s);
+    simdgroup_float8x8 mBias = make_filled_simdgroup_matrix<float, 8, 8>(1.5f);
+    simdgroup_float8x8 mC;
+    simdgroup_multiply_accumulate(mC, mA, mD, mBias);
+    simdgroup_store(mC, C, 8);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = tid; i < 64u; i += 32u) {
+        out_u32[i] = as_type<uint>(C[i]);
+    }
+}
+
+kernel void cs_w137_sgm_init_diag_f16(device const half *A [[buffer(0)]],
+                                      device half *C [[buffer(1)]],
+                                      device uint *out_u32 [[buffer(2)]],
+                                      constant half &diag_s [[buffer(3)]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    simdgroup_half8x8 mA;
+    simdgroup_load(mA, A, 8);
+    simdgroup_half8x8 mD(diag_s);
+    simdgroup_half8x8 mBias = make_filled_simdgroup_matrix<half, 8, 8>(half(0.5h));
+    simdgroup_half8x8 mC;
+    simdgroup_multiply_accumulate(mC, mA, mD, mBias);
+    simdgroup_store(mC, C, 8);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = tid; i < 64u; i += 32u) {
+        out_u32[i] = uint(as_type<ushort>(C[i]));
+    }
+}
+
+fragment float4 fs_w137_srgb_linear_cmp(W128VOut in [[stage_in]],
+                                        texture2d<float> tLin [[texture(0)]],
+                                        texture2d<float> tSrgb [[texture(1)]]) {
+    constexpr sampler s(filter::nearest, address::clamp_to_edge);
+    float2 uv = clamp(in.col.xy, 0.0f, 1.0f);
+    if (uv.x < 0.5f) {
+        return tLin.sample(s, float2(uv.x * 2.0f, uv.y));
+    } else {
+        return tSrgb.sample(s, float2((uv.x - 0.5f) * 2.0f, uv.y));
+    }
+}
+
+struct W137DynUB {
+    float4 offset_scale;
+    float4 tint;
+};
+
+vertex W128VOut vs_w137_dyn_off(W128VIn in [[stage_in]],
+                                constant W137DynUB &ub [[buffer(1)]]) {
+    W128VOut o;
+    o.pos = float4(in.pos.x * ub.offset_scale.z + ub.offset_scale.x,
+                   in.pos.y * ub.offset_scale.w + ub.offset_scale.y, 0.0f, 1.0f);
+    o.col = in.col;
+    return o;
+}
+
+fragment float4 fs_w137_dyn_off(W128VOut in [[stage_in]],
+                                constant W137DynUB &ub [[buffer(0)]]) {
+    return float4(in.col * ub.tint.rgb, 1.0f);
+}
+
+kernel void cs_w137_dyn_off(device const uint *in_u32 [[buffer(0)]],
+                            device uint *out_u32 [[buffer(1)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid < 16u) {
+        out_u32[gid] = in_u32[gid] * 3u + 7u;
+    }
+}
+
+kernel void cs_w137_atomic_cas_loop(device atomic_uint *dev_acc [[buffer(0)]],
+                                    device uint *out_u32 [[buffer(1)]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint tg_acc;
+    if (tid == 0u) {
+        atomic_store_explicit(&tg_acc, 10u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Custom CAS retry loop: each of 32 threads adds (tid + 1) via compare_exchange_weak
+    uint exp_d = atomic_load_explicit(&dev_acc[0], memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(&dev_acc[0], &exp_d, exp_d + (tid + 1u),
+                                                  memory_order_relaxed, memory_order_relaxed)) {}
+    uint exp_t = atomic_load_explicit(&tg_acc, memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(&tg_acc, &exp_t, exp_t + (tid + 1u),
+                                                  memory_order_relaxed, memory_order_relaxed)) {}
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        out_u32[0] = atomic_load_explicit(&dev_acc[0], memory_order_relaxed);
+        out_u32[1] = atomic_load_explicit(&tg_acc, memory_order_relaxed);
+    }
+}
+
+struct W137DepthOut {
+    float4 col [[color(0)]];
+    float depth [[depth(any)]];
+};
+
+fragment W137DepthOut fs_w137_discard_depth_any(W128VOut in [[stage_in]]) {
+    float2 p = in.col.xy * 2.0f - 1.0f;
+    float r2 = dot(p, p);
+    if (r2 > 0.72f) discard_fragment();
+    W137DepthOut o;
+    // Sphere-like dome depth: closer at center (0.2), farther at rim (0.7)
+    o.depth = 0.2f + 0.5f * (r2 / 0.72f);
+    o.col = float4(0.95f - 0.5f * r2, 0.35f + 0.5f * (1.0f - r2), 0.25f, 1.0f);
+    return o;
+}
