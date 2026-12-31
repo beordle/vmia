@@ -56,8 +56,9 @@
 #define FN_OFFSET_GROUP_WORDS (1 << FN_OFFSET_GROUP_SHIFT)
 #define FN_OFFSET_GROUP_COUNT (FN_CODE_WORDS / FN_OFFSET_GROUP_WORDS)
 #define FN_OFFSET_DELTA_START (2 * FN_OFFSET_GROUP_COUNT)
-// Keep the fast lookup's alias distance at 64 MiB as translation regions shrink.
-#define FN_TABLE_BITS (26 - FN_CODE_SHIFT)
+// Keep the fast lookup's alias distance at 256 MiB so large shared caches (e.g. dyld shared
+// cache) avoid direct-mapped table thrashing across active frameworks.
+#define FN_TABLE_BITS (28 - FN_CODE_SHIFT)
 #define FN_TABLE_SIZE (1 << FN_TABLE_BITS)
 // The most code one region's translation takes, its stubs included: 64 words per guest
 // instruction (an LSE emulation takes at most 24 in line, a BLR's stub with its inline target site
@@ -98,7 +99,7 @@
 // 16 below FN_RET_MASK + 16. An entry whose guest address is odd (FN_RET_DEAD) matches no return.
 #define FN_RET_TOP 920
 #define FN_RET_STACK 928
-#define FN_RET_SLOTS 64
+#define FN_RET_SLOTS 256
 #define FN_RET_MASK (16 * FN_RET_SLOTS - 16)
 #define FN_RET_DEAD 1
 // The counting build's counts (shadow_emit.h, AARCH64_SHADOW_COUNTERS): FN_COUNT_SLOTS of 8 bytes,
