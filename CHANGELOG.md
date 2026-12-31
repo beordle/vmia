@@ -27,8 +27,12 @@ The first public development line. Everything below is new to users of this repo
   AWS-LC uses it as it is; Node needs a few lines in the program (`runtime/refactor/11-snapshot.md`).
 - `vmia run -v STORE:GUEST:cloudfs=SIZE` (x86-64 Linux hosts): a directory whose files are kept in STORE as
   versions, apart from this machine's working copy. What was synced is in the store, an instance that is killed
-  loses no write, the next one that opens STORE takes over, and SIZE is the most the working copy may take. The
-  store is a host directory for now; it is not compressed yet (`runtime/refactor/63-cloudfs.md`).
+  loses no write, the next one that opens STORE takes over and ends the one that had it, and SIZE is the most the working copy may take:
+  what is in the store and was not used for long makes room, and is fetched when it is read again. A file keeps its
+  inode number on every machine. `vmia volume NAME [GUEST SIZE]`
+  shows what a running instance's volumes take, and changes the most they may.
+  Versions are compressed. STORE keeps them itself, or its file `remote` names an S3 bucket and a metadata proxy
+  that do, and then any machine can go on from them (`runtime/refactor/63-cloudfs.md`).
 - arm64 and arm64e macOS programs, command-line and graphical, on Linux x86-64 hosts, as on Linux
   AArch64 ones: their code is translated, and their Metal drawing goes through the host's Vulkan (a
   hardware driver or Mesa's Lavapipe; its shader compiler needs the host's libLLVM). The files of

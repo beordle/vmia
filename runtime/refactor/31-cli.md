@@ -47,6 +47,7 @@ vmia shell [选项] [--] [CMD [ARG...]]   默认环境里的 shell 或一条命�
 vmia run   [选项] (IMAGE | --root DIR) [--] [CMD [ARG...]]
 vmia exec  [选项] NAME CMD [ARG...]     在运行中的实例里再启动一个进程
 vmia ps [-a]
+vmia volume NAME [GUEST SIZE]          cloudfs 卷占多少本机的盘，改它的上限（63-cloudfs.md 第 10 节）
 vmia stop NAME...
 vmia rm [-f] NAME...
 vmia snapshot [--exit] [--same-cpu] NAME FILE   实例继续运行；--exit 在文件发布后结束它

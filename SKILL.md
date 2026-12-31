@@ -37,7 +37,7 @@ VMIA runs unmodified Linux ELF (and Wine PE via `binfmt_misc`) programs as ordin
 
 ### D. cloudfs: a directory whose state lives outside the instance
 - `vmia run -v STORE:GUEST:cloudfs=SIZE` (Linux x86-64 hosts). Design, guarantees and what is not done: `runtime/refactor/63-cloudfs.md`.
-- `runtime/core/fs/cloudfs/`: the interfaces (`backend.h`: write log, metadata engine, object store), the pack format and the commit protocol. `runtime/host/linux/cloudfs_mount.c` is the guest processes' side, `cloudfs_commit.c` the broker's.
+- `runtime/core/fs/cloudfs/`: the interfaces (`backend.h`: write log, metadata engine, object store), the pack format and the commit protocol. `runtime/host/linux/cloudfs_mount.c` is the guest processes' side, `cloudfs_commit.c` the broker's. `http_store.c` speaks to an S3 bucket and a metadata proxy, as STORE/remote names them; `tests/linux/cloudfs_servers.py` stands in for both.
 - Product design of cloud workspaces (fork, rollback, sharing), of which only the browser client exists: `runtime/refactor/46-workspace-cloudfs.md`.
 - **Browser 3-tier cache & client**: `runtime/embed/web/workspace_store.mjs` (`OPFS → IndexedDB → Memory` auto-fallback for WeChat in-app browser compatibility; dirty blocks pinned against LRU eviction) + local R2/D1 simulator in `serve.mjs` (`/api/blobs/have`, `/api/blobs/:key`, `/api/ws/:id/(manifest|fork|rollback)`).
 

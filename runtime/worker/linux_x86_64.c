@@ -609,11 +609,12 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
             source.shared_no_write = 1;
         } else {
             source.writable = 1;
-            host_file_note_mapping(host);
         }
         source.object = kernel_object_host_file_key(&status);
     }
     if (source.host_file < 0) return -LINUX_ENODEV;
+    int error = host_backed ? host_file_prepare_mapping(host, source.writable) : 0;
+    if (error) return error;
     int64_t address = mm_map_backing(&call, args, &source);
     if (address >= 0 && !shared && host_backed) mapped_code(self, host, (uint64_t)address, args);
     if (address >= 0 && shared && host_backed && source.shared_no_write && self->space.memory.objects)
@@ -1463,7 +1464,8 @@ static void open_cloudfs(const RunSpec *spec) {
         // Its commits are made in the broker's process, which a window's instance does not have.
         if (worker.multi) fail_setting("-v", "cloudfs= does not go with --debug window");
         char message[PATH_MAX + 128];
-        worker.volumes[i].cloudfs = linux_cloudfs_open(spec->mounts[i].host, spec->mounts[i].cloudfs, message, sizeof(message));
+        worker.volumes[i].cloudfs = linux_cloudfs_open(spec->mounts[i].host, spec->mounts[i].guest, spec->mounts[i].cloudfs, NULL, message,
+                                                         sizeof(message));
         if (!worker.volumes[i].cloudfs) fail_setting("-v", message);
     }
 }

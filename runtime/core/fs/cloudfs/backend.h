@@ -26,7 +26,8 @@ enum {
 typedef struct {
     uint64_t id;    // the term it was written in << 32 | its number in that term
     uint64_t size;  // of the object
-    uint32_t flags; // CLOUDFS_PACK_*, which the engine keeps and does not read
+    uint32_t flags;  // CLOUDFS_PACK_*, which the engine keeps and does not read, nor the next
+    uint32_t blocks; // it holds
     unsigned char digest[CLOUDFS_DIGEST_BYTES]; // of the pack's index, which holds its blocks' checksums
 } CloudfsPackRef;
 

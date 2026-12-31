@@ -686,7 +686,7 @@ check_A() {
         return
     fi
     sed 's/^/  /' "$out/A.workflows.log"
-    files="$(find "$runtime/core" "$runtime/personality" -type f -name '*.c' | LC_ALL=C sort) $(runtime_sources "$runtime" host-linux)"
+    files="$(find "$runtime/core" "$runtime/personality" -type f -name '*.c' | LC_ALL=C sort) $(runtime_sources "$runtime" host-linux cloudfs)"
     # core/fetch includes Mbed TLS through the [fetch] section's include path.
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
     if ! compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \

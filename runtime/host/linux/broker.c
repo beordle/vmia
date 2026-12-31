@@ -363,6 +363,7 @@ typedef struct {
 static struct {
     KernelLocalInstance instance; // the shared memory, which the broker reports deaths into
     pid_t first;                  // guest pid 1's host process
+    int first_pidfd;
     PosixControlName control;     // the instance's name, which the broker answers at
     int caged;                    // worker-side flag: seccomp cage active
     int deny_net;                 // broker-side flag: --egress deny active
@@ -2794,7 +2795,9 @@ static _Noreturn void end_instance(int status) {
     // the process table's).
     while (waitpid(0, NULL, __WALL) > 0 || errno == EINTR) {}
     // Nobody changes the volumes any more. What could not be kept is an error of an instance that had none.
-    if (linux_cloudfs_finish() && WIFEXITED(status) && !WEXITSTATUS(status)) _exit(EXIT_BROKER_FAILURE);
+    // One that lost a session was ended for it, whatever its status says.
+    CloudfsEnd kept = linux_cloudfs_finish();
+    if (kept == CLOUDFS_TAKEN_OVER || (kept && WIFEXITED(status) && !WEXITSTATUS(status))) _exit(EXIT_BROKER_FAILURE);
     if (WIFSIGNALED(status)) {
         int signal = WTERMSIG(status);
         struct rlimit none = {0, 0};
@@ -2887,6 +2890,11 @@ static uint64_t monotonic_now(void) {
 // As SIGKILL ends pid 1: the broker reaps it and ends the instance with its status.
 static void kill_first(void) { kill(broker.first, SIGKILL); }
 
+// The same from another thread than the one that reaps, for which the number may be another process's by now.
+static void kill_first_from_thread(void) {
+    if (syscall(SYS_pidfd_send_signal, broker.first_pidfd, SIGKILL, NULL, 0) && errno != ESRCH) kill_first();
+}
+
 // The command `line` of `client` is whole: it goes to the first process with the connection.
 // `stop` too, which keeps what the instance shared, answers and ends pid 1 as SIGKILL does (the
 // worker's ControlHost.stop); but the instance must end whatever its first process is doing, so
@@ -2894,6 +2902,10 @@ static void kill_first(void) { kill(broker.first, SIGKILL); }
 // deadline (a frozen or stuck process).
 static void carry_out_control(int client, const char *line) {
     ControlStream stream = posix_control_stream(&client);
+    if (linux_cloudfs_control(&stream, line)) { // this process's own business
+        close(client);
+        return;
+    }
     int stop = kernel_control_is_stop(line);
     int error = posix_control_hand(control_pair, client, line);
     if (stop && error) {
@@ -3085,7 +3097,8 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     // From here this process only serves and reaps: it waits for no word a member asks under.
     broker.instance.processes.broker = 1;
     start_shm_thread();
-    linux_cloudfs_start(&broker.instance.processes);
+    broker.first_pidfd = broker_pidfd_open(first);
+    linux_cloudfs_start(&broker.instance.processes, kill_first_from_thread);
     // The setting is read: its text, which may hold credentials, leaves this process's memory
     // (and its command line, where the text is).
     if (egress) memset(egress, 0, strlen(egress));
