@@ -1128,6 +1128,7 @@ typedef struct {
     uint32_t sample_count;
     uint32_t alpha_to_coverage;
     uint32_t alpha_to_one;
+    uint32_t raster_discard;
     char vname[128];
     char fname[128];
     uint32_t na, nb;
@@ -4311,17 +4312,21 @@ static uint32_t vk_air_inline_addr(uint32_t a) {
     }
 }
 
-static VkSampler vk_create_inline_sampler(VkGpuCtx *c, uint32_t bits16) {
+static VkSampler vk_create_inline_sampler(VkGpuCtx *c, uint32_t bits) {
     if (!c || !c->device || !c->create_sampler) return c ? c->dummy_sampler : 0;
-    uint32_t mip = (bits16 >> 13) & 3u;
+    uint32_t mip = (bits >> 13) & 3u;
+    uint32_t cmp_en = (bits >> 16) & 1u;
+    uint32_t cmp_op = (bits >> 17) & 7u;
     VkSamplerCreateInfo sci = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .magFilter = ((bits16 >> 9) & 3u) ? 1u : 0u,
-        .minFilter = ((bits16 >> 11) & 3u) ? 1u : 0u,
+        .magFilter = ((bits >> 9) & 3u) ? 1u : 0u,
+        .minFilter = ((bits >> 11) & 3u) ? 1u : 0u,
         .mipmapMode = (mip == 2u) ? 1u : 0u,
-        .addressModeU = vk_air_inline_addr(bits16 & 7u),
-        .addressModeV = vk_air_inline_addr((bits16 >> 3) & 7u),
-        .addressModeW = vk_air_inline_addr((bits16 >> 6) & 7u),
+        .addressModeU = vk_air_inline_addr(bits & 7u),
+        .addressModeV = vk_air_inline_addr((bits >> 3) & 7u),
+        .addressModeW = vk_air_inline_addr((bits >> 6) & 7u),
+        .compareEnable = cmp_en,
+        .compareOp = cmp_op,
         .minLod = 0.0f,
         .maxLod = (mip == 0u) ? 0.0f : 16.0f,
         .borderColor = 0u, // VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
@@ -4342,7 +4347,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
         VkGpuFunction *ffn = d->fragment_function_handle
                                  ? (VkGpuFunction *)kernel_gpu_lookup(gctx, d->fragment_function_handle, VMIA_GPU_OBJ_FUNCTION)
                                  : NULL;
-        if (vfn && vfn->shader_module && ((ffn && ffn->shader_module) || d->depth_format != 0u)) {
+        if (vfn && vfn->shader_module && ((ffn && ffn->shader_module) || d->depth_format != 0u || d->rasterization_enabled == 2u)) {
             snprintf(pso->vname, sizeof(pso->vname), "%s", vfn->spv.entry_name);
             snprintf(pso->fname, sizeof(pso->fname), "%s", (ffn && ffn->spv.entry_name[0]) ? ffn->spv.entry_name : "");
             if (ffn && ffn->has_spv) {
@@ -4661,8 +4666,10 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 .scissorCount = 1,
                 .pScissors = &sc,
             };
+            pso->raster_discard = (d->rasterization_enabled == 2u) ? 1u : 0u;
             VkPipelineRasterizationStateCreateInfo rs = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                .rasterizerDiscardEnable = pso->raster_discard,
                 .depthBiasEnable = 1u,
                 .lineWidth = 1.0f,
             };
@@ -4803,7 +4810,7 @@ static VkPipeline vk_pso_for_prim(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_
     if (!pso) return 0;
     uint32_t topo = (prim_type < 5u) ? prim_type : 3u;
     if (pso->topo_pipes[topo]) return pso->topo_pipes[topo];
-    if (!c || !c->device || !c->create_gfx_pipelines || !pso->vmod || (!pso->fmod && !pso->has_depth) || !pso->rp) return pso->pipeline;
+    if (!c || !c->device || !c->create_gfx_pipelines || !pso->vmod || (!pso->fmod && !pso->has_depth && !pso->raster_discard) || !pso->rp) return pso->pipeline;
     VkPipelineShaderStageCreateInfo stages[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
          .module = pso->vmod, .pName = pso->vname[0] ? pso->vname : "main",
@@ -4833,7 +4840,10 @@ static VkPipeline vk_pso_for_prim(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_
         .viewportCount = 1, .pViewports = &vp, .scissorCount = 1, .pScissors = &sc,
     };
     VkPipelineRasterizationStateCreateInfo rs = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .depthBiasEnable = 1u, .lineWidth = 1.0f,
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .rasterizerDiscardEnable = pso->raster_discard,
+        .depthBiasEnable = 1u,
+        .lineWidth = 1.0f,
     };
     VkPipelineMultisampleStateCreateInfo ms = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
@@ -4907,7 +4917,7 @@ static VkPipeline vk_pso_for_state(const VkGpuCtx *c, VkGpuPipeline *pso, uint32
     for (uint32_t i = 0; i < pso->ds_variant_count; ++i) {
         if (pso->ds_variants[i].key == key) return pso->ds_variants[i].pipe;
     }
-    if (!c || !c->device || !c->create_gfx_pipelines || !pso->vmod || (!pso->fmod && !pso->has_depth) || !pso->rp ||
+    if (!c || !c->device || !c->create_gfx_pipelines || !pso->vmod || (!pso->fmod && !pso->has_depth && !pso->raster_discard) || !pso->rp ||
         pso->ds_variant_count >= 1024u) {
         return pso->pipeline;
     }
@@ -4942,6 +4952,7 @@ static VkPipeline vk_pso_for_state(const VkGpuCtx *c, VkGpuPipeline *pso, uint32
     VkPipelineRasterizationStateCreateInfo rs = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
         .depthClampEnable = dclamp,
+        .rasterizerDiscardEnable = pso->raster_discard,
         .polygonMode = fill ? 1u : 0u, // 0=FILL, 1=LINE
         .cullMode = cull,              // 0=NONE, 1=FRONT, 2=BACK
         .frontFace = (front == 0u) ? 1u : 0u, // Metal CW(0)->VK_CW(1), Metal CCW(1)->VK_CCW(0)
@@ -7701,7 +7712,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 cur_scissor_count = 1u;
                 c->cmd_set_scissor(cb, 0, 1, &sc);
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_PRIMITIVES && hdr.size >= sizeof(VmiaGpuCmdDrawPrimitives) &&
-                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth) && cur_pso->rp)) && c->cmd_draw) {
+                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth || cur_pso->raster_discard) && cur_pso->rp)) && c->cmd_draw) {
                 if (shadow_cache) {
                     shadow_cache->checked_draws++;
                     vk_shadow_verify_set(shadow_cache, VMIA_VK_SET_VERTEX, &desc_dirty[VMIA_VK_SET_VERTEX],
@@ -7905,7 +7916,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 stat_draws++;
                 rp_draw_count++;
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_INDEXED && hdr.size >= sizeof(VmiaGpuCmdDrawIndexed) &&
-                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth) && cur_pso->rp)) && gctx && c->cmd_bind_ib && c->cmd_draw_indexed) {
+                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth || cur_pso->raster_discard) && cur_pso->rp)) && gctx && c->cmd_bind_ib && c->cmd_draw_indexed) {
                 VmiaGpuCmdDrawIndexed di;
                 memcpy(&di, p, sizeof(di));
                 VkGpuBuffer *ib = (VkGpuBuffer *)kernel_gpu_lookup(gctx, di.index_buffer, VMIA_GPU_OBJ_BUFFER);
@@ -8202,7 +8213,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             (unsigned long long)(ib ? ib->length : 0));
                 }
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_INDIRECT && hdr.size >= sizeof(VmiaGpuCmdDrawIndirect) &&
-                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth) && cur_pso->rp)) && gctx && c->cmd_draw_indirect) {
+                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth || cur_pso->raster_discard) && cur_pso->rp)) && gctx && c->cmd_draw_indirect) {
                 VmiaGpuCmdDrawIndirect di;
                 memcpy(&di, p, sizeof(di));
                 VkGpuBuffer *ind = (VkGpuBuffer *)kernel_gpu_lookup(gctx, di.indirect_buffer, VMIA_GPU_OBJ_BUFFER);
@@ -8359,7 +8370,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     rp_draw_count++;
                 }
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_INDEXED_INDIRECT && hdr.size >= sizeof(VmiaGpuCmdDrawIndexedIndirect) &&
-                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth) && cur_pso->rp)) && gctx && c->cmd_bind_ib && c->cmd_draw_indexed_indirect) {
+                       cb && in_rp && (cur_gfx || (cur_pso && cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth || cur_pso->raster_discard) && cur_pso->rp)) && gctx && c->cmd_bind_ib && c->cmd_draw_indexed_indirect) {
                 VmiaGpuCmdDrawIndexedIndirect dii;
                 memcpy(&dii, p, sizeof(dii));
                 VkGpuBuffer *ib = (VkGpuBuffer *)kernel_gpu_lookup(gctx, dii.index_buffer, VMIA_GPU_OBJ_BUFFER);
@@ -8567,7 +8578,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 cur_tess_scale = fs.scale;
             } else if ((hdr.op == VMIA_GPU_CMD_DRAW_PATCHES || hdr.op == VMIA_GPU_CMD_DRAW_INDEXED_PATCHES) &&
                        hdr.size >= sizeof(VmiaGpuCmdDrawPatches) && cb && in_rp && cur_pso &&
-                       cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth) && cur_pso->rp && c->cmd_draw) {
+                       cur_pso->vmod && (cur_pso->fmod || cur_pso->has_depth || cur_pso->raster_discard) && cur_pso->rp && c->cmd_draw) {
                 VmiaGpuCmdDrawPatches dp;
                 memcpy(&dp, p, sizeof(dp));
                 int is_indexed_cp = (hdr.op == VMIA_GPU_CMD_DRAW_INDEXED_PATCHES);

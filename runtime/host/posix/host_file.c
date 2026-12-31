@@ -23,6 +23,7 @@
 #include "ipc.h"
 #include "waiting_call.h"
 
+#include <assert.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -50,6 +51,7 @@ typedef struct {
     int fd;
     const void *owner;
     int (*read_owner)(const void *, int, KernelOwner *);
+    const HostFileGuard *guard; // its file system's (host_file_set_guard), or NULL
     KernelHostfs *hostfs; // a host directory's file: the hostfs over it (host_file_set_hostfs)
     // A pipe restored from a snapshot that recorded a guest inode owner.
     int has_pipe_owner;
@@ -116,9 +118,18 @@ static int64_t file_read(void *object, void *buffer, size_t length, unsigned ope
     return result;
 }
 
+static int64_t guarded_write(HostFile *file, const void *buffer, size_t length, int64_t offset);
+static int is_guarded(HostFile *file);
+
 static int64_t file_write(void *object, const void *buffer, size_t length, unsigned open_flags) {
     (void)open_flags;
     HostFile *file = object;
+    if (is_guarded(file)) {
+        block_begin(file);
+        int64_t written = guarded_write(file, buffer, length, -1);
+        block_end(file);
+        return written;
+    }
     // The caller's open file reference keeps a registered readiness source alive across the
     // host call. Check the first registration under the process lock.
     int registered = file->readiness.local != NULL;
@@ -170,6 +181,63 @@ static int file_kind(HostFile *file) {
     return kind;
 }
 
+// ---- Guarded files (HostFileGuard) ---------------------------------------------------------------
+
+// Guards by the owner of their files: a worker has one for each such mount.
+enum { GUARDS = 64 };
+static struct {
+    const void *owner;
+    const HostFileGuard *guard;
+} guards[GUARDS];
+
+void host_file_set_guard(const void *owner, const HostFileGuard *guard) {
+    size_t at = 0;
+    while (at < GUARDS && guards[at].owner && guards[at].owner != owner) ++at;
+    assert(at < GUARDS);
+    if (at < GUARDS) guards[at].owner = owner, guards[at].guard = guard;
+}
+
+static const HostFileGuard *guard_of(const void *owner) {
+    for (size_t at = 0; owner && at < GUARDS && guards[at].owner; ++at)
+        if (guards[at].owner == owner) return guards[at].guard;
+    return NULL;
+}
+
+// A regular file with a guard: a FIFO's write may wait, and changes no file.
+static int is_guarded(HostFile *file) { return file->guard && file_kind(file) == FILE_REGULAR; }
+
+// Writes at `offset`, or at the file's position (-1), which it moves then. The guard says where that
+// is, so that what it kept of the write is where the bytes go.
+static int64_t guarded_write(HostFile *file, const void *buffer, size_t length, int64_t offset) {
+    if (!length) return 0;
+    HostFileChange change = {.kind = HOST_FILE_WRITE, .fd = file->fd, .offset = offset, .length = length};
+    int error = file->guard->begin(file->guard->context, &change);
+    if (error) return error;
+    int64_t result = result_of(pwrite(file->fd, buffer, (size_t)change.length, (off_t)change.offset));
+    if (offset < 0 && result > 0 && lseek(file->fd, (off_t)(change.offset + result), SEEK_SET) < 0) result = result_of(-1);
+    file->guard->end(file->guard->context, &change, result);
+    if (change.synchronous && result > 0 && (error = file->guard->sync(file->guard->context, file->fd))) return error;
+    return result;
+}
+
+// Around a change of another kind: begin_change's 0 goes with one end_change.
+static int begin_change(const HostFile *file, HostFileChangeKind kind, int64_t offset, HostFileChange *change) {
+    *change = (HostFileChange){.kind = kind, .fd = file->fd, .offset = offset};
+    return file->guard ? file->guard->begin(file->guard->context, change) : 0;
+}
+
+static int end_change(const HostFile *file, const HostFileChange *change, int64_t result) {
+    if (file->guard) file->guard->end(file->guard->context, change, result);
+    return (int)result;
+}
+
+void host_file_note_mapping(const GuestFdResource *resource) {
+    if (!resource || resource->ops != &host_file_ops) return;
+    HostFileChange change;
+    if (is_guarded(resource->metadata) && !begin_change(resource->metadata, HOST_FILE_MAP, 0, &change))
+        end_change(resource->metadata, &change, 0);
+}
+
 #ifdef __linux__
 // KernelFileOps.copy_range: the host's kernel copies (and on a file system that can, shares the
 // blocks). What it will not copy between these two (other file systems, files it has no copy
@@ -185,6 +253,7 @@ static int64_t file_copy_range(void *object, int64_t *in_offset, void *out, int6
     return -LINUX_EXDEV;
 #else
     const HostFile *from = object, *to = out;
+    if (to->guard) return -LINUX_EXDEV; // core/ writes it, through the guard
     loff_t in_at = in_offset ? *in_offset : 0, out_at = out_offset ? *out_offset : 0;
     long copied = syscall(SYS_copy_file_range, from->fd, in_offset ? &in_at : NULL, to->fd, out_offset ? &out_at : NULL,
                           length, 0u);
@@ -240,6 +309,7 @@ static void file_unview(const unsigned char *view, size_t size) {
 }
 
 static int64_t file_pwrite(void *object, const void *buffer, size_t length, int64_t offset) {
+    if (is_guarded(object)) return guarded_write(object, buffer, length, offset);
     return result_of(pwrite(((HostFile *)object)->fd, buffer, length, (off_t)offset));
 }
 
@@ -250,7 +320,7 @@ static int file_write_held(void *object, const void *buffer, size_t length, int6
         return 1;
     }
     if (file_kind(file) != FILE_REGULAR) return 0;
-    *result = result_of(write(file->fd, buffer, length));
+    *result = file->guard ? guarded_write(file, buffer, length, -1) : result_of(write(file->fd, buffer, length));
     return 1;
 }
 
@@ -423,7 +493,11 @@ static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
 }
 
 static int file_ftruncate(void *object, int64_t length) {
-    return (int)result_of(ftruncate(((HostFile *)object)->fd, (off_t)length));
+    HostFile *file = object;
+    if (!is_guarded(file)) return (int)result_of(ftruncate(file->fd, (off_t)length));
+    HostFileChange change;
+    int error = begin_change(file, HOST_FILE_RESIZE, length, &change);
+    return error ? error : end_change(file, &change, result_of(ftruncate(file->fd, (off_t)length)));
 }
 
 // Terminal requests: Linux's own on a Linux host, where the argument layouts are the same. Other
@@ -1140,6 +1214,7 @@ static int file_stat(void *object, KernelStat *out) {
     } else {
         host_owner_apply_at(fd, ".", 0, out);
     }
+    if (file->guard) file->guard->stat(file->guard->context, out);
     return 0;
 }
 
@@ -1171,6 +1246,9 @@ static int reopen_file(void *object, uint64_t flags, GuestFdResource *out) {
     int pipe = file_is_anon_pipe(source);
     if (!pipe && (fstat(source->fd, &status) || !S_ISREG(status.st_mode))) return -LINUX_ENOSYS;
     if (flags & KOPEN_NOFOLLOW) return -LINUX_ELOOP;
+    // A guard hears of a truncation as of any other.
+    int truncates = source->guard && (flags & KOPEN_TRUNC);
+    if (truncates) flags &= ~(uint64_t)KOPEN_TRUNC;
     int fd = reopen_fd(source->fd, pipe ? flags : flags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL));
     if (fd < 0) return (int)result_of(-1);
     int error = host_file_open(fd, pipe ? NULL : source->owner, source->block, out);
@@ -1181,6 +1259,8 @@ static int reopen_file(void *object, uint64_t flags, GuestFdResource *out) {
         reopened->pipe_gid = source->pipe_gid;
         reopened->read_owner = source->read_owner;
         reopened->hostfs = source->hostfs;
+        if (truncates) error = file_ftruncate(reopened, 0);
+        if (error) out->close(*out);
     }
     return error;
 }
@@ -1254,12 +1334,18 @@ static int file_statfs(void *object, KernelStatfs *out) {
     struct statvfs host;
     if (fstatvfs(file->fd, &host)) return (int)result_of(-1);
     host_statfs_to_kernel(&host, out);
+    if (file->guard) file->guard->statfs(file->guard->context, out);
     return 0;
 }
 
 static int file_fsync(void *object, int data_only) {
     HostFile *file = object;
     block_begin(file);
+    if (file->guard) {
+        int error = file->guard->sync(file->guard->context, file->fd);
+        block_end(file);
+        return error;
+    }
 #if defined(__linux__)
     int result = data_only ? fdatasync(file->fd) : fsync(file->fd);
 #else
@@ -1273,10 +1359,18 @@ static int file_fsync(void *object, int data_only) {
 
 // An open file's mode and owner: as host_owner_chmod_at and host_owner_chown_at, whose chmod of "."
 // is the fchmod broker's for a caged worker (chmod_at).
-static int file_chmod(void *object, uint32_t mode) { return host_owner_chmod_at(((HostFile *)object)->fd, ".", 0, mode); }
+static int file_chmod(void *object, uint32_t mode) {
+    const HostFile *file = object;
+    HostFileChange change;
+    int error = begin_change(file, HOST_FILE_ATTRIBUTES, 0, &change);
+    return error ? error : end_change(file, &change, host_owner_chmod_at(file->fd, ".", 0, mode));
+}
 
 static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
-    return host_owner_chown_at(((HostFile *)object)->fd, ".", 0, uid, gid, mode);
+    const HostFile *file = object;
+    HostFileChange change;
+    int error = begin_change(file, HOST_FILE_ATTRIBUTES, 0, &change);
+    return error ? error : end_change(file, &change, host_owner_chown_at(file->fd, ".", 0, uid, gid, mode));
 }
 
 void host_times_from_kernel(const KernelTimespec times[2], struct timespec out[2]) {
@@ -1288,8 +1382,11 @@ void host_times_from_kernel(const KernelTimespec times[2], struct timespec out[2
 static int file_utimens(void *object, const KernelTimespec times[2]) {
     struct timespec host[2];
     host_times_from_kernel(times, host);
-    int fd = ((HostFile *)object)->fd;
-    return (int)result_of(futimens_broker ? futimens_broker(fd, host) : futimens(fd, host));
+    const HostFile *file = object;
+    HostFileChange change;
+    int error = begin_change(file, HOST_FILE_ATTRIBUTES, 0, &change);
+    if (error) return error;
+    return end_change(file, &change, result_of(futimens_broker ? futimens_broker(file->fd, host) : futimens(file->fd, host)));
 }
 
 // A lock that may wait: not begun when the calling thread can take a signal already, and ended by
@@ -1867,7 +1964,14 @@ static int64_t file_getxattr(void *obj, const char *name, void *out, size_t size
 
 static int64_t file_xattr(void *obj, KernelXattrOperation op, const char *name, void *value, size_t size,
                           unsigned flags) {
-    return host_file_fd_xattr(((const HostFile *)obj)->fd, op, name, value, size, flags);
+    const HostFile *file = obj;
+    HostFileChange change;
+    int changes = op == KXATTR_SET || op == KXATTR_REMOVE;
+    int error = changes ? begin_change(file, HOST_FILE_ATTRIBUTES, 0, &change) : 0;
+    if (error) return error;
+    int64_t result = host_file_fd_xattr(file->fd, op, name, value, size, flags);
+    if (changes) end_change(file, &change, result);
+    return result;
 }
 
 const KernelFileOps host_file_ops = {
@@ -1930,7 +2034,7 @@ int host_file_open(int fd, const void *owner, const KernelBlockHooks *block, Gue
         close(fd);
         return -LINUX_ENOMEM;
     }
-    *file = (HostFile){.fd = fd, .owner = owner, .block = block};
+    *file = (HostFile){.fd = fd, .owner = owner, .guard = guard_of(owner), .block = block};
     *out = (GuestFdResource){
         .handle = (uintptr_t)fd,
         .metadata = file,

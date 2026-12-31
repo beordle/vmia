@@ -86,6 +86,13 @@ typedef struct {
 // the host's functions are NULL where no broker serves them, and the loopback network and egress
 // where the instance has none.
 typedef struct Instance Instance;
+
+// What /dev/vmia (core/fs/vmia_ctl.h) and msync ask of a volume that is kept outside the instance.
+typedef struct {
+    void *context;
+    int (*status)(void *context, char *out, size_t capacity); // one line of KEY=VALUE, without its end
+    int (*commit)(void *context); // 0 once every change made before is kept, or a negative Linux errno
+} InstanceWorkspace;
 // vm.mmap_rnd_bits and vm.mmap_rnd_compat_bits (core/fs/procfs.c): the instance's policy, as
 // Linux's sysctls hold it, in the range Linux's configuration gives the guest's architecture
 // (CONFIG_ARCH_MMAP_RND_[COMPAT_]BITS_MIN and _MAX). Its minimum is what it reads before anyone
@@ -131,8 +138,8 @@ struct Instance {
     const struct HostSwap *swap;
     // Audio playback device (/dev/dsp, core/audio/dsp.h): NULL where the instance has none.
     struct KernelAudio *audio;
-    // Transactional cloud workspace (core/fs/cloudfs.h): NULL where none is attached.
-    struct KernelCloudFs *workspace;
+    // A volume whose contents are kept outside the instance (host/linux/cloudfs.h); .status NULL: none.
+    InstanceWorkspace workspace;
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
     KernelKmsg *kmsg;             // the kernel's log, /dev/kmsg's (core/fs/kmsg.h)

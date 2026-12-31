@@ -1,30 +1,20 @@
 // Unit tests for /dev/vmia guest-to-core extensible control device (core/fs/vmia_ctl.h).
 
-#include "core/fs/cloudfs.h"
 #include "core/fs/vmia_ctl.h"
 #include "core/instance/instance.h"
+#include "core/linux_errno.h"
 #include "check.h"
 
+#include <stdio.h>
 #include <string.h>
 
-typedef struct {
-    int commits;
-    uint64_t rev;
-} DummyTransport;
-
-static int dummy_blob_put(void *ctx, const char *key, const void *data, size_t len) {
-    (void)ctx; (void)key; (void)data; (void)len;
-    return 0;
+static int status(void *context, char *out, size_t capacity) {
+    return snprintf(out, capacity, "ws=demo rev=%d", *(int *)context);
 }
 
-static int dummy_manifest_commit(void *ctx, const char *ws_id, uint64_t base_rev, const char *lease,
-                                 const char *manifest_key, const char *memory_blob, uint64_t *out_new_rev) {
-    (void)ws_id; (void)base_rev; (void)lease; (void)manifest_key; (void)memory_blob;
-    DummyTransport *d = ctx;
-    d->commits++;
-    d->rev++;
-    *out_new_rev = d->rev;
-    return 0;
+static int commit(void *context) {
+    int *version = context;
+    return *version < 0 ? -LINUX_EIO : (++*version, 0);
 }
 
 static void run_cmd(Instance *inst, const char *cmd, char *out, size_t cap) {
@@ -57,28 +47,18 @@ int main(void) {
     run_cmd(&inst, "commit\n", buf, sizeof(buf));
     CHECK(strncmp(buf, "ERR ", 4) == 0);
 
-    // Attach a live KernelCloudFs workspace and trigger commit through /dev/vmia!
-    DummyTransport dt = {0, 0};
-    HostWorkspaceTransport trans = {
-        .ctx = &dt,
-        .blob_put = dummy_blob_put,
-        .manifest_commit = dummy_manifest_commit,
-    };
-    KernelCloudFs ws;
-    CHECK_EQ(kernel_cloudfs_init(&ws, "ws-demo", "lease-1", (const uint8_t *)"s", 1, 4096, NULL, &trans), 0);
-    CHECK_EQ(kernel_cloudfs_write(&ws, "/drive/hello.txt", 0, "hello", 5), 5);
-    inst.workspace = &ws;
-
+    int version = 0;
+    inst.workspace = (InstanceWorkspace){&version, status, commit};
     run_cmd(&inst, "status\n", buf, sizeof(buf));
-    CHECK(strstr(buf, "ws=ws-demo rev=0") != NULL);
-
+    CHECK(strstr(buf, "OK ws=demo rev=0 gpu=offline") != NULL);
     run_cmd(&inst, "commit\n", buf, sizeof(buf));
-    CHECK(strstr(buf, "OK ws=ws-demo rev=1") != NULL);
-    CHECK_EQ(dt.commits, 1);
+    CHECK(strcmp(buf, "OK ws=demo rev=1\n") == 0);
+    version = -1;
+    run_cmd(&inst, "commit\n", buf, sizeof(buf));
+    CHECK(strncmp(buf, "ERR commit failed", 17) == 0);
 
     run_cmd(&inst, "bogus\n", buf, sizeof(buf));
     CHECK(strncmp(buf, "ERR unknown command", 19) == 0);
 
-    kernel_cloudfs_destroy(&ws);
     return check_result();
 }
