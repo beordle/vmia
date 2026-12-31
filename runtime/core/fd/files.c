@@ -591,7 +591,7 @@ static int identify(Resolve *at) {
     if (at->policy == KERNEL_FS_CACHE_NONE || at->sub[0]) return 0;
     KernelStat status;
     if (at->mount->ops->stat(at->mount->fs, at->here.node, "", 1, &status)) return 0;
-    at->here.id = (KernelNodeId){status.dev, status.ino};
+    at->here.id = kernel_node_id(&status);
     at->here.has_id = 1;
     at->here.status = status;
     at->here.has_status = 1;
@@ -651,7 +651,7 @@ static int lookup_entry(Resolve *at, const char *name, KernelStat *out, ResolveL
                 }
             }
         }
-        *child = (ResolveLevel){.node = node, .owned = !entry, .dentry = entry, .id = {out->dev, out->ino}, .has_id = 1,
+        *child = (ResolveLevel){.node = node, .owned = !entry, .dentry = entry, .id = kernel_node_id(out), .has_id = 1,
                                 .has_status = 1, .status = *out};
         return 0;
     }
@@ -667,7 +667,7 @@ static int lookup_entry(Resolve *at, const char *name, KernelStat *out, ResolveL
         assert(error || !child || !is_dir(out));
         return error;
     }
-    *child = (ResolveLevel){.node = node, .owned = !entry, .dentry = entry, .id = {out->dev, out->ino},
+    *child = (ResolveLevel){.node = node, .owned = !entry, .dentry = entry, .id = kernel_node_id(out),
                             .has_id = 1, .has_status = 1, .status = *out};
     return 0;
 }
@@ -702,9 +702,10 @@ static int at_root(Resolve *at) {
     if (root->mount != at->mount) return 0;
     if (!at->sub[0] && at->here.node.handle == root->node.handle && at->here.node.aux == root->node.aux) return 1;
     KernelStat status;
-    return root->has_id && at->mount->ops->stat &&
-           !at->mount->ops->stat(at->mount->fs, at->here.node, at->sub, 1, &status) &&
-           status.dev == root->id.dev && status.ino == root->id.ino;
+    if (!root->has_id || !at->mount->ops->stat || at->mount->ops->stat(at->mount->fs, at->here.node, at->sub, 1, &status))
+        return 0;
+    KernelNodeId here = kernel_node_id(&status);
+    return here.dev == root->id.dev && here.ino == root->id.ino;
 }
 
 // "..": the directory above where the walk is. At the root it stays, but RESOLVE_BENEATH's scope
@@ -1211,7 +1212,7 @@ static void enter_scope(Resolve *at) {
     scope->has_id = at->here.has_id;
     scope->id = at->here.id;
     if (!scope->has_id && at->mount->ops->stat && !at->mount->ops->stat(at->mount->fs, at->here.node, "", 1, &status)) {
-        scope->id = (KernelNodeId){status.dev, status.ino};
+        scope->id = kernel_node_id(&status);
         scope->has_id = 1;
     }
     at->root = scope;
@@ -1398,7 +1399,7 @@ void kernel_path_changing(KernelPath *path, KernelChange *change) {
     KernelStat status;
     if (!path->has_id && mount && mount->ops->lookup && mount->ops->stat && !strchr(path->rest, '/') &&
         !mount->ops->stat(mount->fs, path->node, "", 1, &status)) {
-        path->id = (KernelNodeId){status.dev, status.ino};
+        path->id = kernel_node_id(&status);
         path->has_id = 1;
     }
     if (!mount || kernel_dcache_policy(mount, journal) != KERNEL_FS_CACHE_TRUST) return; // no other is used unasked
@@ -1520,7 +1521,7 @@ int kernel_files_set_root(KernelFiles *files, const KernelMount *mount, KernelOp
         kernel_opened_release(opened);
         return error ? error : -LINUX_ENOTDIR;
     }
-    root.id = (KernelNodeId){status.dev, status.ino};
+    root.id = kernel_node_id(&status);
     root.has_id = 1;
     GuestFileDescription *file = opened->existing ? opened->existing : guest_file_create(files->table, opened->resource);
     *opened = (KernelOpened){0};

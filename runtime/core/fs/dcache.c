@@ -377,7 +377,7 @@ static int holds(const KernelDentry *entry) {
     if (any_under_way(changes) || under_way(changes, KERNEL_CHANGE_NAME, entry->dir, entry->hash)) return 0;
     for (KernelChangeKind kind = KERNEL_CHANGE_NODE; kind <= KERNEL_CHANGE_FILE; ++kind) {
         if (under_way(changes, kind, entry->dir, 0)) return 0;
-        KernelNodeId file = {entry->status.dev, entry->status.ino};
+        KernelNodeId file = kernel_node_id(&entry->status);
         if (!entry->negative && under_way(changes, kind, file, 0)) return 0;
     }
     // The keys above were read before the journal is: a place may have passed from the change this was
@@ -569,7 +569,7 @@ static void apply(Graveyard *graves, uint64_t kind, KernelNodeId id, uint64_t ha
     for (KernelDentry *entry = cache.oldest, *newer; entry; entry = newer) {
         newer = entry->newer;
         int match = kind == EVENT_FLUSH || same_id(entry->dir, id) ||
-                    (!entry->negative && entry->status.dev == id.dev && entry->status.ino == id.ino);
+                    (!entry->negative && same_id(kernel_node_id(&entry->status), id));
         if (match) {
             count_node_gone(entry);
             bury(graves, entry);

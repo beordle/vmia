@@ -247,6 +247,13 @@ static const char *contents(const char *path) {
     return text;
 }
 
+// Who the cache knows `path` of the overlay as.
+static KernelNodeId id_of(const char *path) {
+    KernelStat status;
+    CHECK_EQ(kernel_overlayfs_ops.stat(&overlay, kernel_overlayfs_root(&overlay), path + 1, 1, &status), 0);
+    return kernel_node_id(&status);
+}
+
 static int exists(const char *path) {
     LinuxStatX86_64 status;
     return lstat_path(path, &status) == 0;
@@ -424,7 +431,7 @@ static void test_copy_up_under_way(void) {
     // The cache's entry goes, and the next walk's node is another than the working directory's.
     LinuxStatX86_64 status;
     CHECK_EQ(stat_path("/srv", &status), 0);
-    kernel_dcache_changed(&shared->dcache, NULL, (KernelNodeId){status.st_dev, status.st_ino}, "d");
+    kernel_dcache_changed(&shared->dcache, NULL, id_of("/srv"), "d");
     CHECK(exists("/srv/d/old"));
     CHECK(exists("old"));
     meanwhile = make_file_in_copied_directory;
@@ -546,7 +553,7 @@ static void test_without_a_walk(void) {
     CHECK_EQ(stat_path("/lib/e", &status), 0);
     CHECK_EQ(stat_path("/lib/e/late/x", &status), -LINUX_ENOENT);
     CHECK_EQ(stat_path("/lib/e", &status), 0);
-    KernelNodeId id = {status.st_dev, status.st_ino};
+    KernelNodeId id = id_of("/lib/e");
     const KernelMount *root = root_mount();
     KernelDentry *entry = kernel_dcache_find(root, KERNEL_FS_CACHE_TRUST, id, (KernelFsNode){0}, "late");
     CHECK(entry && kernel_dentry_negative(entry));
@@ -582,7 +589,7 @@ static void test_announced(void) {
     CHECK_EQ(stat_path("/lib/d", &dir), 0);
     CHECK_EQ(stat_path("/lib/d/old", &file), 0);
     CHECK_EQ(asked("/lib/d/old"), 0);
-    KernelNodeId dir_id = {dir.st_dev, dir.st_ino}, file_id = {file.st_dev, file.st_ino};
+    KernelNodeId dir_id = id_of("/lib/d"), file_id = id_of("/lib/d/old");
     const struct {
         KernelChangeKind kind;
         KernelNodeId id;
@@ -626,7 +633,7 @@ static void test_killed_while_changing(void) {
     KernelChange change;
     LinuxStatX86_64 dir;
     CHECK_EQ(stat_path("/lib/d", &dir), 0);
-    kernel_dcache_changing(&shared->dcache, KERNEL_CHANGE_NAME, (KernelNodeId){dir.st_dev, dir.st_ino}, "late", &change);
+    kernel_dcache_changing(&shared->dcache, KERNEL_CHANGE_NAME, id_of("/lib/d"), "late", &change);
     process.pid = mine;
     kernel_dcache_process_gone(&shared->dcache, 78); // another's end changes nothing
     CHECK(asked("/lib/d/late/x") != 0);
@@ -704,7 +711,7 @@ static void test_undone(void) {
     undone_mkdir = 1;
     CHECK_EQ(make_dir("/undone", 0755), -LINUX_ENOSPC);
     CHECK_EQ(stat_path("/", &status), 0);
-    CHECK(!kernel_dcache_find(root_mount(), KERNEL_FS_CACHE_TRUST, (KernelNodeId){status.st_dev, status.st_ino},
+    CHECK(!kernel_dcache_find(root_mount(), KERNEL_FS_CACHE_TRUST, id_of("/"),
                               (KernelFsNode){0}, "undone"));
     CHECK_EQ(stat_path("/undone/.", &status), -LINUX_ENOENT);
 }
@@ -754,6 +761,21 @@ static void test_equal_inodes(void) {
     CHECK(!exists("/twin1/f") && exists("/twin2/f"));
     CHECK_EQ(rename_at("/twin2/f", "/twin2/f", 0), 0);
     CHECK(exists("/twin2/f"));
+    // Neither has a name because the other has it, nor lacks it because the other does.
+    CHECK_EQ(make_dir("/twin1/only", 0755), 0);
+    CHECK_EQ(make_file("/twin1/only/f", "f"), 0);
+    CHECK(exists("/twin1/only/f"));
+    CHECK(!exists("/twin2/only/f"));
+    CHECK(exists("/twin1/only/f"));
+    uint64_t misses = stats().misses;
+    CHECK(exists("/twin1/only/f"));
+    CHECK_EQ(stats().misses, misses);
+    // ".." of the one does not end there because the other is the root.
+    CHECK_EQ(change_dir("/twin2"), 0);
+    CHECK_EQ(kernel_files_chroot_path(&files, "/twin1"), 0);
+    CHECK(exists("../twin1/only"));
+    CHECK_EQ(change_dir(".."), 0);
+    CHECK_EQ(kernel_files_chroot_path(&files, "."), 0);
 }
 
 // A change from a descriptor or the working directory is about its name only, whether it is made or

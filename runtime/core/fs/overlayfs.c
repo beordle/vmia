@@ -285,6 +285,12 @@ static uint64_t merged_ino(unsigned layer, uint64_t ino) {
     return (uint64_t)layer << 56 | (ino & ((UINT64_C(1) << 56) - 1));
 }
 
+// Who the directory is whose bottom layer is `layer`, where it is `ino` on `dev`: what
+// kernel_node_id makes of its stat (fill_stat).
+static KernelNodeId merged_id(const KernelOverlayFs *fs, unsigned layer, uint64_t dev, uint64_t ino) {
+    return kernel_node_id_on(fs->device, merged_ino(layer, ino), dev, ino);
+}
+
 // The locks of its directories: the instance's.
 static KernelDirLocks *locks_of(const KernelOverlayFs *fs) { return fs->locks ? fs->locks : kernel_dir_locks_current(); }
 
@@ -503,13 +509,12 @@ static int view_load(KernelOverlayFs *fs, OverlayNode *node, View *out) {
     return 0;
 }
 
-// Who a directory is, as the directory entry cache knows it (its stat's st_dev and st_ino).
+// Who a directory is, as the directory entry cache knows it.
 static KernelNodeId view_id(const KernelOverlayFs *fs, const View *view) {
-    return (KernelNodeId){fs->device, merged_ino(view->bottom, view->bottom_ino)};
+    return merged_id(fs, view->bottom, view->bottom_dev, view->bottom_ino);
 }
 
-// Whether two views are of one directory. Not by view_id: that has the inode of the bottom layer's
-// directory without its device, and a layer may lie on several, whose roots share one number.
+// Whether two views are of one directory. A layer may lie on several devices, whose roots share one number.
 static int same_directory(const View *left, const View *right) {
     return left->bottom == right->bottom && left->bottom_dev == right->bottom_dev &&
            left->bottom_ino == right->bottom_ino;
@@ -561,7 +566,7 @@ static void fill_stat(const KernelOverlayFs *fs, const Found *found, KernelStat 
 static KernelNodeId found_id(const KernelOverlayFs *fs, const Found *found) {
     KernelStat status;
     fill_stat(fs, found, &status);
-    return (KernelNodeId){status.dev, status.ino};
+    return kernel_node_id(&status);
 }
 
 // The layers below `layer` that `merge` holds.
@@ -947,7 +952,7 @@ static OverlayNode *node_from_found(KernelOverlayFs *fs, Found *found, const cha
     atomic_init(&node->generation, generation);
     atomic_init(&node->bottom, found->bottom);
     node->keeper = found->in.dev ? found->in
-                                 : (KernelNodeId){fs->device, merged_ino(found->bottom, found->bottom_ino)};
+                                 : merged_id(fs, found->bottom, found->bottom_dev, found->bottom_ino);
     atomic_init(&node->placed, found->in.dev ? found->losses : 0);
     node->owned = found->owned & found->merge;
     memcpy(node->layers, found->child, sizeof(node->layers));
@@ -1222,7 +1227,7 @@ typedef struct {
 } Emptying;
 
 static KernelNodeId alone_id(const KernelOverlayFs *fs, const KernelStat *at) {
-    return (KernelNodeId){fs->device, merged_ino(0, at->ino)};
+    return merged_id(fs, 0, at->dev, at->ino);
 }
 
 static void emptying_end(Emptying *emptying) {
@@ -1757,10 +1762,11 @@ static unsigned directory_flags(OverlayDir *dir) {
 
 static const KernelFileOps directory_ops;
 
-int kernel_overlayfs_directory_id(const GuestFdResource *file, KernelNodeId *out) {
+int kernel_overlayfs_directory_backing(const GuestFdResource *file, uint64_t *dev, uint64_t *ino) {
     if (!file || file->ops != &directory_ops) return 0;
     const OverlayDir *dir = file->metadata;
-    *out = (KernelNodeId){dir->status.backing_dev, dir->status.backing_ino};
+    *dev = dir->status.backing_dev;
+    *ino = dir->status.backing_ino;
     return 1;
 }
 

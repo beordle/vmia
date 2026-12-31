@@ -2281,9 +2281,8 @@ int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memory, cons
         uint32_t objtag_val = 26u; // VT_APFS
         if (cmn & (DARWIN_CMN_DEVID | DARWIN_CMN_FSID | DARWIN_CMN_OBJTAG)) {
             KernelStat st = {0};
-            KernelNodeId id;
-            if (kernel_overlayfs_directory_id(resource, &id)) st.dev = id.dev;
-            else if (kernel_file_stat(file, &st)) cmn &= ~(DARWIN_CMN_DEVID | DARWIN_CMN_FSID);
+            if (!kernel_overlayfs_directory_backing(resource, &st.dev, &st.ino) && kernel_file_stat(file, &st))
+                cmn &= ~(DARWIN_CMN_DEVID | DARWIN_CMN_FSID);
             dir_mount = darwin_file_mount(task->process->files, resource);
             if (!dir_mount && (!st.dev || (cmn & (DARWIN_CMN_FSID | DARWIN_CMN_OBJTAG)))) {
                 char path[DARWIN_PATH_MAX];
@@ -2631,9 +2630,9 @@ int darwin_fgetattrlist(KernelTask *task, const DarwinHost *darwin, const GuestM
     // queries for mutable fields (permissions, times, flags) still stat it.
     const uint32_t identity = DARWIN_CMN_DEVID | DARWIN_CMN_FSID | DARWIN_CMN_OBJTYPE | DARWIN_CMN_OBJID |
                               DARWIN_CMN_FILEID | DARWIN_CMN_NAME | DARWIN_CMN_FULLPATH | DARWIN_CMN_RETURNED_ATTRS;
-    KernelNodeId id;
-    if (!(cmn & ~identity) && kernel_overlayfs_directory_id(guest_file_resource(file), &id)) {
-        st = (KernelStat){.dev = id.dev, .ino = id.ino, .mode = KERNEL_S_IFDIR};
+    uint64_t backing_dev, backing_ino;
+    if (!(cmn & ~identity) && kernel_overlayfs_directory_backing(guest_file_resource(file), &backing_dev, &backing_ino)) {
+        st = (KernelStat){.dev = backing_dev, .ino = backing_ino, .mode = KERNEL_S_IFDIR};
     } else {
         error = kernel_file_stat(file, &st);
     }

@@ -474,6 +474,9 @@ The first public development line. Everything below is new to users of this repo
   that stands in it or has it open, also when another one has its name by then: files that the root
   underneath has there showed again. A path walk that met the removal could find them too
   (`runtime/refactor/63-overlay-objects.md`, section 6.1).
+- With `--upper`, two directories of the root that lie on two of the host's file systems and have one inode
+  number there, as the roots of two mounts often do, are no longer taken for each other: a file made in
+  one could be found in the other.
 - `open` with `O_CREAT` makes the file when another process removes it at that moment, where it could fail with
   `ENOENT` under `--upper`.
 - `link` of a name that does not exist fails with `ENOENT`, as on Linux, whatever is wrong with the new name, and

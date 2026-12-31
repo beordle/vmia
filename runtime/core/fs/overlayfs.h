@@ -149,8 +149,9 @@ int kernel_overlayfs_statfs_known(const KernelOverlayFs *fs, KernelStatfs *out);
 // The volume backing the root after the first successful lookup, or zero.
 uint64_t kernel_overlayfs_root_device(const KernelOverlayFs *fs);
 
-// The immutable backing identity of an open overlay directory, if it is one.
-int kernel_overlayfs_directory_id(const GuestFdResource *file, KernelNodeId *out);
+// Whether `file` is an open directory of an overlay, and where its bottom layer has it (st_dev, st_ino),
+// which never changes.
+int kernel_overlayfs_directory_backing(const GuestFdResource *file, uint64_t *dev, uint64_t *ino);
 // Whether directory `node` of overlay `fs` (a KernelFsOps instance) merges a lower layer's, and so
 // keeps its path for as long as it is there: such a directory cannot be renamed (EXDEV, as above).
 // A bind mount of it may be recorded by that path (core/fs/mount_space.h, kernel_mount_bind_record).
