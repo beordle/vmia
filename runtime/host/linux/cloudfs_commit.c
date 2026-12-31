@@ -86,7 +86,7 @@ struct CloudfsCommitter {
     CloudfsMetadata metadata;
     CloudfsObjects objects;
     CloudfsRemote remote;
-    char work[WORK_PATH];
+    char work[WORK_PATH + 8]; // and .new
     int lock, pack; // descriptors
     CloudfsTree tree; // as the last scan had it
     KnownFile *known;
@@ -137,7 +137,7 @@ static void boot_id(char out[40]) {
 }
 
 static int save_state(const struct CloudfsCommitter *own, const char *name, uint64_t pack, uint64_t log_position) {
-    char path[WORK_PATH + 16];
+    char path[WORK_PATH + 48];
     snprintf(path, sizeof(path), "%s/%s", own->work, name);
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) return failure();
@@ -154,7 +154,7 @@ static int save_state(const struct CloudfsCommitter *own, const char *name, uint
 
 // The state in `name`, when it goes with a version whose last pack is `pack`: 1 with it in `own`.
 static int load_state(struct CloudfsCommitter *own, const char *name, uint64_t pack, uint64_t *log_position) {
-    char path[WORK_PATH + 16], boot[40];
+    char path[WORK_PATH + 48], boot[40];
     snprintf(path, sizeof(path), "%s/%s", own->work, name);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
@@ -180,7 +180,7 @@ static int load_state(struct CloudfsCommitter *own, const char *name, uint64_t p
 }
 
 static void keep_state(const struct CloudfsCommitter *own) {
-    char from[WORK_PATH + 16], to[WORK_PATH + 16];
+    char from[WORK_PATH + 48], to[WORK_PATH + 48];
     snprintf(from, sizeof(from), "%s/state.new", own->work);
     snprintf(to, sizeof(to), "%s/state", own->work);
     if (rename(from, to)) return; // state.new says it as well (adopt)
@@ -687,7 +687,7 @@ static int remove_tree(int parent, const char *name) {
 // Takes the lock of working directory `path`, waiting `ms` for processes that are ending. Its descriptor,
 // or -1.
 static int lock_work(const char *path, int ms) {
-    char name[WORK_PATH + 16];
+    char name[WORK_PATH + 48];
     snprintf(name, sizeof(name), "%s/lock", path);
     int fd = open(name, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     for (int64_t until = now_ms() + ms; fd >= 0 && flock(fd, LOCK_EX | LOCK_NB);) {
@@ -736,7 +736,7 @@ static int make_work(const char *work) {
     static const char *const parts[] = {"", "/files", "/files/live", "/files/removed"};
     int error = 0;
     for (size_t i = 0; !error && i < sizeof(parts) / sizeof(parts[0]); ++i) {
-        char path[WORK_PATH + 32];
+        char path[WORK_PATH + 48];
         snprintf(path, sizeof(path), "%s%s", work, parts[i]);
         error = make_directory(path);
     }
@@ -751,7 +751,7 @@ static int open_directory(const char *path) {
 // The working directory's log and directories, in every process from here on.
 static int open_work(LinuxCloudfs *volume) {
     struct CloudfsCommitter *own = volume->committer;
-    char path[WORK_PATH + 32];
+    char path[WORK_PATH + 48];
     if (snprintf(volume->files, sizeof(volume->files), "%s/files", own->work) >= (int)sizeof(volume->files) ||
         snprintf(volume->live, sizeof(volume->live), "%s/live", volume->files) >= (int)sizeof(volume->live))
         return -LINUX_ENAMETOOLONG;
@@ -784,7 +784,7 @@ static int restore_work(LinuxCloudfs *volume, const char *work) {
     (void)remove_tree(AT_FDCWD, own->work);
     int error = make_work(own->work);
     if (!error && (own->lock = lock_work(own->work, 0)) < 0) error = -LINUX_EBUSY;
-    char path[WORK_PATH + 32];
+    char path[WORK_PATH + 48];
     snprintf(path, sizeof(path), "%s/files/live", own->work);
     int live = error ? error : open_directory(path);
     if (live < 0) return live;
@@ -813,7 +813,7 @@ static int restore_work(LinuxCloudfs *volume, const char *work) {
 
 static int open_session(LinuxCloudfs *volume, const char *store, const char **what) {
     struct CloudfsCommitter *own = volume->committer;
-    char parent[WORK_PATH], work[WORK_PATH], resolved[PATH_MAX];
+    char parent[PATH_MAX + 8], work[WORK_PATH], resolved[PATH_MAX];
     *what = "cannot open the store";
     int error = make_directory(store);
     if (!error && !realpath(store, resolved)) error = failure();
