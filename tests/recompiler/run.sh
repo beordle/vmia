@@ -193,6 +193,11 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
             # result nobody in handed_on names is a variable.
             grep -q '^ *uint64_t r_rax = rc_call(r_rdi, r_rdi, p_rsi, r_rdx_[0-9]*);$' "$dir/reading.c" && grep -A1 '= rc_call(r_rdi, r_rdi, p_rsi, ' "$dir/reading.c" | grep -q '^ *return r_rax;$' ||
                 { echo "recompiler: the reading form's call by address lacks its arguments or its result" >&2; exit 1; }
+            # handed_in stores its argument in its frame and gives the callee the address: the cell
+            # is an object of the frame (not where a register is saved), the store is written, and
+            # the register is given the address where it is put.
+            grep -q '^ *frame_16 = r_rsi;$' "$dir/reading.c" && grep -A1 '^ *uint64_t r_rdi_[0-9]* = addr(frame_16);$' "$dir/reading.c" | grep -q ' = f_[0-9a-f]*(r_rdi_[0-9]*);$' ||
+                { echo "recompiler: the reading form loses the store to the frame's cell whose address a callee is given, or the address" >&2; exit 1; }
             # relink_move's loop starts at its first instruction: what the loop starts with is an
             # argument (stack.c, loop_starts_with), in the signature and where it is called.
             grep -q '^void f_[0-9a-f]*(struct s[0-9]* \*r_rdi, [a-z_0-9]* r_rsi) {$' "$dir/reading.c" ||

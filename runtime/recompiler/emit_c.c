@@ -629,10 +629,15 @@ static IrValue written_as(const IrBlock *b, IrValue v) {
 // The writer whose variable the value of operation v is declared as, or RC_NO_VALUE: the value is
 // put into a register's variable that has no other writer, so the variable is the value's name
 // from where the value is computed, and the PUT is not written. (Not a value written where it is
-// used, and not one declared an address of another structure than the variable.)
+// used, not an address of the frame, and not one declared an address of another structure than the
+// variable.)
 static RcValue value_writer(const Ctx *c, IrValue v) {
     uint32_t put = c->web && c->value_put && v != IR_NONE ? c->value_put[c->values->ssa.base[c->bi] + v] : 0;
+    int64_t at;
     if (!put || c->web_copy[put - 1] != 2 || (c->folded && c->folded[v]) || pointer(c, v) != c->web_layout[c->web[put - 1]]) return RC_NO_VALUE;
+    // An address of the frame is no statement either: it is written where it is used, as the
+    // address it is, so the register it is put into is given it by the PUT.
+    if (frame_at(c, v, &at)) return RC_NO_VALUE;
     return put - 1;
 }
 // The name of the value of operation v, which is written as a statement.

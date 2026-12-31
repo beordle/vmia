@@ -191,6 +191,8 @@ static int frame(RcFrames *fr, size_t fi) {
     out->whole = 1;
     size_t site = 0, total = (size_t)ssa->base[f->nblocks] + ssa->ndefs;
     uint64_t *bits = calloc(total ? total : 1, sizeof *bits);
+    int64_t *given = NULL; // the addresses of the frame handed over in a register, where a block ends
+    size_t ngiven = 0, given_cap = 0;
     if (!bits) return -1;
     rc_stack_wants(s, fi, bits);
     // An address of the frame that the function goes on using without the analysis following it:
@@ -200,7 +202,7 @@ static int frame(RcFrames *fr, size_t fi) {
     {
         RcValue nops = ssa->base[f->nblocks];
         uint8_t *ever = calloc(nslots + ssa->ndefs + 1, 1), *lost = ever ? ever + nslots : NULL;
-        if (!ever) return free(bits), -1;
+        if (!ever) return free(given), free(bits), -1;
         for (size_t i = 0; i < f->nblocks; ++i)
             for (uint32_t k = 0; k < f->blocks[i]->nops; ++k) {
                 const IrOp *op = &f->blocks[i]->ops[k];
@@ -241,7 +243,7 @@ static int frame(RcFrames *fr, size_t fi) {
                 if (!rc_sp_frame(s, x)) continue;
                 if (access && n == 0) {
                     RcCell *c = cell(&cells, x.plus, bytes_of((IrType)(op->op == IR_STORE ? op->sty : op->ty)));
-                    if (!c) return free(bits), -1;
+                    if (!c) return free(given), free(bits), -1;
                     if (op->op != IR_STORE) c->loads++;
                     if (op->op != IR_LOAD) c->stores++;
                     // What is stored: what one register held at entry, or anything else.
@@ -272,24 +274,32 @@ static int frame(RcFrames *fr, size_t fi) {
         if (!rc_stack_leave(s, fi, i, &site, &leave)) continue;
         for (size_t q = 0; q < nslots; ++q) {
             RcValue w = st->pre[i * nslots + q];
-            if (w != RC_NO_VALUE && rc_sp_frame(s, st->of[w]) && rc_stack_hands(s, &leave, &fv->slots.slots[q])) escape(out, st->of[w].plus);
+            if (w == RC_NO_VALUE || !rc_sp_frame(s, st->of[w]) || !rc_stack_hands(s, &leave, &fv->slots.slots[q])) continue;
+            escape(out, st->of[w].plus);
+            if (ngiven == given_cap) {
+                size_t cap = given_cap ? 2 * given_cap : 8;
+                int64_t *p = realloc(given, cap * sizeof *p);
+                if (!p) return free(given), free(bits), -1;
+                given = p, given_cap = cap;
+            }
+            given[ngiven++] = st->of[w].plus;
         }
         int call = leave.call;
         uint32_t callee = leave.callee;
         // Arguments on the stack: above the return address the call pushed.
         if (!call || st->end[i].kind != RC_SP_PLUS) continue;
         RcCell *pushed = cell(&cells, st->end[i].plus, 8); // the return address: the callee's to load
-        if (!pushed) return free(bits), -1;
+        if (!pushed) return free(given), free(bits), -1;
         pushed->passed = 1;
         for (unsigned n = 0; callee != RC_NO_FUNC && n < 64; ++n) {
             if (!(s->funcs[callee].stack_takes >> n & 1)) continue;
             RcCell *c = cell(&cells, st->end[i].plus + 8 + 8 * (int64_t)n, 8);
-            if (!c) return free(bits), -1;
+            if (!c) return free(given), free(bits), -1;
             c->passed = 1;
         }
         if (callee == RC_NO_FUNC) { // marked once the cells are joined: remember where the bottom is
             RcCell *c = cell(&cells, st->end[i].plus + 8, 0);
-            if (!c) return free(bits), -1;
+            if (!c) return free(given), free(bits), -1;
             c->maybe_passed = 1;
         }
     }
@@ -298,7 +308,7 @@ static int frame(RcFrames *fr, size_t fi) {
     // them, and the run of cells from each upward may be arguments.
     size_t nbottoms = 0;
     int64_t *bottoms = malloc((out->ncells ? out->ncells : 1) * sizeof *bottoms);
-    if (!bottoms) return -1;
+    if (!bottoms) return free(given), -1;
     size_t kept = 0;
     for (size_t i = 0; i < out->ncells; ++i) {
         if (!out->cells[i].bytes) bottoms[nbottoms++] = out->cells[i].at;
@@ -326,13 +336,13 @@ static int frame(RcFrames *fr, size_t fi) {
         else c->kind = RC_CELL_LOCAL;
         if (c->kind != RC_CELL_SAVED) c->saved = UINT32_MAX;
     }
-    if (cells.failed) return -1;
+    if (cells.failed) return free(given), -1;
     // Which saved registers may be variables. First those whose every access is the whole cell,
     // with every load proven; then, of at most 64 of them, those never loaded twice in a row.
     size_t ncand = 0;
     uint8_t *cand = calloc(out->ncells ? out->ncells : 1, 1); // 1 + the cell's bit
     uint64_t *state = calloc(3 * (f->nblocks ? f->nblocks : 1), sizeof *state);
-    if (!cand || !state) return free(cand), free(state), -1;
+    if (!cand || !state) return free(given), free(cand), free(state), -1;
     for (size_t k = 0; k < out->ncells; ++k) {
         RcCell *c = &out->cells[k];
         // A saved register that an address which left below it reaches is followed too: `kept`.
@@ -377,9 +387,15 @@ static int frame(RcFrames *fr, size_t fi) {
     }
     for (size_t k = 0; k < out->ncells; ++k) {
         RcCell *c = &out->cells[k];
-        c->kept = cand[k] && !(bad >> (cand[k] - 1) & 1) && c->kind == RC_CELL_SAVED;
+        // A cell whose address is in a register handed to a callee or to the callers is an object
+        // they were given, whatever was stored there: not where a register is saved (an argument
+        // stored for a callee that is given its address is the register as entered too).
+        int pointed = 0;
+        for (size_t q = 0; q < ngiven; ++q) pointed |= given[q] >= c->at && given[q] < c->at + (int64_t)c->bytes;
+        c->kept = cand[k] && !(bad >> (cand[k] - 1) & 1) && c->kind == RC_CELL_SAVED && !pointed;
         c->variable = cand[k] && !(bad >> (cand[k] - 1) & 1) && rc_cell_private(out, c);
     }
+    free(given);
     free(cand);
     free(state);
     // Which cells are only where calls leave their return address.
