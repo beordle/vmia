@@ -6,7 +6,7 @@
 #   restore   what an instance leaves is there for the next, from the store alone
 #   kill      kill -9 of the whole instance loses no write while the machine stands, and what the store
 #             alone gives back is one moment, with every synced write
-#   takeover  an instance that opens the session stops the writes of the one that has it
+#   takeover  an instance that opens the session ends the one that has it
 #   outage    a store that fails holds fsync up, and loses nothing once it is back
 set -eu
 vmia=$1 guest=$2 store=$3/cloudfs-$4 case=$4
@@ -64,8 +64,7 @@ takeover)
     run files
     status=0
     wait $instance || status=$?
-    # The guest saw every write fail, and the instance says that not all it wrote is kept.
-    grep -q stopped "$store.out" || fail "the first instance: $(cat "$store.err")"
+    grep -q 'another instance has opened the session' "$store.err" || fail "the first instance: $(cat "$store.err")"
     [ $status = 125 ] || fail "the first instance ended with $status"
     ;;
 outage)

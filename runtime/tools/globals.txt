@@ -88,6 +88,7 @@ host/linux/broker.c stop_written instance  what the first process had written of
 host/linux/broker.c stop_host host  how the in-process broker stops its host process as a job
 host/linux/broker.c watch host  this process's connection to the instance's broker
 host/linux/cloudfs_commit.c volume_count instance  how many of volumes there are
+host/linux/cloudfs_commit.c end_the_instance instance  what linux_cloudfs_start was given
 host/linux/cloudfs_commit.c volumes instance  the cloudfs volumes that the broker commits, opened before its first guest process
 host/linux/cloudfs_mount.c lower host  dir_fs's operations as cloudfs wraps them, filled in once
 host/linux/cloudfs_mount.c operations host  the file system's operations, hostfs's with cloudfs's own, filled in once

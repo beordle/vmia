@@ -101,6 +101,7 @@ struct CloudfsCommitter {
 
 static LinuxCloudfs *volumes[VOLUMES];
 static size_t volume_count;
+static void (*end_the_instance)(void);
 
 static KnownFile *known_file(const struct CloudfsCommitter *own, uint64_t inode) {
     size_t low = 0, high = own->known_count;
@@ -530,13 +531,15 @@ static void say(const LinuxCloudfs *volume, const char *what, int error) {
             error ? strerror(-error) : "");
 }
 
-// The session is another's: for good. Nothing here ends the instance; its writes fail from here on.
+// The session is another's, for good. Writes fail from here on, and the instance ends: what runs in it might
+// go on without them, beside the one that has the session now.
 static void lose(LinuxCloudfs *volume) {
     cloudfs_lock(volume);
     atomic_store(&volume->shared->stopped, 1);
     cloudfs_unlock(volume);
     cloudfs_ring(&volume->shared->commits_done);
-    say(volume, "another instance has opened the session; this one writes nothing more", 0);
+    say(volume, "another instance has opened the session; this one ends", 0);
+    if (!atomic_load(&volume->committer->ending)) end_the_instance();
 }
 
 // Calls `attempt` until it is done, the session is another's (-LINUX_ESTALE), or the instance ends and the
@@ -642,7 +645,8 @@ static void *commit_thread(void *argument) {
     }
 }
 
-void linux_cloudfs_start(KernelProcessTable *processes) {
+void linux_cloudfs_start(KernelProcessTable *processes, void (*end)(void)) {
+    end_the_instance = end;
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
@@ -661,8 +665,8 @@ void linux_cloudfs_start(KernelProcessTable *processes) {
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
 }
 
-int linux_cloudfs_finish(void) {
-    int result = 0;
+CloudfsEnd linux_cloudfs_finish(void) {
+    CloudfsEnd result = CLOUDFS_KEPT;
     for (size_t i = 0; i < volume_count; ++i) {
         atomic_store(&volumes[i]->committer->ending, 1);
         cloudfs_ring(&volumes[i]->shared->bell);
@@ -673,7 +677,8 @@ int linux_cloudfs_finish(void) {
         pthread_join(volumes[i]->committer->commits, &ended);
         int error = (int)(intptr_t)ended;
         if (error && error != -LINUX_ESTALE) say(volumes[i], "the last changes are on this machine alone", error);
-        if (error) result = -1;
+        if (error == -LINUX_ESTALE) result = CLOUDFS_TAKEN_OVER;
+        else if (error && result == CLOUDFS_KEPT) result = CLOUDFS_LEFT_HERE;
         close(volumes[i]->committer->lock);
     }
     return result;

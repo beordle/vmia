@@ -1146,6 +1146,7 @@ include third_party/mbedtls/include
 core/fetch/url.c
 core/fetch/http.c
 core/fetch/tls.c
+core/fetch/session.c
 core/fetch/fetch.c
 core/snapshot/http_source.c
 third_party/mbedtls/library/aes.c

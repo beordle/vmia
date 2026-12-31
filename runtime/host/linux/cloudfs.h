@@ -45,11 +45,17 @@ InstanceWorkspace linux_cloudfs_workspace(LinuxCloudfs *volume);
 
 // ---- In the broker's process --------------------------------------------------------------------
 
-// Starts committing every volume that was opened, once the process has forked the first member.
-void linux_cloudfs_start(KernelProcessTable *processes);
-// Once every member has ended: commits what is left. 0, or -1 when some of it could not be, having said so
-// on standard error; it stays on this machine, for the next opening here.
-int linux_cloudfs_finish(void);
+// Starts committing every volume that was opened, once the process has forked the first member. `end`, called
+// from any thread, ends the instance: once another has opened one of its sessions.
+void linux_cloudfs_start(KernelProcessTable *processes, void (*end)(void));
+
+typedef enum {
+    CLOUDFS_KEPT,       // everything
+    CLOUDFS_LEFT_HERE,  // some of it is on this machine alone, for the next opening here
+    CLOUDFS_TAKEN_OVER, // another instance has opened a session: what was not committed is lost
+} CloudfsEnd;
+// Once every member has ended: commits what is left, and says on standard error what it could not.
+CloudfsEnd linux_cloudfs_finish(void);
 
 extern const DebugOptionInfo linux_cloudfs_debug_options[];
 

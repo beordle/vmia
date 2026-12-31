@@ -177,12 +177,12 @@ static void test_framing(void) {
     OK("HTTP/1.1 200 \r\nContent-Length: 1\r\n\r\nx", 200, "x");
     OK("HTTP/1.1 200\r\nContent-Length: 1\r\n\r\nx", 200, "x");
     OK("HTTP/1.1 200 Very \xc3\xa9 Good\r\nContent-Length: 1\r\n\r\nx", 200, "x"); // obs-text
-    // Not a success: the body is not delivered, the status and fields are there.
+    // Not a success: the body is delivered all the same, for who asked to say what it is of.
     const char *found = "HTTP/1.1 302 Found\r\nlocation:   /next  \r\nContent-Length: 4\r\n\r\nbody";
     Outcome moved = read_response(HTTP_FOR_GET, found, strlen(found), 0, 0, -1);
     CHECK_EQ(moved.status, 302);
     CHECK(!strcmp(moved.location, "/next"));
-    CHECK_EQ(moved.body.body_size, 0);
+    CHECK_EQ(moved.body.body_size, 4);
     outcome_free(&moved);
 }
 

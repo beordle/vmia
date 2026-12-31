@@ -180,18 +180,16 @@ static void check_records(void) {
     printf("%u\n", second);
 }
 
-static void own(void) {
+static _Noreturn void own(void) {
     int fd = open("own", O_RDWR | O_CREAT, 0600);
     CHECK(fd >= 0 && write(fd, "mine", 4) == 4 && !fsync(fd));
     puts("synced");
     fflush(stdout);
-    while (pwrite(fd, "mine", 4, 4) == 4) usleep(10000);
-    CHECK(errno == EIO && fsync(fd) && errno == EIO && ftruncate(fd, 0) && errno == EIO);
-    CHECK(open("other", O_WRONLY | O_CREAT, 0600) < 0 && errno == EIO && unlink("own") && errno == EIO);
-    CHECK(rename("own", "other") && errno == EIO && mkdir("d", 0700) && errno == EIO);
-    char four[4];
-    CHECK(pread(fd, four, 4, 0) == 4 && !memcmp(four, "mine", 4));
-    puts("stopped");
+    // Until the instance is ended under it, writes failing or not.
+    for (;;) {
+        if (pwrite(fd, "mine", 4, 4) != 4) CHECK(errno == EIO);
+        usleep(10000);
+    }
 }
 
 int main(int argc, char **argv) {
