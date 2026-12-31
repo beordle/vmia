@@ -3,6 +3,7 @@
 #include "core/fs/cloudfs/remote.h"
 #include "core/linux_errno.h"
 #include "core/util/sha256.h"
+#include "core/util/zstd_decompress.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -38,21 +39,37 @@ static int read_index(CloudfsRemote *remote, CloudfsPack *pack) {
     const CloudfsPackRef ref = pack->ref;
     char name[CLOUDFS_OBJECT_NAME];
     cloudfs_pack_name(name, remote->session, ref.id);
-    unsigned char trailer[CLOUDFS_PACK_TRAILER], digest[CLOUDFS_DIGEST_BYTES];
+    // The trailer and, mostly, the whole index with it.
+    enum { TAIL = 64 << 10, INDEX_MOST = 1 << 30 };
+    unsigned char digest[CLOUDFS_DIGEST_BYTES];
+    uint32_t index_size;
     uint64_t offset, size;
-    if (ref.size < sizeof(trailer)) return -LINUX_EIO;
+    if (ref.size < CLOUDFS_PACK_TRAILER) return -LINUX_EIO;
+    const size_t tail_size = ref.size < TAIL ? (size_t)ref.size : TAIL;
+    const uint64_t tail_at = ref.size - tail_size;
+    unsigned char *tail = malloc(tail_size), *rest = NULL, *index = NULL;
     const CloudfsObjects *objects = remote->objects;
-    int error = objects->get(objects->context, name, ref.size - sizeof(trailer), trailer, sizeof(trailer));
-    if (!error) error = cloudfs_trailer_get(trailer, ref.size, ref.digest, &offset, &size);
-    if (error) return error;
-    unsigned char *index = malloc((size_t)size + 1);
-    if (!index) return -LINUX_ENOMEM;
-    error = objects->get(objects->context, name, offset, index, (size_t)size);
-    if (!error) {
-        sha256(index, (size_t)size, digest);
-        error = memcmp(digest, ref.digest, sizeof(digest)) ? -LINUX_EIO : cloudfs_image_apply(&remote->image, index, (size_t)size);
+    int error = tail ? objects->get(objects->context, name, tail_at, tail, tail_size) : -LINUX_ENOMEM;
+    if (!error)
+        error = cloudfs_trailer_get(tail + tail_size - CLOUDFS_PACK_TRAILER, ref.size, ref.digest, &index_size, &offset, &size);
+    if (!error && (!index_size || index_size > INDEX_MOST || size > INDEX_MOST)) error = -LINUX_EIO;
+    const unsigned char *stored = NULL;
+    if (!error && offset >= tail_at) {
+        stored = tail + (offset - tail_at);
+    } else if (!error) {
+        stored = rest = malloc((size_t)size);
+        error = rest ? objects->get(objects->context, name, offset, rest, (size_t)size) : -LINUX_ENOMEM;
     }
+    if (!error) {
+        sha256(stored, (size_t)size, digest);
+        if (memcmp(digest, ref.digest, sizeof(digest))) error = -LINUX_EIO;
+    }
+    if (!error && !(index = malloc(index_size))) error = -LINUX_ENOMEM;
+    if (!error && kernel_zstd_decompress(stored, (size_t)size, index, index_size)) error = -LINUX_EIO;
+    if (!error) error = cloudfs_image_apply(&remote->image, index, index_size);
     free(index);
+    free(rest);
+    free(tail);
     return error;
 }
 
@@ -71,8 +88,6 @@ int cloudfs_remote_open(CloudfsRemote *remote, const CloudfsMetadata *metadata, 
     size_t first = image->pack_count;
     while (!error && first > 0 && !(image->packs[--first].ref.flags & CLOUDFS_PACK_CHECKPOINT)) {}
     for (size_t i = first; !error && i < image->pack_count; ++i) error = read_index(remote, &image->packs[i]);
-    // How much of a pack is blocks: all but its index, which is small beside them.
-    for (size_t i = 0; !error && i < image->pack_count; ++i) image->packs[i].blocks = image->packs[i].ref.size / CLOUDFS_BLOCK;
     if (!error) error = cloudfs_image_count(image);
     if (error) cloudfs_remote_close(remote);
     return error;
@@ -82,54 +97,85 @@ void cloudfs_remote_close(CloudfsRemote *remote) { cloudfs_image_free(&remote->i
 
 // ---- Reading -------------------------------------------------------------------------------------
 
-int cloudfs_remote_read(const CloudfsRemote *remote, const CloudfsFile *file, uint64_t first, size_t count,
-                        unsigned char *out) {
-    for (size_t done = 0; done < count;) {
-        uint64_t block = first + done;
-        unsigned char *to = out + done * CLOUDFS_BLOCK;
-        const CloudfsPlace *place = block < file->block_count ? &file->places[block] : NULL;
-        if (!place || !place->pack) {
-            memset(to, 0, CLOUDFS_BLOCK);
-            ++done;
-            continue;
+static int by_place(const void *a, const void *b) {
+    const CloudfsPlace *left = &((const CloudfsWanted *)a)->place, *right = &((const CloudfsWanted *)b)->place;
+    if (left->pack != right->pack) return left->pack < right->pack ? -1 : 1;
+    if (left->offset != right->offset) return left->offset < right->offset ? -1 : 1;
+    return left->slot < right->slot ? -1 : left->slot > right->slot;
+}
+
+static int same_frame(const CloudfsPlace *a, const CloudfsPlace *b) { return a->pack == b->pack && a->offset == b->offset; }
+
+int cloudfs_remote_read(const CloudfsRemote *remote, CloudfsWanted *wanted, size_t count,
+                        int (*each)(void *context, uint64_t tag, const unsigned char *block), void *context) {
+    // One request takes frames up to TOGETHER bytes, and what lies between two of them up to GAP.
+    enum { TOGETHER = 4 << 20, GAP = 64 << 10, FRAME_BYTES = CLOUDFS_FRAME_BLOCKS * CLOUDFS_BLOCK };
+    qsort(wanted, count, sizeof(*wanted), by_place);
+    unsigned char *frame = malloc(FRAME_BYTES), *stored = NULL;
+    size_t capacity = 0;
+    int error = frame ? 0 : -LINUX_ENOMEM;
+    for (size_t done = 0; !error && done < count;) {
+        const CloudfsPlace *first = &wanted[done].place;
+        uint64_t end = first->offset + first->size;
+        size_t last = done;
+        for (; last < count && wanted[last].place.pack == first->pack; ++last) {
+            const CloudfsPlace *place = &wanted[last].place;
+            if (place->offset > end + GAP || place->offset + place->size - first->offset > (uint64_t)TOGETHER + first->size) break;
+            if (place->offset + place->size > end) end = place->offset + place->size;
         }
-        size_t run = 1;
-        while (done + run < count && block + run < file->block_count && place[run].pack == place->pack &&
-               place[run].offset == place->offset + run * CLOUDFS_BLOCK)
-            ++run;
+        const size_t size = (size_t)(end - first->offset);
+        if (size > capacity) {
+            free(stored);
+            stored = malloc(size);
+            capacity = stored ? size : 0;
+            if (!stored) {
+                error = -LINUX_ENOMEM;
+                break;
+            }
+        }
         char name[CLOUDFS_OBJECT_NAME];
-        cloudfs_pack_name(name, remote->session, place->pack);
-        int error = remote->objects->get(remote->objects->context, name, place->offset, to, run * CLOUDFS_BLOCK);
-        if (error) return error;
-        for (size_t i = 0; i < run; ++i)
-            if (cloudfs_checksum(to + i * CLOUDFS_BLOCK, CLOUDFS_BLOCK) != place[i].checksum) return -LINUX_EIO;
-        done += run;
+        cloudfs_pack_name(name, remote->session, first->pack);
+        error = remote->objects->get(remote->objects->context, name, first->offset, stored, size);
+        size_t have = 0; // bytes of the frame that is open
+        for (size_t i = done; !error && i < last; ++i) {
+            const CloudfsPlace *place = &wanted[i].place;
+            if (i == done || !same_frame(place, &wanted[i - 1].place))
+                have = kernel_zstd_decompress_some(stored + (place->offset - first->offset), place->size, frame, FRAME_BYTES);
+            const unsigned char *block = frame + (size_t)place->slot * CLOUDFS_BLOCK;
+            if (have < ((size_t)place->slot + 1) * CLOUDFS_BLOCK || cloudfs_checksum(block, CLOUDFS_BLOCK) != place->checksum)
+                error = -LINUX_EIO;
+            else error = each(context, wanted[i].tag, block);
+        }
+        done = last;
     }
-    return 0;
+    free(stored);
+    free(frame);
+    return error;
 }
 
 // ---- Committing ----------------------------------------------------------------------------------
 
-// A pack as one object: the blocks, the index, the trailer.
+// A pack as one object: the frames, the index, the trailer.
 typedef struct {
-    const CloudfsSource *blocks;
-    const CloudfsIndex *index;
+    const CloudfsWriter *blocks;
+    unsigned char *index; // as it is stored
+    size_t index_size;
     unsigned char trailer[CLOUDFS_PACK_TRAILER];
 } PackSource;
 
 static int pack_read(void *context, uint64_t offset, void *buffer, size_t size) {
     const PackSource *pack = context;
     unsigned char *out = buffer;
-    const uint64_t blocks = pack->blocks->size, index = pack->index->size;
+    const uint64_t blocks = pack->blocks->size, index = pack->index_size;
     while (size) {
         size_t part;
         if (offset < blocks) {
             part = size < blocks - offset ? size : (size_t)(blocks - offset);
-            int error = pack->blocks->read(pack->blocks->context, offset, out, part);
+            int error = pack->blocks->spool->read(pack->blocks->spool->context, offset, out, part);
             if (error) return error;
         } else if (offset < blocks + index) {
             part = size < blocks + index - offset ? size : (size_t)(blocks + index - offset);
-            memcpy(out, pack->index->bytes + (offset - blocks), part);
+            memcpy(out, pack->index + (offset - blocks), part);
         } else {
             uint64_t at = offset - blocks - index;
             if (at >= sizeof(pack->trailer) || size > sizeof(pack->trailer) - at) return -LINUX_EINVAL;
@@ -140,6 +186,21 @@ static int pack_read(void *context, uint64_t offset, void *buffer, size_t size) 
         offset += part;
         size -= part;
     }
+    return 0;
+}
+
+// The object, and what the metadata engine keeps of it.
+static int pack_seal(PackSource *pack, const CloudfsIndex *index, CloudfsPackRef *ref) {
+    if (index->size > UINT32_MAX) return -LINUX_EFBIG;
+    size_t bound = zstd_encoder_bound(index->size);
+    ZstdEncoder *encoder = zstd_encoder_new();
+    pack->index = malloc(bound);
+    pack->index_size = encoder && pack->index ? zstd_encode(encoder, index->bytes, index->size, pack->index, bound) : 0;
+    zstd_encoder_free(encoder);
+    if (!pack->index_size) return -LINUX_ENOMEM;
+    cloudfs_trailer_put(pack->trailer, (uint32_t)index->size, pack->blocks->size, pack->index, pack->index_size, ref->digest);
+    ref->size = pack->blocks->size + pack->index_size + sizeof(pack->trailer);
+    ref->blocks = pack->blocks->blocks;
     return 0;
 }
 
@@ -157,18 +218,18 @@ static size_t last_checkpoint(const CloudfsImage *image) {
     return 0;
 }
 
-static int commit(CloudfsRemote *remote, const CloudfsSource *blocks, const CloudfsIndex *index, uint32_t flags,
+static int commit(CloudfsRemote *remote, const CloudfsWriter *blocks, const CloudfsIndex *index, uint32_t flags,
                   const uint64_t *removed, size_t removed_count, uint64_t log_position) {
     uint64_t id = cloudfs_remote_next_pack(remote);
-    PackSource pack = {.blocks = blocks, .index = index};
+    PackSource pack = {.blocks = blocks};
     CloudfsCommit change = {.term = remote->opening.term, .base_version = remote->version, .commit = id,
                             .log_position = log_position, .removed = removed, .removed_count = removed_count};
-    change.added = (CloudfsPackRef){.id = id, .size = blocks->size + index->size + sizeof(pack.trailer), .flags = flags};
-    cloudfs_trailer_put(pack.trailer, blocks->size, index->bytes, index->size, change.added.digest);
-    CloudfsSource object = {&pack, change.added.size, pack_read};
+    change.added = (CloudfsPackRef){.id = id, .flags = flags};
     char name[CLOUDFS_OBJECT_NAME];
     cloudfs_pack_name(name, remote->session, id);
-    int error = remote->objects->put(remote->objects->context, name, &object);
+    int error = pack_seal(&pack, index, &change.added);
+    if (!error) error = remote->objects->put(remote->objects->context, name, &(CloudfsSource){&pack, change.added.size, pack_read});
+    free(pack.index);
     uint64_t version = 0;
     if (!error) error = remote->metadata->commit(remote->metadata->context, remote->session, &change, &version);
     // Within a term the version is this owner's alone to change: another says someone else did.
@@ -190,7 +251,6 @@ static int commit(CloudfsRemote *remote, const CloudfsSource *blocks, const Clou
     // The version is made: what went wrong here is this process's memory alone, and it can go on
     // from no image. It gives the session up, as another opener would make it.
     if (error) return -LINUX_ESTALE;
-    image->packs[image->pack_count - 1].blocks = blocks->size / CLOUDFS_BLOCK;
     for (size_t i = 0; i < removed_count; ++i) {
         cloudfs_pack_name(name, remote->session, removed[i]);
         (void)remote->objects->remove(remote->objects->context, name); // or a later opener's sweep does
@@ -198,7 +258,7 @@ static int commit(CloudfsRemote *remote, const CloudfsSource *blocks, const Clou
     return 0;
 }
 
-int cloudfs_remote_commit(CloudfsRemote *remote, const CloudfsSource *blocks, const CloudfsIndex *index,
+int cloudfs_remote_commit(CloudfsRemote *remote, const CloudfsWriter *blocks, const CloudfsIndex *index,
                           uint64_t log_position) {
     const CloudfsImage *image = &remote->image;
     uint64_t *removed = malloc((image->pack_count + 1) * sizeof(*removed));
@@ -216,7 +276,7 @@ int cloudfs_remote_should_merge(const CloudfsRemote *remote) {
     const CloudfsImage *image = &remote->image;
     uint64_t blocks = 0, live = 0;
     for (size_t i = 0; i < image->pack_count; ++i) {
-        blocks += image->packs[i].blocks;
+        blocks += image->packs[i].ref.blocks;
         live += image->packs[i].live;
     }
     enum { FEW_BLOCKS = 1024 }; // 4 MiB of dead blocks are not worth a commit
@@ -224,47 +284,13 @@ int cloudfs_remote_should_merge(const CloudfsRemote *remote) {
 }
 
 typedef struct {
-    const CloudfsRemote *remote;
-    CloudfsPlace *places; // of the merged pack's blocks, where they are now
-    size_t count, capacity;
-} MergeSource;
+    CloudfsWriter writer;
+    CloudfsPlace *places; // of the merged blocks in the new pack, by their tags
+} Merge;
 
-static int merge_read(void *context, uint64_t offset, void *buffer, size_t size) {
-    const MergeSource *merge = context;
-    unsigned char *out = buffer;
-    while (size) {
-        // As a file whose places these are, of which a store may ask any part.
-        const CloudfsFile file = {.places = merge->places, .block_count = merge->count};
-        uint64_t block = offset / CLOUDFS_BLOCK;
-        size_t skip = (size_t)(offset % CLOUDFS_BLOCK), part;
-        int error;
-        if (!skip && size >= CLOUDFS_BLOCK) {
-            part = size / CLOUDFS_BLOCK * CLOUDFS_BLOCK;
-            error = cloudfs_remote_read(merge->remote, &file, block, part / CLOUDFS_BLOCK, out);
-        } else {
-            unsigned char whole[CLOUDFS_BLOCK];
-            part = CLOUDFS_BLOCK - skip < size ? CLOUDFS_BLOCK - skip : size;
-            error = cloudfs_remote_read(merge->remote, &file, block, 1, whole);
-            if (!error) memcpy(out, whole + skip, part);
-        }
-        if (error) return error;
-        out += part;
-        offset += part;
-        size -= part;
-    }
-    return 0;
-}
-
-static int merge_add(MergeSource *merge, const CloudfsPlace *place) {
-    if (merge->count == merge->capacity) {
-        size_t larger = merge->capacity ? merge->capacity * 2 : 256;
-        CloudfsPlace *places = realloc(merge->places, larger * sizeof(*places));
-        if (!places) return -LINUX_ENOMEM;
-        merge->places = places;
-        merge->capacity = larger;
-    }
-    merge->places[merge->count++] = *place;
-    return 0;
+static int merge_one(void *context, uint64_t tag, const unsigned char *block) {
+    Merge *merge = context;
+    return cloudfs_writer_add(&merge->writer, block, cloudfs_checksum(block, CLOUDFS_BLOCK), &merge->places[tag]);
 }
 
 static int by_live(const void *a, const void *b) {
@@ -278,47 +304,62 @@ static int is_victim(const uint64_t *victims, size_t count, uint64_t id) {
     return 0;
 }
 
-int cloudfs_remote_merge(CloudfsRemote *remote) {
-    CloudfsImage *image = &remote->image;
-    size_t packs = image->pack_count, victims = 0;
+// Which packs a merge does away with: the smallest until few are left, and every one that is mostly dead.
+static int choose_victims(const CloudfsImage *image, uint64_t *ids, size_t *count) {
+    const size_t packs = image->pack_count;
     CloudfsPack **order = malloc((packs + 1) * sizeof(*order));
-    uint64_t *ids = malloc((packs + 1) * sizeof(*ids));
-    MergeSource merge = {.remote = remote};
+    if (!order) return -LINUX_ENOMEM;
+    for (size_t i = 0; i < packs; ++i) order[i] = &image->packs[i];
+    qsort(order, packs, sizeof(*order), by_live);
+    for (size_t i = 0; i < packs; ++i)
+        if ((packs > CLOUDFS_PACKS_MOST && i < packs - CLOUDFS_PACKS_AFTER_MERGE) ||
+            order[i]->live < order[i]->ref.blocks / 2 || !order[i]->live)
+            ids[(*count)++] = order[i]->ref.id;
+    free(order);
+    return 0;
+}
+
+int cloudfs_remote_merge(CloudfsRemote *remote, const CloudfsSpool *spool) {
+    const CloudfsImage *image = &remote->image;
+    const uint64_t id = cloudfs_remote_next_pack(remote);
+    size_t victims = 0, moved = 0, next = 0;
+    uint64_t *ids = malloc((image->pack_count + 1) * sizeof(*ids));
+    int error = ids ? choose_victims(image, ids, &victims) : -LINUX_ENOMEM;
+    for (size_t i = 0; !error && i < image->pack_count; ++i)
+        if (is_victim(ids, victims, image->packs[i].ref.id)) moved += (size_t)image->packs[i].live;
+    Merge merge = {.places = malloc((moved + 1) * sizeof(*merge.places))};
+    CloudfsWanted *wanted = malloc((moved + 1) * sizeof(*wanted));
     CloudfsIndex index = {0};
-    int error = order && ids ? 0 : -LINUX_ENOMEM;
+    cloudfs_writer_begin(&merge.writer, spool, id);
+    if (!error && (!merge.places || !wanted)) error = -LINUX_ENOMEM;
+    // The blocks that move, tagged by their order in the files: the order the index has them in, below.
+    for (size_t f = 0; !error && f < image->file_count; ++f)
+        for (uint64_t block = 0; block < image->files[f].block_count; ++block) {
+            const CloudfsPlace *place = &image->files[f].places[block];
+            if (place->pack && is_victim(ids, victims, place->pack)) wanted[next] = (CloudfsWanted){*place, next}, ++next;
+        }
+    if (!error) error = cloudfs_remote_read(remote, wanted, next, merge_one, &merge);
+    if (!error) error = cloudfs_writer_end(&merge.writer);
     if (!error) {
-        for (size_t i = 0; i < packs; ++i) order[i] = &image->packs[i];
-        qsort(order, packs, sizeof(*order), by_live);
-        // The smallest until few are left, and every one that is mostly dead.
-        for (size_t i = 0; i < packs; ++i)
-            if ((packs > CLOUDFS_PACKS_MOST && i < packs - CLOUDFS_PACKS_AFTER_MERGE) ||
-                order[i]->live < order[i]->blocks / 2 || !order[i]->live)
-                ids[victims++] = order[i]->ref.id;
-        uint64_t id = cloudfs_remote_next_pack(remote);
+        next = 0;
         cloudfs_index_begin(&index, id, CLOUDFS_PACK_CHECKPOINT, image->next_file);
-        for (size_t f = 0; !error && f < image->file_count; ++f) {
+        for (size_t f = 0; f < image->file_count; ++f) {
             const CloudfsFile *file = &image->files[f];
             cloudfs_index_file(&index, file);
-            for (uint64_t block = 0; !error && block < file->block_count; ++block) {
-                CloudfsPlace place = file->places[block];
-                if (!place.pack) continue;
-                if (is_victim(ids, victims, place.pack)) {
-                    error = merge_add(&merge, &place);
-                    place.pack = id;
-                    place.offset = (uint64_t)(merge.count - 1) * CLOUDFS_BLOCK;
-                }
-                cloudfs_index_block(&index, block, &place);
+            for (uint64_t block = 0; block < file->block_count; ++block) {
+                const CloudfsPlace *place = &file->places[block];
+                if (place->pack) cloudfs_index_block(&index, block, is_victim(ids, victims, place->pack) ? &merge.places[next++] : place);
             }
         }
         cloudfs_index_names(&index, image->names, image->name_count);
-        if (!error) error = cloudfs_index_end(&index);
+        error = cloudfs_index_end(&index, merge.writer.frames, merge.writer.frame_count);
     }
-    const CloudfsSource blocks = {&merge, (uint64_t)merge.count * CLOUDFS_BLOCK, merge_read};
     if (!error)
-        error = commit(remote, &blocks, &index, CLOUDFS_PACK_CHECKPOINT, ids, victims, remote->opening.log_position);
+        error = commit(remote, &merge.writer, &index, CLOUDFS_PACK_CHECKPOINT, ids, victims, remote->opening.log_position);
     cloudfs_index_free(&index);
+    cloudfs_writer_free(&merge.writer);
+    free(wanted);
     free(merge.places);
-    free(order);
     free(ids);
     return error;
 }

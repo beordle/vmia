@@ -209,24 +209,52 @@ int cloudfs_tree_open(int root, const CloudfsEntry *entry) {
 
 // ---- Making --------------------------------------------------------------------------------------
 
-static int restore_bytes(const CloudfsRemote *remote, const CloudfsFile *file, int fd) {
-    enum { RUN = 64 };
-    unsigned char *bytes = malloc((size_t)RUN * CLOUDFS_BLOCK);
-    int error = bytes ? 0 : -LINUX_ENOMEM;
-    for (uint64_t block = 0; !error && block < file->block_count;) {
-        if (!file->places[block].pack) { // stays a hole
-            ++block;
-            continue;
-        }
-        size_t run = 1;
-        while (run < RUN && block + run < file->block_count && file->places[block + run].pack) ++run;
-        error = cloudfs_remote_read(remote, file, block, run, bytes);
-        if (!error && pwrite(fd, bytes, run * CLOUDFS_BLOCK, (off_t)(block * CLOUDFS_BLOCK)) != (ssize_t)(run * CLOUDFS_BLOCK))
-            error = errno ? failure() : -LINUX_ENOSPC;
-        block += run;
+// What puts the version's blocks into the files that were made for them.
+typedef struct {
+    const CloudfsImage *image;
+    int root;
+    const char **names; // of each file
+    size_t file;        // that is open as `fd`, when that is not negative
+    int fd;
+} Filling;
+
+// A tag is a block of a file: files are fewer than 2^24 (the names of one index), blocks than 2^40.
+enum { TAG_BLOCK_BITS = 40 };
+
+static int fill_one(void *context, uint64_t tag, const unsigned char *block) {
+    Filling *filling = context;
+    size_t file = (size_t)(tag >> TAG_BLOCK_BITS);
+    if (filling->fd < 0 || file != filling->file) {
+        if (filling->fd >= 0) close(filling->fd);
+        filling->file = file;
+        filling->fd = openat(filling->root, filling->names[file], O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (filling->fd < 0) return failure();
     }
-    if (!error && ftruncate(fd, (off_t)file->size)) error = failure();
-    free(bytes);
+    // No further than the file goes.
+    uint64_t at = (tag & ((UINT64_C(1) << TAG_BLOCK_BITS) - 1)) * CLOUDFS_BLOCK, left = filling->image->files[file].size - at;
+    size_t size = left < CLOUDFS_BLOCK ? (size_t)left : CLOUDFS_BLOCK;
+    errno = ENOSPC;
+    return pwrite(filling->fd, block, size, (off_t)at) == (ssize_t)size ? 0 : failure();
+}
+
+// Holes stay holes.
+static int fill(const CloudfsRemote *remote, int root, const char **names) {
+    const CloudfsImage *image = &remote->image;
+    size_t count = 0, next = 0;
+    for (size_t i = 0; i < image->pack_count; ++i) count += (size_t)image->packs[i].live;
+    CloudfsWanted *wanted = malloc((count + 1) * sizeof(*wanted));
+    if (!wanted) return -LINUX_ENOMEM;
+    int error = 0;
+    for (size_t i = 0; !error && i < image->file_count; ++i) {
+        const CloudfsFile *file = &image->files[i];
+        if (i >> (64 - TAG_BLOCK_BITS) || file->block_count >> TAG_BLOCK_BITS) error = -LINUX_EFBIG;
+        for (uint64_t block = 0; !error && S_ISREG(file->mode) && names[i] && block < file->block_count; ++block)
+            if (file->places[block].pack) wanted[next++] = (CloudfsWanted){file->places[block], (uint64_t)i << TAG_BLOCK_BITS | block};
+    }
+    Filling filling = {.image = image, .root = root, .names = names, .fd = -1};
+    if (!error) error = cloudfs_remote_read(remote, wanted, next, fill_one, &filling);
+    if (filling.fd >= 0) close(filling.fd);
+    free(wanted);
     return error;
 }
 
@@ -255,13 +283,13 @@ static int finish(int root, const char *path, const CloudfsFile *file) {
     return error;
 }
 
-static int make(const CloudfsRemote *remote, int root, const char *path, const CloudfsFile *file) {
+static int make(int root, const char *path, const CloudfsFile *file) {
     if (S_ISDIR(file->mode)) return *path && mkdirat(root, path, 0700) ? failure() : 0;
     if (S_ISLNK(file->mode)) return symlinkat(file->target ? file->target : "", root, path) ? failure() : 0;
     if (!S_ISREG(file->mode)) return mknodat(root, path, (file->mode & S_IFMT) | 0600, 0) ? failure() : 0;
     int fd = openat(root, path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) return failure();
-    int error = restore_bytes(remote, file, fd);
+    int error = ftruncate(fd, (off_t)file->size) ? failure() : 0;
     close(fd);
     return error;
 }
@@ -278,10 +306,11 @@ int cloudfs_tree_restore(const CloudfsRemote *remote, int root) {
         if (*made) {
             if (linkat(root, *made, root, name->path, 0)) error = failure();
         } else {
-            error = make(remote, root, name->path, file);
+            error = make(root, name->path, file);
             *made = name->path;
         }
     }
+    if (!error) error = fill(remote, root, first);
     // From the last to the first: a directory after what is in it.
     for (size_t i = image->name_count; !error && i-- > 0;) {
         const CloudfsFile *file = cloudfs_image_file(image, image->names[i].file);

@@ -88,6 +88,7 @@ struct CloudfsCommitter {
     CloudfsRemote remote;
     char work[WORK_PATH + 8]; // and .new
     int lock, pack; // descriptors
+    CloudfsSpool spool; // `pack`, as what a commit's blocks are made in
     CloudfsTree tree; // as the last scan had it
     KnownFile *known;
     size_t known_count;
@@ -332,7 +333,7 @@ static void *count_thread(void *argument) {
 
 typedef struct {
     CloudfsIndex index;
-    uint64_t blocks;      // in the pack
+    CloudfsWriter blocks; // in own->spool
     uint64_t position;    // of the log
     uint64_t next_file;
     int has_changes;
@@ -399,12 +400,7 @@ static int cut_file(struct CloudfsCommitter *own, Cut *cut, const CloudfsEntry *
         if (!cloudfs_block_empty(bytes)) {
             uint64_t checksum = cloudfs_checksum(bytes, CLOUDFS_BLOCK);
             if (was->pack && was->checksum == checksum) continue;
-            place = (CloudfsPlace){cloudfs_remote_next_pack(&own->remote), cut->blocks * CLOUDFS_BLOCK, checksum};
-            if (pwrite(own->pack, bytes, CLOUDFS_BLOCK, (off_t)place.offset) != CLOUDFS_BLOCK) {
-                error = -LINUX_ENOSPC;
-                break;
-            }
-            ++cut->blocks;
+            if ((error = cloudfs_writer_add(&cut->blocks, bytes, checksum, &place))) break;
         } else if (!was->pack) {
             continue;
         }
@@ -449,6 +445,7 @@ static int make_cut(struct CloudfsCommitter *own, Cut *cut, Dirty *dirty) {
     LinuxCloudfs *volume = own->volume;
     CloudfsShared *shared = volume->shared;
     *cut = (Cut){.next_file = own->remote.image.next_file};
+    cloudfs_writer_begin(&cut->blocks, &own->spool, cloudfs_remote_next_pack(&own->remote));
     int error = volume->log.cut(volume->log.context, &cut->position);
     if (!error)
         error = volume->log.replay(volume->log.context, own->remote.opening.log_position, replay_one, &(Replay){own, dirty});
@@ -486,7 +483,8 @@ static int make_cut(struct CloudfsCommitter *own, Cut *cut, Dirty *dirty) {
         cut->has_changes = 1;
     }
     cloudfs_index_set_next_file(&cut->index, cut->next_file);
-    if (!error) error = cloudfs_index_end(&cut->index);
+    if (!error) error = cloudfs_writer_end(&cut->blocks);
+    if (!error) error = cloudfs_index_end(&cut->index, cut->blocks.frames, cut->blocks.frame_count);
     free(done);
     free(now);
     free(reader);
@@ -498,7 +496,23 @@ static int make_cut(struct CloudfsCommitter *own, Cut *cut, Dirty *dirty) {
     return error;
 }
 
-static int pack_blocks(void *context, uint64_t offset, void *buffer, size_t size) {
+static void cut_free(Cut *cut) {
+    cloudfs_index_free(&cut->index);
+    cloudfs_writer_free(&cut->blocks);
+}
+
+static int spool_write(void *context, uint64_t offset, const void *data, size_t size) {
+    const struct CloudfsCommitter *own = context;
+    for (size_t done = 0; done < size;) {
+        ssize_t count = pwrite(own->pack, (const char *)data + done, size - done, (off_t)(offset + done));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return count ? failure() : -LINUX_ENOSPC;
+        done += (size_t)count;
+    }
+    return 0;
+}
+
+static int spool_read(void *context, uint64_t offset, void *buffer, size_t size) {
     const struct CloudfsCommitter *own = context;
     for (size_t done = 0; done < size;) {
         ssize_t count = pread(own->pack, (char *)buffer + done, size - done, (off_t)(offset + done));
@@ -554,7 +568,7 @@ static int try_cut(struct CloudfsCommitter *own, void *argument) {
     cloudfs_unlock(own->volume);
     dirty_free(&dirty);
     if (error) {
-        cloudfs_index_free(&cut->index);
+        cut_free(cut);
         own->scan_names = 1; // what it knew of the files may be half changed
     }
     return error;
@@ -562,15 +576,14 @@ static int try_cut(struct CloudfsCommitter *own, void *argument) {
 
 static int try_commit(struct CloudfsCommitter *own, void *argument) {
     const Cut *cut = argument;
-    const CloudfsSource blocks = {own, cut->blocks * CLOUDFS_BLOCK, pack_blocks};
     int error = save_state(own, "state.new", cloudfs_remote_next_pack(&own->remote), cut->position);
-    return error ? error : cloudfs_remote_commit(&own->remote, &blocks, &cut->index, cut->position);
+    return error ? error : cloudfs_remote_commit(&own->remote, &cut->blocks, &cut->index, cut->position);
 }
 
 static int try_merge(struct CloudfsCommitter *own, void *argument) {
     (void)argument;
     int error = save_state(own, "state.new", cloudfs_remote_next_pack(&own->remote), own->remote.opening.log_position);
-    return error ? error : cloudfs_remote_merge(&own->remote);
+    return error ? error : cloudfs_remote_merge(&own->remote, &own->spool);
 }
 
 // Takes the version to what the files are now. 0 when it is there.
@@ -586,7 +599,7 @@ static int commit_files(struct CloudfsCommitter *own) {
             atomic_store(&volume->shared->version, own->remote.version);
         }
     }
-    cloudfs_index_free(&cut.index);
+    cut_free(&cut);
     if (ftruncate(own->pack, 0)) {} // its space, until the next
     if (error) return error;
     // Without a difference no version says how far it holds the log; it is as far all the same.
@@ -595,6 +608,7 @@ static int commit_files(struct CloudfsCommitter *own) {
     if (cloudfs_remote_should_merge(&own->remote) && !atomic_load(&own->ending)) {
         error = insist(own, try_merge, NULL);
         if (!error) keep_state(own);
+        if (ftruncate(own->pack, 0)) {}
         atomic_store(&volume->shared->version, own->remote.version);
     }
     return error;
@@ -878,13 +892,14 @@ LinuxCloudfs *linux_cloudfs_open(const char *store, uint64_t limit, char *messag
     volume->shared->limit = limit;
     volume->committer = own;
     own->volume = volume;
+    own->spool = (CloudfsSpool){own, spool_write, spool_read};
     const char *interval = debug_option("cloudfs-interval"), *what;
     own->interval = interval ? strtol(interval, NULL, 10) : INTERVAL_MS;
     if (own->interval < 1) own->interval = 1;
     int error = open_session(volume, store, &what);
     if (error) {
         snprintf(message, capacity, "%s in %s: %s", what, store,
-                 error == -LINUX_EPROTONOSUPPORT ? "a newer vmia wrote it" : strerror(-error));
+                 error == -LINUX_EPROTONOSUPPORT ? "a vmia of another version wrote it" : strerror(-error));
         return NULL;
     }
     volumes[volume_count++] = volume;

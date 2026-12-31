@@ -12,6 +12,7 @@ enum { INDEX_NAMES = 2 }; // an index's flags, beside CLOUDFS_PACK_CHECKPOINT
 
 // ---- Checksums -----------------------------------------------------------------------------------
 
+static uint32_t load32(const unsigned char *in);
 static uint64_t load64(const unsigned char *in);
 
 static uint64_t rotated(uint64_t value, unsigned by) { return value << by | value >> (64 - by); }
@@ -163,13 +164,17 @@ static void patch32(CloudfsIndex *index, size_t at, uint32_t value) {
     if (!index->error) store32(index->bytes + at, value);
 }
 
+// Where the header's fields are.
+enum { PACK_AT = 0, NEXT_FILE_AT = 8, FRAMES_AT = 16, FRAME_COUNT_AT = 24, FLAGS_AT = 28, FILE_COUNT_AT = 32, HEADER = 36 };
+enum { FRAME_ENTRY = 20, NO_FRAME = UINT32_MAX };
+
 void cloudfs_index_begin(CloudfsIndex *index, uint64_t pack, uint32_t flags, uint64_t next_file) {
+    unsigned char header[HEADER] = {0};
     *index = (CloudfsIndex){0};
-    put64(index, pack);
-    put64(index, next_file);
-    put32(index, flags);
-    index->file_count_at = index->size;
-    put32(index, 0);
+    store64(header + PACK_AT, pack);
+    store64(header + NEXT_FILE_AT, next_file);
+    store32(header + FLAGS_AT, flags);
+    put(index, header, sizeof(header));
 }
 
 static void end_file(CloudfsIndex *index) {
@@ -193,11 +198,30 @@ void cloudfs_index_file(CloudfsIndex *index, const CloudfsFile *file) {
     put32(index, 0);
 }
 
-// Runs: first block, pack, offset of the first in it, count, then a checksum each (none for a hole).
+// The number of `place`'s frame in the index's table of them.
+static uint32_t frame_of(CloudfsIndex *index, const CloudfsPlace *place) {
+    // Blocks of a file lie together mostly: one that is there already but further back is there twice.
+    enum { LOOK_BACK = 8 };
+    for (size_t i = index->frame_count; i-- > 0 && i + LOOK_BACK >= index->frame_count;)
+        if (index->frames[i].pack == place->pack && index->frames[i].offset == place->offset) return (uint32_t)i;
+    void *frames = index->frames;
+    int error = index->frame_count < NO_FRAME ? grow(&frames, &index->frame_capacity, index->frame_count, sizeof(*index->frames))
+                                              : -LINUX_EFBIG;
+    index->frames = frames;
+    if (error) {
+        index->error = error;
+        return NO_FRAME;
+    }
+    index->frames[index->frame_count] = (CloudfsFrame){place->pack, place->offset, place->size};
+    return (uint32_t)index->frame_count++;
+}
+
+// Runs: first block, frame, the first's slot in it, count, then a checksum each (none for a hole).
 void cloudfs_index_block(CloudfsIndex *index, uint64_t block, const CloudfsPlace *place) {
     int follows = index->run_blocks && index->run_blocks < UINT32_MAX && block == index->run_block + index->run_blocks &&
                   place->pack == index->run_first.pack &&
-                  (!place->pack || place->offset == index->run_first.offset + (uint64_t)index->run_blocks * CLOUDFS_BLOCK);
+                  (!place->pack || (place->offset == index->run_first.offset &&
+                                    place->slot == index->run_first.slot + index->run_blocks));
     if (!follows) {
         if (index->run_blocks) patch32(index, index->run_at, index->run_blocks);
         ++index->runs;
@@ -205,8 +229,8 @@ void cloudfs_index_block(CloudfsIndex *index, uint64_t block, const CloudfsPlace
         index->run_block = block;
         index->run_first = *place;
         put64(index, block);
-        put64(index, place->pack);
-        put64(index, place->pack ? place->offset : 0);
+        put32(index, place->pack ? frame_of(index, place) : NO_FRAME);
+        put32(index, place->pack ? place->slot : 0);
         index->run_at = index->size;
         put32(index, 0);
     }
@@ -217,7 +241,7 @@ void cloudfs_index_block(CloudfsIndex *index, uint64_t block, const CloudfsPlace
 void cloudfs_index_names(CloudfsIndex *index, const CloudfsName *names, size_t count) {
     end_file(index);
     if (count > UINT32_MAX) index->error = -LINUX_EFBIG;
-    if (!index->error) index->bytes[index->file_count_at - 4] |= INDEX_NAMES; // the flags' low byte
+    if (!index->error) index->bytes[FLAGS_AT] |= INDEX_NAMES; // the flags' low byte
     put32(index, (uint32_t)count);
     for (size_t i = 0; i < count; ++i) {
         put64(index, names[i].file);
@@ -226,17 +250,29 @@ void cloudfs_index_names(CloudfsIndex *index, const CloudfsName *names, size_t c
 }
 
 void cloudfs_index_set_next_file(CloudfsIndex *index, uint64_t next_file) {
-    if (!index->error) store64(index->bytes + 8, next_file);
+    if (!index->error) store64(index->bytes + NEXT_FILE_AT, next_file);
 }
 
-int cloudfs_index_end(CloudfsIndex *index) {
+int cloudfs_index_end(CloudfsIndex *index, const CloudfsFrame *own, size_t own_count) {
     end_file(index);
-    patch32(index, index->file_count_at, index->files);
+    patch32(index, FILE_COUNT_AT, index->files);
+    patch32(index, FRAME_COUNT_AT, (uint32_t)index->frame_count);
+    if (!index->error) store64(index->bytes + FRAMES_AT, index->size);
+    uint64_t pack = index->error ? 0 : load64(index->bytes + PACK_AT);
+    for (size_t i = 0; !index->error && i < index->frame_count; ++i) {
+        CloudfsFrame *frame = &index->frames[i];
+        if (frame->pack == pack && frame->offset >= own_count) index->error = -LINUX_EINVAL;
+        else if (frame->pack == pack) *frame = own[frame->offset];
+        put64(index, frame->pack);
+        put64(index, frame->offset);
+        put32(index, frame->size);
+    }
     return index->error;
 }
 
 void cloudfs_index_free(CloudfsIndex *index) {
     free(index->bytes);
+    free(index->frames);
     *index = (CloudfsIndex){0};
 }
 
@@ -295,7 +331,7 @@ static int resize(CloudfsFile *file, uint64_t blocks) {
     return 0;
 }
 
-static int apply_file(CloudfsImage *image, Reader *in) {
+static int apply_file(CloudfsImage *image, Reader *in, const CloudfsFrame *frames, uint32_t frame_count) {
     CloudfsFile read = {.id = take64(in)};
     read.mode = take32(in);
     read.size = take64(in);
@@ -333,18 +369,39 @@ static int apply_file(CloudfsImage *image, Reader *in) {
     uint64_t blocks = file->size / CLOUDFS_BLOCK + (file->size % CLOUDFS_BLOCK != 0);
     if (blocks < file->block_count) file->block_count = blocks;
     while (runs--) {
-        uint64_t first = take64(in), pack = take64(in), offset = take64(in);
-        uint32_t count = take32(in);
-        const unsigned char *checksums = pack ? take(in, (size_t)count * 8) : NULL;
-        if (in->bad || first > blocks || count > blocks - first) return -LINUX_EIO;
-        const CloudfsPack *of = pack ? cloudfs_image_pack(image, pack) : NULL;
-        // A pack that is gone held only blocks that later indexes replace (cloudfs_image_count sees to it).
-        if (of && (offset > of->ref.size || (uint64_t)count * CLOUDFS_BLOCK > of->ref.size - offset)) return -LINUX_EIO;
+        uint64_t first = take64(in);
+        uint32_t number = take32(in), slot = take32(in), count = take32(in);
+        const CloudfsFrame *frame = number < frame_count ? &frames[number] : NULL;
+        const unsigned char *checksums = frame ? take(in, (size_t)count * 8) : NULL;
+        if (in->bad || first > blocks || count > blocks - first || (!frame && number != NO_FRAME) ||
+            (frame && (slot > CLOUDFS_FRAME_BLOCKS || count > CLOUDFS_FRAME_BLOCKS - slot)))
+            return -LINUX_EIO;
         if (first + count > file->block_count && (error = resize(file, first + count))) return error;
         for (uint32_t i = 0; i < count; ++i)
-            file->places[first + i] = pack ? (CloudfsPlace){pack, offset + (uint64_t)i * CLOUDFS_BLOCK,
-                                                            load64(checksums + (size_t)i * 8)}
-                                           : (CloudfsPlace){0};
+            file->places[first + i] = frame ? (CloudfsPlace){frame->pack, frame->offset, load64(checksums + (size_t)i * 8),
+                                                             frame->size, slot + i}
+                                            : (CloudfsPlace){0};
+    }
+    return 0;
+}
+
+// The table at the index's end, which the runs name frames by; *frames is the caller's to free.
+static int take_frames(const CloudfsImage *image, Reader *in, uint64_t at, uint32_t count, CloudfsFrame **frames) {
+    const size_t left = (size_t)(in->end - in->at), bytes = (size_t)count * FRAME_ENTRY;
+    const uint64_t start = HEADER; // where `in` is
+    if (at < start || at - start > left || left - (size_t)(at - start) != bytes) return -LINUX_EIO;
+    Reader table = {in->at + (at - start), in->end, 0};
+    in->end = table.at;
+    *frames = malloc((size_t)count * sizeof(**frames) + 1);
+    if (!*frames) return -LINUX_ENOMEM;
+    for (uint32_t i = 0; i < count; ++i) {
+        CloudfsFrame frame = {.pack = take64(&table), .offset = take64(&table)};
+        frame.size = take32(&table);
+        // A pack that is gone held only blocks that later indexes replace (cloudfs_image_count sees to it).
+        const CloudfsPack *of = cloudfs_image_pack(image, frame.pack);
+        if (!frame.pack || !frame.size || (of && (frame.offset > of->ref.size || frame.size > of->ref.size - frame.offset)))
+            return -LINUX_EIO;
+        (*frames)[i] = frame;
     }
     return 0;
 }
@@ -407,41 +464,49 @@ static int apply_names(CloudfsImage *image, Reader *in) {
 
 int cloudfs_image_apply(CloudfsImage *image, const unsigned char *index, size_t size) {
     Reader in = {index, index + size, 0};
-    uint64_t pack = take64(&in), next_file = take64(&in);
-    uint32_t flags = take32(&in), files = take32(&in);
+    uint64_t pack = take64(&in), next_file = take64(&in), frames_at = take64(&in);
+    uint32_t frame_count = take32(&in), flags = take32(&in), files = take32(&in);
     if (in.bad || !cloudfs_image_pack(image, pack)) return -LINUX_EIO;
+    CloudfsFrame *frames = NULL;
+    int error = take_frames(image, &in, frames_at, frame_count, &frames);
+    if (error) {
+        free(frames);
+        return error;
+    }
     if (flags & CLOUDFS_PACK_CHECKPOINT) {
         for (size_t i = 0; i < image->file_count; ++i) file_free(&image->files[i]);
         image->file_count = 0;
     }
     image->next_file = next_file;
-    int error = 0;
-    while (!error && files--) error = apply_file(image, &in);
+    while (!error && files--) error = apply_file(image, &in, frames, frame_count);
+    free(frames);
     if (!error && (flags & INDEX_NAMES)) error = apply_names(image, &in);
     return error ? error : in.bad || in.at != in.end ? -LINUX_EIO : 0;
 }
 
 // ---- Trailers ------------------------------------------------------------------------------------
 
-void cloudfs_trailer_put(unsigned char out[CLOUDFS_PACK_TRAILER], uint64_t offset, const unsigned char *index,
-                         size_t size, unsigned char digest[CLOUDFS_DIGEST_BYTES]) {
+void cloudfs_trailer_put(unsigned char out[CLOUDFS_PACK_TRAILER], uint32_t index_size, uint64_t offset,
+                         const unsigned char *stored, size_t size, unsigned char digest[CLOUDFS_DIGEST_BYTES]) {
     memcpy(out, MAGIC, sizeof(MAGIC));
     store32(out + 8, CLOUDFS_PACK_FORMAT);
-    store32(out + 12, 0);
+    store32(out + 12, index_size);
     store64(out + 16, offset);
     store64(out + 24, size);
-    sha256(index, size, digest);
+    sha256(stored, size, digest);
     memcpy(out + 32, digest, CLOUDFS_DIGEST_BYTES);
 }
 
 int cloudfs_trailer_get(const unsigned char trailer[CLOUDFS_PACK_TRAILER], uint64_t size,
-                        const unsigned char digest[CLOUDFS_DIGEST_BYTES], uint64_t *offset, uint64_t *index_size) {
+                        const unsigned char digest[CLOUDFS_DIGEST_BYTES], uint32_t *index_size, uint64_t *offset,
+                        uint64_t *stored_size) {
     if (memcmp(trailer, MAGIC, sizeof(MAGIC))) return -LINUX_EIO;
-    if (load32(trailer + 8) > CLOUDFS_PACK_FORMAT) return -LINUX_EPROTONOSUPPORT;
+    if (load32(trailer + 8) != CLOUDFS_PACK_FORMAT) return -LINUX_EPROTONOSUPPORT;
+    *index_size = load32(trailer + 12);
     *offset = load64(trailer + 16);
-    *index_size = load64(trailer + 24);
+    *stored_size = load64(trailer + 24);
     if (size < CLOUDFS_PACK_TRAILER || *offset > size - CLOUDFS_PACK_TRAILER ||
-        *index_size != size - CLOUDFS_PACK_TRAILER - *offset || memcmp(trailer + 32, digest, CLOUDFS_DIGEST_BYTES))
+        *stored_size != size - CLOUDFS_PACK_TRAILER - *offset || memcmp(trailer + 32, digest, CLOUDFS_DIGEST_BYTES))
         return -LINUX_EIO;
     return 0;
 }

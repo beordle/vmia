@@ -4,19 +4,20 @@
 // A session's committed version as its packs describe it (refactor/63-cloudfs.md, section 4): its files,
 // their names, and where each block of each file is.
 //
-// A pack is an object of blocks, then an index, then a trailer. Its index says what changed since the
+// A pack is an object of blocks in compressed frames (pack.h), then an index, then a trailer. Its index says what changed since the
 // version before it; a checkpoint's says everything. Applying the indexes in order, from the last
 // checkpoint on, gives the image: the one way it is made, by the writer after its commit as by
 // a reader.
 //
-//   trailer (64 bytes, little-endian): "VMIACLD1", format u32, 0 u32, index offset u64, index size
-//   u64, SHA-256 of the index.
+//   trailer (64 bytes, little-endian): "VMIACLD1", format u32, the index's size u32, and as it is stored
+//   (one frame): offset u64, size u64, SHA-256.
 
 #include "core/fs/cloudfs/backend.h"
 
 enum {
     CLOUDFS_BLOCK = 4096,
-    CLOUDFS_PACK_FORMAT = 1, // a reader refuses a larger one (-LINUX_EPROTONOSUPPORT)
+    CLOUDFS_FRAME_BLOCKS = 256,
+    CLOUDFS_PACK_FORMAT = 2, // a reader refuses any other (-LINUX_EPROTONOSUPPORT)
     CLOUDFS_PACK_TRAILER = 64,
     CLOUDFS_PACK_CHECKPOINT = 1, // CloudfsPackRef.flags: the image is this pack's index and later ones'
     CLOUDFS_OBJECT_NAME = CLOUDFS_SESSION_MAX + 24,
@@ -24,9 +25,16 @@ enum {
 
 typedef struct {
     uint64_t pack; // 0: a hole, which reads as zeros
-    uint64_t offset;
-    uint64_t checksum;
+    uint64_t offset; // of the frame it is in
+    uint64_t checksum; // of the block
+    uint32_t size; // of the frame
+    uint32_t slot; // the block's in the frame
 } CloudfsPlace;
+
+typedef struct {
+    uint64_t pack, offset;
+    uint32_t size;
+} CloudfsFrame;
 
 typedef struct {
     uint64_t id; // never another file's in this session
@@ -48,8 +56,7 @@ typedef struct {
 
 typedef struct {
     CloudfsPackRef ref;
-    uint64_t blocks; // it holds
-    uint64_t live;   // of which the image uses
+    uint64_t live; // the blocks of it that the image uses
 } CloudfsPack;
 
 typedef struct {
@@ -78,10 +85,12 @@ typedef struct {
     size_t size, capacity;
     int error;
     // Of the file that is open, where its counts go, and the run that is open.
-    size_t file_count_at, run_count_at, run_at;
+    size_t run_count_at, run_at;
     uint32_t files, runs, run_blocks;
     CloudfsPlace run_first;
     uint64_t run_block;
+    CloudfsFrame *frames; // that its runs name
+    size_t frame_count, frame_capacity;
 } CloudfsIndex;
 
 void cloudfs_index_begin(CloudfsIndex *index, uint64_t pack, uint32_t flags, uint64_t next_file);
@@ -94,7 +103,8 @@ void cloudfs_index_block(CloudfsIndex *index, uint64_t block, const CloudfsPlace
 // the names stay.
 void cloudfs_index_names(CloudfsIndex *index, const CloudfsName *names, size_t count);
 void cloudfs_index_set_next_file(CloudfsIndex *index, uint64_t next_file); // known once the files are
-int cloudfs_index_end(CloudfsIndex *index); // 0, or the error met
+// 0, or the error met. `own`: the frames of the index's own pack, by the number its places have for them.
+int cloudfs_index_end(CloudfsIndex *index, const CloudfsFrame *own, size_t own_count);
 void cloudfs_index_free(CloudfsIndex *index);
 
 // Applies an index to `image`, whose packs already have the one it is of. -LINUX_EIO for one that is not
@@ -104,11 +114,13 @@ int cloudfs_image_add_pack(CloudfsImage *image, const CloudfsPackRef *ref);
 // Counts the blocks of each pack that the image uses. -LINUX_EIO when it uses one it does not have.
 int cloudfs_image_count(CloudfsImage *image);
 
-// The trailer of a pack whose index is `index`, at `offset`; and *digest, the index's.
-void cloudfs_trailer_put(unsigned char out[CLOUDFS_PACK_TRAILER], uint64_t offset, const unsigned char *index,
-                         size_t size, unsigned char digest[CLOUDFS_DIGEST_BYTES]);
+// The trailer of a pack whose index, of `index_size` bytes, is stored as `stored` at `offset`; and *digest,
+// that of what is stored.
+void cloudfs_trailer_put(unsigned char out[CLOUDFS_PACK_TRAILER], uint32_t index_size, uint64_t offset,
+                         const unsigned char *stored, size_t size, unsigned char digest[CLOUDFS_DIGEST_BYTES]);
 // 0 with where the index is, for a pack of `size` bytes whose index has `digest`.
 int cloudfs_trailer_get(const unsigned char trailer[CLOUDFS_PACK_TRAILER], uint64_t size,
-                        const unsigned char digest[CLOUDFS_DIGEST_BYTES], uint64_t *offset, uint64_t *index_size);
+                        const unsigned char digest[CLOUDFS_DIGEST_BYTES], uint32_t *index_size, uint64_t *offset,
+                        uint64_t *stored_size);
 
 #endif

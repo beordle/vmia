@@ -21,6 +21,7 @@ typedef struct {
     size_t pack_count;
     uint64_t term, version, committed_term, log_position, last_commit;
     int fail_put, fail_commit, lose_answer; // the next one
+    int gets;
 } Store;
 
 static Object *find(Store *store, const char *name) {
@@ -50,6 +51,7 @@ static int put(void *context, const char *name, const CloudfsSource *source) {
 
 static int get(void *context, const char *name, uint64_t offset, void *buffer, size_t size) {
     Object *object = find(context, name);
+    ++((Store *)context)->gets;
     if (!object) return -LINUX_ENOENT;
     if (offset > object->size || size > object->size - offset) return -LINUX_EIO;
     memcpy(buffer, object->bytes + offset, size);
@@ -127,10 +129,22 @@ static int commit(void *context, const char *session, const CloudfsCommit *chang
     return 0;
 }
 
-static int buffer_read(void *context, uint64_t offset, void *buffer, size_t size) {
-    memcpy(buffer, (const unsigned char *)context + offset, size);
+static unsigned char spooled[4 << 20];
+
+static int spool_write(void *context, uint64_t offset, const void *data, size_t size) {
+    (void)context;
+    if (offset > sizeof(spooled) || size > sizeof(spooled) - offset) return -LINUX_ENOSPC;
+    memcpy(spooled + offset, data, size);
     return 0;
 }
+
+static int spool_read(void *context, uint64_t offset, void *buffer, size_t size) {
+    (void)context;
+    memcpy(buffer, spooled + offset, size);
+    return 0;
+}
+
+static const CloudfsSpool spool = {NULL, spool_write, spool_read};
 
 // Block `block` of file 1 becomes all `value`; the root and "a" are its names.
 static int write_block(CloudfsRemote *remote, uint64_t block, unsigned char value, uint64_t size) {
@@ -142,19 +156,34 @@ static int write_block(CloudfsRemote *remote, uint64_t block, unsigned char valu
     if (!remote->image.file_count) cloudfs_index_file(&index, &(CloudfsFile){.id = 2, .mode = 040755});
     cloudfs_index_file(&index, &(CloudfsFile){.id = 1, .mode = 0100644, .size = size, .modified = 7,
                                               .attributes = (unsigned char *)"xy", .attribute_bytes = 2});
-    cloudfs_index_block(&index, block, &(CloudfsPlace){id, 0, cloudfs_checksum(bytes, sizeof(bytes))});
+    CloudfsWriter writer;
+    CloudfsPlace place;
+    cloudfs_writer_begin(&writer, &spool, id);
+    CHECK_EQ(cloudfs_writer_add(&writer, bytes, cloudfs_checksum(bytes, sizeof(bytes)), &place), 0);
+    CHECK_EQ(cloudfs_writer_end(&writer), 0);
+    cloudfs_index_block(&index, block, &place);
     if (!remote->image.name_count)
         cloudfs_index_names(&index, (CloudfsName[]){{(char *)"", 2}, {(char *)"a", 1}}, 2);
-    CHECK_EQ(cloudfs_index_end(&index), 0);
-    int error = cloudfs_remote_commit(remote, &(CloudfsSource){bytes, sizeof(bytes), buffer_read}, &index, 9);
+    CHECK_EQ(cloudfs_index_end(&index, writer.frames, writer.frame_count), 0);
+    int error = cloudfs_remote_commit(remote, &writer, &index, 9);
+    cloudfs_writer_free(&writer);
     cloudfs_index_free(&index);
     return error;
 }
 
+static int copy_out(void *context, uint64_t tag, const unsigned char *block) {
+    memcpy((unsigned char *)context + tag * CLOUDFS_BLOCK, block, CLOUDFS_BLOCK);
+    return 0;
+}
+
 static int block_value(const CloudfsRemote *remote, uint64_t block) {
-    unsigned char bytes[CLOUDFS_BLOCK];
+    unsigned char bytes[CLOUDFS_BLOCK] = {0};
     const CloudfsFile *file = cloudfs_image_file(&remote->image, 1);
-    if (!file || cloudfs_remote_read(remote, file, block, 1, bytes)) return -1;
+    if (!file) return -1;
+    if (block < file->block_count && file->places[block].pack) {
+        CloudfsWanted wanted = {file->places[block], 0};
+        if (cloudfs_remote_read(remote, &wanted, 1, copy_out, bytes)) return -1;
+    }
     for (size_t i = 1; i < sizeof(bytes); ++i)
         if (bytes[i] != bytes[0]) return -2;
     return bytes[0];
@@ -218,7 +247,7 @@ int main(void) {
     for (int i = 0; i < 200; ++i) {
         CHECK_EQ(write_block(&two, (uint64_t)i % 100, (unsigned char)(i + 1), 100 * CLOUDFS_BLOCK), 0);
         if (cloudfs_remote_should_merge(&two)) {
-            CHECK_EQ(cloudfs_remote_merge(&two), 0);
+            CHECK_EQ(cloudfs_remote_merge(&two, &spool), 0);
             ++merges;
         }
         // Whatever packs a version is of by now, it opens: also when a pack that a checkpoint tells of is gone.
@@ -235,11 +264,50 @@ int main(void) {
     CHECK_EQ(cloudfs_remote_open(&one, &metadata, &objects, "s"), 0);
     for (int i = 0; i < 100; ++i) CHECK_EQ(block_value(&one, (uint64_t)i), (i + 101) & 255);
 
+    // Everything at once takes a request a pack, not one a block.
+    static unsigned char all[100 * CLOUDFS_BLOCK];
+    CloudfsWanted wanted[100];
+    for (uint64_t i = 0; i < 100; ++i) wanted[i] = (CloudfsWanted){cloudfs_image_file(&one.image, 1)->places[i], i};
+    store.gets = 0;
+    CHECK_EQ(cloudfs_remote_read(&one, wanted, 100, copy_out, all), 0);
+    CHECK(store.gets <= (int)one.image.pack_count);
+    for (int i = 0; i < 100; ++i) CHECK_EQ(all[i * CLOUDFS_BLOCK + 77], (i + 101) & 255);
+
+    // Frames of more than one, of bytes that do not compress.
+    enum { MANY = 2 * CLOUDFS_FRAME_BLOCKS + 3 };
+    static unsigned char noise[CLOUDFS_BLOCK];
+    uint64_t seed = 1, id = cloudfs_remote_next_pack(&one);
+    CloudfsWriter writer;
+    CloudfsIndex index;
+    cloudfs_writer_begin(&writer, &spool, id);
+    cloudfs_index_begin(&index, id, 0, 4);
+    cloudfs_index_file(&index, &(CloudfsFile){.id = 3, .mode = 0100600, .size = (uint64_t)MANY * CLOUDFS_BLOCK});
+    static uint64_t sums[MANY];
+    for (uint64_t i = 0; i < MANY; ++i) {
+        for (size_t j = 0; j < sizeof(noise); ++j) noise[j] = (unsigned char)((seed = seed * 6364136223846793005u + 1442695040888963407u) >> 56);
+        CloudfsPlace at;
+        sums[i] = cloudfs_checksum(noise, sizeof(noise));
+        CHECK_EQ(cloudfs_writer_add(&writer, noise, sums[i], &at), 0);
+        cloudfs_index_block(&index, i, &at);
+    }
+    cloudfs_index_names(&index, (CloudfsName[]){{(char *)"", 2}, {(char *)"a", 1}, {(char *)"b", 3}}, 3);
+    CHECK_EQ(cloudfs_writer_end(&writer), 0);
+    CHECK_EQ(writer.frame_count, 3);
+    CHECK_EQ(cloudfs_index_end(&index, writer.frames, writer.frame_count), 0);
+    CHECK_EQ(cloudfs_remote_commit(&one, &writer, &index, 10), 0);
+    cloudfs_writer_free(&writer);
+    cloudfs_index_free(&index);
+    static CloudfsWanted many[MANY];
+    static unsigned char back[MANY * CLOUDFS_BLOCK];
+    for (uint64_t i = 0; i < MANY; ++i) many[i] = (CloudfsWanted){cloudfs_image_file(&one.image, 3)->places[MANY - 1 - i], MANY - 1 - i};
+    CHECK_EQ(cloudfs_remote_read(&one, many, MANY, copy_out, back), 0);
+    for (uint64_t i = 0; i < MANY; ++i) CHECK(cloudfs_checksum(back + i * CLOUDFS_BLOCK, CLOUDFS_BLOCK) == sums[i]);
+
     // A changed bit is found, in a block and in an index.
     const CloudfsPlace *place = &cloudfs_image_file(&one.image, 1)->places[5];
     char name[CLOUDFS_OBJECT_NAME];
     cloudfs_pack_name(name, "s", place->pack);
-    find(&store, name)->bytes[place->offset + 9] ^= 1;
+    find(&store, name)->bytes[place->offset + place->size / 2] ^= 1;
     CHECK_EQ(block_value(&one, 5), -1);
     cloudfs_remote_close(&two);
     cloudfs_pack_name(name, "s", one.image.packs[one.image.pack_count - 1].ref.id);

@@ -8,7 +8,7 @@
 // No call here waits and tries again: an error other than -LINUX_ESTALE may pass, and the caller makes the
 // same call again when it likes.
 
-#include "core/fs/cloudfs/image.h"
+#include "core/fs/cloudfs/pack.h"
 
 typedef struct {
     const CloudfsMetadata *metadata;
@@ -28,21 +28,28 @@ void cloudfs_remote_close(CloudfsRemote *remote);
 void cloudfs_pack_name(char out[CLOUDFS_OBJECT_NAME], const char *session, uint64_t pack);
 uint64_t cloudfs_remote_next_pack(const CloudfsRemote *remote);
 
-// Blocks [first, first + count) of `file` as the version has them, their checksums checked.
-int cloudfs_remote_read(const CloudfsRemote *remote, const CloudfsFile *file, uint64_t first, size_t count,
-                        unsigned char *out);
+// A block to be read: one of the version's (its place's pack is not 0).
+typedef struct {
+    CloudfsPlace place;
+    uint64_t tag; // the caller's
+} CloudfsWanted;
 
-// Commits pack cloudfs_remote_next_pack: its blocks are `blocks` (whole blocks, the first at offset 0),
-// its index `index` (ended). 0 once the version it makes is durable; remote->image is that version then.
+// Calls `each` with every one of `wanted`, its checksum checked, until one fails. They are read frame by
+// frame, each frame once and neighbours together, and `wanted` is put in that order.
+int cloudfs_remote_read(const CloudfsRemote *remote, CloudfsWanted *wanted, size_t count,
+                        int (*each)(void *context, uint64_t tag, const unsigned char *block), void *context);
+
+// Commits pack cloudfs_remote_next_pack, whose blocks are `blocks` and whose index is `index` (both ended).
+// 0 once the version it makes is durable; remote->image is that version then.
 // `log_position` is what it holds of the log.
-int cloudfs_remote_commit(CloudfsRemote *remote, const CloudfsSource *blocks, const CloudfsIndex *index,
+int cloudfs_remote_commit(CloudfsRemote *remote, const CloudfsWriter *blocks, const CloudfsIndex *index,
                           uint64_t log_position);
 
 // Whether packs should be merged: many, or mostly blocks that no longer count. cloudfs_remote_merge
-// makes one step of it, a commit of the same files in fewer packs.
+// makes one step of it, a commit of the same files in fewer packs, whose blocks it makes in `spool`.
 enum { CLOUDFS_PACKS_MOST = 64, CLOUDFS_PACKS_AFTER_MERGE = 24 };
 int cloudfs_remote_should_merge(const CloudfsRemote *remote);
-int cloudfs_remote_merge(CloudfsRemote *remote);
+int cloudfs_remote_merge(CloudfsRemote *remote, const CloudfsSpool *spool);
 
 // Removes the objects that commits never named: those of earlier terms that the version does not hold,
 // since no such term commits any more.
