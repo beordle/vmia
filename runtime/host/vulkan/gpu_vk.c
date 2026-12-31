@@ -1152,6 +1152,13 @@ typedef struct {
     uint64_t async_inflight_seq;
     uint64_t frame_gen; // frames presented through an AHardwareBuffer (Android); 0 elsewhere
     struct VkMemSlab *mem_slabs;
+    VkFormatProperties fmt_props_cache[256];
+    uint8_t fmt_props_valid[256];
+    struct {
+        uint32_t fmt;
+        VkFormatProperties props;
+    } fmt_props_ext[32];
+    uint32_t fmt_props_ext_n;
 } VkGpuCtx;
 
 typedef struct VkMemSlab {
@@ -1249,6 +1256,7 @@ typedef struct {
     VkFramebuffer mip_fbs[16];
     VkBuffer readback_buf;
     VkDeviceMemory readback_mem;
+    VkMemSlab *readback_slab;
     void *readback_mapped;
     uint64_t readback_alloc_size;
     uint32_t width, height, depth, bytes_per_row, pixel_format;
@@ -3300,18 +3308,81 @@ static void vk_slab_free(VkGpuCtx *c, VkMemSlab *sl) {
 #endif
     if (sl->refcount > 0u) sl->refcount--;
     if (sl->refcount == 0u) {
-        VkMemSlab **pp = &c->mem_slabs;
-        while (*pp) {
-            if (*pp == sl) { *pp = sl->next; break; }
-            pp = &(*pp)->next;
+        // Retain one empty slab per (mem_type, kind) so transient per-frame allocations
+        // reuse its pre-mapped, pre-faulted pages without vkAllocateMemory/mmap/page-fault churn.
+        int has_other_empty = 0;
+        for (VkMemSlab *o = c->mem_slabs; o; o = o->next) {
+            if (o != sl && o->refcount == 0u && o->mem_type == sl->mem_type && o->kind == sl->kind) {
+                has_other_empty = 1;
+                break;
+            }
         }
-        if (sl->mapped && sl->mem && c->device && c->unmap_mem) c->unmap_mem(c->device, sl->mem);
-        if (sl->mem && c->device && c->free_mem) c->free_mem(c->device, sl->mem, NULL);
-        free(sl);
+        if (!has_other_empty) {
+            sl->used = 0u;
+        } else {
+            VkMemSlab **pp = &c->mem_slabs;
+            while (*pp) {
+                if (*pp == sl) { *pp = sl->next; break; }
+                pp = &(*pp)->next;
+            }
+            if (sl->mapped && sl->mem && c->device && c->unmap_mem) c->unmap_mem(c->device, sl->mem);
+            if (sl->mem && c->device && c->free_mem) c->free_mem(c->device, sl->mem, NULL);
+            free(sl);
+        }
     }
 #ifndef _WIN32
     pthread_mutex_unlock(&c->tex_mu);
 #endif
+}
+
+static void vk_get_fmt_props(VkGpuCtx *c, uint32_t vk_fmt, VkFormatProperties *out) {
+    *out = (VkFormatProperties){0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    if (!c || !c->get_fmt_props || !c->phys) return;
+    if (vk_fmt < 256u) {
+        if (__atomic_load_n(&c->fmt_props_valid[vk_fmt], __ATOMIC_ACQUIRE)) {
+            *out = c->fmt_props_cache[vk_fmt];
+            return;
+        }
+        VkFormatProperties fp = {0, 0, 0};
+        c->get_fmt_props(c->phys, vk_fmt, &fp);
+        c->fmt_props_cache[vk_fmt] = fp;
+        __atomic_store_n(&c->fmt_props_valid[vk_fmt], 1u, __ATOMIC_RELEASE);
+        *out = fp;
+        return;
+    }
+#ifndef _WIN32
+    pthread_mutex_lock(&c->tex_mu);
+#endif
+    for (uint32_t i = 0; i < c->fmt_props_ext_n; ++i) {
+        if (c->fmt_props_ext[i].fmt == vk_fmt) {
+            *out = c->fmt_props_ext[i].props;
+#ifndef _WIN32
+            pthread_mutex_unlock(&c->tex_mu);
+#endif
+            return;
+        }
+    }
+#ifndef _WIN32
+    pthread_mutex_unlock(&c->tex_mu);
+#endif
+    VkFormatProperties fp = {0, 0, 0};
+    c->get_fmt_props(c->phys, vk_fmt, &fp);
+#ifndef _WIN32
+    pthread_mutex_lock(&c->tex_mu);
+#endif
+    int exists = 0;
+    for (uint32_t i = 0; i < c->fmt_props_ext_n; ++i) {
+        if (c->fmt_props_ext[i].fmt == vk_fmt) { exists = 1; break; }
+    }
+    if (!exists && c->fmt_props_ext_n < 32u) {
+        c->fmt_props_ext[c->fmt_props_ext_n].fmt = vk_fmt;
+        c->fmt_props_ext[c->fmt_props_ext_n].props = fp;
+        c->fmt_props_ext_n++;
+    }
+#ifndef _WIN32
+    pthread_mutex_unlock(&c->tex_mu);
+#endif
+    *out = fp;
 }
 
 static void vk_object_destroy_now(void *ctx, uint32_t kind, void *backend_obj) {
@@ -3376,12 +3447,19 @@ static void vk_object_destroy_now(void *ctx, uint32_t kind, void *backend_obj) {
                 c->free_mem(c->device, t->img_mem, NULL);
             }
         }
-        if (t->readback_mapped && t->readback_mem && c && c->device && c->unmap_mem) {
-            c->unmap_mem(c->device, t->readback_mem);
-            t->readback_mapped = NULL;
-        }
         if (t->readback_buf && c && c->device && c->destroy_buf) c->destroy_buf(c->device, t->readback_buf, NULL);
-        if (t->readback_mem && c && c->device && c->free_mem) c->free_mem(c->device, t->readback_mem, NULL);
+        if (t->readback_slab) {
+            t->readback_mapped = NULL;
+            t->readback_mem = 0;
+            vk_slab_free(c, t->readback_slab);
+            t->readback_slab = NULL;
+        } else {
+            if (t->readback_mapped && t->readback_mem && c && c->device && c->unmap_mem) {
+                c->unmap_mem(c->device, t->readback_mem);
+                t->readback_mapped = NULL;
+            }
+            if (t->readback_mem && c && c->device && c->free_mem) c->free_mem(c->device, t->readback_mem, NULL);
+        }
         if (t->soft_tex) kernel_gpu_soft_backend.object_destroy(c ? c->soft_ctx : NULL, kind, t->soft_tex);
         free(t);
         return;
@@ -3662,7 +3740,7 @@ static inline void vk_tex_set_layout(VkGpuTexture *t, uint32_t lay) {
     if (t->is_view && t->parent_tex) ((VkGpuTexture *)t->parent_tex)->cur_layout = lay;
 }
 
-static int vk_ensure_readback_buf(const VkGpuCtx *c, VkGpuTexture *t) {
+static int vk_ensure_readback_buf(VkGpuCtx *c, VkGpuTexture *t) {
     if (!c || !t || !t->img || t->is_view || t->sample_count > 1u) return 0;
     if (t->readback_buf && t->readback_mem) return 1;
     if (!c->create_buf || !c->get_buf_mem_req || !c->alloc_mem || !c->bind_buf_mem) return 0;
@@ -3692,6 +3770,16 @@ static int vk_ensure_readback_buf(const VkGpuCtx *c, VkGpuTexture *t) {
         if (c->destroy_buf) c->destroy_buf(c->device, t->readback_buf, NULL);
         t->readback_buf = 0;
         return 0;
+    }
+    VkMemSlab *rsl = NULL;
+    uint64_t rsl_off = 0;
+    if (vk_slab_alloc(c, mt, 0, req.size, req.alignment, &rsl, &rsl_off)) {
+        t->readback_slab = rsl;
+        t->readback_mem = rsl->mem;
+        t->readback_alloc_size = req.size;
+        t->readback_mapped = rsl->mapped ? (uint8_t *)rsl->mapped + rsl_off : NULL;
+        (void)c->bind_buf_mem(c->device, t->readback_buf, rsl->mem, rsl_off);
+        return 1;
     }
     VkMemoryAllocateInfo mai = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -4144,10 +4232,8 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
             t->is_view = 1;
             t->parent_tex = pt_view;
             t->cur_layout = pt_view->cur_layout;
-            VkFormatProperties vfp = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
-            if (c->get_fmt_props && c->phys) {
-                c->get_fmt_props(c->phys, vk_fmt, &vfp);
-            }
+            VkFormatProperties vfp;
+            vk_get_fmt_props(c, vk_fmt, &vfp);
             int v_can_color = (!is_depth && pt_view->has_color_att_usage && (vfp.optimalTilingFeatures & 0x80u) != 0u) ? 1 : 0;
             int v_can_input = (!is_depth && pt_view->has_input_att_usage && v_can_color) ? 1 : 0;
             int v_can_storage = (!is_depth && pt_view->has_storage_usage && (vfp.optimalTilingFeatures & 0x2u) != 0u) ? 1 : 0;
@@ -4183,9 +4269,6 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                 .components = {swiz[0], swiz[1], swiz[2], swiz[3]},
                 .subresourceRange = {is_stencil_view ? 0x4u : (has_stencil ? (0x2u | 0x4u) : (is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT)), bl, lc ? lc : 1u, bs, sc_l ? sc_l : 1u},
             };
-            VkRenderPass rp = (is_depth || t->sample_count > 1u || !t->has_color_att_usage || !t->has_input_att_usage ||
-                               t->has_non_ident_swiz || view_type != 1u || lc != 1u || sc_l != 1u)
-                                  ? 0 : vk_get_render_pass(c, vk_fmt, 1u);
             if (c->create_img_view(c->device, &vci, NULL, &t->view) == VK_SUCCESS && t->view) {
                 if (has_stencil && !is_stencil_view) {
                     VkImageViewCreateInfo dvci = vci;
@@ -4199,29 +4282,15 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                     memset(svci.components, 0, sizeof(svci.components));
                     (void)c->create_img_view(c->device, &svci, NULL, &t->storage_view);
                 }
-                if (!is_depth && t->sample_count == 1u && c->create_fb && rp && t->array_layers == 1u) {
-                    uint32_t fbw = (t->width >> bl) ? (t->width >> bl) : 1u;
-                    uint32_t fbh = (t->height >> bl) ? (t->height >> bl) : 1u;
-                    VkFramebufferCreateInfo fci = {
-                        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-                        .renderPass = rp,
-                        .attachmentCount = 1,
-                        .pAttachments = &t->view,
-                        .width = fbw,
-                        .height = fbh,
-                        .layers = 1,
-                    };
-                    (void)c->create_fb(c->device, &fci, NULL, &t->fb);
+                if (!is_depth && t->sample_count == 1u && t->has_color_att_usage && !t->has_non_ident_swiz &&
+                    view_type == 1u && lc == 1u && sc_l == 1u && t->array_layers == 1u) {
                     t->mip_views[0] = t->view;
-                    t->mip_fbs[0] = t->fb;
                 }
             }
         } else {
         if (!is_depth && !is_planar) img_flags |= 0x8u; // VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
-        VkFormatProperties fmt_props = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
-        if (c->get_fmt_props && c->phys) {
-            c->get_fmt_props(c->phys, vk_fmt, &fmt_props);
-        }
+        VkFormatProperties fmt_props;
+        vk_get_fmt_props(c, vk_fmt, &fmt_props);
         int fmt_can_color = (!is_depth && (fmt_props.optimalTilingFeatures & 0x80u) != 0u) ? 1 : 0;
         int fmt_can_storage = (!is_depth && !is_planar && t->sample_count == 1u && (fmt_props.optimalTilingFeatures & 0x2u) != 0u) ? 1 : 0;
         t->has_non_ident_swiz = (swiz[0] || swiz[1] || swiz[2] || swiz[3]) ? 1 : 0;
@@ -4292,8 +4361,6 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                         .components = {swiz[0], swiz[1], swiz[2], swiz[3]},
                         .subresourceRange = {has_stencil ? (0x2u | 0x4u) : (is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT), 0, t->mip_levels, 0, t->array_layers},
                     };
-                    VkRenderPass rp = (is_depth || t->sample_count > 1u || !t->has_color_att_usage || !t->has_input_att_usage || img_type == 2u)
-                                          ? 0 : vk_get_render_pass(c, vk_fmt, 1u);
                     if (c->create_img_view(c->device, &vci, NULL, &t->view) == VK_SUCCESS && t->view) {
                         if (has_stencil && !is_stencil_view) {
                             VkImageViewCreateInfo dvci = vci;
@@ -4357,23 +4424,14 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                         }
                     }
                     if (t->view &&
-                        !is_depth && t->sample_count == 1u && c->create_fb && rp && t->array_layers == 1u && img_type != 2u) {
+                        !is_depth && t->sample_count == 1u && t->has_color_att_usage && t->has_input_att_usage &&
+                        t->array_layers == 1u && img_type != 2u) {
                         if (t->mip_levels == 1u && !t->has_non_ident_swiz) {
-                            VkFramebufferCreateInfo fci = {
-                                .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-                                .renderPass = rp,
-                                .attachmentCount = 1,
-                                .pAttachments = &t->view,
-                                .width = t->width,
-                                .height = t->height,
-                                .layers = 1,
-                            };
-                            (void)c->create_fb(c->device, &fci, NULL, &t->fb);
                             t->mip_views[0] = t->view;
-                            t->mip_fbs[0] = t->fb;
                         } else {
-                            // Create single-mip identity-swizzle ImageViews and Framebuffers so render passes can target any mip level
+                            // Create single-mip identity-swizzle ImageViews so render passes can target any mip level
                             // (e.g. QuartzCore variable_blur_downsample_frag_lpf building mip pyramids for Liquid Glass).
+                            // Framebuffers are created lazily on first render-pass use to avoid RPC churn on read-only textures.
                             uint32_t max_lv = t->mip_levels < 16u ? t->mip_levels : 16u;
                             for (uint32_t lv = 0; lv < max_lv; ++lv) {
                                 VkImageViewCreateInfo mvci = vci;
@@ -4382,24 +4440,8 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                                 mvci.subresourceRange.levelCount = 1u;
                                 mvci.subresourceRange.baseArrayLayer = 0u;
                                 mvci.subresourceRange.layerCount = 1u;
-                                if (c->create_img_view(c->device, &mvci, NULL, &t->mip_views[lv]) == VK_SUCCESS && t->mip_views[lv]) {
-                                    uint32_t lw = t->width >> lv;
-                                    uint32_t lh = t->height >> lv;
-                                    if (!lw) lw = 1u;
-                                    if (!lh) lh = 1u;
-                                    VkFramebufferCreateInfo fci = {
-                                        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-                                        .renderPass = rp,
-                                        .attachmentCount = 1,
-                                        .pAttachments = &t->mip_views[lv],
-                                        .width = lw,
-                                        .height = lh,
-                                        .layers = 1,
-                                    };
-                                    (void)c->create_fb(c->device, &fci, NULL, &t->mip_fbs[lv]);
-                                }
+                                (void)c->create_img_view(c->device, &mvci, NULL, &t->mip_views[lv]);
                             }
-                            t->fb = t->mip_fbs[0];
                         }
                     }
                 }
@@ -6846,6 +6888,26 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             VkRenderPass pass = vk_get_render_pass_mrt(c, rp_fmts, rp_lops, natt, depth_fmt, depth_lop, stencil_lop, rp_samples, resolve_mask);
                             VkFramebuffer fb = rt_fb;
                             uint32_t total_att = view_idx;
+                            if (!fb && total_att == 1u && !has_slice_view && rp_samples == 1u && rt && !rt->is_depth &&
+                                rt->array_layers == 1u && rt->texture_type != 7u && rt_lv < 16u &&
+                                (views[0] == rt->view || views[0] == rt->mip_views[rt_lv]) && pass && c->create_fb) {
+                                VkRenderPass cache_rp = vk_get_render_pass(c, rp_fmts[0], 1u);
+                                VkFramebufferCreateInfo fci = {
+                                    .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                                    .renderPass = cache_rp ? cache_rp : pass,
+                                    .attachmentCount = 1,
+                                    .pAttachments = &views[0],
+                                    .width = rt_w,
+                                    .height = rt_h,
+                                    .layers = 1,
+                                };
+                                VkFramebuffer cfb = 0;
+                                if (c->create_fb(c->device, &fci, NULL, &cfb) == VK_SUCCESS && cfb) {
+                                    fb = cfb;
+                                    rt->mip_fbs[rt_lv] = cfb;
+                                    if (rt_lv == 0u) rt->fb = cfb;
+                                }
+                            }
                             if ((total_att >= 2u || !fb || has_slice_view || rp_samples > 1u) && pass && c->create_fb) {
                                 VkFramebufferCreateInfo fci = {
                                     .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
