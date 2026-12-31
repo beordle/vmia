@@ -474,18 +474,28 @@ static int take_empty(void) { return remove_dir_at("empty"); }
 static int take_d(void) { return remove_dir_at("d"); }
 static int take_d_and_make_it(void) { // the name is there again, as another directory
     int error = remove_dir_at("d");
-    return error ? error : OPS.mkdir(&overlay, root, "d", 0755, NULL);
+    if (!error) error = OPS.mkdir(&overlay, root, "d", 0755, NULL);
+    return error ? error : create("d/theirs", "");
 }
+static int take_empty_and_make_it(void) {
+    int error = remove_dir_at("empty");
+    if (!error) error = OPS.mkdir(&overlay, root, "empty", 0755, NULL);
+    return error ? error : create("empty/theirs", "");
+}
+static void copied_empty(void) { CHECK_EQ(OPS.chmod(&overlay, root, "empty", 0755, 1), 0); }
 static int take_d_away(void) { return move("d", "n", 0); }
 
 static void test_taken_twice(void) {
     static const struct {
         void (*before)(void);
         int (*call)(void), (*other)(void);
-        const char *lacks;
-    } pairs[] = {{nothing, do_rmdir_lower, take_empty, "empty"}, {hollow_d, do_rmdir, take_d, " d/"},
-                 {hollow_d, do_rmdir, take_d_away, " d/"},       {hollow_d, do_move_dir, take_d_away, "d/x"},
-                 {hollow_d, do_rmdir, take_d_and_make_it, "d/x"}};
+        const char *lacks, *covered;
+    } pairs[] = {{nothing, do_rmdir_lower, take_empty, "empty", ".wh.empty"},
+                 {hollow_d, do_rmdir, take_d, " d/", ".wh.d"},
+                 {hollow_d, do_rmdir, take_d_away, " d/", ".wh.d"},
+                 {hollow_d, do_move_dir, take_d_away, "d/x", ".wh.d"},
+                 {hollow_d, do_rmdir, take_d_and_make_it, "d/x", ".wh.d"},
+                 {copied_empty, do_rmdir_lower, take_empty_and_make_it, "empty/x", ".wh.empty"}};
     for (size_t index = 0; index < sizeof(pairs) / sizeof(*pairs); ++index) {
         for (int step = 0; step < 8; ++step) {
             char now[1024];
@@ -499,10 +509,10 @@ static void test_taken_twice(void) {
             int result = pairs[index].call();
             meanwhile = NULL;
             tree(now);
-            int right = (!result || !taken_result) && !strstr(now, pairs[index].lacks) && (!index || !strstr(now, "d/x"));
+            int right = (!result || !taken_result) && !strstr(now, pairs[index].lacks) && (pairs[index].before != hollow_d || !strstr(now, "d/x"));
             if (!right) printf("pair %d at change %d: %d and %d: %s\n", (int)index, step, result, taken_result, now);
             CHECK(right);
-            CHECK(in_upper(index ? ".wh.d" : ".wh.empty")); // one of them took it away: it stays covered
+            CHECK(in_upper(pairs[index].covered)); // one of them took it away: it stays covered
             layers_destroy();
         }
     }

@@ -79,15 +79,56 @@ static void unlink_thread(KernelSchedThread **head, KernelSchedThread **tail, Ke
     thread->next = thread->prev = NULL;
 }
 
-static void push_runnable_locked(KernelSched *sched, KernelSchedThread *thread) {
+// How long a thread runs before another that waits has its turn: Linux's slice (its base_slice on
+// a machine of a few CPUs). A thread that slept starts this much behind the others at most.
+enum { TURN_NS = 3 * 1000 * 1000 };
+
+// Puts `thread` in the run queue by its virtual_ns: after its equals, or, in the middle of its turn,
+// before them.
+static void enqueue_locked(KernelSched *sched, KernelSchedThread *thread, int resumes) {
+    KernelSchedThread *before = NULL; // the thread it goes in front of
+    if (sched->runnable && thread->virtual_ns <= sched->virtual_ns) { // near the head: a woken thread's
+        before = sched->runnable;
+        while (before && (resumes ? before->virtual_ns < thread->virtual_ns : before->virtual_ns <= thread->virtual_ns))
+            before = before->next;
+    } else {
+        KernelSchedThread *after = sched->runnable_tail;
+        while (after && after->virtual_ns > thread->virtual_ns) before = after, after = after->prev;
+    }
     thread->state = KERNEL_THREAD_RUNNABLE;
-    thread->next = NULL;
-    thread->prev = sched->runnable_tail;
-    if (sched->runnable_tail) sched->runnable_tail->next = thread;
+    thread->next = before;
+    thread->prev = before ? before->prev : sched->runnable_tail;
+    if (thread->prev) thread->prev->next = thread;
     else sched->runnable = thread;
-    sched->runnable_tail = thread;
+    if (before) before->prev = thread;
+    else sched->runnable_tail = thread;
     atomic_fetch_add_explicit(&sched->runnable_count, 1, memory_order_release);
 }
+
+static void end_turn(KernelSchedThread *thread) {
+    thread->virtual_ns += thread->turn_ns;
+    thread->turn_ns = 0;
+}
+
+// A thread whose wait is over. What it could have used while it slept it has not saved up, but for
+// a turn: it runs before those that are at work, and cannot keep them from running.
+static void push_runnable_locked(KernelSched *sched, KernelSchedThread *thread) {
+    const uint64_t least = sched->virtual_ns > TURN_NS ? sched->virtual_ns - TURN_NS : 0;
+    if (thread->virtual_ns < least) thread->virtual_ns = least;
+    enqueue_locked(sched, thread, 0);
+}
+
+// A thread whose slice is over and that can run on: it stays at the head until its turn is over,
+// unless one that woke has used less.
+static void push_ran_locked(KernelSched *sched, KernelSchedThread *thread) {
+    int resumes = thread->turn_ns < TURN_NS && !thread->gave_up;
+    if (!resumes) end_turn(thread);
+    if (thread->gave_up && sched->runnable_tail && thread->virtual_ns < sched->runnable_tail->virtual_ns)
+        thread->virtual_ns = sched->runnable_tail->virtual_ns;
+    enqueue_locked(sched, thread, resumes);
+}
+
+void kernel_sched_give_up(KernelSchedThread *thread) { thread->gave_up = 1; }
 
 static void push_running_locked(KernelSched *sched, KernelSchedThread *thread, uint32_t worker_id) {
     thread->state = KERNEL_THREAD_RUNNING;
@@ -143,6 +184,7 @@ void kernel_sched_add(KernelSched *sched, KernelSchedThread *thread, KernelTask 
     kernel_mutex_lock(&sched->lock);
     ++sched->threads;
     if (task->record.log) task->record.current.since = host_clock_monotonic_ns();
+    thread->virtual_ns = sched->virtual_ns; // as one that has run
     push_runnable_locked(sched, thread);
     kernel_cond_signal(&sched->wakeup);
     int need_poller = sched->poller_active;
@@ -516,7 +558,8 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     }
     // What may wake a thread first (a timer, a watch, the end of a freeze, which may thaw), then the
     // look.
-    fire_due_locked(sched, kernel_clock_monotonic_ns());
+    const int64_t began = kernel_clock_monotonic_ns();
+    fire_due_locked(sched, began);
     fire_moved_locked(sched);
     end_freeze_locked(sched);
     wake_ready_locked(sched);
@@ -533,6 +576,8 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     unlink_thread(&sched->runnable, &sched->runnable_tail, thread);
     atomic_fetch_sub_explicit(&sched->runnable_count, 1, memory_order_relaxed);
     push_running_locked(sched, thread, worker_id);
+    if (thread->virtual_ns > sched->virtual_ns) sched->virtual_ns = thread->virtual_ns;
+    thread->gave_up = 0;
     unsigned depth = thread->task->record.log ? (unsigned)atomic_load(&sched->runnable_count) : 0;
     int more_runnable = (sched->runnable != NULL);
     int need_poller = more_runnable && sched->poller_active;
@@ -582,7 +627,13 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
         thread->blocked = 1;
     }
 
+    const int64_t ran_ns = end == KERNEL_SLICE_GONE ? 0 : kernel_clock_monotonic_ns() - began;
     kernel_mutex_lock(&sched->lock);
+    // A thread that lent its worker waited meanwhile: that is no CPU time of its.
+    if (ran_ns > 0 && !thread->lent) {
+        thread->turn_ns += (uint64_t)ran_ns;
+        thread->cpu_ns += (uint64_t)ran_ns;
+    }
     unlink_thread(&sched->running_list, NULL, thread);
     --sched->running;
     if (thread->lent) {
@@ -592,10 +643,13 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     switch (end) {
     case KERNEL_SLICE_YIELD:
         if (task->record.log) record_step(task, REC_YIELD, 0);
-        push_runnable_locked(sched, thread);
+        push_ran_locked(sched, thread);
         break;
-    case KERNEL_SLICE_PARKED: stop_locked(sched, thread, KERNEL_THREAD_PARKED); break;
-    case KERNEL_SLICE_HELD: stop_locked(sched, thread, KERNEL_THREAD_HELD); break;
+    case KERNEL_SLICE_PARKED:
+    case KERNEL_SLICE_HELD:
+        end_turn(thread);
+        stop_locked(sched, thread, end == KERNEL_SLICE_PARKED ? KERNEL_THREAD_PARKED : KERNEL_THREAD_HELD);
+        break;
     case KERNEL_SLICE_GONE:
         if (task->record.log) record_end(task);
         timer_cancel_locked(sched, &thread->timer);

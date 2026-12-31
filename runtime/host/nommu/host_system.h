@@ -3,7 +3,7 @@
 
 // The WebAssembly host's primitives for core/ (core/host.h): one wasm thread runs every guest
 // thread on core's M:1 scheduler (core/sched/sched.h), so nothing waits in place, a thread is
-// interrupted by asking it to stop at a safe point, and its CPU time is what its slices took. What
+// interrupted by asking it to stop at a safe point, and its CPU time is what its slices took (KernelSchedThread.cpu_ns). What
 // a process's end means for the instance is the worker's (WasmHostWorker).
 
 #include "core/host.h"
@@ -14,7 +14,6 @@
 // What the host keeps of a guest thread; the worker has one in each of its threads.
 typedef struct {
     _Atomic int kicked; // HostThread.interrupt: the thread stops at a safe point before it runs on
-    uint64_t cpu_ns;    // the time its slices took (HostThread.cpu_time)
 } WasmHostThread;
 
 typedef struct {

@@ -240,6 +240,7 @@ static TestInstance test;
 static KernelTask tasks[8];
 static Guest guests[8];
 static size_t guest_count;
+static const Guest *latest; // whose slice ran last
 
 static Guest *guest_new(const Step *steps, size_t count) {
     Guest *g = &guests[guest_count];
@@ -271,6 +272,7 @@ static KernelSliceEnd end(Guest *g) {
 static int slices;
 
 static KernelSliceEnd run(void *context, KernelSchedThread *thread) {
+    latest = (const Guest *)thread;
     (void)context;
     ++slices;
     Guest *g = (Guest *)thread;
@@ -487,11 +489,12 @@ static void test_freeze(void) {
 
 static void test_execve(void) {
     start();
-    // M runs guest code, then execve: the others end first.
-    Guest *m = guest_new((Step[]){spin(2), call(NR_EXECVE, 0, 0, 0, 0)}, 2);
     Guest *s1 = guest_new((Step[]){spin(1000000)}, 1);                           // in guest code
     Guest *s2 = guest_new((Step[]){futex(&guest.words[4], FUTEX_WAIT_, 0, NULL)}, 1); // a futex wait
     Guest *s3 = guest_new((Step[]){call(NR_READ, 0, at(guest.in[3]), 8, 0)}, 1);  // the channel
+    // M runs guest code until the last of them waits, then execve: the others end first.
+    Guest *m = guest_new((Step[]){{.kind = SPIN, .slices = -1, .until = &s3->parks},
+                                  call(NR_EXECVE, 0, 0, 0, 0)}, 2);
 
     kernel_sched_run(&sched);
 
@@ -503,6 +506,39 @@ static void test_execve(void) {
     CHECK(s2->parks >= 1 && s3->parks >= 1);
     CHECK(chan.readers.head == NULL); // no waiter of S3's left on the channel
     CHECK(!kernel_futex_has_waiter_in_range(&futexes, at(&guest.words[4]), 4));
+    finish();
+}
+
+// Who runs next (refactor/36-scheduler.md section 3): two threads at work have turns of 3 ms, not a
+// slice each; one that yields runs a slice and has its turn after the others'; one that wakes runs
+// before those at work.
+static void test_turns(void) {
+    start();
+    static _Atomic int stop;
+    atomic_store(&stop, 0);
+    Guest *a = guest_new((Step[]){{.kind = SPIN, .slices = -1, .until = &stop}}, 1);
+    Guest *b = guest_new((Step[]){{.kind = SPIN, .slices = -1, .until = &stop}}, 1);
+    // Z sleeps 30 ms while they work: it runs at the next slice's end once it is due.
+    Guest *z = guest_new((Step[]){call(NR_NANOSLEEP, at(guest.sleep), 0, 0, 0)}, 1);
+    const int64_t began = kernel_clock_monotonic_ns();
+    unsigned switches = 0, steps = 0, late = 0;
+    int64_t deadline, slept = 0;
+    const Guest *last = NULL;
+    while (!atomic_load(&stop) && kernel_sched_step(&sched, &deadline) == 1) {
+        const int64_t now = kernel_clock_monotonic_ns();
+        if (last && latest != last && latest != z && last != z) ++switches;
+        if (!slept && atomic_load(&z->parks)) slept = now;
+        if (slept && now - slept > 30 * MS && !z->ended && latest != z) ++late;
+        last = latest;
+        ++steps;
+        if (now - began > 80 * MS) atomic_store(&stop, 1);
+    }
+    CHECK(z->ended);
+    CHECK(late <= 2); // the slice in which it came due, and what the clock moves between two looks
+    CHECK(switches >= 2 && switches <= 27); // 80 ms in turns of 3
+    CHECK(steps > 10 * switches);
+    kernel_sched_run(&sched);
+    CHECK(a->ended && b->ended);
     finish();
 }
 
@@ -591,6 +627,7 @@ int main(void) {
     test_freeze();
     test_execve();
     test_timers();
+    test_turns();
     test_watches();
     return check_result();
 }

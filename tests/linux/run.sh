@@ -166,6 +166,8 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 # open(O_CREAT) at RLIMIT_NOFILE: EMFILE, and no file made. Self-checking; the native kernel is its
 # oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/emfile_create.c" -o "$out/emfile_create"
+# The host's limit on threads and processes, met by an instance (host/linux/spawn_limit.h).
+"$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/spawn_limit.c" -o "$out/spawn_limit"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_many.c" -o "$out/nofile_many"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_inherit.c" -o "$out/nofile_inherit"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/memfd_many.c" -o "$out/memfd_many"
@@ -1495,6 +1497,11 @@ expect shadow-emfile_create 0 $run --root / "$out/emfile_create"
 expect_line shadow-emfile_create stdout "emfile_create ok"
 expect shadow-emfile_create-window 0 $run --debug window=chunked --root / "$out/emfile_create"
 expect_line shadow-emfile_create-window stdout "emfile_create ok"
+# Every guest thread is a host thread: at the host's limit the guest gets EAGAIN, and vmia says once
+# which limits there are, whether it could not start or was running.
+expect shadow-spawn_limit-start 0 python3 "$here/spawn_limit.py" start $run --root / "$out/spawn_limit"
+expect shadow-spawn_limit 0 python3 "$here/spawn_limit.py" running $run --root / "$out/spawn_limit"
+expect_line shadow-spawn_limit stdout "spawn_limit ok"
 # RLIMIT_NOFILE is the caller's, and the descriptor table grows to it: the worker's was a fixed
 # 4096 entries, cur = max, and Wine's server, which holds a memfd for each section of each client,
 # ran out of descriptors under Chromium (refactor/03-files.md, "描述符表有多大"). The test is told

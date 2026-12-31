@@ -288,6 +288,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- In WebAssembly and on macOS's hypervisor engine, a thread that waits for input is answered sooner
+  beside threads that compute: threads take turns by the CPU time they have used, 3 ms at a time
+  (`runtime/refactor/36-scheduler.md`, section 3).
 - The browser page shows its first prompt sooner: the root file system comes compressed (3.5 MB in place
   of 8.0 for Alpine's), and the code made ahead of time comes while the shell already runs. On an
   emulated 50 Mbit/s connection in headless Chromium the first visit's prompt took 1.7 s in place of 3.0.
@@ -462,6 +465,9 @@ The first public development line. Everything below is new to users of this repo
 - With `--upper` and in `vmia shell`, a file that was deleted no longer comes back when vmia is killed, or
   the disk is full, in the middle of creating, renaming or removing something under its name
   (`runtime/refactor/63-overlay-objects.md`, section 4).
+- On Linux hosts, `vmia` says what to raise when the host refuses an instance another thread or process:
+  the limits of the container or service, of the user and of the machine. It said only "Resource
+  temporarily unavailable" when it could not start, and nothing when a program inside met the limit.
 - Threads of one program that open, create and list files under the same directories at once no longer
   get `ENOMEM` or `ENOTDIR` now and then, nor a directory that was just made reported missing
   (`runtime/refactor/18-path-resolution.md`, section 3).

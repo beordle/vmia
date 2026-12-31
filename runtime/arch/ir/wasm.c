@@ -793,6 +793,11 @@ static void exit_begin(Fn *f, uint64_t pc, int from_local, uint32_t local) {
     else emit_pc(f, pc);
 }
 
+// The thread waits for another in a loop (IrWasmContext.spun).
+static void mark_spun(Fn *f) {
+    get(f, L_CONTEXT), i32c(f, 1), mem(f, OP_I32_STORE, (uint32_t)offsetof(IrWasmContext, spun));
+}
+
 // ... and ends: the block tail-calls `leave` (a function of its own module), which writes the exit
 // and returns its kind.
 static void exit_end(Fn *f, IrExitKind kind, unsigned code, unsigned hint, unsigned flags, uint32_t insn) {
@@ -3174,6 +3179,7 @@ static void terminator(Fn *f) {
                 }
                 get(f, f->t32[0]);
                 if_unlikely(f, T_EMPTY);
+                if (step > 1) mark_spun(f);
                 exit_begin(f, back_pc, 0, 0);
                 i64c(f, 0);
                 exit_end(f, IR_EXIT_JUMP, 0, 0, 0, 0);
@@ -4028,6 +4034,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                     i32c(&f, step), set(&f, L_FUEL);
                     op(&f, OP_END);
                     get(&f, L_FUEL), i32c(&f, step), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+                    mark_spun(&f);
                 }
             }
             uint32_t end = f.side_op ? f.side_op - 1 : trace[t]->nops;

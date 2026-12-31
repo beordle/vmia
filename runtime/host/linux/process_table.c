@@ -2,6 +2,7 @@
 #include "host/linux/host_process.h"
 #include "host/linux/leak_check.h"
 #include "host/linux/signals.h"
+#include "host/linux/spawn_limit.h"
 #include "host/posix/errno_map.h"
 #include "host/posix/snapshot_session.h"
 #include "core/event/kernel_lock.h"
@@ -132,6 +133,7 @@ static void *reaper_main(void *argument) {
 static pid_t fork_host(KernelFiles *files, KernelTask *task) {
     fflush(NULL);
     pid_t pid = fork();
+    if (pid < 0) linux_spawn_limit_report(errno);
     if (!pid) host_leak_forked(); // the calling thread is the child's only one
     // The forking thread's own files, when it has them, are what the child has (core/task/sys_task.h).
     if (pid > 0 && files) kernel_files_after_fork_with(files, task ? kernel_task_files(task) : NULL, 0);

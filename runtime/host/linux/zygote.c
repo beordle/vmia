@@ -2,6 +2,7 @@
 
 #include "zygote.h"
 #include "broker.h"
+#include "spawn_limit.h"
 #include "host/posix/control.h"
 #include "../posix/ipc.h"
 #include "host/posix/errno_map.h"
@@ -215,7 +216,10 @@ const LinuxZygoteStart *linux_zygote_start(KernelProcessTable *processes, LinuxP
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     fflush(NULL);
     pid_t zygote = fork();
-    if (zygote < 0) fail("cannot start");
+    if (zygote < 0) {
+        linux_spawn_limit_report(errno);
+        fail("cannot start");
+    }
     if (zygote) {
         close(zygote_end);
         zygote_end = -1;
