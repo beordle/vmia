@@ -163,12 +163,17 @@ void relink_move(Link *p, Link **to);
 __asm__(".text\n.globl relink_move\nrelink_move:\n1: test %rdi, %rdi\n je 2f\n mov (%rdi), %rax\n mov 8(%rdi), %ecx\n and $3, %ecx\n"
         " mov (%rsi,%rcx,8), %rdx\n mov %rdx, (%rdi)\n mov %rdi, (%rsi,%rcx,8)\n mov %rax, %rdi\n jmp 1b\n2: xor %eax, %eax\n ret\n");
 // handed_on calls what its first argument points to and never touches its second, which that
-// function reads: the code alone does not say that handed_on takes it (who it calls is not in the
-// code). A run that calls it with another value there says so.
+// function reads, and returns with what that function left. Who it calls is not in the code: a run
+// saw it. handed_in only stores its second argument in its frame and hands the address of that to
+// the function that reads it (as a function of variable arguments does): the code does not say
+// that it takes it; a run that calls it with another value there does.
 u64 handed_on(u64 (*f)(void *, u64, u64), u64 v);
+u64 handed_in(u64 unused, u64 v);
 u64 handed_to(void *f, u64 v, u64 three);
 __asm__(".text\n.globl handed_on\nhanded_on:\n sub $8, %rsp\n mov $3, %edx\n call *%rdi\n add $8, %rsp\n ret\n"
-        ".globl handed_to\nhanded_to:\n lea (%rdx,%rsi,2), %rax\n ret\n");
+        ".globl handed_to\nhanded_to:\n lea (%rdx,%rsi,2), %rax\n ret\n"
+        ".globl handed_in\nhanded_in:\n sub $24, %rsp\n mov %rsi, 8(%rsp)\n lea 8(%rsp), %rdi\n call handed_read\n add $24, %rsp\n ret\n"
+        "handed_read:\n mov (%rdi), %rax\n add %rax, %rax\n ret\n");
 
 NI u32 relink(u32 s) {
     Link *p = 0;
@@ -193,7 +198,7 @@ NI u32 round_(u8 *p, u64 n, u32 s) {
     used = 0;
     Node *t = 0;
     for (u32 i = 0; i < 300; i++) t = insert(t, (u32)(p[i * 7] << 8 | p[i * 7 + 1]) & 2047);
-    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h) + spread(h, s) + real(h, s) + relink(h ^ s) + (u32)handed_on(handed_to, h);
+    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h) + spread(h, s) + real(h, s) + relink(h ^ s) + (u32)handed_on(handed_to, h) + (u32)handed_in(h, s);
 }
 
 NI void print(u32 k, u32 v) {

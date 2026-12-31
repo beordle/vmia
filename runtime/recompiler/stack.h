@@ -79,6 +79,7 @@ typedef struct RcStack {
     RcFuncStack *funcs; // as v->funcs
     size_t words;       // of a `keeps`
     const RcSource *run; // while it is built
+    int asking;          // while it is built: the run is asked (after what the code says is found)
     RcSp guess;         // what an unknown callee is taken to move the stack pointer by (RC_SP_NOT: nothing)
     uint64_t *guess_keeps;
     uint64_t *every;    // all bits
@@ -141,6 +142,10 @@ static inline int rc_sp_frame_or_weak(const RcStack *s, RcSp x) {
 }
 
 // 0, or -1 without memory.
+// Whether a function a run saw the call by address that ends the function's block `block` go to
+// takes the register at state `offset`.
+int rc_stack_seen_takes(const RcStack *s, size_t fi, size_t block, uint32_t offset);
+
 // `run` (or NULL) is asked what a run saw the functions depend on (RcSource.depends); it is used
 // while the structure is built only.
 int rc_stack_build(RcStack *s, const RcValues *v, const RcSource *run);

@@ -1444,22 +1444,68 @@ static int call_into(const Ctx *c, const Slot *into, uint32_t gives) {
     return var_layout(c, w) != UINT32_MAX;
 }
 
+// The register of the function's result when the function never names it: a function it called
+// left it there. To be read it is a variable all the same, `r_<register>`, given by each call that
+// gives it; UINT32_MAX when the result is none or has a slot.
+static uint32_t unnamed_result(const Ctx *c) {
+    uint32_t r = result_of(c, c->own);
+    return r == UINT32_MAX || slot_at(c, r) || vector_at(c->stack, r) ? UINT32_MAX : r;
+}
+
+// Whether that variable is read, at a return, on a way from the entry on which no call gave it.
+static int unnamed_from_entry(const Ctx *c, uint32_t r) {
+    const RcFunc *f = c->f;
+    const RcProgram *p = c->stack->v->p;
+    uint8_t *seen = calloc(f->nblocks ? f->nblocks : 1, 1);
+    uint32_t *work = malloc((f->nblocks ? f->nblocks : 1) * sizeof *work);
+    uint32_t entry = rc_func_block_index(f, f->entry);
+    size_t n = 0;
+    int reached = !seen || !work;
+    for (uint32_t i = 0; !reached && i < f->nblocks; ++i)
+        if (f->blocks[i]->term.kind == IR_TERM_JUMP_IND && f->blocks[i]->term.hint == IR_HINT_RETURN) seen[i] = 1, work[n++] = i;
+    while (!reached && n) {
+        uint32_t at = work[--n];
+        if (at == entry) reached = 1;
+        for (size_t e = 0; e < f->nedges; ++e) {
+            const RcEdge *x = &f->edges[e];
+            if (x->to != at || seen[x->from]) continue;
+            int gives = 0;
+            for (size_t site = 0; x->kind == RC_EDGE_AFTER_CALL && site < f->ncalls; ++site) {
+                if (f->calls[site].block != x->from) continue;
+                uint32_t callee = f->calls[site].indirect ? RC_NO_FUNC : rc_program_func(p, f->calls[site].target);
+                gives = callee == RC_NO_FUNC || rc_stack_bit(c->stack->funcs[callee].gives, r);
+            }
+            if (!gives) seen[x->from] = 1, work[n++] = x->from;
+        }
+    }
+    free(seen);
+    free(work);
+    return reached;
+}
+
 static void reading_call_by_address(const Ctx *c, IrValue target) {
     const RcStack *st = c->stack;
     FILE *out = c->out;
     uint32_t r = program_result(c);
     const Slot *into = r == UINT32_MAX || vector_at(st, r) ? NULL : slot_at(c, r);
     int typed = into && c->call_result && c->call_result[c->bi] && call_into(c, into, UINT32_MAX);
+    if (!into && r != UINT32_MAX && r == unnamed_result(c)) fprintf(out, "r_%s = ", register_name(c, r));
     fputs("rc_call(", out);
     lo(c, target);
     const RcSlots *vs = &c->values->slots;
+    int guessed = 1;
     for (size_t i = 0; i < st->passing; ++i) {
         const Slot *s = slot_at(c, st->order[i]);
         size_t vq = 0;
         while (vq < vs->n && vs->slots[vq].offset != st->order[i]) vq++;
-        if (!s || vq == vs->n || !fresh(c, c->own->pre[c->bi * vs->n + vq], 0)) break;
+        // What the function wrote for the call, in the order arguments are passed; and whatever a
+        // function a run saw called here takes.
+        if (!s || vq == vs->n || !fresh(c, c->own->pre[c->bi * vs->n + vq], 0)) guessed = 0;
+        if (!guessed && !rc_stack_seen_takes(st, c->fi, c->bi, st->order[i])) continue;
         fputs(", ", out);
-        var_number(c, s, end_of(c, s));
+        if (s) var_number(c, s, end_of(c, s));
+        else if (rc_stack_bit(c->own->takes, st->order[i])) fprintf(out, "p_%s", register_name(c, st->order[i]));
+        else fprintf(out, "rc_entry(%s, %" PRIu32 ")", register_name(c, st->order[i]), st->order[i]);
     }
     fputs(typed ? "));" : ");", out);
 }
@@ -1484,6 +1530,8 @@ static void reading_call(const Ctx *c, uint64_t target, int tail) {
         else if (own != its) fputs("(uint64_t)", out);
     }
     else if (into) typed = call_into(c, into, result_layout(c->stack, c->types, c->records, fi));
+    else if (!tail && r != UINT32_MAX && r == unnamed_result(c))
+        fprintf(out, "r_%s = %s", register_name(c, r), result_layout(c->stack, c->types, c->records, fi) != UINT32_MAX ? "(uint64_t)" : "");
     fprintf(out, "f_%" PRIx64 "(", target);
     int n = 0;
     for (size_t at = 0; at < c->stack->norder; ++at) {
@@ -1527,6 +1575,10 @@ static void reading_return(const Ctx *c) {
         else if (var_layout(c, end_of(c, s)) == gives) var(c, s, end_of(c, s));
         else fprintf(c->out, "S%" PRIu32 "(", gives), var(c, s, end_of(c, s)), fputs(")", c->out);
         fputs(";", c->out);
+    } else if (r == unnamed_result(c)) {
+        uint32_t gives = result_layout(c->stack, c->types, c->records, c->fi);
+        if (gives == UINT32_MAX) fprintf(c->out, "return r_%s;", register_name(c, r));
+        else fprintf(c->out, "return S%" PRIu32 "(r_%s);", gives, register_name(c, r));
     } else fprintf(c->out, "return rc_entry%s(%s, %" PRIu32 ");", vector_at(c->stack, r) ? "_vector" : "", register_name(c, r), r);
 }
 
@@ -2535,6 +2587,12 @@ static void reading_head(const Ctx *c, unsigned nheld) {
             if (s->bytes == 8 || s->v128) fprintf(out, " = rc_entry%s(%s, %" PRIu32 ")", s->v128 ? "_vector" : "", register_name(c, s->offset), s->offset);
             else fprintf(out, " = rc_load(st + %" PRIu32 ", %" PRIu32 ")", s->offset, s->bytes);
         }
+        fputs(";\n", out);
+    }
+    uint32_t unnamed = unnamed_result(c);
+    if (unnamed != UINT32_MAX) {
+        fprintf(out, "    uint64_t r_%s", register_name(c, unnamed));
+        if (unnamed_from_entry(c, unnamed)) fprintf(out, " = rc_entry(%s, %" PRIu32 ")", register_name(c, unnamed), unnamed);
         fputs(";\n", out);
     }
     cells_declare(c, nheld);
