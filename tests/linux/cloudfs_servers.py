@@ -148,7 +148,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def serve(self):
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = self.rfile.read(length)
+        except ConnectionResetError:
+            body = b""
+        if len(body) < length:  # the instance was killed while it sent this, which is no request then
+            self.close_connection = True
+            return
         path, _, query = self.path.partition("?")
         values = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
         fields, lossy = {}, os.path.exists(os.path.join(root, "lossy"))
