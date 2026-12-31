@@ -12,6 +12,9 @@
 //   cloudfs own DIR     writes until writing fails, then checks that everything but reading does
 //   cloudfs numbers DIR  every name with its file's device and inode numbers
 //   cloudfs template DIR files, their `numbers`, a template of them (its name on stderr), and changes after it
+//   cloudfs held DIR     holds files, a shared mapping and a lock on it as an open SQLite database does, and changes
+//                        them until it runs from a snapshot; then checks that they and its memory are of one moment
+//   cloudfs held-after DIR  that the files are as the restored one left them
 //   cloudfs begun DIR    that the files are as in that template, and changes one; begun-again: that they are as then
 #include <dirent.h>
 #include <errno.h>
@@ -453,6 +456,72 @@ static void begun(int again) {
     CHECK(fd >= 0 && write(fd, "of its own", 10) == 10 && !fsync(fd));
 }
 
+static int locked_by_another(int fd, off_t at) {
+    pid_t child = fork();
+    if (!child) {
+        struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = at, .l_len = 1};
+        _exit(fcntl(fd, F_GETLK, &lock) ? 2 : lock.l_type != F_UNLCK);
+    }
+    int status;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) < 2);
+    return WEXITSTATUS(status);
+}
+
+static unsigned started_from_a_snapshot(void) {
+    unsigned times;
+    int fd = open("/dev/sysgenid", O_RDONLY);
+    CHECK(fd >= 0 && read(fd, &times, sizeof(times)) == sizeof(times));
+    close(fd);
+    return times;
+}
+
+static void held(void) {
+    unsigned written = 0, times = started_from_a_snapshot();
+    int log = open("log", O_RDWR | O_CREAT | O_TRUNC | O_APPEND, 0600), shm = open("db-shm", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    int gone = open("gone", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    struct flock lock = {.l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = 128, .l_len = 1};
+    struct stat before, after;
+    CHECK(log >= 0 && shm >= 0 && gone >= 0 && !ftruncate(shm, 32768) && !fcntl(shm, F_SETLK, &lock));
+    volatile unsigned *index = mmap(NULL, 32768, PROT_READ | PROT_WRITE, MAP_SHARED, shm, 0);
+    CHECK(index != MAP_FAILED && !fstat(shm, &before));
+    CHECK(write(gone, "still here", 10) == 10 && !unlink("gone"));
+    while (started_from_a_snapshot() == times) {
+        CHECK(write(log, &written, sizeof(written)) == sizeof(written));
+        index[4096] = ++written; // the second of its pages alone
+        if (written == 100) puts("ready"), fflush(stdout);
+        usleep(1000);
+    }
+    // What the files hold is what this memory knows of them, not what was written after it was saved.
+    CHECK(!fstat(log, &after) && after.st_size == (off_t)(written * sizeof(written)));
+    unsigned last;
+    CHECK(pread(log, &last, sizeof(last), after.st_size - (off_t)sizeof(last)) == sizeof(last) && last == written - 1);
+    CHECK(index[4096] == written);
+    // The mapping is the file, by its name too, and the lock is still held.
+    CHECK(!fstat(shm, &after) && after.st_dev == before.st_dev && after.st_ino == before.st_ino);
+    CHECK(!stat("db-shm", &after) && after.st_dev == before.st_dev && after.st_ino == before.st_ino && after.st_size == 32768);
+    index[0] = 0x5eed;
+    CHECK(pread(shm, &last, sizeof(last), 0) == sizeof(last) && last == 0x5eed);
+    last = 0xfeed;
+    CHECK(pwrite(shm, &last, sizeof(last), 4) == sizeof(last) && index[1] == 0xfeed);
+    CHECK(locked_by_another(shm, 128) && !locked_by_another(shm, 129));
+    char text[10];
+    CHECK(pread(gone, text, 10, 0) == 10 && !memcmp(text, "still here", 10));
+    CHECK(write(log, "end", 3) == 3 && !msync((void *)index, 32768, MS_SYNC) && !fsync(shm) && !fsync(log));
+    printf("restored %u\n", written);
+}
+
+static void held_after(void) {
+    unsigned words[2];
+    char end[3];
+    struct stat status;
+    int log = open("log", O_RDONLY), shm = open("db-shm", O_RDONLY);
+    CHECK(log >= 0 && shm >= 0 && !fstat(log, &status) && status.st_size % 4 == 3);
+    CHECK(pread(log, end, 3, status.st_size - 3) == 3 && !memcmp(end, "end", 3));
+    CHECK(pread(shm, words, 8, 0) == 8 && words[0] == 0x5eed && words[1] == 0xfeed);
+    CHECK(access("gone", F_OK));
+    printf("left %u\n", (unsigned)(status.st_size / 4));
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 3 && !chdir(argv[2]));
     if (!strcmp(argv[1], "files")) files();
@@ -467,6 +536,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "own")) own();
     else if (!strcmp(argv[1], "numbers")) numbers();
     else if (!strcmp(argv[1], "template")) template();
+    else if (!strcmp(argv[1], "held")) held();
+    else if (!strcmp(argv[1], "held-after")) held_after();
     else if (!strcmp(argv[1], "begun")) begun(0);
     else if (!strcmp(argv[1], "begun-again")) begun(1);
     else return 2;

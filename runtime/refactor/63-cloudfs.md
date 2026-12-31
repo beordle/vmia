@@ -127,7 +127,7 @@ broker 进程：host/linux/cloudfs_commit.c ────────────
 - 会话总大小的上限。`SIZE` 只管本机占多少，对象存储里能一直长。
 - 单个对象至多 5 GB（S3 一次 PUT 的上限），没有分段上传。一次提交通常不到 8 MiB，合并时才可能大。
 - `https` 的服务器让每个实例多一份受信任的根证书在内存里；`roots` 只写需要的那一个可以省下它。
-- 快照：第 11 节是 cloudfs 这一侧；`vmia snapshot` 和 `vmia restore` 还没有接上，仍然拒绝带 cloudfs 卷的实例。
+- 用快照原地恢复同一个会话：它已有自己的版本，会被拒绝。会话只存在宿主目录（没有 `STORE/remote`）时不能拍快照。
 - 共享可写映射写到盘满的地方，和普通 Linux 一样得到 `SIGBUS`，不会先淘汰再试。
 - 失去写入权后，已经建立的共享可写映射还能写内存和本机文件，只是不会再提交。
 - `O_TMPFILE` 和按描述符 `linkat` 返回 `EOPNOTSUPP`；两个文件之间的 `copy_file_range` 返回 `EXDEV`，程序会退回普通读写。
@@ -250,3 +250,9 @@ broker 自己答复，不停 guest，也不等结果：改小以后由数用量�
 - 会话已经有版本时拒绝，因为文件和内存不是同一时刻的。打开会先让任期加一，所以误用在一个正在跑的会话上，会先把那个实例停掉。
 - 要有 `STORE/remote`，而且桶和前缀相同。
 - 没有引用计数：元数据引擎不知道模板。谁做的模板谁删，删之前要确认没有会话还从它读。
+
+**接到快照上。** `vmia snapshot` 先停住实例里全部进程的 guest 线程（`posix_snapshot_leader_freeze`），再对每个卷做一次模板（worker 的 `save_cloudfs`），然后各进程才写自己的内存（`posix_snapshot_leader_capture`）；所以内存和文件
+是同一时刻的。快照的挂载记录里就是模板的名字。模板做不出来，快照也不拍，实例照常运行。`vmia restore -v STORE:GUEST:cloudfs=SIZE` 在打开卷
+之前从快照文件里读出这个名字（`cloudfs_template`），作为 `base` 打开会话，所以快照要是本机的文件。之后打开的文件、共享映射和记录锁
+按 [11-snapshot.md](11-snapshot.md) 的规则接回：设备号和编号不变，`-shm` 一类的映射恢复成新会话里那个文件的视图。检查是
+`shadow-cloudfs-snapshot`。
