@@ -11760,11 +11760,13 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         }
                     }
                     int is_host_smp_gcmp = 0;
+                    int cmp_smp_slot = -1;
                     if (ins->op_count >= 2) {
                         const SpvVal *sv = READ_V(ins->ops[1], tv1);
                         if (sv && sv->kind == SPV_VAL_SMP && sv->res_slot >= 0 && sv->res_slot < 8 && id_var_smp_slots[sv->res_slot]) {
                             smp_var = id_var_smp_slots[sv->res_slot];
                             is_host_smp_gcmp = 1;
+                            cmp_smp_slot = sv->res_slot;
                             out->dref_sampler_mask |= (uint8_t)(1u << sv->res_slot);
                         }
                     }
@@ -11776,6 +11778,12 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         if (ins->op_count >= 3) {
                             const SpvVal *cfv = READ_V(ins->ops[2], tv0);
                             if (cfv && cfv->has_const_u32) cmp_func = cfv->const_u32;
+                        }
+                        if (cmp_smp_slot >= 4 && cmp_smp_slot < 8 &&
+                            (out->inline_sampler_mask & (1u << (cmp_smp_slot - 4)))) {
+                            out->inline_sampler_states[cmp_smp_slot - 4] =
+                                (out->inline_sampler_states[cmp_smp_slot - 4] & 0xffffu) |
+                                (1u << 16) | ((cmp_func & 7u) << 17);
                         }
                         uint32_t coord_id;
                         uint32_t dref;
@@ -11912,11 +11920,13 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         }
                     }
                     int is_host_smp_cmp = 0;
+                    int cmp_smp_slot = -1;
                     if (ins->op_count >= 2) {
                         const SpvVal *sv = READ_V(ins->ops[1], tv1);
                         if (sv && sv->kind == SPV_VAL_SMP && sv->res_slot >= 0 && sv->res_slot < 8 && id_var_smp_slots[sv->res_slot]) {
                             smp_var = id_var_smp_slots[sv->res_slot];
                             is_host_smp_cmp = 1;
+                            cmp_smp_slot = sv->res_slot;
                             out->dref_sampler_mask |= (uint8_t)(1u << sv->res_slot);
                         }
                     }
@@ -11928,6 +11938,12 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         if (ins->op_count >= 3) {
                             const SpvVal *cfv = READ_V(ins->ops[2], tv0);
                             if (cfv && cfv->has_const_u32) cmp_func = cfv->const_u32;
+                        }
+                        if (cmp_smp_slot >= 4 && cmp_smp_slot < 8 &&
+                            (out->inline_sampler_mask & (1u << (cmp_smp_slot - 4)))) {
+                            out->inline_sampler_states[cmp_smp_slot - 4] =
+                                (out->inline_sampler_states[cmp_smp_slot - 4] & 0xffffu) |
+                                (1u << 16) | ((cmp_func & 7u) << 17);
                         }
                         const SpvVal *uvv = (ins->op_count >= 4) ? READ_V(ins->ops[3], tv0) : NULL;
                         uint32_t coord_id = (is_cube || is_cube_arr) ? spv_as_vec3(&ctx, uvv, id_c_vec3_zero)
