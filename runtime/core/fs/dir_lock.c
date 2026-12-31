@@ -1,0 +1,105 @@
+// Directory locks (dir_lock.h).
+
+#include "dir_lock.h"
+
+#include "core/host_sync.h"
+#include "core/instance/instance.h"
+#include "core/instance/process_table.h"
+#include "core/task/task.h"
+
+#include <assert.h>
+#include <string.h>
+
+static KernelDirLocks own_locks; // without an instance
+static _Thread_local KernelDirHold *held;
+
+KernelDirLocks *kernel_dir_locks_current(void) {
+    KernelTask *task = kernel_current;
+    KernelDirLocks *table = task ? task->process->instance->dir_locks : NULL;
+    return table ? table : &own_locks;
+}
+
+static unsigned word_of(KernelNodeId dir) {
+    uint64_t hash = (dir.ino ^ dir.dev << 40) * UINT64_C(0x9e3779b97f4a7c15);
+    return (unsigned)(hash >> 32) % KERNEL_DIR_LOCKS;
+}
+
+// The words of a table that is not in an instance are taken without its process table.
+static void take(KernelProcessTable *processes, _Atomic uint32_t *word) {
+    if (processes) {
+        kernel_ptable_lock_member_word(processes, word);
+        return;
+    }
+    for (uint32_t none = 0; !atomic_compare_exchange_weak(word, &none, 1); none = 0) host_thread_yield();
+}
+
+static const KernelDirHold *hold_of(const KernelDirLocks *table) {
+    const KernelDirHold *hold = held;
+    while (hold && hold->table != table) hold = hold->outer;
+    return hold;
+}
+
+int kernel_dir_locks_held(const KernelDirLocks *table) { return hold_of(table) != NULL; }
+
+void kernel_dir_lock(KernelDirLocks *table, const KernelNodeId *dirs, unsigned count, KernelDirHold *hold) {
+    assert(count && count <= KERNEL_DIR_HOLD && !kernel_dir_locks_held(table));
+    KernelTask *task = kernel_current;
+    Instance *instance = task ? task->process->instance : NULL;
+    *hold = (KernelDirHold){.table = table, .outer = held,
+                            .processes = instance && instance->dir_locks == table ? instance->processes : NULL};
+    // In the order of the words, each once.
+    for (unsigned index = 0; index < count; ++index) {
+        uint16_t word = (uint16_t)word_of(dirs[index]);
+        unsigned at = 0;
+        while (at < hold->count && hold->words[at] < word) ++at;
+        if (at < hold->count && hold->words[at] == word) continue;
+        memmove(&hold->words[at + 1], &hold->words[at], (hold->count - at) * sizeof(word));
+        hold->words[at] = word;
+        ++hold->count;
+    }
+    for (unsigned index = 0; index < hold->count; ++index) take(hold->processes, &table->words[hold->words[index]].lock);
+    held = hold;
+}
+
+void kernel_dir_changing(const KernelDirHold *hold) {
+    for (unsigned index = 0; index < hold->count; ++index)
+        atomic_fetch_add(&hold->table->words[hold->words[index]].version, 1);
+}
+
+void kernel_dir_unlock(KernelDirHold *hold) {
+    if (!hold->table) return;
+    assert(held == hold);
+    held = hold->outer;
+    for (unsigned index = hold->count; index-- > 0;) {
+        _Atomic uint32_t *word = &hold->table->words[hold->words[index]].lock;
+        if (hold->processes) kernel_ptable_unlock_member_word(word);
+        else atomic_store(word, 0);
+    }
+    hold->table = NULL;
+}
+
+static uint64_t version_of(const KernelDirLocks *table, unsigned word) {
+    return UINT64_C(1) << 32 | atomic_load(&table->words[word].version);
+}
+
+// The version before the lock: a change whose version this reads as made is either over, or its
+// maker's lock shows.
+uint64_t kernel_dir_version(const KernelDirLocks *table, KernelNodeId dir) {
+    unsigned word = word_of(dir);
+    uint64_t version = version_of(table, word);
+    if (!atomic_load(&table->words[word].lock)) return version;
+    const KernelDirHold *hold = hold_of(table);
+    for (unsigned index = 0; hold && index < hold->count; ++index)
+        if (hold->words[index] == word) return version;
+    return 0;
+}
+
+int kernel_dir_unchanged(const KernelDirLocks *table, KernelNodeId dir, uint64_t version) {
+    atomic_thread_fence(memory_order_acquire); // after what was read since
+    return version && version_of(table, word_of(dir)) == version;
+}
+
+void kernel_dir_locks_forked(void) {
+    memset(&own_locks, 0, sizeof(own_locks));
+    held = NULL;
+}

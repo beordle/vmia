@@ -179,6 +179,7 @@ core/fs/fuse/conn.c
 core/fs/fuse/dev.c
 core/fs/fuse/fusefs.c
 core/fs/overlayfs.c
+core/fs/dir_lock.c
 core/net/netlink.c
 core/net/genetlink.c
 core/net/sock_diag.c

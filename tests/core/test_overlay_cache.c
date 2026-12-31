@@ -9,6 +9,7 @@
 
 #include "core/task/cred.h"
 #include "core/fs/dcache.h"
+#include "core/fs/dir_lock.h"
 #include "guest_calls.h"
 #include "core/instance/instance.h"
 #include "core/task/task.h"
@@ -16,6 +17,7 @@
 #include "fs/kernfs.h"
 #include "fs/overlayfs.h"
 
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -56,6 +58,8 @@ static const ImageRecord image_records[] = {
     {"/lib/g/old", 0100644, "old"},
     {"/lib/h", 040755, NULL},
     {"/lib/h/old", 0100644, "old"},
+    {"/lib/k", 040755, NULL},
+    {"/lib/k/old", 0100644, "old"},
     {"/opt", 040755, NULL},
     {"/opt/a", 040755, NULL},
     {"/opt/a/x", 0100644, "x"},
@@ -107,38 +111,47 @@ static size_t build_image(void) {
 // does once the directory is there and before the copy-up says so.
 static KernelFsOps upper_ops;
 static void (*meanwhile)(void);
+// It runs within a call of this thread, whose directory locks it cannot wait for: it goes by locks of
+// its own, as another instance over the same upper layer does (core/fs/overlayfs.h, "Threads").
+static KernelDirLocks other_locks;
+static void run_meanwhile(void) {
+    void (*run)(void) = meanwhile;
+    meanwhile = NULL;
+    if (!run) return;
+    overlay.locks = &other_locks;
+    run();
+    overlay.locks = NULL;
+}
 static int undone_mkdir; // its next mkdir makes the directory, looks at it, takes it away and fails
 
 static int hooked_mkdir(void *fs, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner) {
     int error = kernel_tmpfs_ops.mkdir(fs, dir, path, mode, owner);
-    if (meanwhile) {
-        void (*run)(void) = meanwhile;
-        meanwhile = NULL;
-        run();
-    }
+    run_meanwhile();
     if (undone_mkdir && !error) {
         // Seen by another thread, and taken away again: the call failed after all.
         undone_mkdir = 0;
         LinuxStatX86_64 status;
+        overlay.locks = &other_locks;
         (void)stat_path("/undone/.", &status);
+        overlay.locks = NULL;
         (void)kernel_tmpfs_ops.unlink(fs, dir, path, 1);
         error = -LINUX_ENOSPC;
     }
     return error;
 }
 
-static void run_meanwhile(void) {
-    void (*run)(void) = meanwhile;
-    meanwhile = NULL;
-    if (run) run();
-}
-
 // The same after its next rename, and after it next opened (made) a whiteout.
-static void (*at_rename)(void), (*at_marker)(void);
+static void (*at_rename)(void), (*at_marker)(void), (*at_unlink)(void);
+static void (*before_rename)(void); // at_unlink: before its next rmdir
 static int lookup_error; // the upper layer's next answer about a name "g"
 
 static int hooked_rename(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
                          unsigned flags) {
+    if (before_rename) {
+        meanwhile = before_rename;
+        before_rename = NULL;
+        run_meanwhile();
+    }
     int error = kernel_tmpfs_ops.rename(fs, from, from_path, to, to_path, flags);
     if (at_rename) {
         meanwhile = at_rename;
@@ -146,6 +159,15 @@ static int hooked_rename(void *fs, KernelFsNode from, const char *from_path, Ker
         run_meanwhile();
     }
     return error;
+}
+
+static int hooked_unlink(void *fs, KernelFsNode dir, const char *path, int directory) {
+    if (at_unlink && directory) {
+        meanwhile = at_unlink;
+        at_unlink = NULL;
+        run_meanwhile();
+    }
+    return kernel_tmpfs_ops.unlink(fs, dir, path, directory);
 }
 
 static int hooked_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
@@ -189,6 +211,7 @@ static void setup(void) {
     upper_ops.mkdir = hooked_mkdir;
     upper_ops.rename = hooked_rename;
     upper_ops.open = hooked_open;
+    upper_ops.unlink = hooked_unlink;
     upper_ops.lookup = hooked_lookup;
     KernelFsLayer upper = {&upper_ops, &upper_fs, {0, 0}};
     KernelFsLayer lower = {&kernel_indexfs_ops, &image_fs.index, kernel_imagefs_root(&image_fs)};
@@ -412,41 +435,97 @@ static void test_copy_up_under_way(void) {
     CHECK_EQ(change_dir("/"), 0);
 }
 
-// The same with the copy-up in another process: it stops between the directory's being there and its
-// report, and this process, whose cache and working directory hold the directory from before, makes
-// a file in it. Pipes: [0] says the copy is there, [1] lets it go on.
-static int steps[2][2];
+// Calls of two processes on one directory. The first stops in the middle, with the directory's lock,
+// and the second waits for it: what it does is done once the first is through, to what that left.
+// Pipes: [0] says the first is there, [1] lets it go on, [2] is the second's answer.
+static int steps[3][2];
 static void stop_until_told(void) {
     char byte = 1;
     if (write(steps[0][1], &byte, 1) != 1 || read(steps[1][0], &byte, 1) != 1) _exit(3);
 }
 
-static void test_copy_up_in_another_process(void) {
-    CHECK_EQ(pipe(steps[0]), 0);
-    CHECK_EQ(pipe(steps[1]), 0);
+static int waits_for(void (**hook)(void), int64_t (*first)(void), int64_t (*second)(void), int64_t answers[2]) {
+    for (int i = 0; i < 3; ++i) CHECK_EQ(pipe(steps[i]), 0);
+    pid_t children[2];
+    for (int which = 0; which < 2; ++which) {
+        char byte;
+        children[which] = fork();
+        if (!children[which]) {
+            kernel_local_instance_forked(&local);
+            if (!which) *hook = stop_until_told;
+            int64_t answer = which ? second() : first();
+            _exit(write(steps[which ? 2 : 1][1], &answer, sizeof(answer)) == sizeof(answer) ? 0 : 1);
+        }
+        if (!which) CHECK_EQ(read(steps[0][0], &byte, 1), 1);
+    }
+    struct pollfd answer = {.fd = steps[2][0], .events = POLLIN};
+    int waited = poll(&answer, 1, 100) == 0;
+    char byte = 1;
+    int status = -1;
+    CHECK_EQ(write(steps[1][1], &byte, 1), 1);
+    CHECK(waitpid(children[0], &status, 0) == children[0] && !status);
+    CHECK(waitpid(children[1], &status, 0) == children[1] && !status);
+    CHECK_EQ(read(steps[1][0], &answers[0], sizeof(answers[0])), (int)sizeof(answers[0]));
+    CHECK_EQ(read(steps[2][0], &answers[1], sizeof(answers[1])), (int)sizeof(answers[1]));
+    for (int i = 0; i < 6; ++i) close(steps[i / 2][i % 2]);
+    return waited;
+}
+
+static int64_t copy_d_up(void) { return make_file("/lib/d/old", "newer"); }
+static int64_t make_in_d(void) { return make_file("/lib/d/new", "new"); }
+static int64_t move_w_to_a(void) { return rename_at("/w/f", "/w/a", 0); }
+static int64_t move_w_to_b(void) { return rename_at("/w/f", "/w/b", 0); }
+static int64_t remove_k(void) { return remove_dir("/w/k"); }
+static int64_t make_in_k(void) { return make_file("/w/k/new", "new"); }
+static int64_t move_over_k(void) { return rename_at("/w/moved", "/w/k", 0); }
+static int64_t remove_lib_k(void) { return remove_dir("/lib/k"); }
+static int64_t stat_lib_k(void) { return exists("/lib/k") ? 0 : -LINUX_ENOENT; }
+static int64_t make_f(void) { return open_path("/w/new", KOPEN_WRONLY | KOPEN_CREAT | KOPEN_EXCL, 0644) < 0; }
+static int64_t open_f(void) { return make_file("/w/new", "new"); }
+
+static void test_two_processes(void) {
+    int64_t answers[2];
+    // A directory being copied up, and a file made in it.
     CHECK_EQ(make_file("/lib/first", "f"), 0); // /lib is in the upper layer, /lib/d is not
     CHECK_EQ(change_dir("/lib/d"), 0);
-    LinuxStatX86_64 status;
-    CHECK_EQ(stat_path("/lib", &status), 0);
     CHECK(exists("/lib/d/old") && exists("old"));
-    pid_t child = fork();
-    if (!child) {
-        kernel_local_instance_forked(&local);
-        meanwhile = stop_until_told;
-        _exit(make_file("/lib/d/old", "newer") || meanwhile ? 1 : 0);
-    }
-    char byte;
-    CHECK_EQ(read(steps[0][0], &byte, 1), 1);
-    // Another walk's node than the working directory's.
-    kernel_dcache_changed(&shared->dcache, NULL, (KernelNodeId){status.st_dev, status.st_ino}, "d");
-    CHECK_EQ(make_file("/lib/d/new", "new"), 0);
-    CHECK(exists("new") && exists("/lib/d/new"));
-    CHECK_EQ(write(steps[1][1], &byte, 1), 1);
-    int result = -1;
-    CHECK(waitpid(child, &result, 0) == child && !result);
+    CHECK(waits_for(&at_rename, copy_d_up, make_in_d, answers));
+    CHECK(!answers[0] && !answers[1]);
     CHECK(exists("new") && exists("/lib/d/new") && exists("old"));
     CHECK_EQ(change_dir("/"), 0);
-    for (int i = 0; i < 4; ++i) close(steps[i / 2][i % 2]);
+    // Two renames of one file: one of them is the first.
+    CHECK_EQ(make_dir("/w", 0755), 0);
+    CHECK_EQ(make_file("/w/f", "f"), 0);
+    CHECK(waits_for(&before_rename, move_w_to_a, move_w_to_b, answers));
+    CHECK_EQ(answers[0], 0);
+    CHECK_EQ(answers[1], -LINUX_ENOENT);
+    CHECK(exists("/w/a") && !exists("/w/b") && !exists("/w/f"));
+    // An open that makes the file when it is missing, beside one that has just made it.
+    CHECK(!make_f() && !open_f());
+    // Of link's two names the old one is asked for first.
+    CHECK_EQ(link_at("/w/f", "/w/a", 0), -LINUX_ENOENT);
+    // A directory being emptied and removed, which covers it first: what is made in it, moved over it
+    // or taken away as well is after that.
+    int64_t (*const seconds[])(void) = {make_in_k, move_over_k, remove_k};
+    static const int64_t expected[] = {-LINUX_ENOENT, 0, -LINUX_ENOENT};
+    for (int i = 0; i < 3; ++i) {
+        CHECK_EQ(make_dir("/w/k", 0755), 0);
+        CHECK_EQ(make_file("/w/k/x", "x"), 0);
+        CHECK_EQ(unlink_at("/w/k/x", 0), 0);
+        CHECK_EQ(make_dir("/w/moved", 0755), 0);
+        CHECK(waits_for(&at_unlink, remove_k, seconds[i], answers));
+        CHECK_EQ(answers[0], 0);
+        CHECK_EQ(answers[1], expected[i]);
+        CHECK_EQ(exists("/w/k"), i == 1);
+        (void)remove_dir("/w/k");
+        (void)remove_dir("/w/moved");
+    }
+    // One that a lower layer has is covered before it is gone: nobody is told of the time between.
+    CHECK_EQ(unlink_at("/lib/k/old", 0), 0);
+    CHECK(waits_for(&at_unlink, remove_lib_k, stat_lib_k, answers));
+    CHECK_EQ(answers[0], 0);
+    CHECK_EQ(answers[1], -LINUX_ENOENT);
+    for (unsigned i = 0; i < KERNEL_DIR_LOCKS; ++i) CHECK_EQ(atomic_load(&shared->dir_locks.words[i].lock), 0);
 }
 
 static const KernelMount *root_mount(void) {
@@ -708,7 +787,7 @@ int main(void) {
     test_other_process();
     test_same_process();
     test_copy_up_under_way();
-    test_copy_up_in_another_process();
+    test_two_processes();
     test_without_a_walk();
     test_listing_alone();
     test_rename_under_way();

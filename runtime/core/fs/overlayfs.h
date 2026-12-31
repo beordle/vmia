@@ -77,15 +77,17 @@
 // (core/event/kernel_lock.h); the other calls that change names hold them alone. Every layer must
 // allow the same (KernelFsOps.concurrent; kernel_overlayfs_init refuses one that does not).
 //
-// The overlay keeps no lock of its own: a layer's call may let go of the process's locks while it
-// waits (a host directory's open does), and a fork may come meanwhile, which a lock held across it
-// would leave held in the child. What the overlay shares between threads changes by atomic steps
-// instead: a node's merged layers, path and generation (installed once or swapped whole), the root's
-// layers when they are first found, and the count that names copies. What it changes in the upper
-// layer is made safe against another writer already, as it must be for processes that share a host
-// directory as their upper layer: a copy is made under a name of its own and renamed into place
-// without replacing (the second copy-up of a file gives way to the first), a directory copied up
-// that is there already is the one wanted, and the upper layer's own rmdir decides whether a
+// What the overlay shares between threads changes by atomic steps: a node's merged layers, path and
+// generation (installed once or swapped whole), the root's layers when they are first found, and the
+// count that names copies. A call that changes a name locks the name's directory, for the whole
+// instance (core/fs/dir_lock.h; refactor/63-overlay-objects.md, section 5.5), from when it makes sure
+// what the name is until the upper layer has the change. No layer's call that may sleep, and no copy
+// of a file's data, is made under a lock: a copy is made under a hidden name first, and thrown away
+// when the name is no longer the file it was made of.
+//
+// Another instance over the same upper directory shares no lock. There, as before, a copy never
+// replaces what is there (the second copy-up of a file gives way to the first), a directory copied
+// up that is there already is the one wanted, and the upper layer's own rmdir decides whether a
 // directory was still empty.
 
 #include "core/fd/files.h"
@@ -100,6 +102,9 @@ typedef struct {
     uint32_t device;    // st_dev of directories (an anonymous device: major 0, this minor)
     _Atomic uint64_t copies; // copy-ups so far, which name their hidden files
     OverlayNode *root_node; // the root directory's, which handle 0 names
+    // The locks of its directories (core/fs/dir_lock.h): NULL for the instance's, which every overlay
+    // of the instance's processes over one upper layer must share. (Tests: another instance's.)
+    struct KernelDirLocks *locks;
 } KernelOverlayFs;
 
 extern const KernelFsOps kernel_overlayfs_ops;

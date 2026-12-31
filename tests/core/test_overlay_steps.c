@@ -7,6 +7,7 @@
 
 #include "core/task/cred.h"
 #include "guest_calls.h"
+#include "fs/dir_lock.h"
 #include "fs/listing.h"
 #include "fs/overlayfs.h"
 #include "fs/tmpfs.h"
@@ -27,13 +28,19 @@ static void (*meanwhile)(int change); // another writer, before each change
 static int no_noreplace;             // the upper layer cannot rename without replacing
 static int no_links;
 
+// The other writer is in the middle of a call of this thread, so it cannot wait for its locks: it is
+// another instance's, which shares the upper directory and no locks (overlayfs.h, "Threads").
+static KernelDirLocks other_locks;
+
 static int stopped(void) {
     int change = changes++;
     if (meanwhile) {
         void (*writer)(int) = meanwhile;
         meanwhile = NULL; // its own changes are not interrupted
         int own = changes;
+        overlay.locks = &other_locks;
         writer(change);
+        overlay.locks = NULL;
         changes = own;
         meanwhile = writer;
     }
@@ -334,6 +341,7 @@ static void make_in_d(int change) {
     KernelOverlayFs other;
     KernelFsLayer upper = {&kernel_tmpfs_ops, &upper_fs, {0, 0}}, lower = {&kernel_tmpfs_ops, &lower_fs, {0, 0}};
     CHECK_EQ(kernel_overlayfs_init(&other, upper, &lower, 1), 0);
+    other.locks = &other_locks;
     KernelOpened opened;
     int error = kernel_overlayfs_ops.open(&other, root, "d/new", KOPEN_WRONLY | KOPEN_CREAT, 0644, NULL, &opened);
     CHECK_EQ(error, 0);

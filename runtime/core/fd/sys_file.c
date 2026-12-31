@@ -1390,14 +1390,15 @@ static int64_t sys_linkat(KernelFiles *files, const GuestMemory *memory, const u
     const KernelMount *mount = from.mount;
     KernelStat dir;
     int have_dir;
-    // As Linux's do_linkat: the new name first (filename_create: EEXIST), then whether both are of
-    // one mount (EXDEV), then protected_hardlinks on what the old name is (may_linkat), and only
+    // As Linux's do_linkat: whether the old name is there (its lookup), then the new name
+    // (filename_create: EEXIST), then whether both are of one mount (EXDEV), then protected_hardlinks on what the old name is (may_linkat), and only
     // then whether the caller may write the new name's directory (vfs_link's may_create).
     KernelStat existing, source;
-    error = to.trailing_slash ? -LINUX_ENOENT : 0;
+    error = stat_resolved(&from, !follow, &source);
+    if (!error && to.trailing_slash) error = -LINUX_ENOENT;
     if (!error && !stat_resolved(&to, 1, &existing)) error = -LINUX_EEXIST;
     if (!error && from.mount != to.mount) error = -LINUX_EXDEV;
-    if (!error && !unchecked(&from, 1) && !stat_resolved(&from, !follow, &source))
+    if (!error && !unchecked(&from, 1))
         error = kernel_cred_may_link(caller(), &source);
     if (!error) error = check_create(&to, &dir, &have_dir);
     if (!error) error = policy_check_create(&to, 0); // A pathname source may change before the link runs.

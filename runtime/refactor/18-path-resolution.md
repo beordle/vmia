@@ -64,7 +64,7 @@ overlay 的策略取各层里最弱的一个（IMMUTABLE 的 lower 永不复核�
 
 测试：`test_dcache` 的 `test_changes_during_lookup`、`test_overlay_cache` 的 `test_copy_up_under_way` 在查找或 mkdir 中间插入另一个线程会做的事，每次都能重现。`attached` 的占位窗口没有单元测试，只在 worker 里插入延时时见过 ENOTDIR；重新读 `head` 那一条和内存不足的路径也没有。
 
-声明对所有进程有效，但不排他：两个调用同时改同一个名字时谁也不等谁（[63-overlay-objects.md](63-overlay-objects.md) 5.4）。
+声明对所有进程有效，但不排他（[63-overlay-objects.md](63-overlay-objects.md) 5.4）；overlay 里同时改一个名字的调用由目录的锁排开（5.5）。
 
 overlay 以前先建目录再标成不透明，持有旧目录节点的线程（例如 cwd 在那里）在两步之间重新检查，会把新目录当作自己的上层。现在盖住下层目录的 whiteout 一直留在旁边，节点看到它就不接（`walk_merged`；[63-overlay-objects.md](63-overlay-objects.md) 第 4 节，`test_overlay_steps`）。
 

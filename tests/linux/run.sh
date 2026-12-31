@@ -170,6 +170,7 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 # The host's limit on threads and processes, met by an instance (host/linux/spawn_limit.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/spawn_limit.c" -o "$out/spawn_limit"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_many.c" -o "$out/nofile_many"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/overlay_race.c" -o "$out/overlay_race"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_inherit.c" -o "$out/nofile_inherit"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/memfd_many.c" -o "$out/memfd_many"
 # mmap, mprotect, madvise and munmap among 32768 mappings cost what they cost among 64: the region
@@ -2106,6 +2107,15 @@ expect "shadow-overlay-layers" 0 sh -c 'cd "$1" && test "$(cat lower/etc/issue)"
     test "$(cat upper/bin/ls)" = new && test -f upper/etc/dir/.wh..wh..opq && test -f upper/etc/issue && ! test -e upper/usr2 &&
     test -f lower/opt/deep/f && test -f upper/usr/lib/f && test -f upper/opt/deep/new && test -e upper/opt/.wh.g' \
     sh "$layers"
+# Processes that change one name at once (core/fs/dir_lock.h): natively, then over a lower layer.
+mkdir -p "$layers/race/bin" "$layers/race/d"
+"$out/overlay_race" make "$layers/race/d"
+cp "$out/overlay_race" "$layers/race/bin/"
+expect native-overlay_race 0 over_empty "$layers/race-native" sh -c '"$1" make "$2" && "$1" run "$2"' \
+    sh "$out/overlay_race" "$layers/race-native"
+expect_line native-overlay_race stdout "overlay_race ok"
+expect shadow-overlay_race 0 over_empty "$layers/race-upper" $run --upper $layers/race-upper --root $layers/race /bin/overlay_race run /d
+expect_line shadow-overlay_race stdout "overlay_race ok"
 
 # An immutable root (--root DIR:immutable, core/fs/indexfs.h): the same lower layer with
 # links and a FIFO, read-only, its names and stats from memory. Every entry looks as it does without

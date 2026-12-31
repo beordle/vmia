@@ -608,7 +608,9 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     // Opening a FIFO waits for the other end, without the process's locks (block_begin): only an
     // open that may wait lets go of them, since what the caller resolved under them may change
     // meanwhile (core/fd/files.h, KernelPath).
-    int waits = OPEN_WAITS(flags);
+    // One that only makes a new file, or only opens a directory, never waits, and its caller may count
+    // on that (core/fs/dir_lock.h).
+    int waits = OPEN_WAITS(flags) && !exclusive && !(kflags & KOPEN_DIRECTORY);
     if (!follow && !(kflags & KOPEN_CREAT) && fs->confined && strchr(path, '/')) {
         if (waits) block_begin(fs);
         int fd = open_whole(fs, (int)dir.handle, path, flags);
@@ -628,7 +630,9 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
         }
 #endif
         if (waits) block_begin(fs);
-        int fd = open_at(walk_top(&walk), walk.name, flags | nofollow, (mode_t)(mode & HOST_FILE_PERMISSIONS));
+        mode_t bits = (mode_t)(mode & HOST_FILE_PERMISSIONS);
+        int fd = waits ? open_at(walk_top(&walk), walk.name, flags | nofollow, bits)
+                       : sys_openat(walk_top(&walk), walk.name, flags | nofollow, bits);
         error = fd < 0 ? failure() : 0;
         if (waits) block_end(fs);
         if (error == -LINUX_EACCES && !(kflags & KOPEN_PATH)) {

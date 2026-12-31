@@ -466,6 +466,11 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- With `--upper` and in `vmia shell`, processes that change one name at once no longer undo or repeat
+  each other's change: of two renames or removals of a file one succeeds, a file removed while another
+  process changes it stays removed, and a directory is not removed from under a file just made in it
+  (`runtime/refactor/63-overlay-objects.md`, section 5.5).
+- `link` of a name that does not exist to one that does fails with `ENOENT`, as on Linux, not `EEXIST`.
 - With `--upper` and in `vmia shell`, a file made in a directory while another process is copying that
   directory to the upper layer no longer seems missing for a moment
   (`runtime/refactor/63-overlay-objects.md`, section 5.4).
