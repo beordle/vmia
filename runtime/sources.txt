@@ -217,7 +217,9 @@ core/task/seccomp.c
 core/task/syscall_user_dispatch.c
 core/fs/binfmt_misc.c
 core/fs/cgroup.c
-core/fs/cloudfs.c
+core/fs/cloudfs/image.c
+core/fs/cloudfs/local_log.c
+core/fs/cloudfs/remote.c
 core/fs/isa_dev.c
 core/fs/swap_dev.c
 core/fs/vmia_ctl.c
@@ -372,6 +374,10 @@ host/posix/host_events.c
 host/posix/usage.c
 host/posix/dir_fs.c
 host/linux/unnamed.c
+host/linux/cloudfs_commit.c
+host/linux/cloudfs_mount.c
+host/linux/cloudfs_tree.c
+host/posix/cloudfs_store.c
 host/posix/ipc.c
 host/posix/dialer_host.c
 host/posix/cache_directory.c

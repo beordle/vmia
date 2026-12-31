@@ -1,0 +1,56 @@
+#ifndef ELF_RUNTIME_HOST_LINUX_CLOUDFS_H
+#define ELF_RUNTIME_HOST_LINUX_CLOUDFS_H
+
+// cloudfs on a Linux host (refactor/63-cloudfs.md): a directory of the guest whose contents are a session's,
+// kept in a store outside the instance (core/fs/cloudfs/backend.h), with the working copy on this
+// machine's disk.
+//
+// The working files are plain host files, served as those of any host directory (host/posix/dir_fs.h,
+// host_file.h): reads, mappings and locks are the host's and cost nothing more. What is added is one
+// lock per volume, under which every change is made: the change is logged, counted against the
+// volume's limit, and then done. The broker's process reads what changed, under the same lock, and
+// commits it: every INTERVAL, when much has changed, when a member asks (fsync), and at the end.
+//
+// So a version is what the files were at one moment between two changes, and
+//   - fsync returns once a version with everything before it is committed, or fails;
+//   - what no fsync covered survives the end of every process here, but at most the last interval
+//     of it is lost with the machine;
+//   - once another instance has opened the session, this one changes nothing more: every write,
+//     change of a name and fsync is EIO. Reads go on.
+
+#include "core/fs/hostfs.h"
+#include "core/instance/instance.h"
+#include "core/util/debug_options.h"
+
+#include <stdint.h>
+
+typedef struct LinuxCloudfs LinuxCloudfs;
+
+// Opens the session that host directory `store` keeps, and its working files, before the broker and the
+// first process part (linux_broker_start), both of which have it then. `limit`: the bytes the
+// files may take. NULL with why in `message`.
+LinuxCloudfs *linux_cloudfs_open(const char *store, uint64_t limit, char *message, size_t capacity);
+
+// ---- In the instance's processes ----------------------------------------------------------------
+
+// The host directory the volume's files are in: what the worker's sandbox and the broker let it reach.
+const char *linux_cloudfs_directory(const LinuxCloudfs *volume);
+// The file system and its operations, for core/fs/hostfs.h. `processes`: the instance's table, whose lock
+// words the volume's is one of. 0 or a negative Linux errno.
+int linux_cloudfs_mount(LinuxCloudfs *volume, KernelProcessTable *processes, const KernelBlockHooks *block);
+void *linux_cloudfs_fs(LinuxCloudfs *volume); // a DirFs (host/posix/dir_fs.h)
+const KernelHostfsLower *linux_cloudfs_lower(void);
+// What /dev/vmia says of it and asks of it (core/instance/instance.h).
+InstanceWorkspace linux_cloudfs_workspace(LinuxCloudfs *volume);
+
+// ---- In the broker's process --------------------------------------------------------------------
+
+// Starts committing every volume that was opened, once the process has forked the first member.
+void linux_cloudfs_start(KernelProcessTable *processes);
+// Once every member has ended: commits what is left. 0, or -1 when some of it could not be, having said so
+// on standard error; it stays on this machine, for the next opening here.
+int linux_cloudfs_finish(void);
+
+extern const DebugOptionInfo linux_cloudfs_debug_options[];
+
+#endif

@@ -256,6 +256,27 @@ static void test_run_root(void) {
     done(&line);
 }
 
+static void test_cloudfs(void) {
+    char message[256];
+    static const RunHost host = {.platform = "linux/amd64", .cloudfs = true}, other = {.platform = "linux/amd64"};
+    Line line = parse("run", "--root", "/", "-v", "/srv/s1:/root/.codex:cloudfs=2G", "/bin/true", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_STR(line.command.spec.mounts[0].host, "/srv/s1");
+    CHECK_STR(line.command.spec.mounts[0].guest, "/root/.codex");
+    CHECK_EQ(line.command.spec.mounts[0].cloudfs, (uint64_t)2 << 30);
+    CHECK_EQ(run_spec_check(&line.command.spec, &host, message, sizeof(message)), 0);
+    CHECK(run_spec_check(&line.command.spec, &other, message, sizeof(message)) != 0);
+    done(&line);
+    line = parse("run", "--root", "/", "-v", "/s:/d:ro,cloudfs=512M", "/bin/true", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(run_spec_check(&line.command.spec, &host, message, sizeof(message)) != 0);
+    done(&line);
+    // Not a size: then it is no mode, and part of the guest's path, which has to be absolute.
+    line = parse("run", "--root", "/", "-v", "/s:/d:cloudfs=2X", "/bin/true", NULL);
+    CHECK(line.result != 0 || !line.command.spec.mounts[0].cloudfs);
+    done(&line);
+}
+
 static void test_mounts(void) {
     Line line = parse("run", "-v", "/data:/mnt/data", "-v", "/etc/ssl:/etc/ssl:ro", "-v", "C:\\work:/work:rw,cache=none",
                       "-v", "/a:b:/c", "alpine", NULL);
@@ -948,6 +969,7 @@ int main(void) {
     test_run_image();
     test_run_root();
     test_mounts();
+    test_cloudfs();
     test_settings();
     test_host();
     test_environment();

@@ -1,5 +1,9 @@
 # 云端流量沙箱、事务化 R2 Workspace 与跨端 Memory Fork 设计
 
+> **现状**：这是云端工作区的产品设计。它原来的内存版实现（`core/fs/cloudfs.{h,c}`，从未能挂载）已删除，由
+> [63-cloudfs.md](63-cloudfs.md) 的 cloudfs 取代；下文第 3 节和第 6 节说到的接口与核心测试不再存在，浏览器侧的
+> `workspace_store.mjs` 仍在。
+
 目标：在 `wisp.me`（Cloudflare Workers + R2 + D1）与 VMIA 五端宿主（Browser / macOS / Linux / Windows / ESP32）上，提供**算力在端侧、流量受控审计、存储事务化崩溃一致、支持 O(1) Fork 与活内存迁移**的云端工作区系统，同时比 `JuiceFS + SQLite + Litestream` 轻一个数量级（零外部守护进程、零 FUSE 热迁移冲突）。
 
 ---

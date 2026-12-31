@@ -39,6 +39,9 @@ typedef struct {
     bool read_only;
     bool immutable; // nothing changes it while the instance runs, the instance included: read-only
     RunCache cache;
+    // Not 0: `host` is a cloudfs store (host/linux/cloudfs.h), of which the guest sees the session's files, and
+    // this many bytes are the most they may take here.
+    uint64_t cloudfs;
 } RunMount;
 
 typedef struct {
@@ -172,6 +175,7 @@ typedef struct {
     // it has none of that name. The WebAssembly host's are what its embedder hands it.
     bool images;
     bool cache_policy; // --root and -v take cache=
+    bool cloudfs;      // -v takes cloudfs=
     bool publish;      // -p
     bool detach;       // -d
     bool names;        // --name: other commands reach the instance (vmia snapshot, stop, exec)
