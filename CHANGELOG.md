@@ -470,7 +470,14 @@ The first public development line. Everything below is new to users of this repo
   each other's change: of two renames or removals of a file one succeeds, a file removed while another
   process changes it stays removed, and a directory is not removed from under a file just made in it
   (`runtime/refactor/63-overlay-objects.md`, section 5.5).
-- `link` of a name that does not exist to one that does fails with `ENOENT`, as on Linux, not `EEXIST`.
+- With `--upper` and in `vmia shell`, a directory that was removed has no names any more for a process
+  that stands in it or has it open, also when another one has its name by then: files that the root
+  underneath has there showed again. A path walk that met the removal could find them too
+  (`runtime/refactor/63-overlay-objects.md`, section 6.1).
+- `open` with `O_CREAT` makes the file when another process removes it at that moment, where it could fail with
+  `ENOENT` under `--upper`.
+- `link` of a name that does not exist fails with `ENOENT`, as on Linux, whatever is wrong with the new name, and
+  of `file/` with `ENOTDIR`.
 - With `--upper` and in `vmia shell`, a file made in a directory while another process is copying that
   directory to the upper layer no longer seems missing for a moment
   (`runtime/refactor/63-overlay-objects.md`, section 5.4).

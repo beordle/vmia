@@ -3,6 +3,7 @@
 #include "proxy_fs.h"
 #include "core/task/sys_cred.h"
 #include "core/fs/dcache.h"
+#include "core/fs/dir_lock.h"
 #include "darwin_file.h"
 #include "../../core/event/kernel_lock.h"
 #include "../posix/host_file.h"
@@ -25,7 +26,9 @@ static RootfsNode node_at(const ProxyFs *fs, KernelFsNode node) {
 static int proxy_rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, int *file) {
     // Only drop locks around blocking supervisor IPC when the caller holds shared
     // (read-only) locks; never drop an exclusive KSYS_LOCK_FD write lock mid-mutation.
-    int shared = kernel_lock_files_shared(kernel_current);
+    // Nor under a directory's lock: who holds the process's locks then may be waiting for it
+    // (core/fs/dir_lock.h).
+    int shared = kernel_lock_files_shared(kernel_current) && !kernel_dir_locks_held(kernel_dir_locks_current());
     if (shared) kernel_block_begin_current();
     int error = rootfs_call(channel, request, reply, file);
     if (shared) kernel_block_end_current();
@@ -293,11 +296,32 @@ static int tree_redirect(const RootfsReply *reply, char *out) {
     return reply->outcome;
 }
 
+// The launcher answers for a whole path of an overlay in one request, but not at one moment, and it
+// cannot wait for a member's directory lock. Its answer stands when no call was removing, moving or
+// copying up a directory from before it was asked until it was heard: noted before, compared after.
+// Otherwise the path is walked.
+typedef struct {
+    uint64_t generation;
+    uint32_t taken_away;
+} TreeMoment;
+
+static int tree_settled(TreeMoment *now) {
+    int unsettled = kernel_dcache_unsettled(&now->generation);
+    now->taken_away = kernel_dir_taken_away_count(kernel_dir_locks_current());
+    return !unsettled;
+}
+
+static int tree_stood(const TreeMoment *before) {
+    TreeMoment now;
+    return tree_settled(&now) && now.generation == before->generation && now.taken_away == before->taken_away;
+}
+
 static int proxy_overlay_open_tree(void *opaque, const char *path, uint64_t kflags, KernelOpened *out, char *redirect) {
     KernelOverlayFs *overlay = opaque;
     const KernelHostfs *lower = overlay->layers[1].fs;
     const ProxyFs *lower_fs = lower->fs;
-    uint64_t generation = kernel_dcache_generation();
+    TreeMoment before;
+    if (!tree_settled(&before)) return KERNEL_FS_WALK;
     RootfsReply reply;
     int fd = -1;
     enum RootfsQuery query = kflags & KOPEN_DIRECTORY ? ROOTFS_OVERLAY_OPEN_DIR : ROOTFS_OVERLAY_OPEN_READ;
@@ -312,6 +336,10 @@ static int proxy_overlay_open_tree(void *opaque, const char *path, uint64_t kfla
                              .paths = {path, ""}, .flags = overlay->device, .mode = mode, .uid = open_flags};
     if (proxy_rootfs_call(lower_fs->channel, &request, &reply, &fd))
         return KERNEL_FS_WALK;
+    if (!tree_stood(&before)) {
+        if (fd >= 0) close(fd);
+        return KERNEL_FS_WALK;
+    }
     if (reply.outcome || fd < 0) {
         if (fd >= 0) close(fd);
         if (reply.outcome == KERNEL_FS_LINK) return tree_redirect(&reply, redirect);
@@ -333,7 +361,7 @@ static int proxy_overlay_open_tree(void *opaque, const char *path, uint64_t kfla
         close(fd);
         return KERNEL_FS_WALK;
     }
-    return kernel_overlayfs_open_layer(overlay, reply.layer, path, generation, (KernelFsNode){.handle = (uintptr_t)fd},
+    return kernel_overlayfs_open_layer(overlay, reply.layer, path, before.generation, (KernelFsNode){.handle = (uintptr_t)fd},
                                        &reply.stat, kflags, out);
 }
 
@@ -361,8 +389,10 @@ static int proxy_overlay_volume_tree(void *opaque, const char *path, uint64_t *d
     RootfsReply reply;
     unsigned mode = ROOTFS_TREE_VOLUME;
     if (kernel_cred_overrides(kernel_cred_current())) mode |= KERNEL_TREE_SEARCH_ALL;
-    if (call(lower->fs, ROOTFS_OVERLAY_STAT, ROOT_NODE, path, overlay->device, mode, &reply, NULL) ||
-        reply.outcome) return KERNEL_FS_WALK;
+    TreeMoment before;
+    if (!tree_settled(&before) ||
+        call(lower->fs, ROOTFS_OVERLAY_STAT, ROOT_NODE, path, overlay->device, mode, &reply, NULL) ||
+        !tree_stood(&before) || reply.outcome) return KERNEL_FS_WALK;
     *device = reply.volume.device;
     *prefix = reply.volume.prefix;
     return 0;
@@ -376,7 +406,10 @@ static int proxy_overlay_stat_tree(void *opaque, const char *path, unsigned flag
     unsigned mode = kernel_cred_overrides(kernel_cred_current()) ? KERNEL_TREE_SEARCH_ALL : 0;
     mode |= flags & (KERNEL_TREE_NOFOLLOW | KERNEL_TREE_READLINK);
     if (redirect) mode |= ROOTFS_TREE_REDIRECT;
-    if (call(lower->fs, ROOTFS_OVERLAY_STAT, ROOT_NODE, path, overlay->device, mode, &reply, NULL))
+    TreeMoment before;
+    if (!tree_settled(&before) ||
+        call(lower->fs, ROOTFS_OVERLAY_STAT, ROOT_NODE, path, overlay->device, mode, &reply, NULL) ||
+        !tree_stood(&before))
         return KERNEL_FS_WALK;
     if (reply.outcome == KERNEL_FS_LINK || reply.outcome == KERNEL_FS_RAW_LINK)
         return tree_redirect(&reply, redirect);

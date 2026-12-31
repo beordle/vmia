@@ -1,7 +1,8 @@
 // Processes that change one name at once: whatever the order, each change has the result it has in
 // some order, as the lock of a directory's inode sees to on Linux. Of several calls that take one name
 // away, or make it, one is the first; a file that is removed while another process changes its mode
-// stays removed; a directory is removed, or has the file that was made in it.
+// stays removed; a directory is removed, or has the file that was made in it; and a removed directory has
+// no names.
 //
 //   overlay_race make DIR [ROUNDS]   the files and directories the rounds are about
 //   overlay_race run DIR [ROUNDS]
@@ -18,6 +19,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -27,6 +29,7 @@ static struct {
     _Atomic int arrived[4096]; // at each meeting
     _Atomic int results[WORKERS]; // of the calls between two: 0 or errno
     _Atomic int failures;
+    _Atomic int unlinked, removed; // rounds
 } *shared;
 static int meeting, self;
 
@@ -64,6 +67,41 @@ static int put(const char *path, int flags) {
     int fd = open(path, O_WRONLY | O_CREAT | flags, 0644);
     if (fd >= 0) close(fd);
     return fd < 0 ? -1 : 0;
+}
+
+// What a process sees that stands in a directory another call removed: no names, and none can be made,
+// also when its name is another directory's by then.
+static void look_in(const char *what) {
+    char text[4096];
+    struct stat status;
+    int fd = open(".", O_RDONLY | O_DIRECTORY), right = fd >= 0;
+    right &= !exists("old") && errno == ENOENT;
+    right &= put("new", O_EXCL) && errno == ENOENT;
+    right &= mkdir("newdir", 0755) && errno == ENOENT;
+    right &= unlink("old") && errno == ENOENT;
+    right &= syscall(SYS_getdents64, fd, text, sizeof text) == -1 && errno == ENOENT;
+    right &= !fstat(fd, &status) && !status.st_nlink;
+    right &= !stat(".", &status) && !status.st_nlink;
+    close(fd);
+    if (!right) {
+        atomic_fetch_add(&shared->failures, 1);
+        printf("in a directory %s: names are left\n", what);
+    }
+}
+
+static void removed_directory(void) {
+    char here[4096];
+    if (!getcwd(here, sizeof here) || chdir("gone-a") || unlink("old") || rmdir("../gone-a")) perror("gone-a");
+    look_in("removed");
+    if (chdir(here) || chdir("gone-b") || unlink("old") || rmdir("../gone-b") || mkdir("../gone-b", 0755) ||
+        put("../gone-b/old", O_EXCL))
+        perror("gone-b");
+    look_in("removed and made again");
+    if (chdir(here) || mkdir("source", 0755) || put("source/old", O_EXCL) || chdir("gone-c") || unlink("old") ||
+        rename("../source", "../gone-c"))
+        perror("gone-c");
+    look_in("replaced");
+    if (chdir(here)) perror(here);
 }
 
 static void work(int rounds) {
@@ -107,7 +145,32 @@ static void work(int rounds) {
         snprintf(inside, sizeof inside, "over%d/kept", round);
         CHECK("a rename puts the directory there", shared->results[0] ? exists(other) : exists(inside));
         meet();
+        // A file removed, then its directory, while others look for the file: it is gone from the
+        // moment its unlink returned, whatever becomes of the directory.
+        snprintf(name, sizeof name, "late%d", round);
+        snprintf(inside, sizeof inside, "late%d/old", round);
+        meet();
+        int result = 0;
+        if (!self) {
+            result = unlink(inside);
+            atomic_store(&shared->unlinked, round + 1);
+            if (!result) result = rmdir(name);
+            atomic_store(&shared->removed, round + 1);
+        } else {
+            while (atomic_load(&shared->unlinked) <= round) {}
+            for (int last = 0; !last && !result;) {
+                last = atomic_load(&shared->removed) > round;
+                int fd = open(inside, O_RDONLY);
+                result = fd >= 0 || exists(inside);
+                if (fd >= 0) close(fd);
+            }
+            errno = EEXIST; // what it saw
+        }
+        done(result);
+        CHECK("a removed file is not found again", count(0) == WORKERS);
+        meet();
     }
+    if (!self) removed_directory();
 }
 
 static int make(int rounds) {
@@ -121,13 +184,20 @@ static int make(int rounds) {
         if (mkdir(name, 0755)) return 1;
         snprintf(name, sizeof name, "over%d", round);
         if (mkdir(name, 0755)) return 1;
+        snprintf(name, sizeof name, "late%d", round);
+        if (mkdir(name, 0755) || put(strcat(name, "/old"), 0)) return 1;
+    }
+    static const char *const gone[] = {"gone-a/old", "gone-b/old", "gone-c/old"};
+    for (int i = 0; i < 3; ++i) {
+        snprintf(name, sizeof name, "%.6s", gone[i]);
+        if (mkdir(name, 0755) || put(gone[i], 0)) return 1;
     }
     return 0;
 }
 
 int main(int argc, char **argv) {
     int rounds = argc > 3 ? atoi(argv[3]) : 40;
-    if (argc < 3 || rounds * 15 > 4096 || chdir(argv[2])) return 2;
+    if (argc < 3 || rounds * 18 > 4096 || chdir(argv[2])) return 2;
     if (!strcmp(argv[1], "make")) return make(rounds);
     setvbuf(stdout, NULL, _IOLBF, 0);
     shared = mmap(NULL, sizeof *shared, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);

@@ -80,7 +80,22 @@ static int stop_chmod(void *fs, KernelFsNode dir, const char *path, uint32_t mod
     return stopped() ? -LINUX_EIO : kernel_tmpfs_ops.chmod(fs, dir, path, mode, follow);
 }
 
-static KernelFsOps stop_ops;
+// Another call of the instance after the question number `ask_at` that a call asks either layer
+// about a name, unless it holds a directory's lock then: the other one would wait.
+static int questions, ask_at = NEVER;
+static void (*between)(void);
+
+static int asked(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    int error = kernel_tmpfs_ops.lookup(fs, dir, name, out, child);
+    if (questions++ == ask_at && between && !kernel_dir_locks_held(kernel_dir_locks_current())) {
+        void (*other)(void) = between;
+        between = NULL;
+        other();
+    }
+    return error;
+}
+
+static KernelFsOps stop_ops, lower_ops;
 
 // ---- The layers -----------------------------------------------------------------------------------
 
@@ -113,7 +128,7 @@ static void layers_init(void) {
     make(&kernel_tmpfs_ops, &upper_fs, "up");
     put(&kernel_tmpfs_ops, &upper_fs, "up/u", "u");
     put(&kernel_tmpfs_ops, &upper_fs, "g", "upper g");
-    KernelFsLayer upper = {&stop_ops, &upper_fs, {0, 0}}, lower = {&kernel_tmpfs_ops, &lower_fs, {0, 0}};
+    KernelFsLayer upper = {&stop_ops, &upper_fs, {0, 0}}, lower = {&lower_ops, &lower_fs, {0, 0}};
     CHECK_EQ(kernel_overlayfs_init(&overlay, upper, &lower, 1), 0);
     changes = 0;
 }
@@ -567,6 +582,142 @@ static void test_held_over_failed_rmdir(void) {
     }
 }
 
+// A whole other call between any two questions of a call that goes by a directory it holds: what both
+// answer and the tree they leave are those of one order or the other.
+static int held_chmod(void) { return OPS.chmod(&overlay, held, "x", 0600, 1); }
+static int held_unlink(void) { return OPS.unlink(&overlay, held, "x", 0); }
+static int held_move(void) { return OPS.rename(&overlay, held, "x", root, "n", 0); }
+static int held_stat(void) {
+    KernelStat status;
+    return OPS.stat(&overlay, held, "x", 1, &status);
+}
+static int held_open(uint64_t kflags) {
+    KernelOpened opened;
+    int error = OPS.open(&overlay, held, "x", kflags, 0644, NULL, &opened);
+    if (!error) kernel_opened_release(&opened);
+    return error;
+}
+static int held_write(void) { return held_open(KOPEN_WRONLY); }
+static int held_read(void) { return held_open(KOPEN_RDONLY); }
+static int held_create(void) { return held_open(KOPEN_WRONLY | KOPEN_CREAT); }
+static int held_mkdir(void) { return OPS.mkdir(&overlay, held, "x", 0755, NULL); }
+static int count_name(void *context, const char *name, uint64_t ino, uint8_t type) {
+    (void)name, (void)ino, (void)type;
+    ++*(int *)context;
+    return 0;
+}
+static int held_list(void) {
+    int count = 0, error = kernel_fs_list(&OPS, &overlay, held, count_name, &count);
+    return error ? error : count;
+}
+
+// A removed directory has no names and gets none, whichever layers it had, also when its name is
+// another directory's by then.
+static void test_removed_directory(void) {
+    for (int way = 0; way < 12; ++way) {
+        KernelStat status;
+        layers_init();
+        if (way & 1) CHECK_EQ(OPS.lookup(&overlay, root, "d", &status, &held), 0); // the lower layer's alone
+        hollow_d();
+        if (!(way & 1)) CHECK_EQ(OPS.lookup(&overlay, root, "d", &status, &held), 0);
+        if (way & 2) CHECK_EQ(held_stat(), -LINUX_ENOENT); // and looked at in between
+        CHECK_EQ(way < 8 ? remove_dir_at("d") : move("up", "d", 0), 0);
+        if (way >= 4) CHECK_EQ(way < 8 ? OPS.mkdir(&overlay, root, "d", 0755, NULL) : 0, 0);
+        if (way >= 4) CHECK_EQ(create("d/x", "another"), 0);
+        char now[1024];
+        CHECK_EQ(held_stat(), -LINUX_ENOENT);
+        CHECK_EQ(held_read(), -LINUX_ENOENT);
+        CHECK_EQ(held_list(), -LINUX_ENOENT);
+        CHECK_EQ(held_chmod(), -LINUX_ENOENT);
+        CHECK_EQ(held_unlink(), -LINUX_ENOENT);
+        CHECK_EQ(held_move(), -LINUX_ENOENT);
+        CHECK_EQ(held_create(), -LINUX_ENOENT);
+        CHECK_EQ(held_mkdir(), -LINUX_ENOENT);
+        CHECK_EQ(move("f", "g", 0), 0);
+        CHECK_EQ(OPS.rename(&overlay, root, "g", held, "x", 0), -LINUX_ENOENT);
+        CHECK_EQ(move("g", "f", 0), 0);
+        CHECK_EQ(OPS.stat(&overlay, held, "", 1, &status), 0);
+        CHECK_EQ(status.nlink, 0);
+        tree(now);
+        CHECK(way < 4 ? !strstr(now, "d/") : strstr(now, "d/x=another") != NULL);
+        OPS.node_release(&overlay, held);
+        layers_destroy();
+    }
+}
+
+static int other_result;
+static void other_chmod(void) { other_result = OPS.chmod(&overlay, root, "d/x", 0644, 1); }
+static void other_unlink(void) { other_result = remove_name("d/x"); }
+static void other_chmod_and_unlink(void) {
+    other_chmod();
+    other_unlink();
+}
+static void other_move(void) { other_result = move("d/x", "m", 0); }
+static void other_replace(void) { other_result = move("g", "d/x", 0); }
+static void other_rmdir(void) { other_result = remove_dir_at("d"); }
+static void other_rmdir_and_mkdir(void) {
+    other_rmdir();
+    if (!other_result) other_result = OPS.mkdir(&overlay, root, "d", 0755, NULL);
+    if (!other_result) other_result = create("d/x", "another");
+}
+static void d_in_upper(void) { CHECK_EQ(OPS.chmod(&overlay, root, "d/sub", 0755, 1), 0); }
+static void x_in_upper(void) { CHECK_EQ(OPS.chmod(&overlay, root, "d/x", 0644, 1), 0); }
+
+// Both calls, `other` after question `at` of `call`, or before it (-1): their results and the tree.
+// Whether there was such a question.
+static int two_calls(void (*before)(void), int hold_first, int (*call)(void), void (*other)(void), int at, char out[1024]) {
+    KernelStat status;
+    layers_init();
+    if (hold_first) CHECK_EQ(OPS.lookup(&overlay, root, "d", &status, &held), 0);
+    before();
+    if (!hold_first) CHECK_EQ(OPS.lookup(&overlay, root, "d", &status, &held), 0);
+    kernel_files_node_changed((KernelNodeId){1, 1}); // some directory: `held` is looked for again
+    other_result = -1;
+    if (at < 0) other();
+    questions = 0;
+    ask_at = at;
+    between = at < 0 || at == NEVER ? NULL : other;
+    int result = call(), ran = !between;
+    between = NULL;
+    ask_at = NEVER;
+    if (at == NEVER) other();
+    int length = snprintf(out, 1024, "%d %d ", result, other_result);
+    char now[1024];
+    snprintf(out + length, 1024 - (size_t)length, "%s", tree(now));
+    OPS.node_release(&overlay, held);
+    layers_destroy();
+    return ran;
+}
+
+static void test_between_questions(void) {
+    static void (*const states[])(void) = {nothing, d_in_upper, x_in_upper, hollow_d};
+    static int (*const calls[])(void) = {held_stat, held_read, held_list, held_chmod, held_unlink, held_move,
+                                         held_write, held_create, held_mkdir};
+    static void (*const others[])(void) = {other_chmod, other_unlink, other_chmod_and_unlink, other_move,
+                                           other_replace, other_rmdir, other_rmdir_and_mkdir};
+    int runs = 0, wrong = 0;
+    for (size_t state = 0; state < sizeof(states) / sizeof(*states); ++state)
+        for (int hold_first = 0; hold_first < 2; ++hold_first)
+            for (size_t call = 0; call < sizeof(calls) / sizeof(*calls); ++call)
+                for (size_t other = 0; other < sizeof(others) / sizeof(*others); ++other) {
+                    char first[1024], last[1024], now[1024];
+                    two_calls(states[state], hold_first, calls[call], others[other], NEVER, first);
+                    int most = questions;
+                    two_calls(states[state], hold_first, calls[call], others[other], -1, last);
+                    for (int at = 0; at < most; ++at) {
+                        if (!two_calls(states[state], hold_first, calls[call], others[other], at, now)) continue;
+                        ++runs;
+                        if (!strcmp(now, first) || !strcmp(now, last)) continue;
+                        if (++wrong <= 10)
+                            printf("state %d%s, call %d, other %d at question %d:\n  first %s\n  last  %s\n  now   %s\n",
+                                   (int)state, hold_first ? " held before" : "", (int)call, (int)other, at, first, last, now);
+                    }
+                }
+    CHECK(runs > 200);
+    if (wrong) printf("%d of %d\n", wrong, runs);
+    CHECK_EQ(wrong, 0);
+}
+
 // A version of vmia that does not know a whiteout beside a directory goes by the opaque marker.
 static void file_at_d(void) {
     without_d();
@@ -675,6 +826,9 @@ int main(void) {
     stop_ops.symlink = stop_symlink;
     stop_ops.mknod = stop_mknod;
     stop_ops.chmod = stop_chmod;
+    stop_ops.lookup = asked;
+    lower_ops = kernel_tmpfs_ops;
+    lower_ops.lookup = asked;
     test_steps();
     test_made_meanwhile();
     test_answers_are_not_one_moment();
@@ -683,6 +837,8 @@ int main(void) {
     test_copy_finds_name_taken();
     test_taken_twice();
     test_held_over_failed_rmdir();
+    test_removed_directory();
+    test_between_questions();
     test_opaque_markers();
     test_long_names();
     test_whiteout_unknown();

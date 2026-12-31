@@ -99,6 +99,9 @@ int kernel_dir_unchanged(const KernelDirLocks *table, KernelNodeId dir, uint64_t
     return version && version_of(table, word_of(dir)) == version;
 }
 
+void kernel_dir_taken_away(KernelDirLocks *table) { atomic_fetch_add(&table->taken_away, 1); }
+uint32_t kernel_dir_taken_away_count(const KernelDirLocks *table) { return atomic_load(&table->taken_away); }
+
 void kernel_dir_locks_forked(void) {
     memset(&own_locks, 0, sizeof(own_locks));
     held = NULL;
