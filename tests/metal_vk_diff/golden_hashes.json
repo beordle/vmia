@@ -8820,6 +8820,21 @@
       "stage": "comp",
       "words": 896
     },
+    "cs_w135_sgm_f16_2x2_gemm": {
+      "sha256": "1881dd653bf3c71ad19cc5bfbbbadee44dc9107e4f7a49882d48a6ceb4bef652",
+      "stage": "comp",
+      "words": 3635
+    },
+    "cs_w135_sgm_f16_inplace_tg": {
+      "sha256": "9f5165efc7f2b3dee89cb2863918997b17e7a7e3f0f49a591442ee1b863f2cdd",
+      "stage": "comp",
+      "words": 6755
+    },
+    "cs_w135_stage_in_3d_origin": {
+      "sha256": "96f183d4a987546c7a5ae4ddfdc3df6b97ef6be7f9c74707e7d4b15a6dbb4ef0",
+      "stage": "comp",
+      "words": 804
+    },
     "cs_w96_frustum_cull": {
       "sha256": "e8f8b31e8099293d8a3d232c475bf3f7c24df6efab899d6ad721283e09d7a981",
       "stage": "comp",
@@ -19685,6 +19700,31 @@
       "stage": "frag",
       "words": 459
     },
+    "fs_w135_bary_nopersp": {
+      "sha256": "e696f5db8277ace11228e510153788650db1a97ea1d2671689f4ff87d943b3f6",
+      "stage": "frag",
+      "words": 458
+    },
+    "fs_w135_layered_2d_arr": {
+      "sha256": "322b7150b71f853b6b572951d817722818d5668882d0f586fa05b5378a2f04d4",
+      "stage": "frag",
+      "words": 456
+    },
+    "fs_w135_mrt_composite": {
+      "sha256": "43f81100ff5c306e81725d306b22ae4a2fb0236d3a273b33ab2b5c35e8c83ac4",
+      "stage": "frag",
+      "words": 893
+    },
+    "fs_w135_mrt_write": {
+      "sha256": "4b648f05a1ab61ca417456cdc624c40caf405135b4f8fb926965be52320228e0",
+      "stage": "frag",
+      "words": 525
+    },
+    "fs_w135_sample_2d_arr_quad": {
+      "sha256": "779758913f82a3dbf4a446a3748ed4d7438cb3cd910398923bb60b6676d0fd38",
+      "stage": "frag",
+      "words": 701
+    },
     "fs_w95_sample2d": {
       "sha256": "38cd53c1d7fd4a7f34df16c417ec4c2009a3062b9ce7c8e227cf594b1cd1d0ed",
       "stage": "frag",
@@ -21884,6 +21924,16 @@
       "sha256": "fe9aa98b0fb106129d0a2aaab2883565100af646450d2dccc93197e3955d5c6c",
       "stage": "vert",
       "words": 765
+    },
+    "vs_w135_layered_2d_arr": {
+      "sha256": "cdbd6267342a3e4a617f4295a56206a725eff3c671c4f0a6123820f7ec23951f",
+      "stage": "vert",
+      "words": 755
+    },
+    "vs_w135_tilted_3d": {
+      "sha256": "de81a7b3ea130c56f42ec956145a70e41c540b1d0ead220e4d373fa0a83a5775",
+      "stage": "vert",
+      "words": 674
     },
     "vs_w96_clip_plane": {
       "sha256": "8e1aa9674c562dea842e885bc2f9ac70eccef7234a652c2dc23f386def9474b2",
