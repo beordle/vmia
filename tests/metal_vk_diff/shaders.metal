@@ -46583,3 +46583,86 @@ kernel void cs_w133_atomic_f32_sub_ls(device atomic<float> *acc [[buffer(0)]],
         out_u32[1] = as_type<uint>(v1);
     }
 }
+
+
+// ==================== Wave 134 (P5 #12): Indirect Compute/Render & Multi-TG Hardening ====================
+struct W134StageInScalar {
+    float4 c4 [[attribute(0)]]; // Char4Normalized
+    float  us [[attribute(1)]]; // UShortNormalized
+};
+
+kernel void cs_w134_stage_in_indirect(W134StageInScalar in [[stage_in]],
+                                      device uint *out_u32 [[buffer(2)]],
+                                      uint gid [[thread_position_in_grid]]) {
+    if (gid < 32u) {
+        float v = (in.c4.x + 1.0f) * 40.0f + (in.c4.y + 1.0f) * 20.0f + (in.c4.z + 1.0f) * 10.0f + (in.c4.w + 1.0f) * 5.0f + in.us * 100.0f;
+        out_u32[gid] = uint(rint(v * 8.0f));
+    }
+}
+
+kernel void cs_w134_sgm_multi_tg_16x16(device const float *A [[buffer(0)]],
+                                       device const float *B [[buffer(1)]],
+                                       device float *C [[buffer(2)]],
+                                       device uint *out_u32 [[buffer(3)]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint2 tgid [[threadgroup_position_in_grid]]) {
+    uint row0 = tgid.y * 8u;
+    uint col0 = tgid.x * 8u;
+    simdgroup_float8x8 mC = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint k = 0u; k < 16u; k += 8u) {
+        simdgroup_float8x8 mA, mB;
+        simdgroup_load(mA, A, 16, ulong2(k, row0));
+        simdgroup_load(mB, B, 16, ulong2(col0, k));
+        simdgroup_multiply_accumulate(mC, mA, mB, mC);
+    }
+    simdgroup_store(mC, C, 16, ulong2(col0, row0));
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = tid; i < 64u; i += 32u) {
+        uint r = row0 + (i / 8u);
+        uint c = col0 + (i % 8u);
+        out_u32[r * 16u + c] = as_type<uint>(C[r * 16u + c]);
+    }
+}
+
+kernel void cs_w134_sgm_f16_non8_origin(device const half *A [[buffer(0)]],
+                                        device const half *B [[buffer(1)]],
+                                        device half *C [[buffer(2)]],
+                                        device uint *out_u32 [[buffer(3)]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    simdgroup_half8x8 mA, mB, mC;
+    simdgroup_load(mA, A, 12, ulong2(2, 2));
+    simdgroup_load(mB, B, 12, ulong2(2, 2));
+    simdgroup_multiply(mC, mA, mB);
+    simdgroup_store(mC, C, 12, ulong2(2, 2));
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = tid; i < 64u; i += 32u) {
+        uint r = i / 8u, c = i % 8u;
+        out_u32[i] = uint(as_type<ushort>(C[(r + 2u) * 12u + (c + 2u)]));
+    }
+}
+
+struct W134MultiVPOut {
+    float4 pos [[position]];
+    float3 col;
+    uint vp [[viewport_array_index]];
+};
+
+vertex W134MultiVPOut vs_w134_multi_vp(W128VIn in [[stage_in]], uint iid [[instance_id]]) {
+    W134MultiVPOut o;
+    float shift = (iid == 0u) ? -0.15f : 0.15f;
+    o.pos = float4(in.pos.x + shift, in.pos.y, in.pos.z, 1.0f);
+    o.col = (iid == 0u) ? in.col : in.col.bgr;
+    o.vp = iid;
+    return o;
+}
+
+fragment float4 fs_w134_multi_vp(W134MultiVPOut in [[stage_in]]) {
+    return float4(in.col, 1.0f);
+}
+
+kernel void cs_w134_atomic_sub_pass(device atomic<float> *grid [[buffer(0)]],
+                                    uint gid [[thread_position_in_grid]]) {
+    uint px = (gid * 7u + 3u) & 15u;
+    uint py = ((gid * 5u + (gid >> 4u) * 3u) + 1u) & 15u;
+    atomic_fetch_sub_explicit(&grid[py * 16u + px], 0.0625f, memory_order_relaxed);
+}

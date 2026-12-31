@@ -6554,6 +6554,29 @@ static void vk_tess_decode_attr(const uint8_t *src, uint32_t fmt, uint32_t dst[4
     case 9u: // UChar4Normalized
         for (int k = 0; k < 4; ++k) f[k] = (float)src[k] / 255.0f;
         memcpy(dst, f, 16); return;
+    case 10u: // Char2Normalized
+        for (int k = 0; k < 2; ++k) { float v = (float)(int8_t)src[k] / 127.0f; f[k] = v < -1.0f ? -1.0f : v; }
+        memcpy(dst, f, 16); return;
+    case 11u: // Char3Normalized
+        for (int k = 0; k < 3; ++k) { float v = (float)(int8_t)src[k] / 127.0f; f[k] = v < -1.0f ? -1.0f : v; }
+        memcpy(dst, f, 16); return;
+    case 12u: // Char4Normalized
+        for (int k = 0; k < 4; ++k) { float v = (float)(int8_t)src[k] / 127.0f; f[k] = v < -1.0f ? -1.0f : v; }
+        memcpy(dst, f, 16); return;
+    case 13u: { uint16_t u[2]; memcpy(u, src, 4); dst[0] = u[0]; dst[1] = u[1]; return; } // UShort2
+    case 14u: { uint16_t u[3]; memcpy(u, src, 6); dst[0] = u[0]; dst[1] = u[1]; dst[2] = u[2]; return; } // UShort3
+    case 15u: { uint16_t u[4]; memcpy(u, src, 8); for (int k = 0; k < 4; ++k) dst[k] = u[k]; return; } // UShort4
+    case 16u: { int16_t s[2]; memcpy(s, src, 4); dst[0] = (uint32_t)(int32_t)s[0]; dst[1] = (uint32_t)(int32_t)s[1]; return; } // Short2
+    case 17u: { int16_t s[3]; memcpy(s, src, 6); for (int k = 0; k < 3; ++k) dst[k] = (uint32_t)(int32_t)s[k]; return; } // Short3
+    case 18u: { int16_t s[4]; memcpy(s, src, 8); for (int k = 0; k < 4; ++k) dst[k] = (uint32_t)(int32_t)s[k]; return; } // Short4
+    case 45u: dst[0] = src[0]; return; // UChar
+    case 46u: dst[0] = (uint32_t)(int32_t)(int8_t)src[0]; return; // Char
+    case 47u: f[0] = (float)src[0] / 255.0f; memcpy(dst, f, 16); return; // UCharNormalized
+    case 48u: { float v = (float)(int8_t)src[0] / 127.0f; f[0] = v < -1.0f ? -1.0f : v; memcpy(dst, f, 16); return; } // CharNormalized
+    case 49u: { uint16_t u0 = 0u; memcpy(&u0, src, 2); dst[0] = u0; return; } // UShort
+    case 50u: { int16_t s0 = 0; memcpy(&s0, src, 2); dst[0] = (uint32_t)(int32_t)s0; return; } // Short
+    case 51u: { uint16_t u0 = 0u; memcpy(&u0, src, 2); f[0] = (float)u0 / 65535.0f; memcpy(dst, f, 16); return; } // UShortNormalized
+    case 52u: { int16_t s0 = 0; memcpy(&s0, src, 2); float v = (float)s0 / 32767.0f; f[0] = v < -1.0f ? -1.0f : v; memcpy(dst, f, 16); return; } // ShortNormalized
     case 40u: { // Int1010102Normalized (X[9:0], Y[19:10], Z[29:20], W[31:30])
         uint32_t pk = 0u; memcpy(&pk, src, 4);
         int32_t sx = (int32_t)(pk << 22) >> 22;
@@ -8236,8 +8259,11 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         if (shadow_cache) { shadow_cache->pc = pc; shadow_cache->pc_valid = 1; }
                         pc_dirty = 0;
                     }
+                    int bary_ind_strip = (cur_pso && cur_pso->fs_has_barycentric && di.primitive_type == 4u &&
+                                          cur_pso->raw_vlayout_count > 0u && ind->mapped && c->cmd_bind_vbs && c->cmd_draw);
+                    uint32_t eff_di_ind_prim = bary_ind_strip ? 3u : di.primitive_type;
                     if (cur_pso) {
-                        VkPipeline tp = vk_pso_for_state(c, cur_pso, di.primitive_type, cur_ds, cur_cull, cur_front, cur_fill, cur_depth_clamp, cur_rp, cur_rp_has_resolve);
+                        VkPipeline tp = vk_pso_for_state(c, cur_pso, eff_di_ind_prim, cur_ds, cur_cull, cur_front, cur_fill, cur_depth_clamp, cur_rp, cur_rp_has_resolve);
                         if (tp && tp != cur_gfx) {
                             cur_gfx = tp;
                             c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cur_gfx);
@@ -8262,7 +8288,66 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             if (c->cmd_push_constants && c->empty_layout)
                                 c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
                         }
-                        c->cmd_draw_indirect(cb, ind->buf, di.indirect_offset, 1u, 16u);
+                        if (bary_ind_strip) {
+                            uint32_t args[4] = {0u, 0u, 0u, 0u};
+                            memcpy(args, (const uint8_t *)ind->mapped + di.indirect_offset, 16u);
+                            uint32_t vcnt = args[0], inst_cnt = args[1], vstart = args[2], binst = args[3];
+                            if (vcnt >= 3u && inst_cnt > 0u) {
+                                uint32_t ntris = vcnt - 2u;
+                                uint32_t out_vc = ntris * 3u;
+                                uint32_t exp_mask = 0u;
+                                uint32_t saved_bv = pc.v_base_vertex;
+                                for (uint32_t li = 0u; li < cur_pso->raw_vlayout_count; ++li) {
+                                    uint32_t bi = cur_pso->raw_vlayouts[li].index & 15u;
+                                    uint32_t sf = cur_pso->raw_vlayouts[li].step_function;
+                                    uint32_t stride = cur_pso->raw_vlayouts[li].stride;
+                                    if (sf != 1u || stride == 0u || !cur_vbs[bi] || !cur_vbs[bi]->mapped) continue;
+                                    vk_sync_buffer_host_to_dev(c, cur_vbs[bi]);
+                                    uint64_t nbytes = (uint64_t)out_vc * (uint64_t)stride;
+                                    if (nbytes == 0ull || nbytes > (2u * 1024u * 1024u)) continue;
+                                    uint32_t naligned = ((uint32_t)nbytes + 255u) & ~255u;
+                                    uint32_t eoff = 0u;
+                                    VkInlinePage *epg = vk_inline_alloc(c, &inline_page_idx, &inline_cursor, naligned, &eoff);
+                                    if (!epg || !epg->mapped) continue;
+                                    uint8_t *dst = (uint8_t *)epg->mapped + eoff;
+                                    const uint8_t *src_vb = (const uint8_t *)cur_vbs[bi]->mapped + cur_stage_boffs[VMIA_VK_SET_VERTEX][bi];
+                                    uint64_t src_rem = (cur_vbs[bi]->length > cur_stage_boffs[VMIA_VK_SET_VERTEX][bi])
+                                                           ? (cur_vbs[bi]->length - cur_stage_boffs[VMIA_VK_SET_VERTEX][bi]) : 0ull;
+                                    for (uint32_t t = 0u; t < ntris; ++t) {
+                                        uint32_t idx3[3] = {
+                                            vstart + t,
+                                            vstart + ((t & 1u) ? (t + 2u) : (t + 1u)),
+                                            vstart + ((t & 1u) ? (t + 1u) : (t + 2u)),
+                                        };
+                                        for (uint32_t k = 0u; k < 3u; ++k) {
+                                            uint32_t oi = t * 3u + k;
+                                            if ((uint64_t)(idx3[k] + 1u) * (uint64_t)stride <= src_rem)
+                                                memcpy(dst + (size_t)oi * stride, src_vb + (size_t)idx3[k] * stride, stride);
+                                            else memset(dst + (size_t)oi * stride, 0, stride);
+                                        }
+                                    }
+                                    VkDeviceSize bo = eoff;
+                                    c->cmd_bind_vbs(cb, bi, 1u, &epg->buf, &bo);
+                                    exp_mask |= (1u << bi);
+                                }
+                                if (exp_mask) {
+                                    pc.v_base_vertex = 0u;
+                                    if (c->cmd_push_constants && c->empty_layout)
+                                        c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
+                                    c->cmd_draw(cb, out_vc, inst_cnt, 0u, binst);
+                                    pc.v_base_vertex = saved_bv;
+                                    pc_dirty = 1;
+                                    for (uint32_t bi = 0u; bi < VMIA_VK_MAX_BUFFERS; ++bi) {
+                                        if ((exp_mask & (1u << bi)) && cur_vb_h[bi])
+                                            c->cmd_bind_vbs(cb, bi, 1u, &cur_vb_h[bi], &cur_vb_offs[bi]);
+                                    }
+                                } else {
+                                    c->cmd_draw_indirect(cb, ind->buf, di.indirect_offset, 1u, 16u);
+                                }
+                            }
+                        } else {
+                            c->cmd_draw_indirect(cb, ind->buf, di.indirect_offset, 1u, 16u);
+                        }
                     }
                     if (vp_passes > 1u) {
                         if (cur_vp_count > 0u && c->cmd_set_vp) c->cmd_set_vp(cb, 0, 1, &cur_vps[0]);
@@ -9646,11 +9731,17 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     vk_sync_stage_img_layouts(cur_stage_texs[VMIA_VK_SET_COMPUTE], stage_imgs[VMIA_VK_SET_COMPUTE], &desc_dirty[VMIA_VK_SET_COMPUTE]);
                     int csi_bound = 0;
                     VkDescriptorBufferInfo saved_cb15 = stage_bufs[VMIA_VK_SET_COMPUTE][15];
-                    if (cur_comp_pso && cur_comp_pso->comp_stage_in_count > 0u && !is_ind) {
+                    if (cur_comp_pso && cur_comp_pso->comp_stage_in_count > 0u && (!is_ind || (ind_buf && ind_buf->mapped))) {
                         uint32_t cnf = cur_comp_pso->comp_stage_in_count;
-                        uint32_t gx_tot = pc.c_grid_size[0] ? pc.c_grid_size[0] : (dgx * dtx);
-                        uint32_t gy_tot = pc.c_grid_size[1] ? pc.c_grid_size[1] : (dgy * dty);
-                        uint32_t gz_tot = pc.c_grid_size[2] ? pc.c_grid_size[2] : (dgz * dtz);
+                        uint32_t eff_gx = dgx, eff_gy = dgy, eff_gz = dgz;
+                        if (is_ind) {
+                            uint32_t tg3[3] = {1u, 1u, 1u};
+                            memcpy(tg3, (const uint8_t *)ind_buf->mapped + ind_off, 12u);
+                            eff_gx = tg3[0]; eff_gy = tg3[1]; eff_gz = tg3[2];
+                        }
+                        uint32_t gx_tot = pc.c_grid_size[0] ? pc.c_grid_size[0] : (eff_gx * dtx);
+                        uint32_t gy_tot = pc.c_grid_size[1] ? pc.c_grid_size[1] : (eff_gy * dty);
+                        uint32_t gz_tot = pc.c_grid_size[2] ? pc.c_grid_size[2] : (eff_gz * dtz);
                         uint64_t total_t = (uint64_t)gx_tot * (uint64_t)gy_tot * (uint64_t)gz_tot;
                         if (total_t > 0ull && total_t <= 262144ull) {
                             uint32_t nwords = (uint32_t)(total_t * cnf * 4ull);
