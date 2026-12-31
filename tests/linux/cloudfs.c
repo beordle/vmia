@@ -10,6 +10,10 @@
 //   cloudfs churn DIR   writes blocks of such a file until it is killed; says on stdout how many are synced
 //   cloudfs churned DIR that the file is as it was after one of the writes; prints how many
 //   cloudfs own DIR     writes until writing fails, then checks that everything but reading does
+//   cloudfs numbers DIR  every name with its file's device and inode numbers
+//   cloudfs template DIR files, their `numbers`, a template of them (its name on stderr), and changes after it
+//   cloudfs begun DIR    that the files are as in that template, and changes one; begun-again: that they are as then
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -298,6 +302,22 @@ static void large(void) {
     for (int result; wait(&result) > 0;) CHECK(!result);
 }
 
+// With the store away: writes until there is no room, with nothing left here that is uploaded. What is read then waits
+// for the store, and does not fail.
+static void starved(void) {
+    static char block[BLOCK];
+    int fd = open("large", O_RDONLY), more = open("more", O_CREAT | O_WRONLY, 0600);
+    CHECK(fd >= 0 && more >= 0);
+    puts("open");
+    fflush(stdout);
+    while (write(more, block, BLOCK) == BLOCK) {}
+    CHECK(errno == ENOSPC);
+    puts("full");
+    fflush(stdout);
+    for (unsigned i = 0; i < BLOCKS; i += 64) CHECK(!block_write(fd, i));
+    puts("read");
+}
+
 static void larger(void) {
     int fd = open("large", O_RDWR), cut = open("cut", O_RDONLY), mapped = open("mapped-large", O_RDONLY);
     CHECK(fd >= 0 && cut >= 0 && mapped >= 0 && access("gone", F_OK));
@@ -353,6 +373,86 @@ static _Noreturn void own(void) {
     }
 }
 
+// Every name, with the numbers that stat, fstat and the listing give its file.
+static int by_text(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+static void numbers(void) {
+    static char *lines[1024];
+    size_t count = 0;
+    const char *directories[] = {".", "deep"};
+    for (int d = 0; d < 2; ++d) {
+        DIR *directory = opendir(directories[d]);
+        CHECK(directory);
+        for (struct dirent *entry; (entry = readdir(directory));) {
+            char path[300], line[600];
+            struct stat status, open_status;
+            if (!strcmp(entry->d_name, "..") || !strcmp(entry->d_name, "churn")) continue;
+            snprintf(path, sizeof(path), "%s/%s", directories[d], entry->d_name);
+            CHECK(!lstat(path, &status) && status.st_ino == entry->d_ino);
+            int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+            if (fd >= 0) CHECK(!fstat(fd, &open_status) && open_status.st_ino == status.st_ino && open_status.st_dev == status.st_dev);
+            if (fd >= 0) close(fd);
+            snprintf(line, sizeof(line), "%s %llu %llu", path, (unsigned long long)status.st_dev, (unsigned long long)status.st_ino);
+            CHECK(count < 1024 && (lines[count++] = strdup(line)));
+        }
+        closedir(directory);
+    }
+    qsort(lines, count, sizeof(*lines), by_text);
+    for (size_t i = 0; i < count; ++i) puts(lines[i]);
+}
+
+// Some files, whose numbers are told; then a template of them, and changes after it.
+static void put_text(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text) && !close(fd));
+}
+
+static void template(void) {
+    char answer[512] = "", name[32];
+    CHECK(!mkdir("deep", 0755) && !symlink("kept", "link"));
+    put_text("kept", "of the template");
+    put_text("deep/changed", "of the template");
+    CHECK(!link("kept", "deep/hard") && !mkfifo("fifo", 0600));
+    // Made and gone, so that a host gives its number again; and mapped, as SQLite's -shm is.
+    put_text("gone", "x");
+    CHECK(!unlink("gone"));
+    for (int i = 0; i < 20; ++i) {
+        snprintf(name, sizeof(name), "f%d", i);
+        put_text(name, name);
+    }
+    int large = open("large", O_RDWR | O_CREAT, 0644);
+    CHECK(large >= 0 && !ftruncate(large, 3 << 20));
+    char *mapped = mmap(NULL, 3 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, large, 0);
+    CHECK(mapped != MAP_FAILED);
+    for (int i = 0; i < 3 << 20; i += 512) snprintf(mapped + i, 16, "%d", i);
+    numbers();
+    fflush(stdout);
+    int control = open("/dev/vmia", O_RDWR);
+    CHECK(control >= 0 && write(control, "commit\n", 7) == 7 && read(control, answer, sizeof(answer) - 1) > 0);
+    CHECK(!strncmp(answer, "OK ", 3) && strstr(answer, "template:"));
+    fprintf(stderr, "%s", strstr(answer, "template:"));
+    put_text("kept", "after it");
+    mapped[0] = 'x';
+    CHECK(!unlink("deep/changed") && !unlink("f3"));
+    put_text("more", "after it");
+}
+
+// The files as the template has them; a change of its own makes them this session's.
+static void begun(int again) {
+    char text[32];
+    CHECK(holds("kept", again ? "of its own" : "of the template") && holds("deep/hard", again ? "of its own" : "of the template"));
+    CHECK(holds("deep/changed", "of the template") && holds("f3", "f3") && access("more", F_OK));
+    int large = open("large", O_RDONLY);
+    for (int i = 0; i < 3 << 20; i += 512) {
+        char want[16];
+        snprintf(want, sizeof(want), "%d", i);
+        CHECK(pread(large, text, 16, i) == 16 && !strcmp(text, want));
+    }
+    if (again) return;
+    int fd = open("kept", O_WRONLY | O_TRUNC);
+    CHECK(fd >= 0 && write(fd, "of its own", 10) == 10 && !fsync(fd));
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 3 && !chdir(argv[2]));
     if (!strcmp(argv[1], "files")) files();
@@ -361,9 +461,14 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "check")) check_records();
     else if (!strcmp(argv[1], "large")) large();
     else if (!strcmp(argv[1], "larger")) larger();
+    else if (!strcmp(argv[1], "starved")) starved();
     else if (!strcmp(argv[1], "churn")) churn(1);
     else if (!strcmp(argv[1], "churned")) churn(0);
     else if (!strcmp(argv[1], "own")) own();
+    else if (!strcmp(argv[1], "numbers")) numbers();
+    else if (!strcmp(argv[1], "template")) template();
+    else if (!strcmp(argv[1], "begun")) begun(0);
+    else if (!strcmp(argv[1], "begun-again")) begun(1);
     else return 2;
     return 0;
 }

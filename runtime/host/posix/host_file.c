@@ -370,7 +370,20 @@ static int file_write_held(void *object, const void *buffer, size_t length, int6
 // getdents64 as it is: its records are Linux's, its d_off the file system's own cookies, which
 // lseek on the descriptor takes.
 static int64_t listing_read(void *object, void *buffer, size_t cap) {
-    return result_of(syscall(SYS_getdents64, ((HostFile *)object)->fd, buffer, cap));
+    const HostFile *file = object;
+    int64_t size = result_of(syscall(SYS_getdents64, file->fd, buffer, cap));
+    enum { LENGTH_AT = 16 }; // of a record, whose first word is the inode number
+    for (int64_t at = 0; file->guard && at < size;) {
+        unsigned char *record = (unsigned char *)buffer + at;
+        uint64_t inode;
+        uint16_t length;
+        memcpy(&inode, record, sizeof(inode));
+        memcpy(&length, record + LENGTH_AT, sizeof(length));
+        inode = file->guard->number(file->guard->context, inode);
+        memcpy(record, &inode, sizeof(inode));
+        at += length;
+    }
+    return size;
 }
 
 static int listing_seek(void *object, int64_t cookie) {

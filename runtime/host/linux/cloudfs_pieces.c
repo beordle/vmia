@@ -108,7 +108,8 @@ static int take_from(const Taking *taking, const CloudfsEntry *entry) {
     const DirtyFile *dirty = cloudfs_dirty_file(taking->dirty, entry->inode);
     struct stat status = {0};
     int fd = -1, error = 0;
-    const uint64_t pieces = file ? (file->block_count + PIECE_BLOCKS - 1) / PIECE_BLOCKS : 0;
+    // By its size: the version has no blocks for the zeros at its end, which take space here all the same.
+    const uint64_t pieces = file && file->size ? cloudfs_piece(file->size - 1) + 1 : 0;
     for (uint64_t piece = 0; !error && piece < pieces && atomic_load(&shared->used) > taking->goal; ++piece) {
         if (cloudfs_absent_next(volume->absent, entry->inode, piece, piece, NULL) != CLOUDFS_NO_PIECE) continue;
         if (atomic_exchange(cloudfs_recent(shared, entry->inode, piece), 0) && !taking->recent) continue;
@@ -409,15 +410,22 @@ static void refuse(LinuxCloudfs *volume, const Run *run, int error) {
 }
 
 // Brings the run, or less of it when there is no room for all: the piece that is waited for is its first.
-static int bring_with_room(struct CloudfsCommitter *own, Run *run) {
-    enum { HOST_TRIES = 3 }; // others may take what this volume lets go of
-    for (int tries = 0;;) {
+// *starved: it failed since there is room only after a commit, and none came to an end. What is read is in the version,
+// so that who reads it waits for the store, as when the piece itself does not come.
+static int bring_with_room(struct CloudfsCommitter *own, Run *run, int *starved) {
+    enum { TRIES = 3 }; // others may take what this volume lets go of, on the host's disk and within the limit
+    LinuxCloudfs *volume = own->volume;
+    for (int host_tries = 0, tries = 0;;) {
+        const uint32_t done = atomic_load(&volume->shared->commits_done);
         int error = bring_run(own, run, 0);
         if (!is_full(error)) return error;
         const uint64_t bytes = run->count * CLOUDFS_PIECE;
-        if (fits(own->volume, bytes) && tries < HOST_TRIES && cloudfs_make_host_room(own, bytes, 1)) ++tries;
+        const int host_full = fits(volume, bytes);
+        if (host_full && host_tries < TRIES && cloudfs_make_host_room(own, bytes, 1)) ++host_tries;
         else if (run->count > 1) run->count = 1;
-        else return -LINUX_ENOSPC;
+        else if (host_full || bytes > atomic_load(&volume->shared->limit)) return -LINUX_ENOSPC;
+        else if ((*starved = atomic_load(&volume->shared->commits_done) == done)) return -LINUX_ENOSPC;
+        else if (++tries >= TRIES) return -LINUX_ENOSPC; // all is uploaded, and what is here cannot go
     }
 }
 
@@ -425,18 +433,23 @@ void *cloudfs_fetch_thread(void *argument) {
     struct CloudfsCommitter *own = argument;
     LinuxCloudfs *volume = own->volume;
     CloudfsShared *shared = volume->shared;
-    enum { RETRY_FIRST_MS = 100, RETRY_LAST_MS = 10000 };
+    enum { RETRY_FIRST_MS = 100, RETRY_LAST_MS = 10000, ROOM_LOOK_MS = 500 };
     Reader reader = {0};
     unsigned tries = 0;
     int pause = RETRY_FIRST_MS;
     while (!atomic_load(&own->ending)) {
-        const uint32_t bell = atomic_load(&shared->fetch_bell);
+        const uint32_t bell = atomic_load(&shared->fetch_bell), done = atomic_load(&shared->commits_done);
         Run run;
         if (!next_run(volume, &reader, &run)) {
             cloudfs_wait(&shared->fetch_bell, bell, -1);
             continue;
         }
-        int error = bring_with_room(own, &run);
+        int starved = 0;
+        int error = bring_with_room(own, &run, &starved);
+        if (starved) { // the commit thread says why nothing is uploaded
+            cloudfs_wait(&shared->commits_done, done, ROOM_LOOK_MS);
+            continue;
+        }
         const int lost = is_lost(error, &tries);
         if (error && !lost && error != -LINUX_ENOSPC) {
             if (error == -LINUX_ENOENT || error == -LINUX_EIO) continue;

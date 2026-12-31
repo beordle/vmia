@@ -81,6 +81,10 @@ CloudfsPack *cloudfs_image_pack(const CloudfsImage *image, uint64_t id) {
     return NULL;
 }
 
+CloudfsPack *cloudfs_image_template(const CloudfsImage *image) {
+    return image->pack_count && image->packs[0].ref.id == CLOUDFS_TEMPLATE_PACK ? &image->packs[0] : NULL;
+}
+
 static int grow(void **items, size_t *capacity, size_t count, size_t size) {
     if (count < *capacity) return 0;
     size_t larger = *capacity ? *capacity * 2 : 16;
@@ -95,8 +99,14 @@ int cloudfs_image_add_pack(CloudfsImage *image, const CloudfsPackRef *ref) {
     void *packs = image->packs;
     int error = grow(&packs, &image->pack_capacity, image->pack_count, sizeof(*image->packs));
     image->packs = packs;
-    if (!error) image->packs[image->pack_count++] = (CloudfsPack){.ref = *ref};
-    return error;
+    if (error) return error;
+    CloudfsPack *template = ref->id == CLOUDFS_TEMPLATE_PACK ? cloudfs_image_template(image) : NULL;
+    if (ref->id == CLOUDFS_TEMPLATE_PACK && !template) {
+        memmove(image->packs + 1, image->packs, image->pack_count++ * sizeof(*image->packs));
+        template = image->packs;
+    }
+    *(template ? template : &image->packs[image->pack_count++]) = (CloudfsPack){.ref = *ref};
+    return 0;
 }
 
 int cloudfs_image_count(CloudfsImage *image) {
@@ -165,15 +175,20 @@ static void patch32(CloudfsIndex *index, size_t at, uint32_t value) {
 }
 
 // Where the header's fields are.
-enum { PACK_AT = 0, NEXT_FILE_AT = 8, FRAMES_AT = 16, FRAME_COUNT_AT = 24, FLAGS_AT = 28, FILE_COUNT_AT = 32, HEADER = 36 };
+enum { PACK_AT = 0, NEXT_FILE_AT = 8, FRAMES_AT = 16, FRAME_COUNT_AT = 24, FLAGS_AT = 28, FILE_COUNT_AT = 32,
+       TEMPLATE_AT = 36 /* its size, or 0 */, TEMPLATE_DIGEST_AT = 44, HEADER = TEMPLATE_DIGEST_AT + CLOUDFS_DIGEST_BYTES };
 enum { FRAME_ENTRY = 20, NO_FRAME = UINT32_MAX };
 
-void cloudfs_index_begin(CloudfsIndex *index, uint64_t pack, uint32_t flags, uint64_t next_file) {
+void cloudfs_index_begin(CloudfsIndex *index, uint64_t pack, uint32_t flags, uint64_t next_file, const CloudfsPack *template) {
     unsigned char header[HEADER] = {0};
     *index = (CloudfsIndex){0};
     store64(header + PACK_AT, pack);
     store64(header + NEXT_FILE_AT, next_file);
     store32(header + FLAGS_AT, flags);
+    if (template) {
+        store64(header + TEMPLATE_AT, template->ref.size);
+        memcpy(header + TEMPLATE_DIGEST_AT, template->ref.digest, CLOUDFS_DIGEST_BYTES);
+    }
     put(index, header, sizeof(header));
 }
 
@@ -188,6 +203,7 @@ void cloudfs_index_file(CloudfsIndex *index, const CloudfsFile *file) {
     end_file(index);
     ++index->files;
     put64(index, file->id);
+    put64(index, file->number);
     put32(index, file->mode);
     put64(index, file->size);
     put64(index, (uint64_t)file->modified);
@@ -333,6 +349,7 @@ static int resize(CloudfsFile *file, uint64_t blocks) {
 
 static int apply_file(CloudfsImage *image, Reader *in, const CloudfsFrame *frames, uint32_t frame_count) {
     CloudfsFile read = {.id = take64(in)};
+    read.number = take64(in);
     read.mode = take32(in);
     read.size = take64(in);
     read.modified = (int64_t)take64(in);
@@ -463,10 +480,19 @@ static int apply_names(CloudfsImage *image, Reader *in) {
     return 0;
 }
 
+int cloudfs_index_template(const unsigned char *index, size_t size, CloudfsPackRef *ref) {
+    *ref = (CloudfsPackRef){.id = CLOUDFS_TEMPLATE_PACK, .flags = CLOUDFS_PACK_CHECKPOINT};
+    if (size < HEADER) return 0;
+    ref->size = load64(index + TEMPLATE_AT);
+    memcpy(ref->digest, index + TEMPLATE_DIGEST_AT, CLOUDFS_DIGEST_BYTES);
+    return ref->size != 0;
+}
+
 int cloudfs_image_apply(CloudfsImage *image, const unsigned char *index, size_t size) {
     Reader in = {index, index + size, 0};
     uint64_t pack = take64(&in), next_file = take64(&in), frames_at = take64(&in);
     uint32_t frame_count = take32(&in), flags = take32(&in), files = take32(&in);
+    (void)take(&in, HEADER - TEMPLATE_AT);
     if (in.bad || !cloudfs_image_pack(image, pack)) return -LINUX_EIO;
     CloudfsFrame *frames = NULL;
     int error = take_frames(image, &in, frames_at, frame_count, &frames);

@@ -4,7 +4,7 @@
 // What the two sides of a cloudfs volume share (cloudfs.h): the members, which change its files
 // (cloudfs_mount.c), and the broker's process, which commits them (cloudfs_commit.c).
 
-#include "core/fs/cloudfs/backend.h"
+#include "core/fs/cloudfs/remote.h"
 #include "host/linux/cloudfs.h"
 #include "host/linux/cloudfs_absent.h"
 #include "host/posix/dir_fs.h"
@@ -59,6 +59,12 @@ typedef struct {
     _Atomic uint32_t removed_count;
     uint64_t removed[CLOUDFS_REMOVED_MOST]; // inode numbers; 0: free
 
+    // As commits_wanted and _done, for a template (core/fs/cloudfs/remote.h): the last one, or the one the session began
+    // as, or "". And why the last one that was wanted is not there.
+    _Atomic uint32_t templates_wanted, templates_done;
+    int template_error;
+    char template[CLOUDFS_TEMPLATE_TEXT];
+
     _Atomic uint64_t version, term; // to be shown
     _Atomic int failing;            // the last attempt to commit failed with this errno; 0: it did not
     _Atomic int fetch_failing;      // the same of bringing pieces
@@ -69,6 +75,11 @@ static inline _Atomic unsigned char *cloudfs_recent(CloudfsShared *shared, uint6
     return &shared->recent[((inode * UINT64_C(0x9e3779b97f4a7c15) >> 40) + piece) % CLOUDFS_RECENT];
 }
 
+// A working file that the version had when this instance opened it, and the number it has there.
+typedef struct {
+    uint64_t inode, number;
+} CloudfsNumber;
+
 struct LinuxCloudfs {
     DirFs directory; // a member's: first, so that a pointer to the volume is one to its file system
     char files[PATH_MAX];  // the host directory that holds the next two
@@ -78,6 +89,12 @@ struct LinuxCloudfs {
     CloudfsShared *shared;
     CloudfsLog log;
     CloudfsAbsent *absent;
+    // The device and the inode numbers that the guest sees: the same wherever the session goes on, and in one that
+    // began as its template (cloudfs_number). Made before the instance's processes part, and never changed.
+    uint64_t device;
+    CloudfsNumber *numbers; // by inode
+    size_t number_count;
+    uint64_t number_base;
     KernelProcessTable *processes;
     HostFileGuard guard;
     struct CloudfsCommitter *committer; // the broker's alone
@@ -89,5 +106,9 @@ void cloudfs_unlock(LinuxCloudfs *volume);
 uint32_t cloudfs_ring(_Atomic uint32_t *word); // raises it, and wakes who waits for it: what it is now
 // Sleeps while `word` is `seen`, but no longer than `ms` (-1: until it changes), or a signal.
 void cloudfs_wait(_Atomic uint32_t *word, uint32_t seen, int ms);
+
+// The number of the working file that has `inode`: the version's, for one that was there when the volume was opened, and
+// for one made since a number beyond all of those. As any inode number, it may be another file's once its file is gone.
+uint64_t cloudfs_number(const LinuxCloudfs *volume, uint64_t inode);
 
 #endif

@@ -21,6 +21,8 @@
 #   s3        as large and servers, with a real object store and only the metadata proxy of those servers
 #             (cloudfs_s3.py says how it is named), or with VMIA_TEST_VERSITYGW, a program that is one
 #             (versitygw.sh makes it), started here. Neither: skipped, with status 77
+#   template  sessions begin as what another was at one moment, and neither sees what the other does; a file keeps its
+#             inode number in them and wherever a session goes on
 #   moved     as takeover, from the other machine; and as outage, with servers that refuse everything
 set -eu
 vmia=$1 guest=$2 store=$3/cloudfs-$4 case=$4
@@ -30,7 +32,7 @@ if [ "$case" = full ] && [ -z "${CLOUDFS_OWN_MOUNTS:-}" ]; then
 fi
 rm -rf "$store" "$store".*
 run() { # guest's arguments...
-    "$vmia" run --root / --debug cloudfs-interval=100 -v "$store:/mnt:cloudfs=${limit:-256M}" "$guest" "$@" /mnt
+    "$vmia" run --root / --debug cloudfs-interval=100 ${debug:+--debug "$debug"} -v "$store:/mnt:cloudfs=${limit:-256M}" "$guest" "$@" /mnt
 }
 start() { # guest's arguments...: in the background as $instance, with its output in $store.out and .err
     : >"$store.out"
@@ -240,6 +242,14 @@ apart)
     run large
     elsewhere run larger
     rm "$servers/lossy"
+    start starved
+    wait_for "$store.out" open
+    : >"$servers/down"
+    wait_for "$store.out" full
+    sleep 1
+    ! grep -q read "$store.out" || fail "a piece came with no room for it"
+    rm "$servers/down"
+    wait $instance || fail "$(cat "$store.err")"
     start churn
     wait_for "$store.out" 00
     : >"$servers/down"
@@ -327,6 +337,43 @@ moved)
     synced=$(last "$store.out")
     have=$(elsewhere run check)
     [ "$have" -ge "$synced" ] || fail "$synced were synced, $have are there"
+    ;;
+template)
+    servers
+    debug=cloudfs-template
+    run template >"$servers/numbers" 2>"$servers/identity"
+    template=$(tail -1 "$servers/identity")
+    [ "$(wc -l <"$servers/numbers")" -gt 25 ] || fail "$(cat "$servers/numbers")"
+    debug=
+    # The session itself, elsewhere: what is still there has its number, and "more" one of its own.
+    elsewhere run numbers >"$servers/now"
+    grep -v -e changed -e '/f3 ' "$servers/numbers" >"$servers/left"
+    grep -v '/more ' "$servers/now" | cmp - "$servers/left" || fail "the numbers changed"
+    [ "$(cut -d' ' -f3 "$servers/now" | sort | uniq -d | wc -l)" = 2 ] || fail "$(cat "$servers/now")" # "kept" and "deep"
+    for number in 2 3; do
+        for machine in "$store" "$store.b"; do
+            sed -i "s/^session .*/session s-$number/" "$machine/remote"
+        done
+        rm -rf "$store/work" "$store.b/work"
+        debug=cloudfs-base=$template
+        run begun
+        status=0
+        run begun 2>"$servers/refused" || status=$?
+        [ $status != 0 ] && grep -q 'files of its own already' "$servers/refused" || fail "a session began twice"
+        debug=
+        elsewhere run begun-again
+        elsewhere run numbers | cmp - "$servers/numbers" || fail "the numbers of s-$number are others"
+        # Only what is different was uploaded.
+        size=$(du -sb "$servers/objects/"*"s-$number"* 2>/dev/null | awk '{ sum += $1 } END { print sum + 0 }')
+        [ "$size" -gt 0 ] && [ "$size" -lt 16384 ] || fail "s-$number took $size bytes"
+    done
+    status=0
+    debug=cloudfs-base=template:9:$(printf '%064d' 0)
+    sed -i 's/^session .*/session s-4/' "$store/remote"
+    rm -rf "$store/work"
+    run numbers 2>"$servers/refused" || status=$?
+    [ $status != 0 ] || fail "a session began as a template that is not there"
+    [ ! -s "$servers/err" ] || fail "$(cat "$servers/err")"
     ;;
 *) fail "no such case" ;;
 esac

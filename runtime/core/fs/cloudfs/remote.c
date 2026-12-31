@@ -14,6 +14,23 @@ void cloudfs_pack_name(char out[CLOUDFS_OBJECT_NAME], const char *session, uint6
     snprintf(out, CLOUDFS_OBJECT_NAME, "%s/%016" PRIx64, session, pack);
 }
 
+// Object names of templates and of sessions' packs never meet: a digest is longer than an id.
+static void template_name(char out[CLOUDFS_OBJECT_NAME], const CloudfsPackRef *template) {
+    size_t at = (size_t)snprintf(out, CLOUDFS_OBJECT_NAME, "templates/");
+    for (size_t i = 0; i < CLOUDFS_DIGEST_BYTES; ++i) at += (size_t)snprintf(out + at, CLOUDFS_OBJECT_NAME - at, "%02x", template->digest[i]);
+}
+
+// Not from the image, which may be changing (cloudfs_remote_read).
+static void object_name(char out[CLOUDFS_OBJECT_NAME], const CloudfsRemote *remote, uint64_t pack) {
+    if (pack == CLOUDFS_TEMPLATE_PACK) memcpy(out, remote->template, CLOUDFS_OBJECT_NAME);
+    else cloudfs_pack_name(out, remote->session, pack);
+}
+
+static int add_template(CloudfsRemote *remote, const CloudfsPackRef *template) {
+    template_name(remote->template, template);
+    return cloudfs_image_add_pack(&remote->image, template);
+}
+
 uint64_t cloudfs_remote_next_pack(const CloudfsRemote *remote) {
     return remote->opening.term << 32 | remote->next_pack;
 }
@@ -35,10 +52,20 @@ static int read_manifest(CloudfsRemote *remote) {
     return 0;
 }
 
-static int read_index(CloudfsRemote *remote, CloudfsPack *pack) {
-    const CloudfsPackRef ref = pack->ref;
+static int read_index(CloudfsRemote *remote, CloudfsPackRef ref);
+
+// The first index that is read says whether the session has a template, whose image is what that index goes on
+// from unless it is a checkpoint.
+static int read_template(CloudfsRemote *remote, const CloudfsPackRef *of, const unsigned char *index, size_t size) {
+    CloudfsPackRef template;
+    if (!cloudfs_index_template(index, size, &template) || cloudfs_image_template(&remote->image)) return 0;
+    int error = add_template(remote, &template);
+    return error || of->flags & CLOUDFS_PACK_CHECKPOINT ? error : read_index(remote, template);
+}
+
+static int read_index(CloudfsRemote *remote, CloudfsPackRef ref) {
     char name[CLOUDFS_OBJECT_NAME];
-    cloudfs_pack_name(name, remote->session, ref.id);
+    object_name(name, remote, ref.id);
     // The trailer and, mostly, the whole index with it.
     enum { TAIL = 64 << 10, INDEX_MOST = 1 << 30 };
     unsigned char digest[CLOUDFS_DIGEST_BYTES];
@@ -66,6 +93,7 @@ static int read_index(CloudfsRemote *remote, CloudfsPack *pack) {
     }
     if (!error && !(index = malloc(index_size))) error = -LINUX_ENOMEM;
     if (!error && kernel_zstd_decompress(stored, (size_t)size, index, index_size)) error = -LINUX_EIO;
+    if (!error) error = read_template(remote, &ref, index, index_size);
     if (!error) error = cloudfs_image_apply(&remote->image, index, index_size);
     free(index);
     free(rest);
@@ -74,7 +102,7 @@ static int read_index(CloudfsRemote *remote, CloudfsPack *pack) {
 }
 
 int cloudfs_remote_open(CloudfsRemote *remote, const CloudfsMetadata *metadata, const CloudfsObjects *objects,
-                        const char *session) {
+                        const char *session, const CloudfsPackRef *template) {
     *remote = (CloudfsRemote){.metadata = metadata, .objects = objects, .next_pack = 1};
     kernel_mutex_init(&remote->changing);
     if (strlen(session) >= sizeof(remote->session)) return -LINUX_ENAMETOOLONG;
@@ -88,7 +116,13 @@ int cloudfs_remote_open(CloudfsRemote *remote, const CloudfsMetadata *metadata, 
     CloudfsImage *image = &remote->image;
     size_t first = image->pack_count;
     while (!error && first > 0 && !(image->packs[--first].ref.flags & CLOUDFS_PACK_CHECKPOINT)) {}
-    for (size_t i = first; !error && i < image->pack_count; ++i) error = read_index(remote, &image->packs[i]);
+    // Counted from the end: a template goes before them.
+    for (size_t left = image->pack_count - first; !error && left; --left)
+        error = read_index(remote, image->packs[image->pack_count - left].ref);
+    if (!error && template) {
+        error = remote->version ? -LINUX_EEXIST : add_template(remote, template);
+        if (!error) error = read_index(remote, *template);
+    }
     if (!error) error = cloudfs_image_count(image);
     if (error) cloudfs_remote_close(remote);
     return error;
@@ -138,7 +172,7 @@ int cloudfs_remote_read(const CloudfsRemote *remote, CloudfsWanted *wanted, size
             }
         }
         char name[CLOUDFS_OBJECT_NAME];
-        cloudfs_pack_name(name, remote->session, first->pack);
+        object_name(name, remote, first->pack);
         error = remote->objects->get(remote->objects->context, name, first->offset, stored, size);
         size_t have = 0; // bytes of the frame that is open
         for (size_t i = done; !error && i < last; ++i) {
@@ -208,11 +242,12 @@ static int pack_seal(PackSource *pack, const CloudfsIndex *index, CloudfsPackRef
     return 0;
 }
 
-// Packs whose blocks nothing uses, and whose index a later checkpoint made of no use.
+// Packs whose blocks nothing uses, and whose index a later checkpoint made of no use. The template is not ours to
+// remove.
 static size_t useless_packs(const CloudfsImage *image, size_t checkpoint, uint64_t *ids) {
     size_t count = 0;
     for (size_t i = 0; i < checkpoint && i < image->pack_count; ++i)
-        if (!image->packs[i].live) ids[count++] = image->packs[i].ref.id;
+        if (!image->packs[i].live && image->packs[i].ref.id != CLOUDFS_TEMPLATE_PACK) ids[count++] = image->packs[i].ref.id;
     return count;
 }
 
@@ -243,9 +278,12 @@ static int commit(CloudfsRemote *remote, const CloudfsWriter *blocks, const Clou
     ++remote->next_pack;
     CloudfsImage *image = &remote->image;
     size_t kept = 0;
+    CloudfsPackRef template;
+    const int has_template = cloudfs_index_template(index->bytes, index->size, &template);
     cloudfs_remote_hold(remote);
     for (size_t i = 0; i < image->pack_count; ++i) {
         size_t r = 0;
+        if (image->packs[i].ref.id == CLOUDFS_TEMPLATE_PACK && !has_template) continue;
         while (r < removed_count && removed[r] != image->packs[i].ref.id) ++r;
         if (r == removed_count) image->packs[kept++] = image->packs[i];
     }
@@ -281,7 +319,8 @@ int cloudfs_remote_commit(CloudfsRemote *remote, const CloudfsWriter *blocks, co
 int cloudfs_remote_should_merge(const CloudfsRemote *remote) {
     const CloudfsImage *image = &remote->image;
     uint64_t blocks = 0, live = 0;
-    for (size_t i = 0; i < image->pack_count; ++i) {
+    // What of the template is of no use any more takes no space of the session's.
+    for (size_t i = cloudfs_image_template(image) ? 1 : 0; i < image->pack_count; ++i) {
         blocks += image->packs[i].ref.blocks;
         live += image->packs[i].live;
     }
@@ -290,13 +329,13 @@ int cloudfs_remote_should_merge(const CloudfsRemote *remote) {
 }
 
 typedef struct {
-    CloudfsWriter writer;
+    CloudfsWriter *writer;
     CloudfsPlace *places; // of the merged blocks in the new pack, by their tags
 } Merge;
 
 static int merge_one(void *context, uint64_t tag, const unsigned char *block) {
     Merge *merge = context;
-    return cloudfs_writer_add(&merge->writer, block, cloudfs_checksum(block, CLOUDFS_BLOCK), &merge->places[tag]);
+    return cloudfs_writer_add(merge->writer, block, cloudfs_checksum(block, CLOUDFS_BLOCK), &merge->places[tag]);
 }
 
 static int by_live(const void *a, const void *b) {
@@ -312,10 +351,10 @@ static int is_victim(const uint64_t *victims, size_t count, uint64_t id) {
 
 // Which packs a merge does away with: the smallest until few are left, and every one that is mostly dead.
 static int choose_victims(const CloudfsImage *image, uint64_t *ids, size_t *count) {
-    const size_t packs = image->pack_count;
+    const size_t first = cloudfs_image_template(image) ? 1 : 0, packs = image->pack_count - first;
     CloudfsPack **order = malloc((packs + 1) * sizeof(*order));
     if (!order) return -LINUX_ENOMEM;
-    for (size_t i = 0; i < packs; ++i) order[i] = &image->packs[i];
+    for (size_t i = 0; i < packs; ++i) order[i] = &image->packs[first + i];
     qsort(order, packs, sizeof(*order), by_live);
     for (size_t i = 0; i < packs; ++i)
         if ((packs > CLOUDFS_PACKS_MOST && i < packs - CLOUDFS_PACKS_AFTER_MERGE) ||
@@ -325,51 +364,111 @@ static int choose_victims(const CloudfsImage *image, uint64_t *ids, size_t *coun
     return 0;
 }
 
-int cloudfs_remote_merge(CloudfsRemote *remote, const CloudfsSpool *spool) {
+// Makes pack `id` in `writer`, and `index`, a checkpoint: the image, with the blocks of packs `ids` in the new one.
+static int rewrite(const CloudfsRemote *remote, const CloudfsSpool *spool, uint64_t id, const uint64_t *ids, size_t count,
+                   CloudfsWriter *writer, CloudfsIndex *index) {
     const CloudfsImage *image = &remote->image;
-    const uint64_t id = cloudfs_remote_next_pack(remote);
-    size_t victims = 0, moved = 0, next = 0;
-    uint64_t *ids = malloc((image->pack_count + 1) * sizeof(*ids));
-    int error = ids ? choose_victims(image, ids, &victims) : -LINUX_ENOMEM;
-    for (size_t i = 0; !error && i < image->pack_count; ++i)
-        if (is_victim(ids, victims, image->packs[i].ref.id)) moved += (size_t)image->packs[i].live;
-    Merge merge = {.places = malloc((moved + 1) * sizeof(*merge.places))};
+    size_t moved = 0, next = 0;
+    for (size_t i = 0; i < image->pack_count; ++i)
+        if (is_victim(ids, count, image->packs[i].ref.id)) moved += (size_t)image->packs[i].live;
+    Merge merge = {.writer = writer, .places = malloc((moved + 1) * sizeof(*merge.places))};
     CloudfsWanted *wanted = malloc((moved + 1) * sizeof(*wanted));
-    CloudfsIndex index = {0};
-    cloudfs_writer_begin(&merge.writer, spool, id);
-    if (!error && (!merge.places || !wanted)) error = -LINUX_ENOMEM;
+    int error = merge.places && wanted ? 0 : -LINUX_ENOMEM;
+    cloudfs_writer_begin(writer, spool, id);
     // The blocks that move, tagged by their order in the files: the order the index has them in, below.
     for (size_t f = 0; !error && f < image->file_count; ++f)
         for (uint64_t block = 0; block < image->files[f].block_count; ++block) {
             const CloudfsPlace *place = &image->files[f].places[block];
-            if (!place->pack || !is_victim(ids, victims, place->pack)) continue;
+            if (!place->pack || !is_victim(ids, count, place->pack)) continue;
             if (next == moved) error = -LINUX_EIO; // more than the packs were counted to have
             else wanted[next] = (CloudfsWanted){*place, next}, ++next;
         }
     if (!error) error = cloudfs_remote_read(remote, wanted, next, merge_one, &merge);
-    if (!error) error = cloudfs_writer_end(&merge.writer);
+    if (!error) error = cloudfs_writer_end(writer);
     if (!error) {
+        // A template that is of no more use is left behind here.
+        const CloudfsPack *template = cloudfs_image_template(image);
         next = 0;
-        cloudfs_index_begin(&index, id, CLOUDFS_PACK_CHECKPOINT, image->next_file);
+        cloudfs_index_begin(index, id, CLOUDFS_PACK_CHECKPOINT, image->next_file,
+                            template && template->live && !is_victim(ids, count, CLOUDFS_TEMPLATE_PACK) ? template : NULL);
         for (size_t f = 0; f < image->file_count; ++f) {
             const CloudfsFile *file = &image->files[f];
-            cloudfs_index_file(&index, file);
+            cloudfs_index_file(index, file);
             for (uint64_t block = 0; block < file->block_count; ++block) {
                 const CloudfsPlace *place = &file->places[block];
-                if (place->pack) cloudfs_index_block(&index, block, is_victim(ids, victims, place->pack) ? &merge.places[next++] : place);
+                if (place->pack) cloudfs_index_block(index, block, is_victim(ids, count, place->pack) ? &merge.places[next++] : place);
             }
         }
-        cloudfs_index_names(&index, image->names, image->name_count);
-        error = cloudfs_index_end(&index, merge.writer.frames, merge.writer.frame_count);
+        cloudfs_index_names(index, image->names, image->name_count);
+        error = cloudfs_index_end(index, writer->frames, writer->frame_count);
     }
-    if (!error)
-        error = commit(remote, &merge.writer, &index, CLOUDFS_PACK_CHECKPOINT, ids, victims, remote->opening.log_position);
-    cloudfs_index_free(&index);
-    cloudfs_writer_free(&merge.writer);
     free(wanted);
     free(merge.places);
+    return error;
+}
+
+int cloudfs_remote_merge(CloudfsRemote *remote, const CloudfsSpool *spool) {
+    CloudfsWriter writer = {0};
+    CloudfsIndex index = {0};
+    size_t victims = 0;
+    uint64_t *ids = malloc((remote->image.pack_count + 1) * sizeof(*ids));
+    int error = ids ? choose_victims(&remote->image, ids, &victims) : -LINUX_ENOMEM;
+    if (!error) error = rewrite(remote, spool, cloudfs_remote_next_pack(remote), ids, victims, &writer, &index);
+    if (!error) error = commit(remote, &writer, &index, CLOUDFS_PACK_CHECKPOINT, ids, victims, remote->opening.log_position);
+    cloudfs_index_free(&index);
+    cloudfs_writer_free(&writer);
     free(ids);
     return error;
+}
+
+// ---- Templates -----------------------------------------------------------------------------------
+
+int cloudfs_remote_make_template(const CloudfsRemote *remote, const CloudfsSpool *spool, CloudfsPackRef *out) {
+    const CloudfsImage *image = &remote->image;
+    CloudfsWriter writer = {0};
+    CloudfsIndex index = {0};
+    PackSource pack = {.blocks = &writer};
+    uint64_t *ids = malloc((image->pack_count + 1) * sizeof(*ids));
+    int error = ids ? 0 : -LINUX_ENOMEM;
+    for (size_t i = 0; !error && i < image->pack_count; ++i) ids[i] = image->packs[i].ref.id;
+    if (!error) error = rewrite(remote, spool, CLOUDFS_TEMPLATE_PACK, ids, image->pack_count, &writer, &index);
+    *out = (CloudfsPackRef){.id = CLOUDFS_TEMPLATE_PACK, .flags = CLOUDFS_PACK_CHECKPOINT};
+    if (!error) error = pack_seal(&pack, &index, out);
+    if (!error) {
+        char name[CLOUDFS_OBJECT_NAME];
+        template_name(name, out);
+        error = remote->objects->put(remote->objects->context, name, &(CloudfsSource){&pack, out->size, pack_read});
+    }
+    free(pack.index);
+    cloudfs_index_free(&index);
+    cloudfs_writer_free(&writer);
+    free(ids);
+    return error;
+}
+
+static const char TEMPLATE[] = "template:";
+
+void cloudfs_template_text(const CloudfsPackRef *template, char out[CLOUDFS_TEMPLATE_TEXT]) {
+    size_t at = (size_t)snprintf(out, CLOUDFS_TEMPLATE_TEXT, "%s%" PRIu64 ":", TEMPLATE, template->size);
+    for (size_t i = 0; i < CLOUDFS_DIGEST_BYTES; ++i)
+        at += (size_t)snprintf(out + at, CLOUDFS_TEMPLATE_TEXT - at, "%02x", template->digest[i]);
+}
+
+int cloudfs_template_parse(const char *text, CloudfsPackRef *out) {
+    *out = (CloudfsPackRef){.id = CLOUDFS_TEMPLATE_PACK, .flags = CLOUDFS_PACK_CHECKPOINT};
+    if (strncmp(text, TEMPLATE, sizeof(TEMPLATE) - 1)) return -LINUX_EINVAL;
+    char *end;
+    out->size = strtoull(text + sizeof(TEMPLATE) - 1, &end, 10);
+    for (size_t i = 0; *end == ':' && i < 2 * CLOUDFS_DIGEST_BYTES; ++i) {
+        const char digit = end[1 + i];
+        const int value = digit >= '0' && digit <= '9' ? digit - '0' : digit >= 'a' && digit <= 'f' ? digit - 'a' + 10 : -1;
+        if (value < 0) return -LINUX_EINVAL;
+        out->digest[i / 2] = (unsigned char)(out->digest[i / 2] << 4 | value);
+    }
+    // There is one way to write it, so that two are the same when their texts are.
+    char again[CLOUDFS_TEMPLATE_TEXT];
+    cloudfs_template_text(out, again);
+    return out->size && !strcmp(text, again) ? 0 : -LINUX_EINVAL;
 }
 
 // ---- Sweeping ------------------------------------------------------------------------------------

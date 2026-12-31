@@ -53,6 +53,7 @@ struct CloudfsCommitter {
     CloudfsTree tree; // as the last scan had it
     KnownFile *known;
     size_t known_count;
+    uint64_t template_version; // the version shared->template is of; 0: none
     int scan_names; // the next cut looks at every name, whatever the log says
     pthread_t commits, counts, fetches;
     int started;

@@ -30,8 +30,10 @@ typedef struct LinuxCloudfs LinuxCloudfs;
 // Opens the session that host directory `store` keeps, and its working files, before the broker and the
 // first process part (linux_broker_start), both of which have it then. `limit`: the bytes the
 // files may take here, until linux_cloudfs_control changes it. `guest`, where the guest sees them, stays the caller's.
+// `base`: the template (linux_cloudfs_template) that the session is to begin as, which then has no version yet; or NULL.
 // NULL with why in `message`.
-LinuxCloudfs *linux_cloudfs_open(const char *store, const char *guest, uint64_t limit, char *message, size_t capacity);
+LinuxCloudfs *linux_cloudfs_open(const char *store, const char *guest, uint64_t limit, const char *base, char *message,
+                                 size_t capacity);
 
 // ---- In the instance's processes ----------------------------------------------------------------
 
@@ -44,6 +46,12 @@ void *linux_cloudfs_fs(LinuxCloudfs *volume); // a DirFs (host/posix/dir_fs.h)
 const KernelHostfsLower *linux_cloudfs_lower(void);
 // What /dev/vmia says of it and asks of it (core/instance/instance.h).
 InstanceWorkspace linux_cloudfs_workspace(LinuxCloudfs *volume);
+
+// Commits what the files are now, and keeps that in the object store as a template of its own: sessions may begin with it
+// (linux_cloudfs_open), and this one goes on. From then on the volume's KernelFsOps.snapshot has its identity, in every
+// process. Waits until the store has it. Called while the guest's threads are stopped, for the template to go with their
+// memory. 0, or a negative Linux errno with why in `message`.
+int linux_cloudfs_template(LinuxCloudfs *volume, char *message, size_t capacity);
 
 // ---- In the broker's process --------------------------------------------------------------------
 

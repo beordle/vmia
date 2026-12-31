@@ -81,6 +81,7 @@ typedef struct {
     int (*map)(void *context, int fd, int writable);
     int (*sync)(void *context, int fd); // fsync, in place of the host's
     void (*stat)(void *context, KernelStat *status); // corrects what the host said
+    uint64_t (*number)(void *context, uint64_t inode); // what the guest knows the host's inode number by, in a listing
     void (*statfs)(void *context, KernelStatfs *status);
 } HostFileGuard;
 

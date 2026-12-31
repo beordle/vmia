@@ -31,6 +31,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -45,6 +46,8 @@ enum {
 
 const DebugOptionInfo linux_cloudfs_debug_options[] = {
     {"cloudfs-interval", "MS", "commit a cloudfs volume this long after a change, instead of 30000"},
+    {"cloudfs-template", NULL, "for tests: \"commit\" to /dev/vmia makes a template of the first cloudfs volume"},
+    {"cloudfs-base", "PATH", "for tests: a cloudfs volume's new session begins as this template"},
     {NULL, NULL, NULL},
 };
 
@@ -323,7 +326,7 @@ typedef struct {
 static int same_bytes(const void *a, const void *b, size_t size) { return !size || !memcmp(a, b, size); }
 
 static int same_file(const CloudfsFile *a, const CloudfsFile *b) {
-    return a->mode == b->mode && a->size == b->size && a->modified == b->modified && a->modified_ns == b->modified_ns &&
+    return a->number == b->number && a->mode == b->mode && a->size == b->size && a->modified == b->modified && a->modified_ns == b->modified_ns &&
            a->attribute_bytes == b->attribute_bytes && same_bytes(a->attributes, b->attributes, a->attribute_bytes) &&
            !strcmp(a->target ? a->target : "", b->target ? b->target : "");
 }
@@ -361,6 +364,7 @@ static int cut_file(struct CloudfsCommitter *own, Cut *cut, const CloudfsEntry *
     if (!old) known->id = cut->next_file++;
     CloudfsFile file = entry->file;
     file.id = known->id;
+    file.number = cloudfs_number(own->volume, entry->inode);
     uint64_t blocks = S_ISREG(file.mode) ? file.size / CLOUDFS_BLOCK + (file.size % CLOUDFS_BLOCK != 0) : 0;
     // The version's blocks from `keep` on are looked at whatever the log says of them.
     uint64_t keep = !old || any || known->mapped ? 0 : dirty && dirty->cut_to < UINT64_MAX ? dirty->cut_to / CLOUDFS_BLOCK : UINT64_MAX;
@@ -446,7 +450,9 @@ static int make_cut(struct CloudfsCommitter *own, Cut *cut, Dirty *dirty) {
     CloudfsName *now = calloc(own->tree.count + 1, sizeof(*now));
     unsigned char *done = calloc(own->known_count + 1, 1); // a file of several names once
     if (!reader || !now || !done) error = -LINUX_ENOMEM;
-    cloudfs_index_begin(&cut->index, cloudfs_remote_next_pack(&own->remote), 0, 0);
+    cloudfs_index_begin(&cut->index, cloudfs_remote_next_pack(&own->remote), 0, 0, cloudfs_image_template(&own->remote.image));
+    // What says that the session began as a template is its first version.
+    if (!own->remote.version && cloudfs_image_template(&own->remote.image)) cut->has_changes = 1;
     for (size_t i = 0; !error && i < own->tree.count; ++i) {
         CloudfsEntry *entry = &own->tree.entries[i];
         KnownFile *known = cloudfs_known_file(own, entry->inode);
@@ -622,21 +628,43 @@ static int commit_files(struct CloudfsCommitter *own) {
     return error;
 }
 
+static int try_template(struct CloudfsCommitter *own, void *argument) {
+    int error = cloudfs_remote_make_template(&own->remote, &own->spool, argument);
+    if (ftruncate(own->pack, 0)) {}
+    return error;
+}
+
+// Keeps the version, which is what the files were when the last commit began, as a template.
+static int make_template(struct CloudfsCommitter *own) {
+    CloudfsShared *shared = own->volume->shared;
+    CloudfsPackRef template;
+    int error = !own->servers ? -LINUX_ENOTSUP : own->template_version == own->remote.version ? 0 : insist(own, try_template, &template);
+    cloudfs_lock(own->volume);
+    if (!error && own->template_version != own->remote.version) {
+        cloudfs_template_text(&template, shared->template);
+        own->template_version = own->remote.version;
+    }
+    shared->template_error = error;
+    cloudfs_unlock(own->volume);
+    return error;
+}
+
 static void *commit_thread(void *argument) {
     LinuxCloudfs *volume = argument;
     struct CloudfsCommitter *own = volume->committer;
     CloudfsShared *shared = volume->shared;
-    int64_t due = 0; // 0: nothing has changed
+    // 0: nothing has changed.
+    int64_t due = !own->remote.version && cloudfs_image_template(&own->remote.image) ? now_ms() : 0;
     cloudfs_remote_sweep(&own->remote);
     for (;;) {
         uint32_t bell = atomic_load(&shared->bell);
         int ending = atomic_load(&own->ending);
-        uint32_t wanted = atomic_load(&shared->commits_wanted);
+        uint32_t wanted = atomic_load(&shared->commits_wanted), templates = atomic_load(&shared->templates_wanted);
         int mapped = 0;
         for (size_t i = 0; !mapped && i < own->known_count; ++i) mapped = own->known[i].mapped != 0;
         if (!due && (mapped || atomic_load(&shared->changed))) due = now_ms() + own->interval;
         int64_t left = due ? due - now_ms() : -1;
-        if (!ending && wanted == atomic_load(&shared->commits_done) && atomic_load(&shared->dirty) < CLOUDFS_DIRTY_MOST &&
+        if (!ending && wanted == atomic_load(&shared->commits_done) && templates == atomic_load(&shared->templates_done) && atomic_load(&shared->dirty) < CLOUDFS_DIRTY_MOST &&
             (!due || left > 0)) {
             cloudfs_wait(&shared->bell, bell, (int)left);
             continue;
@@ -647,6 +675,11 @@ static void *commit_thread(void *argument) {
         if (error) return (void *)(intptr_t)error;
         atomic_store(&shared->commits_done, wanted - 1);
         cloudfs_ring(&shared->commits_done);
+        if (templates != atomic_load(&shared->templates_done)) {
+            (void)make_template(own);
+            atomic_store(&shared->templates_done, templates - 1);
+            cloudfs_ring(&shared->templates_done);
+        }
         if (ending) return NULL;
     }
 }
@@ -939,8 +972,40 @@ static int restore_work(LinuxCloudfs *volume, const char *work) {
     return error;
 }
 
+static int by_file(const void *a, const void *b) {
+    uint64_t left = ((const CloudfsNumber *)a)->inode, right = ((const CloudfsNumber *)b)->inode;
+    return left < right ? -1 : left > right;
+}
+
+// The version's files, which own->known tells the working files of, keep the numbers they have in it.
+static int read_numbers(LinuxCloudfs *volume) {
+    const struct CloudfsCommitter *own = volume->committer;
+    const CloudfsImage *image = &own->remote.image;
+    for (size_t i = 0; i < image->file_count; ++i)
+        if (image->files[i].number >= volume->number_base) volume->number_base = image->files[i].number + 1;
+    volume->numbers = malloc((own->known_count + 1) * sizeof(*volume->numbers));
+    if (!volume->numbers) return -LINUX_ENOMEM;
+    for (size_t i = 0; i < own->known_count; ++i) {
+        const CloudfsFile *file = cloudfs_image_file(image, own->known[i].id);
+        if (file) volume->numbers[volume->number_count++] = (CloudfsNumber){own->known[i].inode, file->number};
+    }
+    qsort(volume->numbers, volume->number_count, sizeof(*volume->numbers), by_file);
+    // The device follows from where the guest sees the volume, which is what stays the same; no other volume has it, and
+    // none of the host's nameless devices, whose minor numbers are small.
+    uint32_t hash = 2166136261u;
+    for (const char *at = volume->guest; *at; ++at) hash = (hash ^ (unsigned char)*at) * 16777619u;
+    for (size_t i = 0; i <= volume_count; ++i) {
+        volume->device = makedev(0, 0x80000 | (hash & 0x7ffff));
+        size_t other = 0;
+        while (other < volume_count && volumes[other]->device != volume->device) ++other;
+        if (other == volume_count) break;
+        ++hash;
+    }
+    return 0;
+}
+
 // `why`: more than the error says, or "".
-static int open_session(LinuxCloudfs *volume, const char *store, const char **what, char *why, size_t capacity) {
+static int open_session(LinuxCloudfs *volume, const char *store, const char *base, const char **what, char *why, size_t capacity) {
     struct CloudfsCommitter *own = volume->committer;
     char parent[PATH_MAX + 8], work[WORK_PATH];
     *what = "cannot open the store";
@@ -955,6 +1020,13 @@ static int open_session(LinuxCloudfs *volume, const char *store, const char **wh
         error = cloudfs_directory_store_open(&own->store, own->directory, &own->metadata, &own->objects);
     }
     if (error) return error;
+    CloudfsPackRef template;
+    if (base) {
+        *what = "cannot begin as a template";
+        if (!own->servers) return snprintf(why, capacity, "a session has to be at servers for that (STORE/remote)"), -LINUX_ENOTSUP;
+        if ((error = cloudfs_template_parse(base, &template))) return snprintf(why, capacity, "\"%s\" is none", base), error;
+        snprintf(volume->shared->template, sizeof(volume->shared->template), "%s", base);
+    }
     snprintf(parent, sizeof(parent), "%s/work", own->directory);
     if ((error = make_directory(parent))) return error;
     // The last instance's processes may be ending still: what they hold is newer than the store.
@@ -964,13 +1036,14 @@ static int open_session(LinuxCloudfs *volume, const char *store, const char **wh
     int lock = last ? lock_work(own->work, ENDING_MS) : -1;
     *what = "cannot open the session";
     error = cloudfs_remote_open(&own->remote, &own->metadata, &own->objects,
-                                own->servers ? cloudfs_servers_session(own->servers) : "session");
+                                own->servers ? cloudfs_servers_session(own->servers) : "session", base ? &template : NULL);
+    if (error == -LINUX_EEXIST) snprintf(why, capacity, "it has files of its own already, which do not go with a snapshot");
     if (error) return error;
     const uint64_t term = own->remote.opening.term;
     uint64_t position = 0;
     snprintf(work, sizeof(work), "%s/%" PRIu64, parent, term);
     *what = "cannot make the working files";
-    if (lock >= 0 && goes_on(own, last, &position)) {
+    if (lock >= 0 && !base && goes_on(own, last, &position)) {
         own->lock = lock;
         if (rename(own->work, work)) return failure();
         snprintf(own->work, sizeof(own->work), "%s", work);
@@ -979,6 +1052,7 @@ static int open_session(LinuxCloudfs *volume, const char *store, const char **wh
         if ((error = restore_work(volume, work))) return error;
     }
     if ((error = open_work(volume))) return error;
+    if ((error = read_numbers(volume))) return error;
     // The position is of this directory's log: another's says nothing of it.
     volume->log.truncate(volume->log.context, position);
     own->remote.opening.log_position = position;
@@ -1007,11 +1081,13 @@ static LinuxCloudfs *discard(LinuxCloudfs *volume, struct CloudfsCommitter *own,
     if (shared != MAP_FAILED) munmap(shared, sizeof(CloudfsShared));
     if (own) cloudfs_servers_close(own->servers);
     free(own);
+    if (volume) free(volume->numbers);
     free(volume);
     return NULL;
 }
 
-LinuxCloudfs *linux_cloudfs_open(const char *store, const char *guest, uint64_t limit, char *message, size_t capacity) {
+LinuxCloudfs *linux_cloudfs_open(const char *store, const char *guest, uint64_t limit, const char *base, char *message,
+                                 size_t capacity) {
     LinuxCloudfs *volume = volume_count < VOLUMES ? calloc(1, sizeof(*volume)) : NULL;
     struct CloudfsCommitter *own = calloc(1, sizeof(*own));
     void *shared = mmap(NULL, sizeof(CloudfsShared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -1029,7 +1105,7 @@ LinuxCloudfs *linux_cloudfs_open(const char *store, const char *guest, uint64_t 
     own->interval = interval ? strtol(interval, NULL, 10) : INTERVAL_MS;
     if (own->interval < 1) own->interval = 1;
     char why[PATH_MAX + 128] = "";
-    int error = open_session(volume, store, &what, why, sizeof(why));
+    int error = open_session(volume, store, base ? base : debug_option("cloudfs-base"), &what, why, sizeof(why));
     if (error) {
         const char *said = *why ? why : own->servers ? cloudfs_servers_why(own->servers) : "";
         snprintf(message, capacity, "%s in %s: %s", what, store,

@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -357,17 +358,42 @@ static int guard_sync(void *context, int fd) {
     return commit_now(context);
 }
 
-static void guard_stat(void *context, KernelStat *status) {
-    const CloudfsShared *shared = ((LinuxCloudfs *)context)->shared;
-    CloudfsAbsent *absent = ((LinuxCloudfs *)context)->absent;
-    if ((status->mode & KERNEL_S_IFMT) == KERNEL_S_IFREG)
-        status->blocks += cloudfs_absent_bytes(absent, status->ino, (uint64_t)status->size) / 512;
+uint64_t cloudfs_number(const LinuxCloudfs *volume, uint64_t inode) {
+    size_t low = 0, high = volume->number_count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (volume->numbers[middle].inode < inode) low = middle + 1;
+        else high = middle;
+    }
+    return low < volume->number_count && volume->numbers[low].inode == inode ? volume->numbers[low].number : volume->number_base + inode;
+}
+
+static uint64_t guard_number(void *context, uint64_t inode) { return cloudfs_number(context, inode); }
+
+// What the host said of a file, as the guest is told it. Everything here and in dir_fs.c goes by the host's own numbers.
+static void show(const LinuxCloudfs *volume, KernelStat *status) {
+    status->ino = cloudfs_number(volume, status->ino);
+    status->dev = volume->device;
+    status->dev_major = major(volume->device);
+    status->dev_minor = minor(volume->device);
+}
+
+static void correct_links(const CloudfsShared *shared, KernelStat *status) {
     if (!atomic_load_explicit(&shared->removed_count, memory_order_acquire) || !status->nlink) return;
     for (size_t i = 0; i < CLOUDFS_REMOVED_MOST; ++i)
         if (shared->removed[i] == status->ino) {
             --status->nlink; // the name in the other directory (keep_removed)
             return;
         }
+}
+
+static void guard_stat(void *context, KernelStat *status) {
+    const CloudfsShared *shared = ((LinuxCloudfs *)context)->shared;
+    CloudfsAbsent *absent = ((LinuxCloudfs *)context)->absent;
+    if ((status->mode & KERNEL_S_IFMT) == KERNEL_S_IFREG)
+        status->blocks += cloudfs_absent_bytes(absent, status->ino, (uint64_t)status->size) / 512;
+    correct_links(shared, status);
+    show(context, status);
 }
 
 static void guard_statfs(void *context, KernelStatfs *out) {
@@ -578,16 +604,86 @@ static int fs_statfs(void *fs, KernelFsNode dir, const char *path, KernelStatfs 
     return error;
 }
 
+static int fs_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
+    int error = dir_fs_ops.stat(fs, dir, path, nofollow, out);
+    if (!error) show(fs, out);
+    return error;
+}
+
+static int fs_stat_whole(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out, KernelFsLink *link) {
+    int result = dir_fs_ops.stat_whole(fs, dir, path, nofollow, out, link);
+    if (!result) show(fs, out);
+    return result;
+}
+
+static int fs_lookup(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    int error = dir_fs_ops.lookup(fs, dir, name, out, child);
+    if (!error) show(fs, out);
+    return error;
+}
+
+static int fs_lookup_identity(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    int error = dir_fs_ops.lookup_identity(fs, dir, name, out, child);
+    if (!error) show(fs, out);
+    return error;
+}
+
+static int fs_revalidate(void *fs, KernelFsNode dir, const char *name, const KernelStat *cached) {
+    KernelStat now;
+    return !fs_lookup_identity(fs, dir, name, &now, NULL) && now.ino == cached->ino && now.ctime.sec == cached->ctime.sec &&
+           now.ctime.nsec == cached->ctime.nsec && (now.mode & KERNEL_S_IFMT) == (cached->mode & KERNEL_S_IFMT);
+}
+
+// Which template the volume is as (linux_cloudfs_template).
 static int fs_snapshot(void *fs, KernelFsSnapshot *out) {
-    (void)fs;
-    snprintf(out->identity, sizeof(out->identity), "a cloudfs volume, whose session goes on by itself");
+    LinuxCloudfs *volume = fs;
+    snprintf(out->kind, sizeof(out->kind), "cloudfs");
+    cloudfs_lock(volume);
+    snprintf(out->identity, sizeof(out->identity), "%s", volume->shared->template);
+    cloudfs_unlock(volume);
+    if (*out->identity) return 0;
+    snprintf(out->identity, sizeof(out->identity), "a cloudfs volume of which there is no template");
     return -LINUX_ENOTSUP;
+}
+
+int linux_cloudfs_template(LinuxCloudfs *volume, char *message, size_t capacity) {
+    CloudfsShared *shared = volume->shared;
+    const uint32_t mine = atomic_fetch_add(&shared->templates_wanted, 1) + 1;
+    cloudfs_ring(&shared->bell);
+    int error = 0;
+    for (;;) {
+        const uint32_t done = atomic_load(&shared->templates_done);
+        if ((int32_t)(done - mine) >= 0) break;
+        if (atomic_load(&shared->stopped)) error = -LINUX_EIO;
+        else if (kernel_current && kernel_signal_fatal_pending(kernel_current)) error = -LINUX_EINTR;
+        if (error) break;
+        enum { LOOK_MS = 200 };
+        cloudfs_wait(&shared->templates_done, done, LOOK_MS);
+    }
+    if (!error) {
+        cloudfs_lock(volume);
+        error = shared->template_error;
+        cloudfs_unlock(volume);
+    }
+    if (error)
+        snprintf(message, capacity, "%s: %s", volume->guest,
+                 error == -LINUX_ENOTSUP ? "a cloudfs volume without STORE/remote, whose files no other can begin with"
+                 : error == -LINUX_EIO   ? "another instance has opened the session"
+                 : error == -LINUX_EINTR ? "ended before the volume's template was made"
+                                         : "the volume's template could not be made");
+    return error;
 }
 
 // What hostfs asks of the files' records (KernelHostfsLower).
 static int write_record(void *fs, KernelFsNode dir, const char *path, const KernelOwner *record) {
     int error = enter_names(fs);
     return error ? error : leave(fs, dir_fs_hostfs.write_record(fs, dir, path, record));
+}
+
+static uint32_t marker(void *fs, const GuestFdResource *file, KernelStat *status) {
+    const uint32_t type = dir_fs_hostfs.marker(fs, file, status);
+    if (type) show(fs, status);
+    return type;
 }
 
 static int create(void *fs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t flags, const KernelOwner *record,
@@ -620,10 +716,16 @@ static void fill_tables(void) {
     operations.set_dir_attribute = fs_set_dir_attribute;
     operations.set_file_flags = fs_set_file_flags;
     operations.statfs = fs_statfs;
+    operations.stat = fs_stat;
+    if (operations.stat_whole) operations.stat_whole = fs_stat_whole;
+    operations.lookup = fs_lookup;
+    operations.lookup_identity = fs_lookup_identity;
+    operations.revalidate = fs_revalidate;
     operations.snapshot = fs_snapshot;
     lower = dir_fs_hostfs;
     lower.ops = &operations;
     lower.write_record = write_record;
+    lower.marker = marker;
     lower.create = create;
 }
 
@@ -640,23 +742,35 @@ int linux_cloudfs_mount(LinuxCloudfs *volume, KernelProcessTable *processes, con
     if (error) return error;
     volume->directory.cache = KERNEL_FS_CACHE_TRUST; // the committer changes no name
     volume->guard = (HostFileGuard){.context = volume, .begin = guard_begin, .end = guard_end, .begin_read = guard_begin_read,
-                                    .end_read = guard_end_read, .map = guard_map, .sync = guard_sync, .stat = guard_stat,
+                                    .end_read = guard_end_read, .map = guard_map, .sync = guard_sync, .stat = guard_stat, .number = guard_number,
                                     .statfs = guard_statfs};
     host_file_set_guard(&volume->directory, &volume->guard);
     return 0;
 }
 
 static int workspace_status(void *context, char *out, size_t capacity) {
-    const CloudfsShared *shared = ((LinuxCloudfs *)context)->shared;
-    return snprintf(out, capacity, "ws=cloudfs rev=%llu term=%llu used=%llu limit=%llu absent=%llu dirty=%d state=%s",
+    LinuxCloudfs *volume = context;
+    const CloudfsShared *shared = volume->shared;
+    char template[CLOUDFS_TEMPLATE_TEXT];
+    cloudfs_lock(volume);
+    memcpy(template, shared->template, sizeof(template));
+    cloudfs_unlock(volume);
+    return snprintf(out, capacity, "ws=cloudfs rev=%llu term=%llu used=%llu limit=%llu absent=%llu dirty=%d state=%s%s%s",
                     (unsigned long long)atomic_load(&shared->version), (unsigned long long)atomic_load(&shared->term),
                     (unsigned long long)atomic_load(&shared->used), (unsigned long long)atomic_load(&shared->limit),
                     (unsigned long long)atomic_load(&((LinuxCloudfs *)context)->absent->count) * CLOUDFS_PIECE,
                     atomic_load(&shared->changed) != 0,
-                    atomic_load(&shared->stopped) ? "lost" : atomic_load(&shared->failing) || atomic_load(&shared->fetch_failing) ? "retrying" : "ok");
+                    atomic_load(&shared->stopped) ? "lost" : atomic_load(&shared->failing) || atomic_load(&shared->fetch_failing) ? "retrying" : "ok",
+                    *template ? " " : "", template);
 }
 
-static int workspace_commit(void *context) { return commit_now(context); }
+static int workspace_commit(void *context) {
+    if (!debug_option("cloudfs-template")) return commit_now(context);
+    char message[PATH_MAX + 128];
+    int error = linux_cloudfs_template(context, message, sizeof(message));
+    if (error) fprintf(stderr, "vmia: %s\n", message);
+    return error;
+}
 
 InstanceWorkspace linux_cloudfs_workspace(LinuxCloudfs *volume) {
     return (InstanceWorkspace){volume, workspace_status, workspace_commit};

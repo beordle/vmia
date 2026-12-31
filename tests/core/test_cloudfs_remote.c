@@ -152,9 +152,9 @@ static int write_block(CloudfsRemote *remote, uint64_t block, unsigned char valu
     memset(bytes, value, sizeof(bytes));
     CloudfsIndex index;
     uint64_t id = cloudfs_remote_next_pack(remote);
-    cloudfs_index_begin(&index, id, 0, 3);
+    cloudfs_index_begin(&index, id, 0, 3, cloudfs_image_template(&remote->image));
     if (!remote->image.file_count) cloudfs_index_file(&index, &(CloudfsFile){.id = 2, .mode = 040755});
-    cloudfs_index_file(&index, &(CloudfsFile){.id = 1, .mode = 0100644, .size = size, .modified = 7,
+    cloudfs_index_file(&index, &(CloudfsFile){.id = 1, .number = 77, .mode = 0100644, .size = size, .modified = 7,
                                               .attributes = (unsigned char *)"xy", .attribute_bytes = 2});
     CloudfsWriter writer;
     CloudfsPlace place;
@@ -189,6 +189,67 @@ static int block_value(const CloudfsRemote *remote, uint64_t block) {
     return bytes[0];
 }
 
+// Another session's packs are its own; the objects are the same store's.
+static void begun_as_a_template(CloudfsRemote *from, Store *store, const CloudfsObjects *objects) {
+    static Store other;
+    const CloudfsMetadata metadata = {&other, open_session, manifest, commit};
+    CloudfsPackRef template, parsed;
+    char text[CLOUDFS_TEMPLATE_TEXT], longer[CLOUDFS_TEMPLATE_TEXT + 1];
+    CHECK_EQ(write_block(from, 0, 'A', 3 * CLOUDFS_BLOCK), 0);
+    CHECK_EQ(write_block(from, 2, 'C', 3 * CLOUDFS_BLOCK), 0);
+    CHECK_EQ(cloudfs_remote_make_template(from, &spool, &template), 0);
+    cloudfs_template_text(&template, text);
+    CHECK_EQ(cloudfs_template_parse(text, &parsed), 0);
+    CHECK(parsed.size == template.size && !memcmp(parsed.digest, template.digest, sizeof(parsed.digest)));
+    snprintf(longer, sizeof(longer), "%s0", text);
+    CHECK_EQ(cloudfs_template_parse(longer, &parsed), -LINUX_EINVAL);
+    text[strlen(text) - 1] = 0;
+    CHECK_EQ(cloudfs_template_parse(text, &parsed), -LINUX_EINVAL);
+    CHECK_EQ(cloudfs_template_parse("template:", &parsed), -LINUX_EINVAL);
+
+    CloudfsRemote one, two;
+    CHECK_EQ(cloudfs_remote_open(&one, &metadata, objects, "other", &template), 0);
+    CHECK_EQ(block_value(&one, 0), 'A');
+    CHECK_EQ(cloudfs_image_file(&one.image, 1)->number, 77);
+    // Neither sees what the other does, whatever is merged and removed.
+    CHECK_EQ(write_block(from, 2, 'x', 3 * CLOUDFS_BLOCK), 0);
+    CHECK_EQ(cloudfs_remote_merge(from, &spool), 0);
+    CHECK_EQ(write_block(&one, 0, 'B', 3 * CLOUDFS_BLOCK), 0);
+    CHECK_EQ(block_value(&one, 2), 'C');
+    CHECK_EQ(block_value(from, 0), 'A');
+    CHECK_EQ(block_value(from, 2), 'x');
+    CHECK_EQ(other.pack_count, 1); // which the metadata engine knows of
+    CHECK(other.packs[0].blocks == 1);
+
+    // Elsewhere, from the session alone; and a session that has a version does not become a template again.
+    CHECK_EQ(cloudfs_remote_open(&two, &metadata, objects, "other", &template), -LINUX_EEXIST);
+    CHECK_EQ(cloudfs_remote_open(&two, &metadata, objects, "other", NULL), 0);
+    CHECK_EQ(block_value(&two, 0), 'B');
+    CHECK_EQ(block_value(&two, 2), 'C');
+    cloudfs_remote_close(&one);
+    // Through merges the template stays as long as a block of it is used, and goes then.
+    CHECK_EQ(cloudfs_remote_merge(&two, &spool), 0);
+    CHECK(cloudfs_image_template(&two.image) != NULL);
+    CHECK_EQ(cloudfs_remote_open(&one, &metadata, objects, "other", NULL), 0);
+    CHECK_EQ(block_value(&one, 0), 'B');
+    CHECK_EQ(block_value(&one, 2), 'C');
+    cloudfs_remote_sweep(&one);
+    CHECK_EQ(write_block(&one, 2, 'D', 3 * CLOUDFS_BLOCK), 0);
+    CHECK_EQ(cloudfs_remote_merge(&one, &spool), 0);
+    CHECK(!cloudfs_image_template(&one.image));
+    cloudfs_remote_close(&two);
+    CHECK_EQ(cloudfs_remote_open(&two, &metadata, objects, "other", NULL), 0);
+    CHECK(!cloudfs_image_template(&two.image));
+    CHECK_EQ(block_value(&two, 0), 'B');
+    CHECK_EQ(block_value(&two, 2), 'D');
+    // Removed by nobody.
+    size_t templates = 0;
+    for (size_t i = 0; i < store->count; ++i) templates += !strncmp(store->objects[i].name, "templates/", 10);
+    CHECK_EQ(templates, 1);
+    cloudfs_remote_close(&one);
+    cloudfs_remote_close(&two);
+}
+
 int main(void) {
     static Store store;
     const CloudfsMetadata metadata = {&store, open_session, manifest, commit};
@@ -199,7 +260,7 @@ int main(void) {
     CHECK(cloudfs_checksum(ramp, sizeof(ramp)) == UINT64_C(0xcbf59c5116ff32b4));
 
     CloudfsRemote one, two;
-    CHECK_EQ(cloudfs_remote_open(&one, &metadata, &objects, "s"), 0);
+    CHECK_EQ(cloudfs_remote_open(&one, &metadata, &objects, "s", NULL), 0);
     CHECK_EQ(one.opening.term, 1);
     CHECK_EQ(write_block(&one, 0, 'a', 3 * CLOUDFS_BLOCK), 0);
     CHECK_EQ(write_block(&one, 2, 'c', 3 * CLOUDFS_BLOCK), 0);
@@ -219,7 +280,7 @@ int main(void) {
     CHECK_EQ(one.version, 3);
 
     // A second opener sees all of it, and the first commits nothing from then on.
-    CHECK_EQ(cloudfs_remote_open(&two, &metadata, &objects, "s"), 0);
+    CHECK_EQ(cloudfs_remote_open(&two, &metadata, &objects, "s", NULL), 0);
     CHECK_EQ(two.opening.term, 2);
     CHECK_EQ(two.opening.committed_term, 1);
     CHECK_EQ(two.opening.log_position, 9);
@@ -254,14 +315,14 @@ int main(void) {
         CloudfsRemote reader;
         CloudfsMetadata peek = metadata;
         peek.open = look;
-        CHECK_EQ(cloudfs_remote_open(&reader, &peek, &objects, "s"), 0);
+        CHECK_EQ(cloudfs_remote_open(&reader, &peek, &objects, "s", NULL), 0);
         CHECK_EQ(block_value(&reader, (uint64_t)i % 100), i + 1);
         cloudfs_remote_close(&reader);
     }
     CHECK(merges > 0 && merges < 20);
     CHECK(two.image.pack_count <= CLOUDFS_PACKS_MOST);
     CHECK_EQ(store.count, two.image.pack_count);
-    CHECK_EQ(cloudfs_remote_open(&one, &metadata, &objects, "s"), 0);
+    CHECK_EQ(cloudfs_remote_open(&one, &metadata, &objects, "s", NULL), 0);
     for (int i = 0; i < 100; ++i) CHECK_EQ(block_value(&one, (uint64_t)i), (i + 101) & 255);
 
     // Everything at once takes a request a pack, not one a block.
@@ -273,6 +334,15 @@ int main(void) {
     CHECK(store.gets <= (int)one.image.pack_count);
     for (int i = 0; i < 100; ++i) CHECK_EQ(all[i * CLOUDFS_BLOCK + 77], (i + 101) & 255);
 
+    {
+        static Store apart;
+        const CloudfsMetadata engine = {&apart, open_session, manifest, commit};
+        CloudfsRemote from;
+        CHECK_EQ(cloudfs_remote_open(&from, &engine, &objects, "from", NULL), 0);
+        begun_as_a_template(&from, &store, &objects);
+        cloudfs_remote_close(&from);
+    }
+
     // Frames of more than one, of bytes that do not compress.
     enum { MANY = 2 * CLOUDFS_FRAME_BLOCKS + 3 };
     static unsigned char noise[CLOUDFS_BLOCK];
@@ -280,7 +350,7 @@ int main(void) {
     CloudfsWriter writer;
     CloudfsIndex index;
     cloudfs_writer_begin(&writer, &spool, id);
-    cloudfs_index_begin(&index, id, 0, 4);
+    cloudfs_index_begin(&index, id, 0, 4, NULL);
     cloudfs_index_file(&index, &(CloudfsFile){.id = 3, .mode = 0100600, .size = (uint64_t)MANY * CLOUDFS_BLOCK});
     static uint64_t sums[MANY];
     for (uint64_t i = 0; i < MANY; ++i) {
@@ -313,7 +383,7 @@ int main(void) {
     cloudfs_pack_name(name, "s", one.image.packs[one.image.pack_count - 1].ref.id);
     Object *last = find(&store, name);
     last->bytes[last->size - CLOUDFS_PACK_TRAILER - 3] ^= 1;
-    CHECK_EQ(cloudfs_remote_open(&two, &metadata, &objects, "s"), -LINUX_EIO);
+    CHECK_EQ(cloudfs_remote_open(&two, &metadata, &objects, "s", NULL), -LINUX_EIO);
     cloudfs_remote_close(&one);
     for (size_t i = 0; i < store.count; ++i) free(store.objects[i].bytes);
     return check_result();
