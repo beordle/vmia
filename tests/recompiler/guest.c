@@ -320,6 +320,20 @@ NI u32 padded(u32 k) {
     return kept[k & 3].kind + (u32)kept[k & 3].value;
 }
 
+// A byte read at a register's address plus one, the register then moved on by one, and the byte
+// used after that: the address the read is written from is the register as it was before.
+// And a function that gives a vector register beside its result, to a caller that reads both.
+u32 digits(const char *text);
+u64 two_kinds(u64 v);
+u64 uses_two(u64 v);
+__asm__(".text\n.globl digits\ndigits:\n xor %eax, %eax\n movsbl (%rdi), %ecx\n sub $48, %ecx\n cmp $9, %ecx\n ja 2f\n"
+        "1:\n lea (%rax,%rax,4), %eax\n lea (%rcx,%rax,2), %eax\n movsbl 1(%rdi), %ecx\n inc %rdi\n sub $48, %ecx\n"
+        " cmp $10, %ecx\n jb 1b\n2:\n ret\n"
+        ".globl two_kinds\ntwo_kinds:\n lea 1(%rdi), %rax\n imul $3, %rdi, %rcx\n movq %rcx, %xmm0\n ret\n"
+        ".globl uses_two\nuses_two:\n push %rbx\n mov %rdi, %rbx\n call two_kinds\n movq %xmm0, %rcx\n add %rcx, %rax\n"
+        " add %rbx, %rax\n pop %rbx\n ret\n");
+static char number[8] = "4071x";
+
 // A system call that writes where the function's own frame is: the system's name (uname).
 NI u32 named(u32 k) {
     char name[390];
@@ -336,6 +350,8 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         s += several(1, k) + several(3, s, k, s >> 3) + several(6, k, s, k + 1, s + 1, k + 2, s + 2);
         s ^= halves(k, s);
         s += shared(k, s) + padded(k);
+        number[k % 4] = (char)('0' + (s + k) % 10);
+        s += digits(number) + (u32)uses_two(s ^ k);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);

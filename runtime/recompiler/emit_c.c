@@ -1045,9 +1045,23 @@ static void fold(const Ctx *c, uint8_t *folded, uint32_t *uses, uint32_t *user, 
         IrType ty = (IrType)op->ty;
         root[k] = k;
         if (k + 1 < n && live[k + 1]) { // the roots of everything after k are known
-            IrValue operands[3];
+            IrValue operands[3 + 4];
             operands_written(c, k + 1, operands);
-            for (int i = 0; i < 3; ++i)
+            // To be read, an access is written from what its address is made of (a field of the
+            // address it is added to, an element at an index): those are read where the access
+            // is written, whether or not the sum has a name of its own.
+            const IrOp *access = &b->ops[k + 1];
+            int more = 3;
+            if (c->reading && (access->op == IR_LOAD || access->op == IR_STORE) && access->a != IR_NONE && b->ops[access->a].op == IR_ADD) {
+                const IrOp *sum = &b->ops[access->a];
+                const IrValue parts[2] = {sum->a, sum->b};
+                for (int i = 0; i < 2; ++i) {
+                    if (parts[i] == IR_NONE) continue;
+                    operands[more++] = parts[i];
+                    if (b->ops[parts[i]].op == IR_SHL && b->ops[parts[i]].a != IR_NONE) operands[more++] = b->ops[parts[i]].a;
+                }
+            }
+            for (int i = 0; i < more; ++i)
                 if (operands[i] != IR_NONE && operands[i] <= k && user[operands[i]] < root[k + 1]) user[operands[i]] = root[k + 1];
         }
         if (!live[k] || !is_int(ty) || !uses[k]) continue;
@@ -1930,8 +1944,18 @@ static void reading_left(const Ctx *c, uint32_t result) {
         RcValue w = nops + (RcValue)k, before = c->own->pre[(size_t)c->bi * n + d->slot];
         const RcSlot *reg = &c->values->slots.slots[d->slot];
         uint32_t web = c->web[w];
-        if (!web || !ssa->live[w] || reg->offset == result) continue;
+        int given = leave.call && leave.callee != RC_NO_FUNC && rc_stack_bit(c->stack->funcs[leave.callee].gives, reg->offset);
+        if (!ssa->live[w] || reg->offset == result) continue;
         if (before != RC_NO_VALUE && rc_stack_carried(c->stack, c->fi, d)) continue;
+        if (!web) {
+            // A vector register is one variable, with no values of its own to tell apart: said
+            // where what the call left is read.
+            const Slot *v = reg->v128 ? slot_at(c, reg->offset) : NULL;
+            if (!v || !v->local || !(c->value_read && c->value_read[w])) continue;
+            fprintf(c->out, "\n    %s = rc_%s_vector(%s);", v->name, given ? "given" : "left", register_name(c, reg->offset));
+            if (c->named) c->named[v - c->slots] = 1;
+            continue;
+        }
         const Slot *s = &c->slots[c->web_slot[web]];
         if (hidden(c, s) || (c->framed && c->alias && c->alias[c->web_slot[web]])) continue;
         // A variable that also has a value of the function's own (it writes it, or it is as it was
@@ -1959,7 +1983,6 @@ static void reading_left(const Ctx *c, uint32_t result) {
         }
         if (layout != UINT32_MAX) fprintf(c->out, "S%" PRIu32 "(", layout);
         // What the callee gives beside its result is what it said it gives (reading_gives).
-        int given = leave.call && leave.callee != RC_NO_FUNC && !reg->v128 && rc_stack_bit(c->stack->funcs[leave.callee].gives, reg->offset);
         fprintf(c->out, "rc_%s%s(%s)", given ? "given" : "left", reg->v128 ? "_vector" : "", register_name(c, reg->offset));
         fputs(layout != UINT32_MAX ? ");" : ";", c->out);
     }
@@ -2024,7 +2047,7 @@ static uint32_t reading_syscall(const Ctx *c) {
 
 // `return` with the function's result.
 // What the function gives beside its result (C returns one value): said before the return, each
-// by its register's name, and read by name where the call returned (reading_left). Not vectors.
+// by its register's name, and read by name where the call returned (reading_left).
 // (What is given is what was said since the function was entered: reading.h.)
 static void reading_gives(const Ctx *c) {
     uint32_t r = result_of(c, c->own);
@@ -2032,7 +2055,11 @@ static void reading_gives(const Ctx *c) {
         const Slot *s = slot_at(c, o);
         // One the function has no variable for it does not write: it is given by whom the function
         // left through (a jump in place of a return), who said so itself.
-        if (vector_at(c->stack, o) || !s) continue;
+        if (!s) continue;
+        if (vector_at(c->stack, o)) {
+            fprintf(c->out, "rc_give_vector(%s, %s); ", register_name(c, o), s->name);
+            continue;
+        }
         fprintf(c->out, "rc_give(%s, ", register_name(c, o));
         var_number(c, s, end_of(c, s));
         fputs("); ", c->out);
@@ -2043,7 +2070,7 @@ static void reading_gives(const Ctx *c) {
 static int gives_all(const Ctx *c, const RcFuncStack *own, const RcFuncStack *its) {
     uint32_t r = result_of(c, own);
     for (uint32_t o = r == UINT32_MAX ? r : next_register(c, own->gives, r + 8); o != UINT32_MAX; o = next_register(c, own->gives, o + 8))
-        if (!vector_at(c->stack, o) && !rc_stack_bit(its->gives, o)) return 0;
+        if (!rc_stack_bit(its->gives, o)) return 0;
     return 1;
 }
 static void reading_return(const Ctx *c) {
@@ -3108,9 +3135,13 @@ static void reading_head(const Ctx *c, unsigned nheld) {
             if (param_narrowed(c->stack, c->types, c->fi, s->offset)) fprintf(out, "    uint64_t %s = a_%s;\n", s->name, register_name(c, s->offset));
             continue;
         }
-        if (c->named && !c->named[i]) continue; // the text does not name it
+        // A saved register's variable that the text names is the register as entered.
+        int kept = 0;
+        for (unsigned k = 0; k < nheld && s->bytes == 8 && !s->v128; ++k)
+            kept |= variable(c, k)->kind != RC_CELL_LOCAL && variable(c, k)->saved == s->offset && (!c->named || c->named[c->nslots + k]);
+        if (c->named && !c->named[i] && !kept) continue; // the text does not name it
         fprintf(out, "    %s %s", s->v128 ? "IrV128" : "uint64_t", s->name);
-        if (!c->entry_read || c->entry_read[i]) {
+        if (!c->entry_read || c->entry_read[i] || kept) {
             if (s->bytes == 8 || s->v128) fprintf(out, " = rc_entry%s(%s, %" PRIu32 ")", s->v128 ? "_vector" : "", register_name(c, s->offset), s->offset);
             else fprintf(out, " = rc_load(st + %" PRIu32 ", %" PRIu32 ")", s->offset, s->bytes);
         }

@@ -48,8 +48,9 @@ static void *last; // the function entered last
 void *rc_reading_last(void) { return last; }
 // What a function gave beside its result, by the register's name, since the last function was entered.
 static struct { const char *name; uint64_t value; } gave[24];
+static struct { const char *name; IrV128 value; } gave_vector[18];
 void __cyg_profile_func_enter(void *fn, void *site) {
-    gave[0].name = NULL;
+    gave[0].name = NULL, gave_vector[0].name = NULL;
     (void)site, last = fn;
     if (++depth <= DEPTHS) fresh[depth] = 1, running[depth] = fn;
 }
@@ -139,6 +140,17 @@ uint64_t rc_given_u64(const char *name) {
     return rc_left_u64(name); // nobody gave it
 }
 IrV128 rc_left_v128(const char *name) { return nobodys("as a call left it,", name, 0), (IrV128){poison, poison}; }
+void rc_give_v128(const char *name, IrV128 value) {
+    size_t k = 0;
+    while (k < sizeof gave_vector / sizeof *gave_vector - 2 && gave_vector[k].name && strcmp(gave_vector[k].name, name)) k++;
+    if (!gave_vector[k].name) gave_vector[k + 1].name = NULL;
+    gave_vector[k].name = name, gave_vector[k].value = value;
+}
+IrV128 rc_given_v128(const char *name) {
+    for (size_t k = 0; k < sizeof gave_vector / sizeof *gave_vector && gave_vector[k].name; ++k)
+        if (!strcmp(gave_vector[k].name, name)) return gave_vector[k].value;
+    return rc_left_v128(name); // nobody gave it
+}
 
 // A call by address is a call of the function of the reading form at that address, with the
 // arguments in the registers arguments are passed in. What the function takes besides (a register

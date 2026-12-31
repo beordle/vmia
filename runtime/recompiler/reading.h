@@ -55,6 +55,10 @@ void rc_give_u64(const char *name, uint64_t value);
 uint64_t rc_given_u64(const char *name);
 #define rc_give(name, value) rc_give_u64(#name, value)
 #define rc_given(name) rc_given_u64(#name)
+void rc_give_v128(const char *name, IrV128 value);
+IrV128 rc_given_v128(const char *name);
+#define rc_give_vector(name, value) rc_give_v128(#name, value)
+#define rc_given_vector(name) rc_given_v128(#name)
 
 // Leaving for code that is not a function of the program, by address: a call, and a jump (which
 // does not come back; its value is for `return`).
