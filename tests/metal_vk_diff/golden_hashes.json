@@ -8865,6 +8865,26 @@
       "stage": "comp",
       "words": 762
     },
+    "cs_w137_atomic_cas_loop": {
+      "sha256": "fec42f2c60d5e7a8a2e37d5591e55ad1fae10723532857ece8d52db58b345ac8",
+      "stage": "comp",
+      "words": 834
+    },
+    "cs_w137_dyn_off": {
+      "sha256": "1a572be058a59c8fe6cab03f4bb7408de23d1a2f6766ab89acdfce22fa8f9186",
+      "stage": "comp",
+      "words": 590
+    },
+    "cs_w137_sgm_init_diag_f16": {
+      "sha256": "cdbddf43011cf5e2845b2d3a6a4e44d5322abc49f685e605cbc2a59cc7f651db",
+      "stage": "comp",
+      "words": 1725
+    },
+    "cs_w137_sgm_init_diag_f32": {
+      "sha256": "d0715ef7fd381a3f28a94008bc52285dc1b4efa1f4b247011e2a2633cc2482bc",
+      "stage": "comp",
+      "words": 1700
+    },
     "cs_w96_frustum_cull": {
       "sha256": "e8f8b31e8099293d8a3d232c475bf3f7c24df6efab899d6ad721283e09d7a981",
       "stage": "comp",
@@ -19760,6 +19780,21 @@
       "stage": "frag",
       "words": 1283
     },
+    "fs_w137_discard_depth_any": {
+      "sha256": "63b93d326015a8f47019f3bd647a7a1f89f7098326c07f118f561edcf4802355",
+      "stage": "frag",
+      "words": 666
+    },
+    "fs_w137_dyn_off": {
+      "sha256": "e10e2b6d44b1a50bb145279e4f398fb2d82caf28598766560245d7447b9030eb",
+      "stage": "frag",
+      "words": 603
+    },
+    "fs_w137_srgb_linear_cmp": {
+      "sha256": "19496cd1cf3564a5269c334fa96588cb1523456e24bfe16f3645ac2713b3726d",
+      "stage": "frag",
+      "words": 846
+    },
     "fs_w95_sample2d": {
       "sha256": "38cd53c1d7fd4a7f34df16c417ec4c2009a3062b9ce7c8e227cf594b1cd1d0ed",
       "stage": "frag",
@@ -21974,6 +22009,11 @@
       "sha256": "992ed933708ab819e3e5fb709a64cde74add4a6dddc9d3c313b8093e7d6b47b4",
       "stage": "vert",
       "words": 726
+    },
+    "vs_w137_dyn_off": {
+      "sha256": "82a56c3e660bc8b1157f66aa3c1414f35daef77a57c1972d87a2ee96ffd2bc08",
+      "stage": "vert",
+      "words": 1247
     },
     "vs_w96_clip_plane": {
       "sha256": "8e1aa9674c562dea842e885bc2f9ac70eccef7234a652c2dc23f386def9474b2",

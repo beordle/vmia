@@ -10107,6 +10107,21 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     PUB_V(this_val, SPV_VAL_SGM8X8, mid);
                     out->lowered_intrinsics++;
                     out->translated_insts++;
+                } else if (has_sgm && cname && strncmp(cname, "air.simdgroup_matrix_8x8_init_diag.", 35) == 0 &&
+                           ins->op_count >= 1u && id_arr_f32_64) {
+                    const SpvVal *v0 = READ_V(ins->ops[0], tv0);
+                    uint32_t fv = spv_as_f32(&ctx, v0, id_c_zero);
+                    uint32_t mid = next_id++;
+                    spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, (uint16_t)(3u + 64u));
+                    spv_push(&body, id_arr_f32_64); spv_push(&body, mid);
+                    for (uint32_t r = 0u; r < 8u; ++r) {
+                        for (uint32_t c = 0u; c < 8u; ++c) {
+                            spv_push(&body, (r == c) ? fv : id_c_zero);
+                        }
+                    }
+                    PUB_V(this_val, SPV_VAL_SGM8X8, mid);
+                    out->lowered_intrinsics++;
+                    out->translated_insts++;
                 } else if (has_sgm && cname &&
                            (strncmp(cname, "air.simdgroup_matrix_8x8_multiply_accumulate.", 45) == 0 ||
                             strncmp(cname, "air.simdgroup_matrix_8x8_multiply.", 34) == 0) &&
