@@ -65,6 +65,12 @@ typedef struct RcFuncStack {
     // they join), itself or through a callee. Not counted in `takes`, which is for reading; whoever
     // needs to be sure a register is not read (RC_LEVEL_SIGNATURES) leaves these alone.
     uint64_t *maybe;
+    // What a run saw the function depend on (RcSource.depends): how it left, memory that outlives
+    // it, or a register it gives differed when the register alone was another value at its call.
+    // All of these are in `takes`. `by_run` are those the code alone had not put there when the
+    // run's word did.
+    uint64_t *seen, *by_run;
+    uint32_t probed; // calls of it the run could ask so (0: the run says nothing of it)
     uint64_t stack_takes; // bit n: it loads the 8 bytes n * 8 above where the stack pointer is when it returns
 } RcFuncStack;
 
@@ -72,6 +78,7 @@ typedef struct RcStack {
     const RcValues *v;
     RcFuncStack *funcs; // as v->funcs
     size_t words;       // of a `keeps`
+    const RcSource *run; // while it is built
     RcSp guess;         // what an unknown callee is taken to move the stack pointer by (RC_SP_NOT: nothing)
     uint64_t *guess_keeps;
     uint64_t *every;    // all bits
@@ -134,7 +141,9 @@ static inline int rc_sp_frame_or_weak(const RcStack *s, RcSp x) {
 }
 
 // 0, or -1 without memory.
-int rc_stack_build(RcStack *s, const RcValues *v);
+// `run` (or NULL) is asked what a run saw the functions depend on (RcSource.depends); it is used
+// while the structure is built only.
+int rc_stack_build(RcStack *s, const RcValues *v, const RcSource *run);
 void rc_stack_destroy(RcStack *s);
 
 #endif

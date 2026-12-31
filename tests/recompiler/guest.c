@@ -1,6 +1,6 @@
 // The guest of tests/recompiler/run.sh: a freestanding x86-64 Linux program whose functions have
 // loops, a jump table (vm), recursion (insert, walk), structures and byte, word and 64-bit memory
-// accesses, a list relinked (relink). The second half of its rounds calls the same functions with other arguments.
+// accesses, a list relinked (relink), an argument only the function called through a pointer reads (handed_on). The second half of its rounds calls the same functions with other arguments.
 typedef unsigned char u8;
 typedef unsigned u32;
 typedef unsigned long u64;
@@ -162,6 +162,14 @@ static Link *bucket[4];
 void relink_move(Link *p, Link **to);
 __asm__(".text\n.globl relink_move\nrelink_move:\n1: test %rdi, %rdi\n je 2f\n mov (%rdi), %rax\n mov 8(%rdi), %ecx\n and $3, %ecx\n"
         " mov (%rsi,%rcx,8), %rdx\n mov %rdx, (%rdi)\n mov %rdi, (%rsi,%rcx,8)\n mov %rax, %rdi\n jmp 1b\n2: xor %eax, %eax\n ret\n");
+// handed_on calls what its first argument points to and never touches its second, which that
+// function reads: the code alone does not say that handed_on takes it (who it calls is not in the
+// code). A run that calls it with another value there says so.
+u64 handed_on(u64 (*f)(void *, u64, u64), u64 v);
+u64 handed_to(void *f, u64 v, u64 three);
+__asm__(".text\n.globl handed_on\nhanded_on:\n sub $8, %rsp\n mov $3, %edx\n call *%rdi\n add $8, %rsp\n ret\n"
+        ".globl handed_to\nhanded_to:\n lea (%rdx,%rsi,2), %rax\n ret\n");
+
 NI u32 relink(u32 s) {
     Link *p = 0;
     for (u32 i = 0; i < 64; i++) {
@@ -185,7 +193,7 @@ NI u32 round_(u8 *p, u64 n, u32 s) {
     used = 0;
     Node *t = 0;
     for (u32 i = 0; i < 300; i++) t = insert(t, (u32)(p[i * 7] << 8 | p[i * 7 + 1]) & 2047);
-    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h) + spread(h, s) + real(h, s) + relink(h ^ s);
+    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h) + spread(h, s) + real(h, s) + relink(h ^ s) + (u32)handed_on(handed_to, h);
 }
 
 NI void print(u32 k, u32 v) {

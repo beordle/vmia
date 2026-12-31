@@ -34,7 +34,22 @@ typedef struct RcSource {
     // when it returned (result 1). NULL: no run says. Such a register is not called an address
     // (types.h), whatever the code does with it on a path the run did not take.
     int (*not_address)(void *ctx, uint64_t entry, uint32_t offset, int result);
+    // What a run saw depend on the register at state `offset` as the function at `entry` was called
+    // with it. The run called the function, and called it again from the same registers and memory
+    // with another value in that register alone; both calls returned. `on` is the register (its
+    // offset in the state) asked about as the function returned, or RC_ON_MEMORY (memory that is
+    // still somebody's when the function has returned: not the stack below where it returned to),
+    // or RC_ON_LEAVING (the second call did not return, or not to the same place with the same
+    // stack pointer); the result is whether that differed between the two calls. With RC_ON_CALLS
+    // the result is how many such calls of the function there were, whatever `offset`. NULL: no
+    // run says. What differs is used: a register a run saw the function depend on is one it takes
+    // (stack.h), whatever the code looks like; one no run saw it depend on may still be read on a
+    // path the runs did not take.
+    int (*depends)(void *ctx, uint64_t entry, uint32_t offset, uint32_t on);
 } RcSource;
+#define RC_ON_MEMORY (UINT32_MAX - 1)
+#define RC_ON_LEAVING (UINT32_MAX - 2)
+#define RC_ON_CALLS (UINT32_MAX - 3)
 
 // An edge of a function's control flow: from the block `from` to the block `to` (indices of blocks).
 typedef enum {

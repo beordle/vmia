@@ -708,7 +708,7 @@ static int compare(const RcEmitted *f, IrExit *exit) {
 
 // ---- running -----------------------------------------------------------------------------------
 
-static void entered_with(uint64_t target);
+static void entered_with(uint64_t target, uint64_t ret);
 static void returned_with(uint64_t target);
 
 static void run(uint32_t compare_runs) {
@@ -755,7 +755,7 @@ static void run(uint32_t compare_runs) {
                 Pending *c = &pending[npending++];
                 uint64_t entered = cpu.gpr[X86_RSP], top = STACK + STACK_SIZE;
                 *c = (Pending){.from = pc, .ret = rc_block_end(&k->b), .sp_from = sp, .sp_called = entered, .target = exit.pc};
-                entered_with(exit.pc);
+                entered_with(exit.pc, c->ret);
                 if (entered >= STACK && entered + 8 < top) {
                     c->kept = top - entered - 8 < KEPT ? (uint32_t)(top - entered - 8) & ~7u : KEPT;
                     memcpy(c->above, (const void *)(uintptr_t)(entered + 8), c->kept);
@@ -915,6 +915,10 @@ typedef struct Entered {
     uint64_t target, n;
     uint64_t zero[16], mapped[16];
     uint64_t returned, result_zero, result_mapped; // what rax held when it returned
+    // RcSource.depends: the calls asked, and by register the function was called with, the
+    // registers that then differed as it returned (a bit each), and whether memory or how it left did.
+    uint32_t asked, declined;
+    uint16_t differs[16], memory_differs, leaving_differs;
 } Entered;
 static Entered *entered_at;
 static size_t entered_n, entered_cap;
@@ -937,7 +941,171 @@ static Entered *entered_find(uint64_t target, int add) {
     }
 }
 
-static void entered_with(uint64_t target) {
+// ---- what a function depends on (RcSource.depends) ----------------------------------------------
+//
+// A call the interpreter is about to make is first made aside: from the same registers and memory
+// until it returns, and once more for each register with that register alone another value. What
+// then differs (a register as it returns, memory that is not the returned function's dead stack,
+// how it left) the function computed from that register: it read it and used it. Memory is
+// reached through callbacks that keep every access inside the guest's own memory and log every
+// store, so a call aside leaves nothing behind, whatever address the other value made.
+
+#define ASK_CALLS 4       // calls of one function that are asked
+#define ASK_BLOCKS 4096   // blocks a call asked may run
+#define ASK_LOG (1 << 16) // bytes it may store
+
+typedef struct Stored {
+    uint64_t addr;
+    uint32_t size, at; // its bytes before the store: ask_old + at
+} Stored;
+typedef struct AskLog {
+    Stored s[ASK_LOG / 8];
+    unsigned char old[ASK_LOG], last[ASK_LOG]; // before each store; and after the run
+    uint32_t n, bytes;
+    int full;
+} AskLog;
+static AskLog *ask_base, *ask_other, *ask_log;
+static int asking;
+static uint64_t n_asked, n_ask_declined;
+
+static int ask_inside(uint64_t addr, size_t size, int write) {
+    uint64_t end = addr + size;
+    if (end < addr) return 0;
+    if (addr >= (write ? data0 : image0) && end <= image1) return 1;
+    if (addr >= HEAP && end <= brk_top) return 1;
+    if (addr >= MAPS && end <= map_top) return 1;
+    return addr >= STACK && end <= STACK + STACK_SIZE;
+}
+static int ask_read(void *ctx, uint64_t addr, void *out, size_t size) {
+    (void)ctx;
+    if (!ask_inside(addr, size, 0)) return -1;
+    memcpy(out, (const void *)(uintptr_t)addr, size);
+    return 0;
+}
+static int ask_write(void *ctx, uint64_t addr, const void *in, size_t size) {
+    (void)ctx;
+    AskLog *l = ask_log;
+    if (!ask_inside(addr, size, 1)) return -1;
+    if (l->n == sizeof l->s / sizeof *l->s || size > sizeof l->old - l->bytes) return l->full = 1, -1;
+    l->s[l->n++] = (Stored){addr, (uint32_t)size, l->bytes};
+    memcpy(l->old + l->bytes, (const void *)(uintptr_t)addr, size);
+    l->bytes += (uint32_t)size;
+    memcpy((void *)(uintptr_t)addr, in, size);
+    return 0;
+}
+static void ask_undo(const AskLog *l) {
+    for (uint32_t i = l->n; i--;) memcpy((void *)(uintptr_t)l->s[i].addr, l->old + l->s[i].at, l->s[i].size);
+}
+static void ask_redo(const AskLog *l) {
+    for (uint32_t i = 0; i < l->n; ++i) memcpy((void *)(uintptr_t)l->s[i].addr, l->last + l->s[i].at, l->s[i].size);
+}
+// Whether memory as the log's run left it differs, where the log stored and above `dead`, from
+// memory as it is now.
+static int ask_differs(const AskLog *l, uint64_t dead) {
+    for (uint32_t i = 0; i < l->n; ++i) {
+        const Stored *e = &l->s[i];
+        if (e->addr >= STACK && e->addr + e->size <= dead) continue;
+        if (memcmp((const void *)(uintptr_t)e->addr, l->last + e->at, e->size)) return 1;
+    }
+    return 0;
+}
+
+// Runs the call the state is at the entry of, aside, into `log`: 1 when it returned to `ret` in
+// at most `budget` blocks without a system call, the state as it returned; memory is as before.
+static int ask_run(AskLog *log, uint64_t ret, uint64_t sp_called, uint64_t budget) {
+    int returned = 0;
+    log->n = log->bytes = 0, log->full = 0;
+    ask_log = log;
+    while (budget--) {
+        uint64_t pc = cpu.rip;
+        IrExit exit;
+        if (pc < text0 || pc >= text1) break;
+        Block **slot = &blocks[pc - text0], *k = *slot;
+        if (!k) {
+            if (!(k = calloc(1, sizeof *k))) die("out of memory", pc);
+            ir_block_init(&k->b, &x86_ir_guest);
+            if (lift(NULL, &k->b, pc) || ir_interp_prepare(&k->code, &k->b)) { // no code: the other value led here
+                ir_block_destroy(&k->b);
+                free(k);
+                break;
+            }
+            *slot = k;
+        }
+        if (ir_interp_exec(&interp, &k->code, &cpu, &memory, &exit)) die("the interpreter failed", pc);
+        if (exit.kind != IR_EXIT_JUMP || log->full) break;
+        if (cpu.gpr[X86_RSP] > sp_called) {
+            returned = exit.pc == ret && cpu.gpr[X86_RSP] == sp_called + 8;
+            break;
+        }
+    }
+    for (uint32_t i = 0; i < log->n; ++i) memcpy(log->last + log->s[i].at, (const void *)(uintptr_t)log->s[i].addr, log->s[i].size);
+    ask_undo(log);
+    return returned;
+}
+
+// The state is at the entry of function `e`, called from a block that goes on at `ret`.
+static void ask(Entered *e, uint64_t ret) {
+    static const uint64_t other[ASK_CALLS] = {1, UINT64_C(0xa5a5a5a5a5a5a5a5), 0x100, ~UINT64_C(0)};
+    if (asking || e->asked + e->declined >= ASK_CALLS) return;
+    if (!ask_base && (!(ask_base = malloc(sizeof *ask_base)) || !(ask_other = malloc(sizeof *ask_other)))) die("out of memory", 0);
+    const X86CpuState cpu0 = cpu;
+    const IrMemory memory0 = memory;
+    uint64_t sp_called = cpu.gpr[X86_RSP], dead = sp_called + 8;
+    asking = 1;
+    memory.limit = 0, memory.read = ask_read, memory.write = ask_write;
+    if (!ask_run(ask_base, ret, sp_called, ASK_BLOCKS)) {
+        e->declined++, n_ask_declined++;
+    } else {
+        const X86CpuState base = cpu;
+        uint64_t which = other[e->asked++];
+        n_asked++;
+        for (int r = 0; r < 16; ++r) {
+            if (r == X86_RSP) continue;
+            cpu = cpu0;
+            cpu.gpr[r] ^= which;
+            if (!ask_run(ask_other, ret, sp_called, 4 * ASK_BLOCKS)) {
+                e->leaving_differs |= (uint16_t)(1u << r);
+                continue;
+            }
+            for (int g = 0; g < 16; ++g) {
+                // The bits of the register itself that come back as they went in, either way, were
+                // kept, not used: all of it when the function saves it, the rest of it when the
+                // function writes a part (a byte of a scratch register).
+                uint64_t differ = cpu.gpr[g] ^ base.gpr[g];
+                if (g == r) differ &= (base.gpr[g] ^ cpu0.gpr[g]) | (cpu.gpr[g] ^ cpu0.gpr[g] ^ which);
+                if (differ) e->differs[r] |= (uint16_t)(1u << g);
+            }
+            // Memory as the one run left it against the other's, where either stored.
+            ask_redo(ask_base);
+            int differs = ask_differs(ask_other, dead);
+            ask_undo(ask_base);
+            ask_redo(ask_other);
+            differs |= ask_differs(ask_base, dead);
+            ask_undo(ask_other);
+            if (differs) e->memory_differs |= (uint16_t)(1u << r);
+        }
+    }
+    memory = memory0;
+    cpu = cpu0;
+    asking = 0;
+}
+
+// RcSource.depends.
+static int depends(void *ctx, uint64_t entry, uint32_t offset, uint32_t on) {
+    (void)ctx;
+    const Entered *e = entered_find(entry, 0);
+    size_t gpr = offsetof(__typeof__(cpu), gpr);
+    if (!e) return 0;
+    if (on == RC_ON_CALLS) return (int)e->asked;
+    if (offset < gpr || offset >= gpr + 16 * 8 || offset % 8) return 0;
+    size_t r = (offset - gpr) / 8;
+    if (on == RC_ON_MEMORY) return e->memory_differs >> r & 1;
+    if (on == RC_ON_LEAVING) return e->leaving_differs >> r & 1;
+    if (on < gpr || on >= gpr + 16 * 8 || on % 8) return 0;
+    return e->differs[r] >> ((on - gpr) / 8) & 1;
+}
+
+static void entered_with(uint64_t target, uint64_t ret) {
     if (!emit_path) return;
     if (2 * (entered_n + 1) > entered_cap) {
         size_t old = entered_cap;
@@ -952,6 +1120,7 @@ static void entered_with(uint64_t target) {
     Entered *e = entered_find(target, 1);
     e->n++;
     for (int r = 0; r < 16; ++r) e->zero[r] += !cpu.gpr[r], e->mapped[r] += cpu.gpr[r] && mapped_address(cpu.gpr[r]);
+    if (target >= text0 && target < text1) ask(e, ret);
 }
 
 static void returned_with(uint64_t target) {
@@ -976,7 +1145,7 @@ static int by_u64(const void *a, const void *b) {
 }
 
 static void emit_functions(const char *dir) {
-    RcSource source = {NULL, lift, jump_targets, call_targets, NULL};
+    RcSource source = {NULL, lift, jump_targets, call_targets, NULL, NULL};
     RcProgram p;
     size_t written = 0, changed = 0, refused = 0, nblocks = 0, nentries = 0, outside = 0, nflows = 0, upward = 0, largest = 0;
     char name[4096];
@@ -1063,7 +1232,27 @@ static void emit_functions(const char *dir) {
     FILE *list = fopen(name, "w");
     if (!list) die("cannot write the list of functions", 0);
     RcStack stack;
-    if (rc_stack_build(&stack, &values)) die("out of memory", 0);
+    if (rc_stack_build(&stack, &values, &(RcSource){.depends = depends})) die("out of memory", 0);
+    {   // What the run says of the signatures (stack.h): the calls asked, and what they saw used.
+        size_t asked = 0, takes = 0, confirmed = 0, by_run = 0, maybe = 0;
+        for (size_t i = 0; i < p.nfuncs; ++i) {
+            const RcFuncStack *st = &stack.funcs[i];
+            if (!st->probed) continue;
+            asked++;
+            for (int r = 0; r < 16; ++r) {
+                size_t o = offsetof(__typeof__(cpu), gpr) / 8 + (size_t)r;
+                int t = st->takes[o / 64] >> o % 64 & 1, seen = st->seen[o / 64] >> o % 64 & 1, alone = st->by_run[o / 64] >> o % 64 & 1;
+                if (r == X86_RSP) continue;
+                takes += t && !alone, confirmed += t && !alone && seen, by_run += alone;
+                maybe += !t && (st->maybe[o / 64] >> o % 64 & 1);
+            }
+        }
+        fprintf(stderr,
+                "rc_guest: signatures: %zu of %zu functions were asked what they depend on (%" PRIu64 " calls made aside, %" PRIu64
+                " more did not end there); of the %zu registers the code says they take the run saw %zu used; %zu more are taken on the"
+                " run's word alone; %zu they may use it did not see used\n",
+                asked, p.nfuncs, n_asked, n_ask_declined, takes, confirmed, by_run, maybe);
+    }
     RcFrames frames;
     if (rc_frames_build(&frames, &stack)) die("out of memory", 0);
     RcTypes types;

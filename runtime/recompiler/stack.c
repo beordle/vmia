@@ -19,6 +19,8 @@ void rc_stack_destroy(RcStack *s) {
         free(s->funcs[i].gives);
         free(s->funcs[i].through);
         free(s->funcs[i].maybe);
+        free(s->funcs[i].seen);
+        free(s->funcs[i].by_run);
     }
     free(s->funcs);
     free(s->guess_keeps);
@@ -644,6 +646,18 @@ static int uses(RcStack *s, size_t fi) {
     free(room);
     free(bits);
     free(loaded_at);
+    // What a run saw it depend on: used, whatever the code looks like. A register that differs as
+    // the function returns counts where the function is said to give it (what it leaves in a
+    // register nobody reads is nothing).
+    for (uint32_t o = 0; s->run && st->probed && o < 64 * 8 * s->words; o += 8) {
+        if (!bit(s->registers, o) || o == sp || bit(s->ambient, o) || bit(st->seen, o)) continue;
+        int depends = s->run->depends(s->run->ctx, f->entry, o, RC_ON_LEAVING) || s->run->depends(s->run->ctx, f->entry, o, RC_ON_MEMORY);
+        for (uint32_t g = 0; !depends && g < 64 * 8 * s->words; g += 8)
+            depends = bit(st->gives, g) && s->run->depends(s->run->ctx, f->entry, o, g);
+        if (!depends) continue;
+        add(st->seen, o);
+        if (add(st->takes, o)) add(st->by_run, o), changed = 1;
+    }
     return changed;
 }
 
@@ -771,14 +785,25 @@ void rc_stack_print(const RcStack *s, FILE *out) {
             kept[w] = st->keeps[w] & ~all;
         }
         names(p->guest, kept, s->words < 8 ? s->words : 8, out);
+        if (st->probed) {
+            fprintf(out, "; %" PRIu32 " calls asked: seen to use", st->probed);
+            names(p->guest, st->seen, s->words, out);
+        }
+        any = 0;
+        for (size_t w = 0; w < s->words; ++w) any |= st->by_run[w] != 0;
+        if (any) {
+            fputs(", on that alone", out);
+            names(p->guest, st->by_run, s->words, out);
+        }
         fputs("\n", out);
     }
 }
 
-int rc_stack_build(RcStack *s, const RcValues *v) {
+int rc_stack_build(RcStack *s, const RcValues *v, const RcSource *run) {
     const RcProgram *p = v->p;
     memset(s, 0, sizeof *s);
     s->v = v;
+    s->run = run && run->depends ? run : NULL;
     s->words = p->guest->state_size / 8 / 64 + 1;
     s->funcs = calloc(p->nfuncs ? p->nfuncs : 1, sizeof *s->funcs);
     s->guess_keeps = calloc(s->words, sizeof *s->guess_keeps);
@@ -812,7 +837,10 @@ int rc_stack_build(RcStack *s, const RcValues *v) {
         st->gives = calloc(s->words, sizeof *st->gives);
         st->through = calloc(s->words, sizeof *st->through);
         st->maybe = calloc(s->words, sizeof *st->maybe);
-        if (!st->of || !st->in || !st->end || !st->pre || !st->keeps || !st->takes || !st->gives || !st->through || !st->maybe) return rc_stack_destroy(s), -1;
+        st->seen = calloc(s->words, sizeof *st->seen);
+        st->by_run = calloc(s->words, sizeof *st->by_run);
+        st->probed = s->run ? (uint32_t)s->run->depends(s->run->ctx, f->entry, 0, RC_ON_CALLS) : 0;
+        if (!st->of || !st->in || !st->end || !st->pre || !st->keeps || !st->takes || !st->gives || !st->through || !st->maybe || !st->seen || !st->by_run) return rc_stack_destroy(s), -1;
         // Each slot's writer where a block ends, before what its terminator does.
         for (size_t b = 0; b < nblocks; ++b) {
             RcValue *cur = st->pre + b * nslots;
