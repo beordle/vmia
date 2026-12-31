@@ -298,7 +298,7 @@ static void check_mappable(void) {
     CHECK_EQ(request(&instance, "snapshot same-cpu", &sink, message, sizeof(message)), CONTROL_OK);
     CHECK_EQ(instance.mappable, 2);
     Instance without = {.image_bytes = 5000};
-    CHECK_EQ(request(&without, "snapshot mappable", &sink, message, sizeof(message)), CONTROL_REFUSED);
+    CHECK_EQ(request(&without, "snapshot mappable", &sink, message, sizeof(message)), CONTROL_REJECTED);
     CHECK_EQ(without.taken, 0);
 }
 
