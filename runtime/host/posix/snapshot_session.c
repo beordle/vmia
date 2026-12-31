@@ -109,24 +109,18 @@ static void collect_member_ends(Instance *inst, KernelSnapshotCoord *coord, int3
     }
 }
 
-static int read_fd_into_buf(int fd, uint64_t size, SnapshotBuffer *out_buf) {
-    if (size > (uint64_t)SIZE_MAX) return -LINUX_EFBIG;
-    unsigned char *data = malloc(size ? (size_t)size : 1);
-    if (!data) return -LINUX_ENOMEM;
-    size_t done = 0;
-    while (done < (size_t)size) {
-        ssize_t n = pread(fd, data + done, (size_t)size - done, (off_t)done);
+static int emit_fd(int fd, uint64_t size, int (*emit)(void *context, const void *data, size_t size), void *context) {
+    enum { PIECE = 1 << 20 };
+    unsigned char *data = malloc(PIECE);
+    int error = data ? 0 : -LINUX_ENOMEM;
+    for (uint64_t done = 0; done < size && !error;) {
+        ssize_t n = pread(fd, data, size - done < PIECE ? (size_t)(size - done) : PIECE, (off_t)done);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            free(data);
-            return -LINUX_EIO;
-        }
-        done += (size_t)n;
+        error = n > 0 ? emit(context, data, (size_t)n) : -LINUX_EIO;
+        if (n > 0) done += (uint64_t)n;
     }
-    out_buf->data = data;
-    out_buf->size = (size_t)size;
-    out_buf->capacity = size ? (size_t)size : 1;
-    return 0;
+    free(data);
+    return error;
 }
 
 int posix_snapshot_collect_live_pids(Instance *inst, int32_t leader_pid, uint32_t pids[SNAPSHOT_SESSION_LIMIT],
@@ -369,7 +363,8 @@ int posix_snapshot_leader_prepare(Instance *inst, int same_cpu, const uint32_t *
     return error;
 }
 
-int posix_snapshot_leader_fetch_peer(Instance *inst, unsigned member_index, SnapshotBuffer *out_buf, char *err_msg,
+int posix_snapshot_leader_fetch_peer(Instance *inst, unsigned member_index,
+                                     int (*emit)(void *context, const void *data, size_t size), void *context, char *err_msg,
                                      size_t err_cap) {
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
     if (!coord || member_index >= SNAPSHOT_SESSION_LIMIT) return -LINUX_EINVAL;
@@ -385,7 +380,7 @@ int posix_snapshot_leader_fetch_peer(Instance *inst, unsigned member_index, Snap
         snprintf(err_msg, err_cap, "cannot fetch snapshot of pid %d", (int)m->pid);
         return err ? err : -LINUX_EIO;
     }
-    err = read_fd_into_buf((int)fd64, m->image_size, out_buf);
+    err = emit_fd((int)fd64, m->image_size, emit, context);
     close((int)fd64);
     if (err) snprintf(err_msg, err_cap, "cannot read snapshot of pid %d", (int)m->pid);
     return err;

@@ -120,14 +120,13 @@ static void handoff(void) {
     for (int mode = 0; mode < 6; ++mode) {
         KernelPackProof proof = mode == 1 ? KERNEL_PACK_INDEX :
                                 mode == 2 ? KERNEL_PACK_SHA256 : KERNEL_PACK_PINNED_SHA256;
-        SnapshotBuffer a = member(42, 0, id, proof);
-        SnapshotBuffer b = member(51, mode >= 4 ? mode - 2 : 1, mode == 3 ? "wrong" : id, proof);
-        SnapshotMember members[] = {{.pid = 42, .image = {.data = a.data, .size = a.size}},
-                                    {.pid = 51, .image = {.data = b.data, .size = b.size}}};
+        const uint32_t pids[] = {42, 51};
+        SnapshotBuffer images[] = {member(42, 0, id, proof),
+                                   member(51, mode >= 4 ? mode - 2 : 1, mode == 3 ? "wrong" : id, proof)};
         SnapshotBuffer envelope = {0};
         SnapshotWriter writer;
         snapshot_writer_init(&writer, snapshot_collect, &envelope);
-        CHECK_EQ(snapshot_session_write(&writer, members, 2), 0);
+        CHECK_EQ(snapshot_session_write(&writer, pids, images, 2), 0);
         snapshot_writer_release(&writer);
         SnapshotSource src = {.context = &envelope, .size = envelope.size, .read = read_metadata};
         CHECK_EQ(snapshot_handoff_check(&src, id, 1, NULL) == NULL, mode == 0);
@@ -137,8 +136,8 @@ static void handoff(void) {
         CHECK_EQ(snapshot_pack_digest(&pack, changed), 0);
         CHECK(snapshot_handoff_check(&src, changed, 1, NULL));
         data[31] ^= 1;
-        free(a.data);
-        free(b.data);
+        free(images[0].data);
+        free(images[1].data);
         free(envelope.data);
     }
 }
@@ -158,13 +157,11 @@ int main(void) {
     }
     --src.size;
     CHECK(!snapshot_inventory(&src));
-    SnapshotMember members[2];
-    for (unsigned i = 0; i < 2; ++i)
-        members[i] = (SnapshotMember){.pid = i ? 51 : 42, .image = {.data = pieces[i].data, .size = pieces[i].size}};
+    const uint32_t pids[] = {42, 51};
     SnapshotBuffer envelope = {0};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, snapshot_collect, &envelope);
-    CHECK_EQ(snapshot_session_write(&writer, members, 2), 0);
+    CHECK_EQ(snapshot_session_write(&writer, pids, pieces, 2), 0);
     snapshot_writer_release(&writer);
     src = (SnapshotSource){.context = &envelope, .size = envelope.size, .read = read_metadata};
     inv = snapshot_inventory(&src);

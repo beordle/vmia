@@ -521,27 +521,45 @@ static int esp32_slab_collect(void *context, const void *data, size_t size) {
     return 0;
 }
 
-static int esp32_snapshot_collect(void *context, const void *data, size_t size) {
-    SnapshotBuffer *buf = context;
-    if (!size) return 0;
-    if (buf->size + size > buf->capacity) {
-        size_t need = buf->size + size;
-        size_t next = (need + 65535u) & ~(size_t)65535u;
-        unsigned char *grown = realloc(buf->data, next);
-        if (!grown) {
-            esp32_worker_reclaim(NULL, 256);
-            grown = realloc(buf->data, next);
-            if (!grown) {
-                fprintf(stderr, "vmia-esp32: snapshot_collect realloc(%zu) failed (size=%zu)\n", next, buf->size);
-                return -LINUX_ENOMEM;
-            }
-        }
-        buf->data = grown;
-        buf->capacity = next;
+// The pool of a save, in the same slabs: no part of it needs its size in one piece, and each may reclaim.
+typedef struct {
+    Esp32SlabBuf *parts;
+    size_t count, capacity;
+} Esp32Spool;
+
+static int esp32_spool_keep(void *context, const void *data, uint32_t size) {
+    Esp32Spool *spool = context;
+    if (spool->count == spool->capacity) {
+        size_t capacity = spool->capacity ? spool->capacity * 2 : 32;
+        Esp32SlabBuf *parts = realloc(spool->parts, capacity * sizeof(*parts));
+        if (!parts) return -LINUX_ENOMEM;
+        spool->parts = parts;
+        spool->capacity = capacity;
     }
-    memcpy(buf->data + buf->size, data, size);
-    buf->size += size;
-    return 0;
+    Esp32SlabBuf *part = &spool->parts[spool->count++];
+    *part = (Esp32SlabBuf){0};
+    return esp32_slab_collect(part, data, size);
+}
+
+static int esp32_spool_read(void *context, uint32_t number, uint32_t offset, void *data, uint32_t size) {
+    const Esp32Spool *spool = context;
+    unsigned char *out = data;
+    for (const Esp32HttpSlab *slab = spool->parts[number].head; slab && size; slab = slab->next) {
+        if (offset >= slab->len) {
+            offset -= (uint32_t)slab->len;
+            continue;
+        }
+        uint32_t take = slab->len - offset < size ? (uint32_t)(slab->len - offset) : size;
+        memcpy(out, slab->data + offset, take);
+        out += take;
+        size -= take;
+        offset = 0;
+    }
+    return size ? -LINUX_EIO : 0;
+}
+
+static void esp32_spool_drop(void *context, uint32_t number) {
+    esp32_slab_buf_free(&((Esp32Spool *)context)->parts[number]);
 }
 
 static uint64_t esp32_snapshot_description_key(const GuestFdResource *file) {
@@ -552,15 +570,19 @@ static uint64_t esp32_snapshot_description_key(const GuestFdResource *file) {
     return (uint64_t)(uintptr_t)file->metadata;
 }
 
-static uint32_t esp32_all_hot_tier(void *ctx, uint64_t address, const GuestRegion *region) {
-    (void)ctx; (void)address; (void)region;
-    return 0; // stream all LZ4-compressed blocks directly into 32 KiB slabs (0 bytes in cold_buf)
-}
+typedef struct {
+    Esp32Process *procs[SNAPSHOT_SESSION_LIMIT];
+    SnapshotPool *pool;
+} Esp32SessionSaveCtx;
 
-static int save_one_esp32_process_write(Esp32Process *self, SnapshotMemberRole role,
-                                        uint64_t (*desc_key)(const GuestFdResource *),
-                                        int (*write_fn)(void *, const void *, size_t), void *write_ctx,
-                                        char *err_msg, size_t err_cap) {
+static void esp32_set_pool(void *host, SnapshotPool *pool) { ((Esp32SessionSaveCtx *)host)->pool = pool; }
+
+static int esp32_capture_member_cb(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
+                                   int (*emit)(void *, const void *, size_t), void *context,
+                                   char *err_msg, size_t err_cap) {
+    (void)pid;
+    Esp32SessionSaveCtx *ctx = host;
+    Esp32Process *self = ctx->procs[index];
     if (snapshot_lazy_active(self->space.memory.lazy)) {
         if (snapshot_lazy_drain(self->space.memory.lazy) < 0) {
             snprintf(err_msg, err_cap, "cannot drain lazy memory of pid %d", (int)self->process.pid);
@@ -593,7 +615,6 @@ static int save_one_esp32_process_write(Esp32Process *self, SnapshotMemberRole r
             .clear_child_tid = t->clear_child_tid,
         };
     }
-    SnapshotHeatPolicy esp32_heat = {.tier = esp32_all_hot_tier};
     MmSpace mm = esp32_space_view(&self->space);
     KernelSnapshotSave save = {
         .process = &self->process,
@@ -608,41 +629,16 @@ static int save_one_esp32_process_write(Esp32Process *self, SnapshotMemberRole r
         .thread_count = count,
         .host = self,
         .session_member = role,
-        .description_key = desc_key,
-        .compress_blocks = 1,
-        .heat = &esp32_heat,
+        .description_key = role == SNAPSHOT_STANDALONE ? NULL : esp32_snapshot_description_key,
+        .pool = ctx->pool,
     };
     SnapshotWriter writer;
-    snapshot_writer_init(&writer, write_fn, write_ctx);
+    snapshot_writer_init(&writer, emit, context);
     int err = kernel_snapshot_save(&save, &writer);
     snapshot_writer_release(&writer);
     free(threads);
     if (err) snprintf(err_msg, err_cap, "%s", save.message[0] ? save.message : "save failed");
     return err;
-}
-
-static int save_one_esp32_process(Esp32Process *self, SnapshotMemberRole role,
-                                  uint64_t (*desc_key)(const GuestFdResource *), SnapshotBuffer *out_buf,
-                                  char *err_msg, size_t err_cap) {
-    int err = save_one_esp32_process_write(self, role, desc_key, esp32_snapshot_collect, out_buf, err_msg, err_cap);
-    if (err) {
-        free(out_buf->data);
-        *out_buf = (SnapshotBuffer){0};
-    }
-    return err;
-}
-
-typedef struct {
-    Esp32Process *procs[SNAPSHOT_SESSION_LIMIT];
-} Esp32SessionSaveCtx;
-
-static int esp32_capture_member_cb(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
-                                   SnapshotBuffer *out_buf, char *err_msg, size_t err_cap) {
-    (void)pid;
-    Esp32SessionSaveCtx *ctx = host;
-    return save_one_esp32_process(ctx->procs[index], role,
-                                  role == SNAPSHOT_STANDALONE ? NULL : esp32_snapshot_description_key,
-                                  out_buf, err_msg, err_cap);
 }
 
 static int esp32_snapshot_take_and_upload(void) {
@@ -673,16 +669,14 @@ static int esp32_snapshot_take_and_upload(void) {
     int64_t t0 = host_clock_monotonic_ns();
     char err_msg[256] = {0};
     Esp32SlabBuf slabs = {0};
-    int err;
-    if (proc_count == 1) {
-        // Standalone VMIASNAP into 32 KiB slabs: zero large contiguous reallocs in fragmented PSRAM.
-        err = save_one_esp32_process_write(ctx.procs[0], SNAPSHOT_STANDALONE, NULL,
-                                           esp32_slab_collect, &slabs, err_msg, sizeof(err_msg));
-    } else {
-        const KernelSnapshotSessionSaveOps ops = {.capture_member = esp32_capture_member_cb};
-        err = kernel_snapshot_session_save(esp32_slab_collect, &slabs, pids, proc_count, &ops, &ctx,
+    Esp32Spool parts = {0};
+    const SnapshotSpool spool = {&parts, esp32_spool_keep, esp32_spool_read, esp32_spool_drop};
+    const KernelSnapshotSessionSaveOps ops = {
+        .capture_member = esp32_capture_member_cb, .set_pool = esp32_set_pool, .spool = &spool};
+    int err = kernel_snapshot_session_save(esp32_slab_collect, &slabs, pids, proc_count, &ops, &ctx,
                                            err_msg, sizeof(err_msg));
-    }
+    for (size_t i = 0; i < parts.count; ++i) esp32_slab_buf_free(&parts.parts[i]);
+    free(parts.parts);
     if (err || !slabs.head) {
 #ifdef ESP_PLATFORM
         fprintf(stderr, "vmia-esp32: snapshot save failed (%d) slabs=%zu chunks=%zu psram_free=%zu psram_max=%zu sram_free=%zu sram_max=%zu: %s\n",

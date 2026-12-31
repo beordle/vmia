@@ -1,7 +1,6 @@
 #include "gpu.h"
 #include "core/linux_errno.h"
 #include "core/snapshot/format.h"
-#include "core/snapshot/lazy.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -943,51 +942,20 @@ static int gpu_all_zero(const unsigned char *p, size_t n) {
 }
 
 static void gpu_put_blob(SnapshotWriter *out, const void *data, uint32_t size) {
+    if (!data) size = 0;
     snapshot_put_u32(out, size);
-    if (!size || !data) return;
-    if (size >= 256) {
-        size_t cap = (size_t)size + (size_t)(size >> 4) + 64u;
-        unsigned char *comp = malloc(cap);
-        size_t comp_len = 0;
-        if (comp && snapshot_lz4_compress(data, size, comp, size, &comp_len) == 0 &&
-            comp_len > 0 && comp_len < size) {
-            snapshot_put_u8(out, 1); // LZ4
-            snapshot_put_u32(out, (uint32_t)comp_len);
-            snapshot_put_bytes(out, comp, comp_len);
-            free(comp);
-            return;
-        }
-        free(comp);
-    }
-    snapshot_put_u8(out, 0); // RAW
-    snapshot_put_u32(out, size);
-    snapshot_put_bytes(out, data, size);
+    if (size) snapshot_put_bytes(out, data, size);
 }
 
 static int gpu_get_blob(SnapshotReader *in, void **out_data, uint32_t *out_size, uint32_t max_bytes) {
     *out_data = NULL;
-    *out_size = 0;
-    uint32_t raw_size = snapshot_get_u32(in);
-    if (in->error || raw_size > max_bytes) return -LINUX_EINVAL;
-    if (!raw_size) return 0;
-    uint8_t codec = snapshot_get_u8(in);
-    uint32_t stored = snapshot_get_u32(in);
-    if (in->error || !stored || stored > max_bytes) return -LINUX_EINVAL;
-    const void *src = snapshot_get_view(in, stored);
-    if (in->error || !src) return -LINUX_EINVAL;
-    void *dst = malloc(raw_size);
-    if (!dst) return -LINUX_ENOMEM;
-    if (codec == 0) {
-        if (stored != raw_size) { free(dst); return -LINUX_EINVAL; }
-        memcpy(dst, src, raw_size);
-    } else if (codec == 1) {
-        if (snapshot_lz4_decompress(src, stored, dst, raw_size) != 0) { free(dst); return -LINUX_EINVAL; }
-    } else {
-        free(dst);
-        return -LINUX_ENOTSUP;
-    }
-    *out_data = dst;
-    *out_size = raw_size;
+    *out_size = snapshot_get_u32(in);
+    if (in->error || *out_size > max_bytes) return -LINUX_EINVAL;
+    const void *bytes = snapshot_get_view(in, *out_size);
+    if (in->error) return -LINUX_EINVAL;
+    if (!*out_size) return 0;
+    if (!(*out_data = malloc(*out_size))) return -LINUX_ENOMEM;
+    memcpy(*out_data, bytes, *out_size);
     return 0;
 }
 

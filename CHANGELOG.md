@@ -405,6 +405,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- A snapshot laid out for others to fetch (`tools/snapshot_slim.c`) is about a fifth smaller: its memory is
+  compressed in groups of 256 KiB, and what else it holds is compressed too. Files that older versions took no
+  longer restore ("unsupported snapshot format"): take them again (`runtime/refactor/43-lazy-snapshot-cos.md`,
+  section 5.3).
 - The browser page shows its first prompt sooner: the root file system comes compressed (3.5 MB in place
   of 8.0 for Alpine's), and the code made ahead of time comes while the shell already runs. On an
   emulated 50 Mbit/s connection in headless Chromium the first visit's prompt took 1.7 s in place of 3.0.
@@ -591,11 +595,16 @@ The first public development line. Everything below is new to users of this repo
   `Atomics.waitAsync` does not wake a worker that has nothing else to do.
 - A key held down reaches a graphical program once, not again at each repeat of the browser's or macOS's, and
   is let go of when the page's desktop loses the keyboard: a character no longer walks on by itself.
-- A snapshot of a program that was itself restored lazily holds the memory it has not loaded yet, copied as it is
-  stored, without loading it first. From a session restored from an address (`?restore=`) that memory was left
-  out without a word: the restored programs found zeros. Such a snapshot is complete by itself; one that names the
-  first instead is made on request (`vmia.snapshot({incremental: true})` in JavaScript;
+- A snapshot of a program that was itself restored lazily holds the memory it has not loaded yet, read from
+  where it is stored, without loading it first. From a session restored from an address (`?restore=`) that
+  memory was left out without a word: the restored programs found zeros. Such a snapshot is complete by
+  itself; one that names the first instead is made on request (`vmia.snapshot({incremental: true})` in JavaScript;
   `runtime/refactor/11-snapshot.md`, "恢复之后再存").
+- On Linux, a snapshot of several processes restores from an `http://` or `https://` address: the processes read
+  from one connection and got each other's bytes, so that the restore failed. And memory whose mapping the
+  program changes while its bytes are on the way (`mprotect` after `restore --lazy`) no longer reads as zeros.
+- `vmia.wasm` restores without `--lazy` from a source that answers later (`snapshotSourceAsync`), and lazily where
+  that source's program has shared memory; both failed.
 - After a restore, a new pipe no longer gets the number of one that was restored: a second snapshot took the
   two for one.
 - In the browser page with `?gpu=webgl2`, drawing to one slice of a 3D texture arrives; it was lost.
@@ -758,9 +767,7 @@ The first public development line. Everything below is new to users of this repo
 - A restored process has the resource limits it had when the snapshot was taken, its
   `RLIMIT_NOFILE` no higher than the restoring `vmia` itself was given, a limit another process
   had just set with `prlimit` included: its hard limit came back as 524288 and its other limits as
-  unlimited. Older `vmia` refuses a snapshot in which a process set a limit of its own
-  (`setrlimit`, `prlimit`, or one restored so) or inherited one; a snapshot of processes that never
-  did still restores there, each process's hard `RLIMIT_NOFILE` then being that `vmia`'s.
+  unlimited.
 - A soft `RLIMIT_NOFILE` of 0 gives no descriptor, as on Linux (`open`, `dup` and `pipe` fail with
   `EMFILE`, `F_DUPFD` with `EINVAL`, `dup2` with `EBADF`): it was read as no limit at all. A process
   at `{0, 0}` (as OpenSSH's sandboxed preauth child sets it) or `{0, 5}` keeps those limits through a
@@ -795,8 +802,6 @@ The first public development line. Everything below is new to users of this repo
   access: a mapping written and then `mprotect`ed `PROT_NONE`, or the part of a reservation that
   was used and made `PROT_NONE` again, read as zeroes after the restore, where Linux keeps them.
   Only the pages the host holds are saved, so a terabyte reservation still costs nothing to save.
-  Such a snapshot's page sections are of version 1: an earlier vmia refuses to restore it rather
-  than write into memory it cannot write.
 - `mremap` growing a private mapping of a file reads the file in the grown part, as Linux does, in
   WebAssembly (`vmia.wasm`) and for a file of a rootfs pack on Linux: it read zeroes there, whether
   the mapping grew in place or moved.
@@ -884,8 +889,7 @@ The first public development line. Everything below is new to users of this repo
   longer slow each other down many times over. `F_SETFL(O_ASYNC)` no longer sets `O_ASYNC` on an
   eventfd, a timerfd, a signalfd, an epoll file or a file of `/proc`, and `FIOASYNC` there is
   `ENOTTY`, as on Linux. A snapshot of a process part way through listing such a directory
-  restores in this vmia; one an earlier vmia took is refused when its position cannot be carried
-  over exactly, rather than reading names twice or not at all.
+  reads on from there, each name once.
 - On Linux x86-64, a guest whose code jumps into code it mapped at an address of its own above
   vmia's arena (`0x5000_0000_0000`), or writes and runs code there, no longer ends with vmia's own
   SIGSEGV (or hangs): Wine 12 maps a Windows program's image there, and Bambu Connect (an Electron

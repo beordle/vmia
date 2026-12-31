@@ -833,6 +833,14 @@ FetchRangeSession *fetch_range_session_new(const FetchSettings *settings, const 
     return s;
 }
 
+void fetch_range_session_forked(FetchRangeSession *s) {
+    if (!s) return;
+    tls_forget(s->tls);
+    s->tls = NULL;
+    fetch_socket_close(s->socket);
+    s->socket = NULL;
+}
+
 void fetch_range_session_free(FetchRangeSession *s) {
     if (!s) return;
     session_close_conn(s);

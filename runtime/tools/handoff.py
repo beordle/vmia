@@ -225,11 +225,22 @@ WINDOW = 1 << 20
 MAX_RUNS = 65536
 TOTAL = struct.Struct("<Q")
 SPAN = struct.Struct("<QQ")  # base offset plus one (zero for literal), length
+# The stream (core/snapshot/snapshot.h, pool.h).
+MAGIC = struct.pack("<8sII", b"VMIASNAP", 3, 0)
+END, PAGES, MEMBER, POOL = 0, 4, 16, 35
+PACKED = 1 << 8       # section flag: stored compressed
+GROUP_RAW, GROUP_SAME = 0, 3  # a group's codec: as it is, or an earlier group's bytes
 
 
 def stored_runs(stream, checksum=None):
-    # The baseline index needs only addresses. On the current cut, read
-    # forward exactly once, hashing metadata and unrecognized records too.
+    """Yield (key, offset, bytes, first page's place in them or None when they are compressed).
+
+    The key finds a run in the other cut: pages stored as they are by their address, and what is
+    compressed, or in the pool, by its content, since a group has no address and moves when one
+    before it appears or goes. It only locates a candidate. Compare every byte.
+    """
+    # On the current cut, read forward exactly once, hashing metadata and
+    # unrecognized records too.
     size = stream.seek(0, os.SEEK_END)
     stream.seek(0)
     cursor = 0
@@ -251,40 +262,64 @@ def stored_runs(stream, checksum=None):
         cursor += length
         return data
 
-    def walk(pos, end, depth, member):
-        if depth > 2 or pos + 16 > end:
+    def pool(pos, end):
+        # A word for each group, its stored length and codec, then the stored groups.
+        if pos + 8 > end:
             return
-        if read_at(pos, 16) != struct.pack("<8sII", b"VMIASNAP", 2, 0):
+        _, count = struct.unpack("<II", read_at(pos, 8))
+        words = pos + 8
+        pos = words + 4 * count
+        if pos > end:
+            return
+        index = b"".join(read_at(at, min(WINDOW, pos - at)) for at in range(words, pos, WINDOW))
+        for word, in struct.iter_unpack("<I", index):
+            codec, length = word >> 30, word & (1 << 30) - 1
+            if codec == GROUP_SAME:
+                continue
+            if length > end - pos:
+                return
+            if 64 < length <= WINDOW:
+                body = read_at(pos, length)
+                yield (POOL, hash(body), length), pos, body, 0 if codec == GROUP_RAW else None
+            pos += length
+
+    def walk(pos, end, depth, member):
+        if depth > 1 or pos + 16 > end:
+            return
+        if read_at(pos, 16) != MAGIC:
             return
         pos += 16
         while pos + 16 <= end:
-            kind, _, length = struct.unpack("<IIQ", read_at(pos, 16))
+            kind, flags, length = struct.unpack("<IIQ", read_at(pos, 16))
             start = pos + 16
             pos = start + length
-            if pos > end or not kind:
+            if pos > end or kind == END:
                 return
-            if kind == 16 and length >= 4:  # session member
+            if flags & PACKED:
+                if 64 < length <= WINDOW:
+                    body = read_at(start, length)
+                    yield (kind, hash(body), length), start, body, None
+            elif kind == MEMBER and length >= 4:
                 yield from walk(start + 4, pos, depth + 1, read_at(start, 4))
-            elif kind == 27:  # cold stream
-                yield from walk(start, pos, depth + 1, member)
-            elif kind in (4, 22) and 64 < length <= WINDOW:
-                # Address and size only locate a candidate. Compare every byte.
-                body = read_at(start, length if checksum is not None else 8)
-                yield (member, kind, body[:8], length), start, body
+            elif kind == POOL:
+                yield from pool(start, pos)
+            elif kind == PAGES and 64 < length <= WINDOW:
+                body = read_at(start, length)
+                yield (kind, member, body[:8], length), start, body, 8
 
     yield from walk(0, size, 0, None)
     if checksum is not None:
         read_at(size, 0)
 
 
-def matches(current, prior, raw):
+def matches(current, prior, first):
     if current == prior:
         yield 0, len(current)
-    elif raw:
-        # A single changed page need not invalidate a whole raw run. The
-        # first eight bytes are the address. Keep LZ4 records indivisible.
-        begin = 8
-        for pos in range(8, len(current), 4096):
+    elif first is not None:
+        # A single changed page need not invalidate a whole run of pages
+        # stored as they are. Keep compressed runs indivisible.
+        begin = first
+        for pos in range(first, len(current), 4096):
             if current[pos:pos+4096] != prior[pos:pos+4096]:
                 if pos > begin:
                     yield begin, pos - begin
@@ -297,36 +332,51 @@ def index_runs(base):
     if base is None:
         return None
     index = {}
-    for key, start, _ in stored_runs(base):
+    for key, start, _, _ in stored_runs(base):
         index.setdefault(key, start)
-        if len(index) == MAX_RUNS:
+        if key[0] == POOL:
+            index.setdefault(POOL, start)  # the first group
+        if len(index) >= MAX_RUNS:
             break
     return (base, index) if index else None
 
 
 def make_delta(src, size, indexed, checksum):
     base, index = indexed
+    available = base.seek(0, os.SEEK_END)  # apply_delta takes no more than all of the base
+    group = index.get(POOL)  # where the base's counterpart of the next group is, if nothing moved
     spans = []
     cursor = 0
     encoded = TOTAL.size
-    for key, start, body in stored_runs(src, checksum):
-        if not index or len(spans) >= 2 * MAX_RUNS:
+    for key, start, body, first in stored_runs(src, checksum):
+        if len(spans) >= 2 * MAX_RUNS:
             continue  # still hash the literal tail
-        offset = index.pop(key, None)  # use each base run at most once
+        offset = index.get(key)
+        if key[0] == POOL:
+            # An incompressible group with a changed page has another key.
+            # Its other pages are found in the group after the last one found.
+            if offset is None and first is not None:
+                offset = group
+            if offset is not None:
+                group = offset + len(body)
         if offset is None:
             continue
         base.seek(offset)
-        _, kind, _, length = key
-        for skip, count in matches(body, base.read(length), kind == 4):
-            if len(spans) >= 2 * MAX_RUNS:
+        for skip, count in matches(body, base.read(len(body)), first):
+            if len(spans) >= 2 * MAX_RUNS or count > available:
                 break
+            available -= count
+            ref = offset + skip + 1
             gap = start + skip - cursor
+            cursor = start + skip + count
+            if not gap and spans and spans[-1][0] and sum(spans[-1]) == ref:
+                spans[-1] = (spans[-1][0], spans[-1][1] + count)  # neighbors in both cuts
+                continue
             if gap:
                 spans.append((0, gap))
                 encoded += SPAN.size + gap
-            spans.append((offset + skip + 1, count))
+            spans.append((ref, count))
             encoded += SPAN.size
-            cursor = start + skip + count
     if cursor < size:
         spans.append((0, size - cursor))
         encoded += SPAN.size + size - cursor

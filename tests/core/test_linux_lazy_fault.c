@@ -36,7 +36,7 @@ int main(void) {
     SnapshotLazy lazy;
     snapshot_lazy_init(&lazy, &mem, &source, &ops, &host, page);
     mem.lazy = &lazy;
-    CHECK_EQ(snapshot_lazy_add(&lazy, base, size, 0, size, SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(snapshot_lazy_add(&lazy, base, size, 0, 0), 0);
     CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
     CHECK_EQ(posix_snapshot_lazy_start(&host.posix, &lazy, 0), 0);
 

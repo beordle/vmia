@@ -1,12 +1,14 @@
 // A snapshot restored (core/snapshot/snapshot.c, kernel_snapshot_restore and
 // kernel_snapshot_restore_source): the header and every section a restore reads, into a process
 // of a world that has no host underneath (restore_world.h), as a worker restores `vmia restore
-// FILE` (the whole snapshot in memory) and `vmia restore https://...` (through a SnapshotSource,
-// read by ranges): the CPU model, the memory's regions and pages (raw, LZ4 and pinned-pack ones),
+// FILE` (the whole snapshot in memory) and `vmia restore --lazy https://...` (through a
+// SnapshotSource, read by ranges, its memory left for later, then brought): the CPU model, the
+// memory's regions, its pages (SNAPSHOT_PAGES, the pinned pack's) and the table of the others with the
+// pool they are in (SNAPSHOT_COLD_PAGES, SNAPSHOT_POOL: raw, LZ4 and Zstandard groups), packed sections,
 // the process and its process table, the mounts, the tmpfs files, the open files of every kind core
 // makes again, the descriptors and their locks, the threads (signal state, seccomp filters, and
 // the register record the engine decodes: GuestAbi.context_decode), System V IPC, the DNS map,
-// the camera's slot, the lazy table of contents, base references. What a host makes again of its
+// the camera's slot, base references. What a host makes again of its
 // own files (host kinds) is not here: such a record is refused as of a kind this world cannot make.
 //
 // The input is the snapshot file. The seeds are snapshots of this world itself, taken by core's
@@ -41,7 +43,7 @@ static void decode_threads(const World *world) {
     }
 }
 
-static void restore_once(const uint8_t *data, size_t size, int streamed) {
+static void restore_once(const uint8_t *data, size_t size, int later) {
     World world;
     if (world_start(&world)) {
         world_end(&world);
@@ -50,11 +52,14 @@ static void restore_once(const uint8_t *data, size_t size, int streamed) {
     KernelSnapshotRestore restore;
     world_restore_init(&world, &restore);
     int error;
-    if (streamed) {
+    if (later) {
         Exact exact = {data, size};
         SnapshotSource source = {.size = size, .read = exact_read, .context = &exact};
+        SnapshotLazy lazy;
+        world_lazy_init(&world, &lazy, &restore);
         restore.head_read_cap = 4096; // the smallest first read, so that later sections are read by ranges
         error = kernel_snapshot_restore_source(&restore, &source);
+        FUZZ_ASSERT(world_lazy_end(&world, &lazy, !error) <= 0); // a damaged group is found only now
     } else {
         error = kernel_snapshot_restore(&restore, data, size);
     }

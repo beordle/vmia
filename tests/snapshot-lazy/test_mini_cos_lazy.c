@@ -118,8 +118,7 @@ int main(int argc, char **argv) {
     snapshot_lazy_init(&lazy, &mem, &src, &ops, &phost, chunk);
     mem.lazy = &lazy;
 
-    CHECK_EQ(snapshot_lazy_add(&lazy, (uint64_t)(uintptr_t)mapped, total, 0, total,
-                               SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(snapshot_lazy_add(&lazy, (uint64_t)(uintptr_t)mapped, total, 0, 0), 0);
     CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
     CHECK_EQ(posix_snapshot_lazy_start(&phost, &lazy, 0), 0);
 

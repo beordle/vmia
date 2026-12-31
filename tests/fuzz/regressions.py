@@ -26,8 +26,9 @@ def regression(harness):
 
 # ---- snapshots (core/snapshot/snapshot.c) -----------------------------------------------------------
 
+SNAPSHOT_REQUIRED = 1
 SNAPSHOT_PAGES = 4
-SNAPSHOT_PAGES_COMPRESSED = 22
+SNAPSHOT_COLD_PAGES = 26
 
 
 def snapshot_sections(data):
@@ -41,15 +42,21 @@ def snapshot_sections(data):
             break
 
 
-def pages_past_mappings(seed, kind):
-    data = bytearray(seed.read_bytes())
+def open_snapshot(seeds):
+    """The seed whose sections are none of them packed (make_snapshots.c): what is in them is where it says."""
+    return (seeds / "fuzz_snapshot_restore" / "open.snap").read_bytes()
+
+
+def past_mappings(seeds, kind, at):
+    """open.snap with the first run of memory of section `kind`, whose address is at `at`, far past every
+    mapping: its offset in the first region before it was more than the region's size, and `size -
+    offset` wrapped, so the run passed for inside it."""
+    data = bytearray(open_snapshot(seeds))
     for payload, section, _length in snapshot_sections(data):
         if section == kind:
-            # Far past every mapping: the run's offset in the first region before it was more than
-            # the region's size, and `size - offset` wrapped, so the run passed for inside it.
-            struct.pack_into("<Q", data, payload, 0x7FFF00000000)
+            struct.pack_into("<Q", data, payload + at, 0x7FFF00000000)
             return bytes(data)
-    raise SystemExit(f"regressions: {seed} has no section {kind}")
+    raise SystemExit(f"regressions: open.snap has no section {kind}")
 
 
 @regression("fuzz_elf")
@@ -67,13 +74,13 @@ def pages_outside_mappings(seeds):
     """restore_pages (core/snapshot/snapshot.c): a run of pages that starts past the end of a
     mapping wrapped `region.size - (start - region.start)` and was written wherever it said, which
     on Linux is the worker's own memory. Fixed by region_holds."""
-    return pages_past_mappings(seeds / "fuzz_snapshot_restore" / "plain.snap", SNAPSHOT_PAGES)
+    return past_mappings(seeds, SNAPSHOT_PAGES, 0)
 
 
 @regression("fuzz_snapshot_restore")
-def compressed_pages_outside_mappings(seeds):
-    """restore_pages_compressed: the same wrap, for a compressed run (lz4 seed)."""
-    return pages_past_mappings(seeds / "fuzz_snapshot_restore" / "lz4.snap", SNAPSHOT_PAGES_COMPRESSED)
+def cold_pages_outside_mappings(seeds):
+    """restore_from: the same wrap, for a run that the table of cold pages names, after their number."""
+    return past_mappings(seeds, SNAPSHOT_COLD_PAGES, 4)
 
 
 SNAPSHOT_TMPFS = 12
@@ -81,9 +88,9 @@ NOTES = b"first line\nsecond line\n"  # the file make_snapshots.c leaves in the 
 
 
 def notes_file(seeds, size, run):
-    """plain.snap with its tmpfs file /notes saying it is `size` bytes long and its one run of bytes
+    """open.snap with its tmpfs file /notes saying it is `size` bytes long and its one run of bytes
     `run` long: put_node writes the file's size, then (offset, length, bytes) for each run."""
-    data = bytearray((seeds / "fuzz_snapshot_restore" / "plain.snap").read_bytes())
+    data = bytearray(open_snapshot(seeds))
     for payload, section, length in snapshot_sections(data):
         if section == SNAPSHOT_TMPFS:
             at = data.find(NOTES, payload, payload + length)
@@ -92,7 +99,7 @@ def notes_file(seeds, size, run):
             assert struct.unpack_from("<QQQ", data, at - 24) == (len(NOTES), 0, len(NOTES))
             struct.pack_into("<QQQ", data, at - 24, size, 0, run)
             return bytes(data)
-    raise SystemExit("regressions: plain.snap has no tmpfs file /notes")
+    raise SystemExit("regressions: open.snap has no tmpfs file /notes")
 
 
 @regression("fuzz_snapshot_restore")
@@ -115,15 +122,14 @@ def tmpfs_run_past_the_snapshot(seeds):
 
 
 def after_header(seeds, section):
-    """plain.snap with `section` (its 16-byte head and payload) put right after the header's."""
-    data = (seeds / "fuzz_snapshot_restore" / "plain.snap").read_bytes()
+    """open.snap with `section` (its 16-byte head and payload) put right after the header's."""
+    data = open_snapshot(seeds)
     payload, kind, length = next(snapshot_sections(data))
     assert kind == 1, "a snapshot starts with its header"
     return data[:payload + length] + section + data[payload + length:]
 
 
 SNAPSHOT_PROCESS_TABLE = 6
-SNAPSHOT_LAZY_TOC = 26
 
 
 @regression("fuzz_snapshot_restore")
@@ -135,11 +141,26 @@ def empty_process_table(seeds):
 
 
 @regression("fuzz_snapshot_restore")
-def lazy_toc_of_millions(seeds):
-    """restore_lazy_toc: the count of entries was believed before the record was asked whether it
-    holds them, and 0x0D000001 entries of 32 bytes is 6.5 GiB to allocate. Fixed: a count the
-    record's bytes cannot hold, 26 an entry, is damage."""
-    return after_header(seeds, struct.pack("<IIQI", SNAPSHOT_LAZY_TOC, 0, 4, 0x0D000001))
+def cold_pages_of_millions(seeds):
+    """restore_cold_pages (format 2's table of the same memory, restore_lazy_toc): the count of entries
+    was believed before the record was asked whether it holds them, and 0x0D000001 entries of 32 bytes
+    is 6.5 GiB to allocate. Fixed: a count the record's bytes cannot hold, 21 an entry, is damage."""
+    return after_header(seeds, struct.pack("<IIQI", SNAPSHOT_COLD_PAGES, SNAPSHOT_REQUIRED, 4, 0x0D000001))
+
+
+SNAPSHOT_CLOCK = 2
+
+
+@regression("fuzz_snapshot_restore")
+def clock_before_time(seeds):
+    """kernel_clock_restore (core/task/clock.c): a guest's monotonic time near INT64_MIN overflowed when the
+    host's was taken from it. Fixed by restore_clock: a time before the clock's start is damage."""
+    data = bytearray(open_snapshot(seeds))
+    for payload, section, _length in snapshot_sections(data):
+        if section == SNAPSHOT_CLOCK:
+            struct.pack_into("<q", data, payload, -(1 << 63))
+            return bytes(data)
+    raise SystemExit("regressions: open.snap has no clock")
 
 
 # ---- archives (core/util/tar.c) ---------------------------------------------------------------------

@@ -1128,8 +1128,8 @@ static uint64_t wasm_snapshot_description_key(const GuestFdResource *file) {
 }
 
 static int save_one_a64_process(WasmA64Process *self, SnapshotMemberRole role,
-                                uint64_t (*desc_key)(const GuestFdResource *), SnapshotBuffer *out_buf,
-                                char *err_msg, size_t err_cap) {
+                                uint64_t (*desc_key)(const GuestFdResource *),
+                                int (*emit)(void *, const void *, size_t), void *context, char *err_msg, size_t err_cap) {
     size_t count = 0;
     for (KernelTask *tk = self->process.tasks; tk; tk = tk->next_task) ++count;
     if (!count) {
@@ -1150,8 +1150,6 @@ static int save_one_a64_process(WasmA64Process *self, SnapshotMemberRole role,
             .clear_child_tid = t->clear_child_tid,
         };
     }
-    SnapshotStaticHeat static_heat;
-    SnapshotHeatPolicy heat_policy;
     MmSpace mm = wasm_space_view(&self->space);
     KernelSnapshotSave save = {
         .process = &self->process,
@@ -1167,25 +1165,13 @@ static int save_one_a64_process(WasmA64Process *self, SnapshotMemberRole role,
         .host = self,
         .session_member = role,
         .description_key = desc_key,
-        .compress_blocks = 1,
     };
-    snapshot_heat_static_init(&static_heat, &save, &heat_policy);
-    for (KernelTask *tk = self->process.tasks; tk; tk = tk->next_task) {
-        WasmA64Thread *t = thread_of(tk);
-        snapshot_heat_static_add(&static_heat, t->s.sp, UINT64_C(64) << 10);
-        snapshot_heat_static_add(&static_heat, t->s.pc, UINT64_C(64) << 10);
-    }
-    save.heat = &heat_policy;
     SnapshotWriter writer;
-    snapshot_writer_init(&writer, snapshot_collect, out_buf);
+    snapshot_writer_init(&writer, emit, context);
     int err = kernel_snapshot_save(&save, &writer);
     snapshot_writer_release(&writer);
     free(threads);
-    if (err) {
-        snprintf(err_msg, err_cap, "%s", save.message[0] ? save.message : "save failed");
-        free(out_buf->data);
-        *out_buf = (SnapshotBuffer){0};
-    }
+    if (err) snprintf(err_msg, err_cap, "%s", save.message[0] ? save.message : "save failed");
     return err;
 }
 
@@ -1194,12 +1180,13 @@ typedef struct {
 } WasmA64SessionSaveCtx;
 
 static int wasm_a64_capture_member_cb(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
-                                      SnapshotBuffer *out_buf, char *err_msg, size_t err_cap) {
+                                      int (*emit)(void *, const void *, size_t), void *context,
+                                      char *err_msg, size_t err_cap) {
     (void)pid;
     WasmA64SessionSaveCtx *ctx = host;
     return save_one_a64_process(ctx->procs[index], role,
                                 role == SNAPSHOT_STANDALONE ? NULL : wasm_snapshot_description_key,
-                                out_buf, err_msg, err_cap);
+                                emit, context, err_msg, err_cap);
 }
 
 // Why a snapshot was not taken, as core says it (kernel_snapshot_session_save's message): kept for

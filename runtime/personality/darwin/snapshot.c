@@ -6,6 +6,7 @@
 #include "core/instance/instance.h"
 #include "core/snapshot/session_coord.h"
 #include "core/snapshot/format.h"
+#include "core/snapshot/codec.h"
 #include "core/snapshot/lazy.h"
 #include "core/snapshot/personality.h"
 #include "core/snapshot/snapshot.h"
@@ -688,12 +689,12 @@ static int darwin_save_objects(KernelSnapshotSave *save, SnapshotWriter *out) {
                         uint32_t chunk = (scan_size - off > 65536u) ? 65536u : (uint32_t)(scan_size - off);
                         if (!all_zero(view + off, chunk)) {
                             size_t comp_len = 0;
-                            uint8_t codec = SNAPSHOT_LAZY_CODEC_RAW;
+                            uint8_t codec = SNAPSHOT_CODEC_RAW;
                             const void *payload = view + off;
                             uint32_t stored_len = chunk;
                             if (snapshot_lz4_compress(view + off, chunk, comp_buf, chunk, &comp_len) == 0 &&
                                 comp_len > 0 && comp_len < chunk) {
-                                codec = SNAPSHOT_LAZY_CODEC_LZ4;
+                                codec = SNAPSHOT_CODEC_LZ4;
                                 payload = comp_buf;
                                 stored_len = (uint32_t)comp_len;
                             }
@@ -939,23 +940,8 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, SnapshotReade
                 error = -LINUX_EINVAL;
                 break;
             }
-            if (codec == SNAPSHOT_LAZY_CODEC_RAW) {
-                if (stored_len != raw_len) { error = -LINUX_EINVAL; break; }
-                // What the section holds, or nothing: a short run writes no zeros for what is not there.
-                const void *raw = snapshot_get_view(in, raw_len);
-                if (in->error) { error = in->error; break; }
-                memcpy(view + offset, raw, raw_len);
-            } else if (codec == SNAPSHOT_LAZY_CODEC_LZ4) {
-                const void *comp = snapshot_get_view(in, stored_len);
-                if (in->error) { error = in->error; break; }
-                error = snapshot_lz4_decompress(comp, stored_len, view + offset, raw_len);
-            } else if (codec == SNAPSHOT_LAZY_CODEC_ZSTD) {
-                const void *comp = snapshot_get_view(in, stored_len);
-                if (in->error) { error = in->error; break; }
-                error = snapshot_zstd_decompress(comp, stored_len, view + offset, raw_len);
-            } else {
-                error = -LINUX_ENOTSUP;
-            }
+            const void *stored = snapshot_get_view(in, stored_len);
+            error = in->error ? in->error : snapshot_decode(codec, stored, stored_len, view + offset, raw_len);
         }
         if (view) host_memory_unmap(view, size);
         KernelObjectKey source_obj = {0};

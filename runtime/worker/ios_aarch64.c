@@ -27,6 +27,7 @@
 #include "../host/darwin/instance_service.h"
 #include "../host/darwin/snapshot_gate.h"
 #include "../host/darwin/window_memory.h"
+#include "../host/posix/snapshot_lazy.h"
 #include "../abi/guest_abi.h"
 #include "core/audio/dsp.h"
 #include "core/event/pipe.h"
@@ -498,31 +499,12 @@ static void *run_root(void *argument) {
 static int peek_snapshot_pid(const char *path, int32_t *pid_out) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return errno;
-    struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-        int err = errno ? errno : EINVAL;
-        close(fd);
-        return err;
-    }
-    size_t size = (size_t)st.st_size;
-    void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    PosixSnapshotFileSource file;
+    SnapshotSource source;
+    uint32_t pids[SNAPSHOT_SESSION_LIMIT];
+    int error = posix_snapshot_source_file_init(&source, &file, fd) || snapshot_pids(&source, pids) != 1 ? EINVAL : 0;
+    if (!error) *pid_out = (int32_t)pids[0];
     close(fd);
-    if (data == MAP_FAILED) return errno;
-    int error = EINVAL;
-    SnapshotReader reader, section;
-    uint32_t type = 0, flags = 0;
-    if (!snapshot_reader_init(&reader, data, size)) {
-        while (snapshot_next(&reader, &type, &flags, &section) > 0) {
-            if (type != SNAPSHOT_PROCESS) continue;
-            uint32_t recorded = snapshot_get_u32(&section);
-            if (!section.error && recorded > 0 && recorded <= INT32_MAX) {
-                *pid_out = (int32_t)recorded;
-                error = 0;
-            }
-            break;
-        }
-    }
-    munmap(data, size);
     return error;
 }
 

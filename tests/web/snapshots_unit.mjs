@@ -39,7 +39,7 @@ class MemoryStore {
 
 // A snapshot's frame of `size` bytes: the header, a header section, sections of bytes, the end
 // section. `sections` replaces the sections ([type, length]...; the end's own last).
-const snapshot = (size, format = 2, sections = null) => {
+const snapshot = (size, format = 3, sections = null) => {
   const bytes = new Uint8Array(size);
   const view = new DataView(bytes.buffer);
   bytes.set(new TextEncoder().encode('VMIASNAP'));
@@ -130,7 +130,7 @@ const count = () => store.objects.size;
 let before = count();
 response = await call(store, 'POST', '/s', {body: new TextEncoder().encode('#!/bin/sh\necho not a snapshot at all\n'.padEnd(200, '#'))});
 check('wrong magic: 400, nothing kept', response.status === 400 && /VMIASNAP/.test(await response.text()) && count() === before);
-response = await call(store, 'POST', '/s', {body: snapshot(1000, 1)});
+response = await call(store, 'POST', '/s', {body: snapshot(1000, 2)});
 check('another format: 400', response.status === 400 && count() === before);
 response = await call(store, 'POST', '/s', {body: streamOf(bytes), headers: {'content-length': String(LIMITS.bytes + 1)}});
 check(`oversize (more than ${LIMITS.bytes}): 413, not read`, response.status === 413 && count() === before);
@@ -142,12 +142,12 @@ response = await call(store, 'POST', '/s', {body: streamOf(bytes), headers: {'co
 check('shorter than it said: 400', response.status === 400 && count() === before);
 // The frame of sections: tiled exactly, the header first, the end last and empty.
 const sectionCases = {
-  'no end section': snapshot(1000, 2, [[1, 64], [4, 1000 - 16 - 32 - 64]]),
-  'a section past the end': snapshot(1000, 2, [[1, 64], [4, 5000]]),
-  'the end not at the end': snapshot(1000, 2, [[1, 64], [0, 0]]),
-  'an end with a length': snapshot(1000, 2, [[1, 64], [4, 1000 - 16 - 48 - 64 - 8], [0, 8]]),
-  'the first not the header': snapshot(1000, 2, [[4, 64], [4, 1000 - 16 - 48 - 64], [0, 0]]),
-  'a length of 2^60': snapshot(1000, 2, [[1, 2 ** 60]]),
+  'no end section': snapshot(1000, 3, [[1, 64], [4, 1000 - 16 - 32 - 64]]),
+  'a section past the end': snapshot(1000, 3, [[1, 64], [4, 5000]]),
+  'the end not at the end': snapshot(1000, 3, [[1, 64], [0, 0]]),
+  'an end with a length': snapshot(1000, 3, [[1, 64], [4, 1000 - 16 - 48 - 64 - 8], [0, 8]]),
+  'the first not the header': snapshot(1000, 3, [[4, 64], [4, 1000 - 16 - 48 - 64], [0, 0]]),
+  'a length of 2^60': snapshot(1000, 3, [[1, 2 ** 60]]),
   'random bytes after the header': (() => { const b = snapshot(1000); b.fill(7, 16); return b; })(),
 };
 for (const [name, body] of Object.entries(sectionCases)) {
@@ -157,7 +157,7 @@ for (const [name, body] of Object.entries(sectionCases)) {
 // A session's frame (more than one process: a shell with a program running in it) begins with the
 // session's section (SNAPSHOT_SESSION, 14) instead: kept.
 {
-  const session = snapshot(1000, 2, [[14, 64], [4, 1000 - 16 - 48 - 64], [0, 0]]);
+  const session = snapshot(1000, 3, [[14, 64], [4, 1000 - 16 - 48 - 64], [0, 0]]);
   response = await call(store, 'POST', '/s', {body: session});
   check('sections: a session of processes: 201', response.status === 201 && count() === before + 1, `${response.status} ${await response.text()}`);
   before = count();

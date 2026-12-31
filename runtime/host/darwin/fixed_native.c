@@ -3880,7 +3880,6 @@ static const char *prepare_inprocess_snapshot(KernelProcess *process, KernelSnap
     save->isa = &engine.isa;
     save->thread_state = checkpoint_thread_state;
     save->read_file_page = darwin_guest_read_page;
-    save->compress_blocks = 1;
     return NULL;
 }
 
@@ -4095,7 +4094,6 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
             restore.session = &sess_src->session;
             restore.share_file = posix_snapshot_share_file;
             restore.required_pid = (int32_t)span.pid;
-            restore.source_base = span.offset;
             error = kernel_snapshot_restore_source(&restore, &member_src);
             if (!error && !threads.count) error = -LINUX_EINVAL;
             error = posix_snapshot_restore_member_barrier(inst, &restore, member_idx, member_count, error, restore_leader_ready, (void *)start);

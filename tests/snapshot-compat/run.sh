@@ -1,5 +1,5 @@
 #!/bin/sh
-# Reject the retired v1 stream before any guest runs. No process memory belongs in Git.
+# Reject the streams of the retired formats 1 and 2 before any guest runs. No process memory belongs in Git.
 #   sh tests/snapshot-compat/run.sh --linux WORKER [--windows WORKER] OUT_DIR
 set -eu
 
@@ -20,10 +20,12 @@ mkdir -p "$1"
 out=$(CDPATH= cd -- "$1" && pwd)
 
 # The session probe reads 32 bytes. All retired samples had the same 16-byte
-# preamble. Supply a synthetic first section header, with no guest payload.
-snap=$out/v1.snap
-printf 'VMIASNAP\001\000\000\000\000\000\000\000\001\000\000\000\001\000\000\000\000\000\000\000\000\000\000\000' >"$snap"
-test "$(wc -c <"$snap")" -eq 32
+# preamble but for their format. Supply a synthetic first section header, with no guest payload.
+for format in 1 2; do
+    printf 'VMIASNAP\00'$format'\000\000\000\000\000\000\000\001\000\000\000\001\000\000\000\000\000\000\000\000\000\000\000' \
+        >"$out/v$format.snap"
+    test "$(wc -c <"$out/v$format.snap")" -eq 32
+done
 
 check() {
     label=$1
@@ -39,12 +41,16 @@ check() {
     printf '%s: ok\n' "$label"
 }
 
-check v1-linux timeout 60 "$linux_worker" restore --root / --user 4242:4242 "$snap"
+for format in 1 2; do
+    check "v$format-linux" timeout 60 "$linux_worker" restore --root / --user 4242:4242 "$out/v$format.snap"
+done
 if [ -n "$windows_worker" ]; then
     wine=$(command -v "${WINE:-wine}")
     prefix=${WINEPREFIX:-$out/wineprefix}
     windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
     exe=$(windows_path "$(CDPATH= cd -- "$(dirname -- "$windows_worker")" && pwd)/${windows_worker##*/}")
-    check v1-windows timeout 300 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
-        "$wine" "$exe" restore --root 'Z:\' --user 4242:4242 "$(windows_path "$snap")"
+    for format in 1 2; do
+        check "v$format-windows" timeout 300 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+            "$wine" "$exe" restore --root 'Z:\' --user 4242:4242 "$(windows_path "$out/v$format.snap")"
+    done
 fi

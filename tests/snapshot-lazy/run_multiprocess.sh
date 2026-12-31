@@ -209,8 +209,17 @@ wait "$MP7_PID" || true
 python3 -c '
 import struct, sys
 data = open(sys.argv[1], "rb").read()
-assert data[:8] == b"VMIASNAP"
-assert data.count(struct.pack("<IIQ", 21, 0, 8)) >= 2, "missing SNAPSHOT_HOT_BOUNDARY"
+def sections(at, end):
+    assert data[at:at + 8] == b"VMIASNAP"
+    at += 16
+    while at < end:
+        kind, _, size = struct.unpack_from("<IIQ", data, at)
+        yield kind, at + 16, at + 16 + size
+        at += 16 + size
+session = list(sections(0, len(data)))
+members = [[kind for kind, _, _ in sections(at + 4, end)] for kind, at, end in session if kind == 16]
+assert len(members) >= 2 and all(26 in kinds for kinds in members), "a process without SNAPSHOT_COLD_PAGES"
+assert [kind for kind, _, _ in session][-2:] == [35, 0], "no SNAPSHOT_POOL at the end of the session"
 ' "$OUT/mp-pack.snap"
 node --input-type=module - "$REPO" "$WASM_BIN" "$PACK" "$OUT/mp-pack.snap" <<'EOF'
 import fs from "node:fs";

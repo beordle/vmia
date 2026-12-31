@@ -339,50 +339,43 @@ static int wait_restorer(HANDLE process, WindowsCheckpointMember *member) {
 
 static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launch *launch, const wchar_t *probe) {
     WindowsWorkerOptions worker = {0};
-    SnapshotSession session;
-    int grouped = 0;
+    uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
+    int members = 0; // of a session
     if (launch) {
         worker = launch->worker;
         worker.unsandboxed = sid == NULL;
         if (worker.snapshot != INVALID_HANDLE_VALUE) {
-            const void *data;
-            size_t size;
-            if (windows_snapshot_open_file(worker.snapshot, &data, &size))
-                return report("map the snapshot", ERROR_INVALID_DATA);
-            grouped = snapshot_session_read(data, size, &session);
-            UnmapViewOfFile(data);
-            if (grouped < 0) return report("invalid or unsupported snapshot format", ERROR_INVALID_DATA);
+            Win32SnapshotFileSource file;
+            SnapshotSource src;
+            if (win32_snapshot_source_file_init(&src, &file, worker.snapshot) < 0)
+                return report("read the snapshot", ERROR_INVALID_DATA);
+            members = snapshot_pids(&src, pids);
+            if (members < 0) return report("invalid or unsupported snapshot format", ERROR_INVALID_DATA);
         } else if (worker.start.restore_url && !strncmp(worker.start.restore_url, "tcp://", 6)) {
             SnapshotPostCopySource *pc = calloc(1, sizeof(*pc));
-            SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
             SnapshotSource src;
-            if (!pc || !sess_src || win32_postcopy_connect_tcp(worker.start.restore_url, &src, pc, NULL, 0) < 0) {
+            if (!pc || win32_postcopy_connect_tcp(worker.start.restore_url, &src, pc, NULL, 0) < 0) {
                 if (pc) snapshot_postcopy_client_destroy(pc);
-                free(pc); free(sess_src);
+                free(pc);
                 return report("connect to postcopy snapshot server", ERROR_INVALID_DATA);
             }
-            grouped = snapshot_session_read_source(&src, sess_src);
-            if (grouped == 1) session = sess_src->session;
-            snapshot_session_source_release(sess_src);
+            members = snapshot_pids(&src, pids);
             snapshot_postcopy_client_destroy(pc);
-            free(sess_src); free(pc);
-            if (grouped < 0) return report("invalid or unsupported postcopy snapshot format", ERROR_INVALID_DATA);
+            free(pc);
+            if (members < 0) return report("invalid or unsupported postcopy snapshot format", ERROR_INVALID_DATA);
         } else if (worker.start.restore_url) {
             SnapshotHttpSource *hsrc = calloc(1, sizeof(*hsrc));
-            SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
             SnapshotSource src;
             int allow_http = strncmp(worker.start.restore_url, "http://", 7) == 0;
-            if (!hsrc || !sess_src || snapshot_source_http_init(&src, hsrc, NULL, worker.start.restore_url, allow_http) < 0) {
+            if (!hsrc || snapshot_source_http_init(&src, hsrc, NULL, worker.start.restore_url, allow_http) < 0) {
                 if (hsrc) snapshot_source_http_destroy(hsrc);
-                free(hsrc); free(sess_src);
+                free(hsrc);
                 return report("open remote snapshot", ERROR_INVALID_DATA);
             }
-            grouped = snapshot_session_read_source(&src, sess_src);
-            if (grouped == 1) session = sess_src->session;
-            snapshot_session_source_release(sess_src);
+            members = snapshot_pids(&src, pids);
             snapshot_source_http_destroy(hsrc);
-            free(sess_src); free(hsrc);
-            if (grouped < 0) return report("invalid or unsupported remote snapshot format", ERROR_INVALID_DATA);
+            free(hsrc);
+            if (members < 0) return report("invalid or unsupported remote snapshot format", ERROR_INVALID_DATA);
         }
         DWORD error = windows_broker_open_with_serial(sid, &launch->serial);
         if (error) return report("make the instance's broker", error);
@@ -397,11 +390,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     // threads must stay parked until the launcher receives the grant.
     int standby = worker.start.standby;
     worker.start.standby = false;
-    if (standby && !grouped) {
-        session = (SnapshotSession){.members = 1};
-        grouped = 1;
-    }
-    if (!grouped) {
+    if (members <= 1 && !standby) {
         HANDLE child;
         int error = spawn_worker(sid, folder, program, launch, &worker, probe, &child);
         if (error) return error;
@@ -415,12 +404,13 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     WindowsSharedInstance *shared = windows_snapshot_map_instance(worker.instance);
     if (!shared) return report("map the session coordinator", GetLastError());
     WindowsCheckpoint *checkpoint = &shared->checkpoint;
-    checkpoint->count = session.members;
-    for (unsigned i = 0; i < session.members; ++i) checkpoint->member[i].pid = session.member[i].pid;
+    unsigned count = members > 1 ? (unsigned)members : 1;
+    checkpoint->count = count;
+    for (unsigned i = 0; i < count; ++i) checkpoint->member[i].pid = pids[i];
     InterlockedExchange(&checkpoint->phase, WIN_CHECKPOINT_RESTORE);
     HANDLE children[SNAPSHOT_SESSION_LIMIT] = {0};
     int status = 0;
-    for (unsigned i = 0; i < session.members && !status; ++i) {
+    for (unsigned i = 0; i < count && !status; ++i) {
         worker.snapshot_index = i;
         if (i) {
             // The first member has the instance's control channel, says when it runs and publishes its ports.
@@ -452,9 +442,9 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         } else windows_broker_end(125);
     } else {
         InterlockedExchange(&checkpoint->phase, WIN_CHECKPOINT_ABORT);
-        for (unsigned i = 0; i < session.members; ++i) if (children[i]) TerminateProcess(children[i], 125);
+        for (unsigned i = 0; i < count; ++i) if (children[i]) TerminateProcess(children[i], 125);
     }
-    for (unsigned i = 0; i < session.members; ++i) if (children[i]) {
+    for (unsigned i = 0; i < count; ++i) if (children[i]) {
         if (checkpoint->phase == WIN_CHECKPOINT_ABORT) WaitForSingleObject(children[i], INFINITE);
         CloseHandle(children[i]);
     }

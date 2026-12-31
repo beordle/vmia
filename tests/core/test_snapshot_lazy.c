@@ -1,11 +1,12 @@
 #include "check.h"
+#include "snapshot_pool.h"
 
 #include "core/guest.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
+#include "core/snapshot/codec.h"
 #include "core/snapshot/http_source.h"
 #include "core/snapshot/lazy.h"
-#include "core/util/sha256.h"
 #include "host/posix/snapshot_lazy.h"
 
 #include <arpa/inet.h>
@@ -26,7 +27,6 @@ typedef struct {
     const unsigned char *data;
     size_t size;
     int fail_next;      // fail this many reads with -LINUX_EIO before succeeding
-    int corrupt_once;   // flip a byte on the next read
     uint64_t read_calls;
     uint64_t read_bytes;
 } CountingSource;
@@ -40,10 +40,6 @@ static int counting_read(void *ctx, uint64_t offset, size_t length, void *out) {
     }
     if (offset > s->size || length > s->size - offset) return -LINUX_EINVAL;
     memcpy(out, s->data + offset, length);
-    if (s->corrupt_once > 0 && length > 0) {
-        s->corrupt_once--;
-        ((unsigned char *)out)[0] ^= 0xFFu;
-    }
     s->read_bytes += length;
     return 0;
 }
@@ -114,7 +110,7 @@ static void test_shared_memory_is_eager(int lazy_images) {
     SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .fatal = mock_fatal, .lazy_images = lazy_images};
     SnapshotLazy lazy;
     snapshot_lazy_init(&lazy, &mem, &src, &ops, &host, 2 * PAGE);
-    CHECK_EQ(snapshot_lazy_add(&lazy, base, sizeof(backing), 0, sizeof(backing), SNAPSHOT_LAZY_CODEC_RAW, 1, NULL), 0);
+    CHECK_EQ(snapshot_lazy_add(&lazy, base, sizeof(backing), 0, 1), 0);
     CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
     CHECK_EQ(host.arm_calls, 2);
     CHECK_EQ(cs.read_bytes, lazy_images ? 2 * PAGE : 4 * PAGE);
@@ -129,7 +125,7 @@ static void test_shared_memory_is_eager(int lazy_images) {
     guest_regions_dispose(&mem);
 }
 
-// ---- Test 1: splitting, fault, ready, mprotect perms, retries, SHA-256 --------------------------
+// ---- Test 1: splitting, fault, ready, mprotect perms, retries -----------------------------------
 
 static void test_core_lazy_lifecycle(void) {
     const size_t page = 4096;
@@ -157,7 +153,7 @@ static void test_core_lazy_lifecycle(void) {
     mem.lazy = &lazy;
 
     // Register whole 32 KiB run; should split into 4 x 8 KiB chunks.
-    CHECK_EQ(snapshot_lazy_add(&lazy, base, total, 0, total, SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(snapshot_lazy_add(&lazy, base, total, 0, 0), 0);
     CHECK_EQ(lazy.count, 4);
     CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
     CHECK_EQ(host.arm_calls, 4);
@@ -196,50 +192,58 @@ static void test_core_lazy_lifecycle(void) {
     free(backing);
 }
 
-// ---- Test 2: SHA-256 verification (pass + transient corruption retry + permanent fatal) ---------
+// ---- Test 2: a source that fails now and then, always, or for good ------------------------------
 
-static void test_sha256_verify(void) {
-    const size_t page = 4096;
+static void test_reads_that_fail(void) {
+    enum { PAGE = 4096 };
     const uint64_t base = 0x30000000ULL;
-    unsigned char *backing = malloc(page * 2);
-    unsigned char *ram = calloc(1, page * 2);
-    fill_pattern(backing, page * 2, 42);
-
-    uint8_t digest0[32], digest1[32];
-    sha256(backing, page, digest0);
-    sha256(backing + page, page, digest1);
-    digest1[0] ^= 1u; // intentionally wrong digest for chunk 1
-
-    GuestMemory mem;
-    memset(&mem, 0, sizeof(mem));
-    mem.page_size = page;
-    CHECK_EQ(mm_record_map(&mem, base, page * 2, GUEST_READ | GUEST_WRITE), 0);
-
-    CountingSource cs = {.data = backing, .size = page * 2, .corrupt_once = 1};
-    SnapshotSource src = {.size = page * 2, .read = counting_read, .context = &cs};
-    MockHost host = {.ram = ram, .base = base, .size = page * 2};
+    static unsigned char backing[2 * PAGE], ram[2 * PAGE];
+    fill_pattern(backing, sizeof(backing), 42);
+    GuestMemory mem = {.page_size = PAGE};
+    CHECK_EQ(mm_record_map(&mem, base, sizeof(ram), GUEST_READ | GUEST_WRITE), 0);
+    CountingSource cs = {.data = backing, .size = sizeof(backing), .fail_next = 1};
+    SnapshotSource src = {.size = sizeof(backing), .read = counting_read, .context = &cs};
+    MockHost host = {.ram = ram, .base = base, .size = sizeof(ram)};
     SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .fatal = mock_fatal};
-
     SnapshotLazy lazy;
-    snapshot_lazy_init(&lazy, &mem, &src, &ops, &host, page);
-    CHECK_EQ(snapshot_lazy_add(&lazy, base, page, 0, page, SNAPSHOT_LAZY_CODEC_RAW, 0, digest0), 0);
-    CHECK_EQ(snapshot_lazy_add(&lazy, base + page, page, page, page, SNAPSHOT_LAZY_CODEC_RAW, 0, digest1), 0);
+    snapshot_lazy_init(&lazy, &mem, &src, &ops, &host, PAGE);
+    CHECK_EQ(snapshot_lazy_add(&lazy, base, 2 * PAGE, 0, 0), 0);
 
-    // Chunk 0 corrupts once on first read, retries, passes SHA-256 on second read.
+    // Chunk 0 fails once and is there the second time.
     CHECK_EQ(snapshot_lazy_fault(&lazy, base), 1);
     CHECK_EQ(lazy.stats.retries, 1);
     CHECK_EQ(host.fatal_called, 0);
-    CHECK_EQ(memcmp(ram, backing, page), 0);
+    CHECK_EQ(memcmp(ram, backing, PAGE), 0);
 
-    // Chunk 1 has a permanently wrong digest -> fails after retries and invokes fatal hook.
-    CHECK_EQ(snapshot_lazy_fault(&lazy, base + page), -LINUX_EIO);
+    // Chunk 1 fails as often as it is tried: the host is told, and nothing is put in its place.
+    cs.fail_next = 100;
+    cs.read_calls = 0;
+    CHECK_EQ(snapshot_lazy_fault(&lazy, base + PAGE), -LINUX_EIO);
+    CHECK_EQ(cs.read_calls, 1 + SNAPSHOT_LAZY_RETRIES);
     CHECK_EQ(host.fatal_called, 1);
     CHECK_EQ(lazy.stats.errors, 1);
+    CHECK_EQ(host.fill_calls, 1);
+
+    // A source that has not got it is not asked again.
+    cs.fail_next = 0;
+    cs.read_calls = 0;
+    cs.size = PAGE;
+    CHECK_EQ(snapshot_lazy_fault(&lazy, base + PAGE), -LINUX_EINVAL);
+    CHECK_EQ(cs.read_calls, 1);
+    CHECK_EQ(host.fatal_called, 2);
+
+    // It is still missing, not lost.
+    cs.size = sizeof(backing);
+    CHECK_EQ(snapshot_lazy_fault(&lazy, base + PAGE), 1);
+    CHECK_EQ(memcmp(ram, backing, sizeof(ram)), 0);
+    CHECK_EQ(snapshot_lazy_active(&lazy), 0);
+
+    // What is not in the source at all is refused when it is named.
+    CHECK_EQ(snapshot_lazy_add(&lazy, base + 2 * PAGE, PAGE, PAGE + 1, 0), -LINUX_EINVAL);
+    CHECK_EQ(snapshot_lazy_add(&lazy, base + 2 * PAGE, PAGE, UINT64_MAX, 0), -LINUX_EINVAL);
 
     snapshot_lazy_destroy(&lazy);
     guest_regions_dispose(&mem);
-    free(ram);
-    free(backing);
 }
 
 // ---- Test 3: drop (full, left-trim, right-trim, middle-split) + prefetch + drain ----------------
@@ -267,7 +271,7 @@ static void test_drop_and_split(void) {
     SnapshotLazy lazy;
     // Keep as one 6-page chunk so we can test left-trim, right-trim, and middle-split.
     snapshot_lazy_init(&lazy, &mem, &src, &ops, &host, total);
-    CHECK_EQ(snapshot_lazy_add(&lazy, base, total, 0, total, SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(snapshot_lazy_add(&lazy, base, total, 0, 0), 0);
 
     // Left trim page 0.
     snapshot_lazy_drop(&lazy, base, page);
@@ -353,8 +357,7 @@ static void test_posix_hardware_fault_restore(void) {
     snapshot_lazy_init(&lazy, &mem, &src, &ops, &phost, page);
     mem.lazy = &lazy;
 
-    CHECK_EQ(snapshot_lazy_add(&lazy, (uint64_t)(uintptr_t)mapped, total, 0, total,
-                               SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(snapshot_lazy_add(&lazy, (uint64_t)(uintptr_t)mapped, total, 0, 0), 0);
     CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
     CHECK_EQ(posix_snapshot_lazy_start(&phost, &lazy, 0), 0);
 
@@ -525,8 +528,7 @@ static void test_http_range_source_lazy_restore(void) {
     snapshot_lazy_init(&lazy, &mem, &src, &ops, &phost, page);
     mem.lazy = &lazy;
 
-    CHECK_EQ(snapshot_lazy_add(&lazy, (uint64_t)(uintptr_t)mapped, total, 0, total,
-                               SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(snapshot_lazy_add(&lazy, (uint64_t)(uintptr_t)mapped, total, 0, 0), 0);
     CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
     CHECK_EQ(posix_snapshot_lazy_start(&phost, &lazy, 0), 0);
 
@@ -597,79 +599,82 @@ static void test_lz4_mixed_runs(void) {
     free(out);
 }
 
-static void test_lz4_codec_and_lazy_decompress(void) {
-    const size_t raw_len = 65536;
-    unsigned char *raw = malloc(raw_len);
-    unsigned char *comp = malloc(raw_len + 4096);
-    unsigned char *out = calloc(1, raw_len);
-    CHECK(raw && comp && out);
-    for (size_t i = 0; i < raw_len; ++i) {
-        raw[i] = (i < 16384) ? (unsigned char)(i & 0x3f) : (i < 49152 ? 0xaa : (unsigned char)((i * 37) & 0xff));
-    }
-    size_t comp_len = 0;
-    CHECK_EQ(snapshot_lz4_compress(raw, raw_len, comp, raw_len + 4096, &comp_len), 0);
-    CHECK(comp_len > 0 && comp_len < raw_len / 2);
-    CHECK_EQ(snapshot_lz4_decompress(comp, comp_len, out, raw_len), 0);
-    CHECK_EQ(memcmp(raw, out, raw_len), 0);
-
-    // Lazy fault on a compressed LZ4 chunk with SHA-256 verification + partial drop invariant.
-    unsigned char digest[32];
-    Sha256 h;
-    sha256_init(&h);
-    sha256_update(&h, raw, raw_len);
-    sha256_final(&h, digest);
-
-    SnapshotMemorySource msrc;
-    SnapshotSource src;
-    snapshot_source_memory_init(&src, &msrc, comp, comp_len);
-
-    unsigned char *guest = calloc(1, raw_len);
-    GuestMemory mem;
-    GuestRegion reg = {.start = {0x100000}, .size = raw_len, .permissions = GUEST_READ | GUEST_WRITE};
-    memset(&mem, 0, sizeof(mem));
-    mem.page_size = 4096;
-    mem.regions = &reg;
-    mem.region_count = 1;
-    mem.fixed_backing = guest;
-    mem.fixed_start = 0x100000;
-    mem.fixed_end = 0x100000 + raw_len;
-
-    MockHost mhost = {.ram = guest, .base = 0x100000, .size = raw_len};
-    SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .unarm = mock_unarm};
-    SnapshotLazy lazy;
-    snapshot_lazy_init(&lazy, &mem, &src, &ops, &mhost, raw_len);
-    CHECK_EQ(snapshot_lazy_add(&lazy, 0x100000, raw_len, 0, comp_len, SNAPSHOT_LAZY_CODEC_LZ4, 0, digest), 0);
-    CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
-    // Partial drop on a compressed chunk must materialize first (Invariant 2) instead of corrupting offset.
-    snapshot_lazy_drop(&lazy, 0x100000, 4096);
-    CHECK_EQ(memcmp(guest + 4096, raw + 4096, raw_len - 4096), 0);
-    CHECK_EQ(snapshot_lazy_active(&lazy), 0);
-
-    snapshot_lazy_destroy(&lazy);
-    free(guest);
-    free(raw);
-    free(comp);
-    free(out);
+static void test_lz4_makes_it_smaller(void) {
+    enum { SIZE = 65536 };
+    static unsigned char raw[SIZE], packed[SIZE + 4096], out[SIZE];
+    for (size_t i = 0; i < SIZE; ++i)
+        raw[i] = i < 16384 ? (unsigned char)(i & 0x3f) : i < 49152 ? 0xaa : (unsigned char)((i * 37) & 0xff);
+    size_t stored = 0;
+    CHECK_EQ(snapshot_lz4_compress(raw, SIZE, packed, sizeof(packed), &stored), 0);
+    CHECK(stored > 0 && stored < SIZE / 2);
+    CHECK_EQ(snapshot_lz4_decompress(packed, stored, out, SIZE), 0);
+    CHECK_EQ(memcmp(raw, out, SIZE), 0);
 }
 
-// What is read is remembered in order, over a cache too, and the bytes are the source's.
+// Memory of a pool (core/snapshot/pool.h), whose groups are compressed: a chunk may be cut anywhere without being
+// loaded, a fault brings one chunk, and the pagers of a process and its child keep the pool.
+static void test_memory_of_a_pool(void) {
+    enum { PAGE = 4096, GROUP = SNAPSHOT_POOL_GROUP, SIZE = 3 * GROUP };
+    const uint64_t base = 0x100000;
+    static unsigned char raw[SIZE], ram[SIZE], cram[SIZE];
+    for (size_t i = 0; i < SIZE; ++i) raw[i] = (unsigned char)(i / 1000 + 1);
+    pool_noise(raw + GROUP, GROUP, 4);
+    PoolFile file;
+    SnapshotPoolReader *pool = pool_file_of(&file, raw, SIZE);
+    CHECK(pool != NULL);
+    if (!pool) return;
+    GuestRegion region = {.start = {base}, .size = SIZE, .permissions = GUEST_READ | GUEST_WRITE};
+    GuestMemory memory = {.page_size = PAGE, .regions = &region, .region_count = 1};
+    MockHost host = {.ram = ram, .base = base, .size = SIZE}, chost = {.ram = cram, .base = base, .size = SIZE};
+    SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .unarm = mock_unarm, .fatal = mock_fatal};
+    SnapshotLazy lazy, child;
+    snapshot_lazy_init(&lazy, &memory, NULL, &ops, &host, 2 * GROUP);
+    snapshot_lazy_set_pool(&lazy, pool);
+    snapshot_pool_release(pool); // the pager has it
+    CHECK_EQ(snapshot_lazy_add(&lazy, base, SIZE, 0, 0), 0);
+    CHECK_EQ(lazy.count, 2);
+    CHECK_EQ(snapshot_lazy_add(&lazy, base + SIZE, PAGE, SIZE, 0), -LINUX_EINVAL); // past its end
+    CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
+    // A page out of the middle of the first chunk, in the middle of a group.
+    snapshot_lazy_drop(&lazy, base + 5 * PAGE, PAGE);
+    CHECK_EQ(lazy.stats.source_reads, 0);
+    CHECK_EQ(lazy.count, 3);
+    CHECK_EQ(snapshot_lazy_fork(&child, &lazy, &memory, &ops, &chost), 1);
+    CHECK_EQ(snapshot_lazy_fault(&lazy, base + 6 * PAGE), 1);
+    CHECK_EQ(lazy.stats.source_bytes, 2 * GROUP - 6 * PAGE);
+    CHECK_EQ(memcmp(ram + 6 * PAGE, raw + 6 * PAGE, 2 * GROUP - 6 * PAGE), 0);
+    CHECK_EQ(ram[0], 0);
+    CHECK_EQ(ram[2 * GROUP], 0);
+    // What is missing is told with where it is in the pool, but has no address: nobody gave it one.
+    SnapshotLazyMissing *missing;
+    size_t count;
+    CHECK_EQ(snapshot_lazy_missing(&lazy, &missing, &count), 0);
+    CHECK_EQ(count, 2);
+    if (count == 2) {
+        CHECK(missing[0].pool == pool && !missing[0].url);
+        CHECK_EQ(missing[0].chunk.length, 5 * PAGE);
+        CHECK_EQ(missing[1].chunk.source_offset, 2 * GROUP);
+    }
+    free(missing);
+    snapshot_lazy_destroy(&lazy);
+    CHECK_EQ(snapshot_lazy_drain(&child), 0);
+    CHECK_EQ(memcmp(cram, raw, 5 * PAGE), 0);
+    CHECK_EQ(cram[5 * PAGE], 0);
+    CHECK_EQ(memcmp(cram + 6 * PAGE, raw + 6 * PAGE, SIZE - 6 * PAGE), 0);
+    snapshot_lazy_destroy(&child);
+    CHECK_EQ(host.fatal_called | chost.fatal_called, 0);
+    free(file.stream.data);
+}
+
+// What is noted is remembered in the order of the notes, however many they are.
 static void test_trace_remembers_the_order(void) {
-    unsigned char backing[3 * 4096];
-    for (size_t i = 0; i < sizeof(backing); ++i) backing[i] = (unsigned char)(i * 7 + 3);
-    SnapshotMemorySource memory;
-    SnapshotSource source;
-    snapshot_source_memory_init(&source, &memory, backing, sizeof(backing));
-    SnapshotBlockCache cache;
-    CHECK_EQ(snapshot_block_cache_init(&cache, &source, 4096, 2), 0);
-    SnapshotSourceTrace trace;
-    snapshot_source_trace_init(&trace, &cache.source);
-    CHECK_EQ(trace.source.size, sizeof(backing));
-    unsigned char bytes[600];
-    CHECK_EQ(trace.source.read(trace.source.context, 8000, 600, bytes), 0);
-    CHECK_EQ(memcmp(bytes, backing + 8000, 600), 0);
     enum { MORE = 1500 }; // more than it has room for at first
-    for (uint64_t i = 0; i < MORE; ++i) CHECK_EQ(trace.source.read(trace.source.context, i * 4, 2, bytes), 0);
-    SnapshotTraceRead reads[MORE + 1];
+    SnapshotSourceTrace trace;
+    snapshot_source_trace_init(&trace);
+    static SnapshotTraceRead reads[MORE + 1];
+    CHECK_EQ(snapshot_source_trace_reads(&trace, 0, reads, 1), 0);
+    snapshot_source_trace_note(&trace, 8000, 600);
+    for (uint64_t i = 0; i < MORE; ++i) snapshot_source_trace_note(&trace, i * 4, 2);
     CHECK_EQ(snapshot_source_trace_reads(&trace, 0, reads, 1), 1);
     CHECK_EQ(reads[0].offset, 8000);
     CHECK_EQ(reads[0].length, 600);
@@ -677,7 +682,6 @@ static void test_trace_remembers_the_order(void) {
     for (uint64_t i = 0; i < MORE; ++i) CHECK(reads[i].offset == i * 4 && reads[i].length == 2);
     CHECK_EQ(snapshot_source_trace_reads(&trace, MORE + 1, reads, 1), 0);
     snapshot_source_trace_destroy(&trace);
-    snapshot_block_cache_destroy(&cache);
 }
 
 static void test_block_cache_hits_and_eviction(void) {
@@ -733,7 +737,7 @@ static void test_lazy_fork_zero_pull_and_unarm_on_drop(void) {
 
     SnapshotLazy plazy, clazy;
     snapshot_lazy_init(&plazy, &pmem, &src, &ops, &phost, total);
-    CHECK_EQ(snapshot_lazy_add(&plazy, 0x200000, total, 0, total, SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(snapshot_lazy_add(&plazy, 0x200000, total, 0, 0), 0);
     CHECK_EQ(snapshot_lazy_arm_all(&plazy), 0);
 
     // Zero-pull fork: clones remaining missing descriptors with 0 source reads, trims WIPEONFORK tail.
@@ -762,22 +766,28 @@ static void test_fork_shares_the_sources(void) {
     unsigned char first[PAGE], second[PAGE], pram[2 * PAGE] = {0}, cram[2 * PAGE] = {0};
     fill_pattern(first, PAGE, 1);
     fill_pattern(second, PAGE, 2);
-    SnapshotMemorySource mfirst, msecond;
-    SnapshotSource primary, base;
-    snapshot_source_memory_init(&primary, &mfirst, first, PAGE);
-    snapshot_source_memory_init(&base, &msecond, second, PAGE);
+    PoolFile file[2];
+    SnapshotPoolReader *primary = pool_file_of(&file[0], first, PAGE), *base = pool_file_of(&file[1], second, PAGE);
+    CHECK(primary && base);
+    if (!primary || !base) return;
     GuestRegion region = {.start = {0x200000}, .size = 2 * PAGE, .permissions = GUEST_READ | GUEST_WRITE};
     GuestMemory memory = {.page_size = PAGE, .regions = &region, .region_count = 1};
     MockHost phost = {.ram = pram, .base = 0x200000, .size = sizeof(pram)}, chost = phost;
     chost.ram = cram;
     SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .fatal = mock_fatal};
     SnapshotLazy parent, child;
-    snapshot_lazy_init(&parent, &memory, &primary, &ops, &phost, PAGE);
+    snapshot_lazy_init(&parent, &memory, NULL, &ops, &phost, PAGE);
+    snapshot_lazy_set_pool(&parent, primary);
+    snapshot_pool_release(primary);
     CHECK_EQ(snapshot_lazy_set_primary_ref(&parent, "https://example.com/a", "v1"), 0);
-    int index = snapshot_lazy_add_base(&parent, "https://example.com/b", "v2", &base, &bases_closed, close_base);
+    int index = snapshot_lazy_add_base(&parent, "https://example.com/b", "v2", base, &bases_closed, close_base);
     CHECK_EQ(index, 1);
-    CHECK_EQ(snapshot_lazy_add(&parent, 0x200000, PAGE, 0, PAGE, SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
-    CHECK_EQ(snapshot_lazy_add_from(&parent, (uint8_t)index, 0x200000 + PAGE, PAGE, 0, PAGE, SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    // The same one again is the one that is there; what came with it is let go.
+    bases_closed = 0;
+    CHECK_EQ(snapshot_lazy_add_base(&parent, "https://example.com/b", "v2", snapshot_pool_retain(base), &bases_closed, close_base), 1);
+    CHECK_EQ(bases_closed, 1);
+    CHECK_EQ(snapshot_lazy_add(&parent, 0x200000, PAGE, 0, 0), 0);
+    CHECK_EQ(snapshot_lazy_add_from(&parent, (uint8_t)index, 0x200000 + PAGE, PAGE, 0, 0), 0);
     CHECK_EQ(snapshot_lazy_arm_all(&parent), 0);
     bases_closed = 0;
     CHECK_EQ(snapshot_lazy_fork(&child, &parent, &memory, &ops, &chost), 1);
@@ -789,12 +799,15 @@ static void test_fork_shares_the_sources(void) {
     CHECK_EQ(snapshot_lazy_missing(&child, &missing, &count), 0);
     CHECK_EQ(count, 2);
     CHECK_EQ(strcmp(missing[0].url, "https://example.com/a") | strcmp(missing[0].etag, "v1"), 0);
+    CHECK(missing[0].pool == primary && missing[1].pool == base);
     CHECK_EQ(strcmp(missing[1].url, "https://example.com/b") | strcmp(missing[1].etag, "v2"), 0);
     free(missing);
     CHECK_EQ(snapshot_lazy_ready(&child, 0x200000, 2 * PAGE), 0);
     CHECK_EQ(memcmp(cram, first, PAGE) | memcmp(cram + PAGE, second, PAGE), 0);
     snapshot_lazy_destroy(&child);
     CHECK_EQ(bases_closed, 1);
+    free(file[0].stream.data);
+    free(file[1].stream.data);
 }
 
 // Advice that discards private memory leaves a shared mapping's bytes to come, and a mapping it is refused for.
@@ -821,7 +834,7 @@ static void test_advice_discards_private_memory_only(void) {
         SnapshotLazy lazy;
         snapshot_lazy_init(&lazy, &memory, &source, &ops, &host, PAGE);
         for (unsigned page = 0; page < 3; ++page)
-            CHECK_EQ(snapshot_lazy_add(&lazy, 0x200000 + page * PAGE, PAGE, page * PAGE, PAGE, SNAPSHOT_LAZY_CODEC_RAW, !page, NULL), 0);
+            CHECK_EQ(snapshot_lazy_add(&lazy, 0x200000 + page * PAGE, PAGE, page * PAGE, !page), 0);
         CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
         memory.lazy = &lazy;
         const MmHost mm_host = {.advise = take_advice};
@@ -859,7 +872,7 @@ static void test_ready_asks_the_host_first(void) {
                            .loaded = say_loaded};
     SnapshotLazy lazy;
     snapshot_lazy_init(&lazy, NULL, &src, &ops, &host, PAGE);
-    CHECK_EQ(snapshot_lazy_add(&lazy, 0x40000000, sizeof data, 0, sizeof data, SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(snapshot_lazy_add(&lazy, 0x40000000, sizeof data, 0, 0), 0);
     answer_loaded = 1;
     CHECK_EQ(snapshot_lazy_ready(&lazy, 0x40000000, 8), 0); // not armed: loaded, whatever the host says
     CHECK_EQ(asked_loaded, 0);
@@ -885,12 +898,13 @@ int main(void) {
     test_fork_shares_the_sources();
     test_advice_discards_private_memory_only();
     test_core_lazy_lifecycle();
-    test_sha256_verify();
+    test_reads_that_fail();
     test_drop_and_split();
     test_posix_hardware_fault_restore();
     test_http_range_source_lazy_restore();
     test_lz4_mixed_runs();
-    test_lz4_codec_and_lazy_decompress();
+    test_lz4_makes_it_smaller();
+    test_memory_of_a_pool();
     test_trace_remembers_the_order();
     test_block_cache_hits_and_eviction();
     test_lazy_fork_zero_pull_and_unarm_on_drop();

@@ -62,7 +62,7 @@ Linux 的 `shm_nattch` 由 shm vma 的 open/close 维护：fork 复制、munmap�
 
 ### 2.6 快照
 
-`SNAPSHOT_SYSV_IPC` 段改为保存登记（三张表的已用记录、信号量值、消息、undo）；段的字节是 tmpfs 节点，随 tmpfs 段保存（tmpfs 的保存把"被 SysV 登记持有"的无名节点也算作要保存的节点）。附着就是普通的 tmpfs 共享映射，按现有路径记录和恢复，所以宿主的 `save_sysv`、`restore_sysv`、`sysv_source` 删除，新快照不再写 `REGION_SYSV_SHM` 区域；读它（和 `GUEST_SYSV_SHARED`）只为版本 0 的快照（2.9）。恢复顺序：tmpfs 段 → SysV 段（重新取得节点引用）→ 内存区域 → `kernel_tmpfs_snapshot_finish`。
+`SNAPSHOT_SYSV_IPC` 段改为保存登记（三张表的已用记录、信号量值、消息、undo）；段的字节是 tmpfs 节点，随 tmpfs 段保存（tmpfs 的保存把"被 SysV 登记持有"的无名节点也算作要保存的节点）。附着就是普通的 tmpfs 共享映射，按现有路径记录和恢复，所以宿主的 `save_sysv`、`restore_sysv`、`sysv_source` 删除，快照里没有 `REGION_SYSV_SHM` 区域。恢复顺序：tmpfs 段 → SysV 段（重新取得节点引用）→ 内存区域 → `kernel_tmpfs_snapshot_finish`。
 
 ### 2.7 宿主
 
@@ -86,7 +86,7 @@ core 不再调用任何宿主的 POSIX 接口；`KernelSysvIpcHost` 删除。各
 - **信号量池**：2^19 个信号量（LTP 的 `semget05` 建满 `SEMMNI` 个各 10 个信号量的集合）。整个 `KernelSysvArea` 约 24 MB，在稀疏的实例共享内存里（整个实例约 234 MB），用到才占物理内存；Windows 启动时提交到 `payloads` 为止，只占提交额度。
 - **`/proc`**：`/proc/sys/kernel/{shmmax,shmall,shmmni,shm_rmid_forced,msgmax,msgmnb,msgmni,sem}`（只读，Linux 的默认值）和 `/proc/sysvipc/{msg,sem,shm}`（Linux 的列格式，LTP 靠它数已有的对象）。
 - **恢复时的持有者**：快照恢复内存区域时进程表还没恢复，重建的映射持有记在 worker 当时的 pid（0）名下，之后进程表给进程快照里的 pid，这些持有就成了别人的：之后的 `munmap` 找不到自己的持有，附着数也无处可记。`restore_process_table` 现在把它们改到快照的 pid 名下（`kernel_objects_rename_holder`），这对所有共享映射都对，不只是 SysV。恢复完内存后，每个从偏移 0 映射某个段的区域重新算一次附着（`kernel_sysv_snapshot_attached`）。
-- **快照版本**：`SNAPSHOT_SYSV_IPC` 升到 1。0 是 macOS 原型的格式，仍然可读：集合和段按原 id 放回（下标和序号由 id 算出，原型的 id 从 100 起，都小于 32768），段的字节写进新的 tmpfs 节点，原型的附着表供它的 `REGION_SYSV_SHM` 区域找回自己的段。
+- **快照版本**：`SNAPSHOT_SYSV_IPC` 是 1。0 是 macOS 原型的格式；快照格式 3 起不再读旧快照，读它的代码已删除。
 
 ## 3. 测试
 

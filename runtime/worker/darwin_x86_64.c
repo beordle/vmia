@@ -573,7 +573,6 @@ static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
     save->thread_state = thread_state;
     save->read_file_page = darwin_guest_read_page;
     save->extra_save = worker.gui ? darwin_extra_save_cb : NULL;
-    save->compress_blocks = 1;
     return NULL;
 }
 
@@ -714,7 +713,6 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
         restore.session = &sess_src->session;
         restore.share_file = posix_snapshot_share_file;
         restore.required_pid = (int32_t)span.pid;
-        restore.source_base = span.offset;
         error = kernel_snapshot_restore_source(&restore, &member_src);
         if (!error && !threads->count) error = -LINUX_EINVAL;
         error = posix_snapshot_restore_member_barrier(inst, &restore, start->restore_member,
@@ -746,7 +744,6 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
             worker.lazy = lazy;
             worker.lazy_host = lazy_host;
             restore.lazy = lazy;
-            restore.source_base = 0;
         }
         darwin_guest_checkpoint_restore(&restore);
         restore.required_pid = 0;
@@ -783,7 +780,6 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
             worker.lazy = lazy;
             worker.lazy_host = lazy_host;
             restore.lazy = lazy;
-            restore.source_base = 0;
         }
         darwin_guest_checkpoint_restore(&restore);
         restore.required_pid = 0;
@@ -792,29 +788,22 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
         struct stat status;
         if (fstat(WORKER_RESTORE_FD, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0)
             return "the snapshot is not a file";
-        size_t size = (size_t)status.st_size;
         int lazy_fd = start->restore_lazy ? dup(WORKER_RESTORE_FD) : -1;
         if (start->restore_lazy && lazy_fd < 0) return "cannot duplicate snapshot descriptor for lazy restore";
-        void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, WORKER_RESTORE_FD, 0);
-        close(WORKER_RESTORE_FD);
-        if (data == MAP_FAILED) {
-            if (lazy_fd >= 0) close(lazy_fd);
-            return "cannot read the snapshot";
-        }
         if (lazy_fd >= 0) {
             SnapshotLazy *lazy = calloc(1, sizeof(*lazy));
             PosixSnapshotLazyHost *lazy_host = calloc(1, sizeof(*lazy_host));
             PosixSnapshotFileSource *lazy_file = calloc(1, sizeof(*lazy_file));
             if (!lazy || !lazy_host || !lazy_file) {
                 free(lazy); free(lazy_host); free(lazy_file);
-                close(lazy_fd); munmap(data, size);
+                close(lazy_fd);
                 return "out of memory for lazy snapshot restore";
             }
             if (posix_snapshot_source_file_init(&worker.lazy_source, lazy_file, lazy_fd) < 0 ||
                 posix_snapshot_lazy_host_init(lazy_host, &worker.memory, &worker.lazy_ops) < 0) {
                 posix_snapshot_lazy_host_destroy(lazy_host);
                 free(lazy); free(lazy_host); free(lazy_file);
-                close(lazy_fd); munmap(data, size);
+                close(lazy_fd);
                 return "cannot initialize lazy snapshot pager";
             }
             snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
@@ -822,11 +811,18 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
             worker.lazy_host = lazy_host;
             worker.lazy_file = lazy_file;
             restore.lazy = lazy;
-            restore.source_base = 0;
+            close(WORKER_RESTORE_FD);
+            darwin_guest_checkpoint_restore(&restore);
+            error = kernel_snapshot_restore_source(&restore, &worker.lazy_source);
+        } else {
+            size_t size = (size_t)status.st_size;
+            void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, WORKER_RESTORE_FD, 0);
+            close(WORKER_RESTORE_FD);
+            if (data == MAP_FAILED) return "cannot read the snapshot";
+            darwin_guest_checkpoint_restore(&restore);
+            error = kernel_snapshot_restore(&restore, data, size);
+            munmap(data, size);
         }
-        darwin_guest_checkpoint_restore(&restore);
-        error = kernel_snapshot_restore(&restore, data, size);
-        munmap(data, size);
     }
     if (!error && threads->count && !multi) error = restore_leader_ready((void *)start, &restore);
     if (error || !threads->count) {

@@ -535,7 +535,7 @@ static int map_run_locked(HvProcess *proc, const GuestRegion *region, uint64_t v
                           uint64_t *entry, uint64_t flags, uint64_t access) {
     const GuestMemory *mem = &proc->space->memory;
     if ((bytes & (HV_PAGE_SIZE - 1)) || mem->lazy || mem->paged || region->file ||
-        (region->permissions & (GUEST_ANONYMOUS | GUEST_SHARED | GUEST_SYSV_SHARED)) != GUEST_ANONYMOUS)
+        (region->permissions & (GUEST_ANONYMOUS | GUEST_SHARED)) != GUEST_ANONYMOUS)
         return 0;
     size_t page = mem->page_size;
     size_t entries = page / sizeof(*entry);

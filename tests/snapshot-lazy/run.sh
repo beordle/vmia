@@ -105,8 +105,8 @@ printf 'tests/snapshot-lazy (native %s): ok (%s)\n' "$os" "$stats"
 zig_bin=${ZIG:-$(command -v zig 2>/dev/null || true)}
 node_bin=${NODE:-$(command -v node 2>/dev/null || true)}
 if [ -n "$zig_bin" ] && [ -n "$node_bin" ]; then
-    wasm_sources=$(runtime_sources "$runtime" core host-wasm)
-    wasm_cflags=$(runtime_cflags "$runtime" host-wasm)
+    wasm_sources=$(runtime_sources "$runtime" core host-nommu host-wasm)
+    wasm_cflags=$(runtime_cflags "$runtime" host-nommu host-wasm)
     # shellcheck disable=SC2086
     wasm_objs=$(objects_compile "$out/wasm-obj" "$zig_bin" cc -target wasm32-wasi -std=c11 -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS \
         -O1 -Wall -Wextra -Werror -I "$runtime" -I "$runtime/core" $wasm_cflags -- $wasm_sources)

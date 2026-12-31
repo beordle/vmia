@@ -46,7 +46,7 @@ jobs:
           echo '{ global: snapshot_lz4_compress; snapshot_lz4_decompress; local: *; };' > "$out/exports.map"
           "${ZIG:-zig}" cc -target x86_64-linux-gnu -shared -O2 -ffunction-sections -fdata-sections -fPIC \
             -Wl,--gc-sections -Wl,--version-script="$out/exports.map" -Wl,-z,defs -Iruntime -Iruntime/host/posix \
-            runtime/core/snapshot/lazy.c -o "$out/codec.so"
+            runtime/core/snapshot/codec.c -o "$out/codec.so"
           cp tests/matrix/handoff_bytes.py "$out/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -11,7 +11,6 @@
 
 #include "core/host_memory.h"
 #include "core/linux_errno.h"
-#include "core/snapshot/lazy.h"
 #include "core/snapshot/snapshot.h"
 
 #include <stdarg.h>
@@ -25,7 +24,6 @@ enum {
     CAPS_MAX = 1 << 16,
     LAST_VIEWS = 1,         // an object of the context that sets the last views
     BACKING = 0, IMAGE = 1, // what a run of bytes is of
-    RAW = 0, LZ4 = 1, ZEROS = 2, // and how it is kept
 };
 
 typedef struct {
@@ -104,12 +102,7 @@ static int all_zeros(const unsigned char *bytes, uint64_t size) {
     return !size || (!bytes[0] && !memcmp(bytes, bytes + 1, (size_t)size - 1));
 }
 
-static int put_run(SnapshotWriter *out, const Run *run, const unsigned char *bytes, unsigned char *room) {
-    uint8_t codec = RAW;
-    size_t stored = (size_t)run->size, packed = 0;
-    if (all_zeros(bytes, run->size)) codec = ZEROS, stored = 0;
-    else if (!snapshot_lz4_compress(bytes, (size_t)run->size, room, (size_t)run->size, &packed) && packed < run->size)
-        codec = LZ4, stored = packed;
+static int put_run(SnapshotWriter *out, const Run *run, const unsigned char *bytes) {
     snapshot_begin(out, SNAPSHOT_GPU_DATA, SNAPSHOT_REQUIRED);
     snapshot_put_u32(out, run->resource);
     snapshot_put_u32(out, run->kind);
@@ -118,8 +111,7 @@ static int put_run(SnapshotWriter *out, const Run *run, const unsigned char *byt
     snapshot_put_u64(out, run->offset);
     snapshot_put_u64(out, run->place);
     snapshot_put_u64(out, run->size);
-    snapshot_put_u8(out, codec);
-    snapshot_put_bytes(out, codec == LZ4 ? room : bytes, stored);
+    snapshot_put_bytes(out, bytes, (size_t)run->size);
     snapshot_end(out);
     return out->error;
 }
@@ -145,14 +137,13 @@ static int check_images(const KernelGpu *gpu, const VirtgpuResource *resource, i
     return 0;
 }
 
-static int put_contents(KernelGpu *gpu, const VirtgpuResource *resource, unsigned char *bytes, unsigned char *room,
-                        SnapshotWriter *out) {
+static int put_contents(KernelGpu *gpu, const VirtgpuResource *resource, unsigned char *bytes, SnapshotWriter *out) {
     int error = 0;
     host_memory_fetch(resource->handle, 0, resource->size);
     for (uint64_t at = 0; at < resource->size && !error; at += PIECE) {
         Run run = {.resource = resource->id, .kind = BACKING, .offset = at,
                    .size = resource->size - at < PIECE ? resource->size - at : PIECE};
-        if (!all_zeros(resource->view + at, run.size)) error = put_run(out, &run, resource->view + at, room);
+        if (!all_zeros(resource->view + at, run.size)) error = put_run(out, &run, resource->view + at);
     }
     for (uint32_t level = 0; level < image_levels(resource) && !error; ++level) {
         int64_t size = gpu->host.image_size(gpu->host.ctx, resource->id, level);
@@ -160,7 +151,7 @@ static int put_contents(KernelGpu *gpu, const VirtgpuResource *resource, unsigne
         for (uint32_t layer = 0; size && layer < host_gpu_resource_layers(&resource->info, level) && !error; ++layer) {
             Run run = {.resource = resource->id, .kind = IMAGE, .level = level, .layer = layer, .size = (uint64_t)size};
             error = gpu->host.read(gpu->host.ctx, resource->id, level, layer, bytes, run.size, &run.place);
-            if (!error) error = put_run(out, &run, bytes, room);
+            if (!error) error = put_run(out, &run, bytes);
         }
     }
     return error;
@@ -253,16 +244,15 @@ static int save_locked(KernelGpu *gpu, SnapshotWriter *out, char *message, size_
         return say(message, capacity, error, "the state of the GPU's contexts cannot be saved");
     }
     snapshot_end(out);
-    unsigned char *bytes = malloc((size_t)largest), *room = malloc((size_t)largest);
-    if (!bytes || !room) error = say(message, capacity, -LINUX_ENOMEM, "no memory to read the GPU's resources");
+    unsigned char *bytes = malloc((size_t)largest);
+    if (!bytes) error = say(message, capacity, -LINUX_ENOMEM, "no memory to read the GPU's resources");
     for (uint32_t i = 0; i < gpu->resource_count && !error; ++i) {
         const VirtgpuResource *resource = gpu->resources[i];
-        if (resource && (error = put_contents(gpu, resource, bytes, room, out)))
+        if (resource && (error = put_contents(gpu, resource, bytes, out)))
             say(message, capacity, error, "resource %u of the GPU's (target %u, format %u, %ux%u) cannot be saved", resource->id,
                 resource->info.target, resource->info.format, resource->info.width, resource->info.height);
     }
     free(bytes);
-    free(room);
     return error;
 }
 
@@ -395,28 +385,17 @@ static int run_restored(KernelGpu *gpu, SnapshotReader *in) {
     Run run = {.resource = snapshot_get_u32(in)};
     run.kind = snapshot_get_u32(in), run.level = snapshot_get_u32(in), run.layer = snapshot_get_u32(in);
     run.offset = snapshot_get_u64(in), run.place = snapshot_get_u64(in), run.size = snapshot_get_u64(in);
-    uint8_t codec = snapshot_get_u8(in);
     VirtgpuResource *resource = in->error || !gpu->restore ? NULL : virtgpu_resource(gpu, run.resource);
-    if (!resource || run.kind > IMAGE || codec > ZEROS || !run.size || run.size > IMAGE_MAX) return -LINUX_EINVAL;
+    if (!resource || run.kind > IMAGE || !run.size || run.size > IMAGE_MAX) return -LINUX_EINVAL;
     int backing = run.kind == BACKING;
     if (backing ? run.offset > resource->size || run.size > resource->size - run.offset : run.level >= image_levels(resource))
         return -LINUX_EINVAL;
-    const unsigned char *stored = in->data + in->position;
-    size_t left = in->size - in->position;
-    unsigned char *bytes = backing ? resource->view + run.offset : malloc((size_t)run.size);
-    if (!bytes) return -LINUX_ENOMEM;
-    int error = 0;
-    if (codec == ZEROS) memset(bytes, 0, (size_t)run.size);
-    else if (codec == LZ4) error = snapshot_lz4_decompress(stored, left, bytes, (size_t)run.size);
-    else if (left < run.size) error = -LINUX_EINVAL;
-    else memcpy(bytes, stored, (size_t)run.size);
-    if (backing) {
-        if (!error) host_memory_publish(resource->handle, run.offset, run.size);
-        return error;
-    }
-    if (!error) error = image_restored(gpu, &run, bytes);
-    free(bytes);
-    return error;
+    const unsigned char *bytes = snapshot_get_view(in, (size_t)run.size);
+    if (in->error) return -LINUX_EINVAL;
+    if (!backing) return image_restored(gpu, &run, bytes);
+    memcpy(resource->view + run.offset, bytes, (size_t)run.size);
+    host_memory_publish(resource->handle, run.offset, run.size);
+    return 0;
 }
 
 int kernel_virtgpu_restore_state(KernelGpu *gpu, SnapshotReader *in, char *message, size_t capacity) {

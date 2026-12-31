@@ -25,7 +25,7 @@
 enum {
     SNAPSHOT_POSTCOPY_OP_FETCH = 1,
     SNAPSHOT_POSTCOPY_OP_DONE = 2,
-    SNAPSHOT_POSTCOPY_DEFAULT_HEAD = 512u * 1024u, // 512 KiB eager head (metadata + Tier 0 Hot Bundle)
+    SNAPSHOT_POSTCOPY_DEFAULT_HEAD = 512u * 1024u, // 512 KiB eager head (what is not the memory of the pool)
 };
 
 typedef struct SnapshotPostCopyTransport {

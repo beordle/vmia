@@ -17,6 +17,7 @@ import json
 import socketserver
 import sys
 import threading
+import time
 import urllib.parse
 
 
@@ -47,7 +48,7 @@ class MiniCosStore:
             return self.objects.get(key)
 
 
-def make_handler(store: MiniCosStore):
+def make_handler(store: MiniCosStore, delay: float = 0):
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -166,6 +167,7 @@ def make_handler(store: MiniCosStore):
                     self._send_empty(416, {"Content-Range": f"bytes */{len(data)}"})
                     return
                 chunk = data[start : end + 1]
+                time.sleep(delay)
                 with store.lock:
                     store.stats["range_requests"] += 1
                     store.stats["bytes_served"] += len(chunk)
@@ -198,6 +200,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=0)
     ap.add_argument("--seed", nargs=2, metavar=("KEY", "FILE"), action="append", default=[])
+    ap.add_argument("--delay", type=float, default=0, help="seconds that each range is waited for")
     args = ap.parse_args()
 
     store = MiniCosStore()
@@ -210,7 +213,7 @@ def main():
         class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             daemon_threads = True
         server_cls = _ThreadingHTTPServer
-    server = server_cls((args.host, args.port), make_handler(store))
+    server = server_cls((args.host, args.port), make_handler(store, args.delay))
     port = server.server_address[1]
     print(f"READY http://{args.host}:{port}", flush=True)
     try:

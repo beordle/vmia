@@ -285,6 +285,11 @@ void tls_close(TlsConnection *connection) {
     // Goodbye, if the connection still works; its answer is not waited for.
     if (connection->handshake_done && !connection->transport_failed)
         (void)mbedtls_ssl_close_notify(&connection->ssl);
+    tls_forget(connection);
+}
+
+void tls_forget(TlsConnection *connection) {
+    if (!connection) return;
     mbedtls_ssl_free(&connection->ssl);
     free(connection->pending);
     free(connection);

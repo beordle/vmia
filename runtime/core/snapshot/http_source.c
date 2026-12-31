@@ -77,6 +77,10 @@ int snapshot_source_http_init(SnapshotSource *source, SnapshotHttpSource *backin
     return 0;
 }
 
+void snapshot_source_http_forked(SnapshotHttpSource *backing) {
+    fetch_range_session_forked(backing->session);
+}
+
 void snapshot_source_http_destroy(SnapshotHttpSource *backing) {
     if (!backing) return;
     fetch_range_session_free(backing->session);

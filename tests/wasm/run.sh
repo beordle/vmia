@@ -508,6 +508,8 @@ else
 fi
 # Memory that a lazy restore has not loaded yet, through a second snapshot (tests/wasm/snapshot_again.mjs).
 if bounded "$native_limit" 'native snapshot kept-twice' "$out/written/snapshot" kept-twice @0 >"$out/want-again" 2>&1; then
+    bounded "$script_limit" 'snapshot_ready.mjs kept-twice' "$node" "$repo/tests/wasm/snapshot_ready.mjs" "$out/vmia.wasm" \
+        "$out/written.pack" "$out/want-again" /snapshot kept-twice @300 || failures=$((failures + 1))
     bounded "$script_limit" snapshot_again.mjs "$node" "$repo/tests/wasm/snapshot_again.mjs" "$out/vmia.wasm" \
         "$out/written.pack" "$out/want-again" /snapshot kept-twice @300 || failures=$((failures + 1))
 else

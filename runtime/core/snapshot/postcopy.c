@@ -197,14 +197,12 @@ int snapshot_postcopy_parse_tcp(const char *url, char *host, size_t host_cap, ui
 }
 
 unsigned snapshot_postcopy_expected_members(const unsigned char *snapshot, size_t size) {
-    unsigned expected = 1;
-    SnapshotSession *sess = calloc(1, sizeof(*sess));
-    if (sess) {
-        if (snapshot_session_read(snapshot, size, sess) == 1 && sess->members > 1)
-            expected = sess->members;
-        free(sess);
-    }
-    return expected;
+    SnapshotMemorySource memory;
+    SnapshotSource source;
+    uint32_t pids[SNAPSHOT_SESSION_LIMIT];
+    snapshot_source_memory_init(&source, &memory, snapshot, size);
+    int count = snapshot_pids(&source, pids);
+    return count > 1 ? (unsigned)count : 1;
 }
 
 int snapshot_postcopy_server_done(unsigned expected_members, int served, int active, int idle_ms) {

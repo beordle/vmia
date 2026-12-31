@@ -22,6 +22,7 @@
 #include "core/instance/object.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
+#include "core/snapshot/lazy.h"
 #include "core/snapshot/snapshot.h"
 #include "core/task/signal.h"
 #include "core/task/task.h"
@@ -167,6 +168,34 @@ static inline void world_restore_init(World *world, KernelSnapshotRestore *resto
     *restore = (KernelSnapshotRestore){.process = &world->process, .files = &world->files, .memory = &world->space,
                                        .thread = world_thread, .host = world,
                                        .translator = &world_translator};
+}
+
+// What a lazy restore leaves for later (core/snapshot/lazy.h): nothing is armed, no access faults, and what
+// is brought is written into the world's bytes, as far as it lies in them.
+static inline int world_arm(void *host, uint64_t start, size_t length, int shared) {
+    (void)shared;
+    return world_change(&((World *)host)->space, start, length);
+}
+static inline int world_fill(void *host, uint64_t start, size_t length, const void *data, unsigned perms, int shared) {
+    World *world = host;
+    (void)perms, (void)shared;
+    int error = world_change(&world->space, start, length);
+    if (!error) memcpy(world->bytes + (start - WORLD_LOW), data, length);
+    return error;
+}
+static const SnapshotLazyOps world_lazy_ops = {.arm = world_arm, .fill = world_fill, .lazy_images = 1};
+
+static inline void world_lazy_init(World *world, SnapshotLazy *lazy, KernelSnapshotRestore *restore) {
+    snapshot_lazy_init(lazy, &world->memory, NULL, &world_lazy_ops, world, 0);
+    restore->lazy = lazy;
+}
+
+// Brings all that is left, if `drain`, and ends the pager. The source is needed until here.
+static inline int world_lazy_end(World *world, SnapshotLazy *lazy, int drain) {
+    int error = drain ? snapshot_lazy_drain(lazy) : 0;
+    world->memory.lazy = NULL;
+    snapshot_lazy_destroy(lazy);
+    return error;
 }
 
 static inline void world_end(World *world) {

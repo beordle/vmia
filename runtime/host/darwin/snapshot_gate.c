@@ -82,27 +82,70 @@ typedef struct {
     KernelSnapshotSave *leader_save;
 } DarwinSessionSaveCtx;
 
+static void darwin_set_pool(void *host, SnapshotPool *pool) {
+    ((DarwinSessionSaveCtx *)host)->leader_save->pool = pool;
+}
+
 static int darwin_capture_member_cb(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
-                                    SnapshotBuffer *out_buf, char *err_msg, size_t err_cap) {
+                                    int (*emit)(void *, const void *, size_t), void *context,
+                                    char *err_msg, size_t err_cap) {
     (void)pid;
     DarwinSessionSaveCtx *ctx = host;
-    if (index == 0) {
-        ctx->leader_save->session_member = role;
-        ctx->leader_save->description_key = role == SNAPSHOT_STANDALONE ? NULL : darwin_description_key;
-        SnapshotWriter writer;
-        snapshot_writer_init(&writer, snapshot_collect, out_buf);
-        int err = kernel_snapshot_capture(ctx->control, ctx->leader_save, &writer);
-        snapshot_writer_release(&writer);
-        if (err) {
-            snprintf(err_msg, err_cap, "%s",
-                     ctx->leader_save->message[0] ? ctx->leader_save->message : "leader capture failed");
-            free(out_buf->data);
-            *out_buf = (SnapshotBuffer){0};
-        }
-        return err;
-    }
-    return posix_snapshot_leader_fetch_peer(ctx->inst, index, out_buf, err_msg, err_cap);
+    if (index) return posix_snapshot_leader_fetch_peer(ctx->inst, index, emit, context, err_msg, err_cap);
+    ctx->leader_save->session_member = role;
+    ctx->leader_save->description_key = role == SNAPSHOT_STANDALONE ? NULL : darwin_description_key;
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, emit, context);
+    int err = kernel_snapshot_capture(ctx->control, ctx->leader_save, &writer);
+    snapshot_writer_release(&writer);
+    if (err)
+        snprintf(err_msg, err_cap, "%s", ctx->leader_save->message[0] ? ctx->leader_save->message : "leader capture failed");
+    return err;
 }
+
+// The processes of this host process, all of them stopped.
+typedef struct {
+    const DarwinSnapshotEngine *engine;
+    KernelProcess **processes;
+    KernelTask *controls;
+    const KernelSnapshotSave *alone; // of the one process of an engine without prepare_process
+    int same_cpu;
+    SnapshotPool *pool;
+} DarwinInprocessSave;
+
+static void inprocess_set_pool(void *host, SnapshotPool *pool) {
+    ((DarwinInprocessSave *)host)->pool = pool;
+}
+
+static int inprocess_capture(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
+                             int (*emit)(void *, const void *, size_t), void *context, char *message, size_t capacity) {
+    (void)pid;
+    DarwinInprocessSave *self = host;
+    KernelSnapshotSave save = {.same_cpu_only = self->same_cpu};
+    MmSpace memory;
+    if (self->alone) {
+        save = *self->alone;
+    } else {
+        darwin_guest_checkpoint_save_process(self->processes[index], &save);
+        const char *why = self->engine->prepare_process(self->processes[index], &save, &memory);
+        if (why) return snprintf(message, capacity, "%s", why), -LINUX_ENOTSUP;
+        save.memory = &memory;
+    }
+    save.session_member = role;
+    save.description_key = role == SNAPSHOT_STANDALONE ? NULL : darwin_description_key;
+    save.pool = self->pool;
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, emit, context);
+    kernel_current = &self->controls[index];
+    int error = kernel_snapshot_capture(&self->controls[index], &save, &writer);
+    kernel_current = &self->controls[0];
+    snapshot_writer_release(&writer);
+    if (error) snprintf(message, capacity, "%s", save.message[0] ? save.message : "snapshot capture failed");
+    return error;
+}
+
+static const KernelSnapshotSessionSaveOps inprocess_ops = {
+    .capture_member = inprocess_capture, .set_pool = inprocess_set_pool};
 
 static void take(int same_cpu) {
     if (gate_wasm32.is_active && gate_wasm32.is_active() && gate_wasm32.take && gate_wasm32.resume) {
@@ -150,10 +193,8 @@ static void take(int same_cpu) {
         KernelProcess **inprocs = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*inprocs));
         KernelTask *ctrls = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*ctrls));
         uint32_t *inproc_pids = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*inproc_pids));
-        SnapshotBuffer *bufs = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*bufs));
-        SnapshotMember *members = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*members));
-        if (!inprocs || !ctrls || !inproc_pids || !bufs || !members) {
-            free(inprocs); free(ctrls); free(inproc_pids); free(bufs); free(members);
+        if (!inprocs || !ctrls || !inproc_pids) {
+            free(inprocs); free(ctrls); free(inproc_pids);
             refuse("out of memory preparing snapshot");
             return;
         }
@@ -164,7 +205,7 @@ static void take(int same_cpu) {
         for (KernelProcess *kp = gate_engine->inprocess->set.first; kp; kp = kp->set_next) {
             if (kp == save.process || !kp->tasks) continue;
             if (inproc_count >= SNAPSHOT_SESSION_LIMIT) {
-                free(inprocs); free(ctrls); free(inproc_pids); free(bufs); free(members);
+                free(inprocs); free(ctrls); free(inproc_pids);
                 refuse("the instance has too many live processes");
                 return;
             }
@@ -178,53 +219,10 @@ static void take(int same_cpu) {
             kernel_snapshot_freeze(&ctrls[i]);
         }
         kernel_current = &ctrls[0];
-        struct {
-            KernelProcess **procs;
-            KernelTask *ctrls;
-            unsigned count;
-            int same_cpu;
-        } ictx = {.procs = inprocs, .ctrls = ctrls, .count = inproc_count, .same_cpu = same_cpu};
         char err_msg[256] = {0};
-        int err = 0;
-        for (unsigned i = 0; i < inproc_count && !err; ++i) {
-            KernelSnapshotSave msave = {.same_cpu_only = ictx.same_cpu};
-            darwin_guest_checkpoint_save_process(ictx.procs[i], &msave);
-            MmSpace mm;
-            const char *mwhy = gate_engine->prepare_process(ictx.procs[i], &msave, &mm);
-            if (mwhy) {
-                snprintf(err_msg, sizeof(err_msg), "%s", mwhy);
-                err = -LINUX_ENOTSUP;
-                break;
-            }
-            msave.memory = &mm;
-            if (inproc_count > 1) {
-                msave.session_member = i == 0 ? SNAPSHOT_SESSION_LEADER : SNAPSHOT_SESSION_PEER;
-                msave.description_key = darwin_description_key;
-            }
-            SnapshotWriter writer;
-            snapshot_writer_init(&writer, snapshot_collect, &bufs[i]);
-            kernel_current = &ictx.ctrls[i];
-            err = kernel_snapshot_capture(&ictx.ctrls[i], &msave, &writer);
-            snapshot_writer_release(&writer);
-            if (err) {
-                snprintf(err_msg, sizeof(err_msg), "%s", msave.message[0] ? msave.message : "snapshot capture failed");
-                break;
-            }
-            members[i] = (SnapshotMember){.pid = inproc_pids[i], .image = {.data = bufs[i].data, .size = bufs[i].size}};
-        }
-        kernel_current = &ctrls[0];
-        if (!err) {
-            if (inproc_count == 1) {
-                err = write_image(NULL, bufs[0].data, bufs[0].size);
-            } else {
-                SnapshotWriter sw;
-                snapshot_writer_init(&sw, write_image, NULL);
-                err = snapshot_session_write(&sw, members, inproc_count);
-                snapshot_writer_release(&sw);
-                if (err) snprintf(err_msg, sizeof(err_msg), "cannot write session snapshot");
-            }
-        }
-        for (unsigned i = 0; i < inproc_count; ++i) free(bufs[i].data);
+        DarwinInprocessSave ictx = {.engine = gate_engine, .processes = inprocs, .controls = ctrls, .same_cpu = same_cpu};
+        int err = kernel_snapshot_session_save(write_image, NULL, inproc_pids, inproc_count, &inprocess_ops, &ictx,
+                                               err_msg, sizeof(err_msg));
         if (err) {
             refuse(err_msg[0] ? err_msg : "snapshot failed");
         } else {
@@ -240,7 +238,7 @@ static void take(int same_cpu) {
         }
         if (gate_engine->quiesce_relays) gate_engine->quiesce_relays(0);
         kernel_current = NULL;
-        free(inprocs); free(ctrls); free(inproc_pids); free(bufs); free(members);
+        free(inprocs); free(ctrls); free(inproc_pids);
         return;
     }
 
@@ -278,7 +276,7 @@ static void take(int same_cpu) {
 
     if (!error) {
         DarwinSessionSaveCtx ctx = {.inst = inst, .control = &control, .leader_save = &save};
-        const KernelSnapshotSessionSaveOps ops = {.capture_member = darwin_capture_member_cb};
+        const KernelSnapshotSessionSaveOps ops = {.capture_member = darwin_capture_member_cb, .set_pool = darwin_set_pool};
         error = kernel_snapshot_session_save(write_image, NULL, pids, count, &ops, &ctx, err_msg, sizeof(err_msg));
     }
 
@@ -477,58 +475,10 @@ int darwin_snapshot_capture_file(const DarwinSnapshotEngine *engine, const char 
     }
     kernel_current = &ctrls[0];
 
-    int err = 0;
-    if (inproc_count == 1) {
-        SnapshotWriter writer;
-        snapshot_writer_init(&writer, write_fd, &fd);
-        err = kernel_snapshot_capture(&ctrls[0], &save, &writer);
-        snapshot_writer_release(&writer);
-        if (err) snprintf(message, capacity, "%s", save.message[0] ? save.message : "snapshot capture failed");
-    } else {
-        SnapshotBuffer *bufs = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*bufs));
-        SnapshotMember *members = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*members));
-        if (!bufs || !members) {
-            err = -LINUX_ENOMEM;
-            snprintf(message, capacity, "out of memory preparing session snapshot");
-        }
-        for (unsigned i = 0; i < inproc_count && !err; ++i) {
-            KernelSnapshotSave msave = {.same_cpu_only = same_cpu};
-            darwin_guest_checkpoint_save_process(inprocs[i], &msave);
-            MmSpace mm;
-            const char *mwhy = engine->prepare_process(inprocs[i], &msave, &mm);
-            if (mwhy) {
-                snprintf(message, capacity, "%s", mwhy);
-                err = -LINUX_ENOTSUP;
-                break;
-            }
-            msave.memory = &mm;
-            msave.session_member = i == 0 ? SNAPSHOT_SESSION_LEADER : SNAPSHOT_SESSION_PEER;
-            msave.description_key = darwin_description_key;
-            SnapshotWriter writer;
-            snapshot_writer_init(&writer, snapshot_collect, &bufs[i]);
-            kernel_current = &ctrls[i];
-            err = kernel_snapshot_capture(&ctrls[i], &msave, &writer);
-            snapshot_writer_release(&writer);
-            if (err) {
-                snprintf(message, capacity, "%s", msave.message[0] ? msave.message : "snapshot capture failed");
-                break;
-            }
-            members[i] = (SnapshotMember){.pid = inproc_pids[i], .image = {.data = bufs[i].data, .size = bufs[i].size}};
-        }
-        kernel_current = &ctrls[0];
-        if (!err) {
-            SnapshotWriter sw;
-            snapshot_writer_init(&sw, write_fd, &fd);
-            err = snapshot_session_write(&sw, members, inproc_count);
-            snapshot_writer_release(&sw);
-            if (err) snprintf(message, capacity, "cannot write session snapshot");
-        }
-        if (bufs) {
-            for (unsigned i = 0; i < inproc_count; ++i) free(bufs[i].data);
-        }
-        free(bufs);
-        free(members);
-    }
+    DarwinInprocessSave ictx = {.engine = engine, .processes = inprocs, .controls = ctrls, .same_cpu = same_cpu,
+                                .alone = engine->inprocess && engine->prepare_process ? NULL : &save};
+    int err = kernel_snapshot_session_save(write_fd, &fd, inproc_pids, inproc_count, &inprocess_ops, &ictx, message,
+                                           capacity);
 
     for (unsigned i = 0; i < inproc_count; ++i) {
         kernel_current = &ctrls[i];

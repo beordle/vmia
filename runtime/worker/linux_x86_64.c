@@ -3444,6 +3444,7 @@ typedef struct {
     KernelTask inproc_ctrl[SNAPSHOT_SESSION_LIMIT];
     unsigned inproc_count;
     int same_cpu;
+    SnapshotPool *pool; // of a session, while it is taken
 } LinuxSessionSaveCtx;
 
 static int linux_extra_save_cb(void *host, SnapshotWriter *out) {
@@ -3539,7 +3540,7 @@ static int linux_capture_process(LinuxSessionSaveCtx *ctx, unsigned index, Snaps
         .description_key = role == SNAPSHOT_STANDALONE ? NULL : linux_description_key,
         .extra_save = (role != SNAPSHOT_SESSION_PEER && worker.gui) ? linux_extra_save_cb : NULL,
         .personality = &kernel_darwin_snapshot,
-        .compress_blocks = 1};
+        .pool = ctx->pool};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, emit, context);
     int err = kernel_snapshot_capture(ctrl, &save, &writer);
@@ -3549,21 +3550,23 @@ static int linux_capture_process(LinuxSessionSaveCtx *ctx, unsigned index, Snaps
 }
 
 static int linux_capture_member_cb(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
-                                   SnapshotBuffer *out_buf, char *err_msg, size_t err_cap) {
+                                   int (*emit)(void *, const void *, size_t), void *context,
+                                   char *err_msg, size_t err_cap) {
     (void)pid;
     LinuxSessionSaveCtx *ctx = host;
     if (index == 0 || ctx->inproc_count > 1)
-        return linux_capture_process(ctx, index, role, snapshot_collect, out_buf, err_msg, err_cap);
-    return posix_snapshot_leader_fetch_peer(ctx->inst, index, out_buf, err_msg, err_cap);
+        return linux_capture_process(ctx, index, role, emit, context, err_msg, err_cap);
+    return posix_snapshot_leader_fetch_peer(ctx->inst, index, emit, context, err_msg, err_cap);
 }
 
-// Only sessions need complete member images to deduplicate their shared objects.
+static void linux_set_pool(void *host, SnapshotPool *pool) {
+    ((LinuxSessionSaveCtx *)host)->pool = pool;
+}
+
 static int linux_emit_snapshot(LinuxSessionSaveCtx *ctx, const uint32_t *pids, unsigned count,
                                int (*emit)(void *, const void *, size_t), void *context,
                                char *message, size_t capacity) {
-    if (count == 1)
-        return linux_capture_process(ctx, 0, SNAPSHOT_STANDALONE, emit, context, message, capacity);
-    const KernelSnapshotSessionSaveOps ops = {.capture_member = linux_capture_member_cb};
+    const KernelSnapshotSessionSaveOps ops = {.capture_member = linux_capture_member_cb, .set_pool = linux_set_pool};
     return kernel_snapshot_session_save(emit, context, pids, count, &ops, ctx, message, capacity);
 }
 
@@ -3599,7 +3602,6 @@ static const char *linux_peer_prepare(void *opaque, KernelSnapshotSave *save, Mm
     save->mapped_file = linux_mapped_file;
     save->description_key = linux_description_key;
     save->personality = &kernel_darwin_snapshot;
-    save->compress_blocks = 1;
     return NULL;
 }
 
@@ -4116,7 +4118,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         if (my_index > 0 && snapshot_coord_restore_wait_leader(coord, 15000, posix_snapshot_sleep_1ms) != 0)
             _exit(EXIT_WORKER_FAILURE);
         if (is_tcp && my_index > 0) {
-            // Each forked child opens its own postcopy TCP connection so sockets aren't shared.
+            // As with HTTP below, a connection of its own: what two processes read of one would be mixed.
             SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
             char pc_err[256] = {0};
             if (!pc_src || posix_postcopy_connect_tcp(path, &self->lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) { // NOLINT(bugprone-posix-return): host/posix/postcopy_tcp.h, not POSIX: -1 on failure
@@ -4124,6 +4126,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
                 _exit(EXIT_WORKER_FAILURE);
             }
         }
+        if (is_http && my_index > 0) snapshot_source_http_forked(&self->lazy_http);
         if (lazy_mode) {
             if (linux_snapshot_lazy_host_init(&self->lazy_host, &self->space.memory, &self->lazy_ops))
                 fail("cannot initialize lazy session snapshot pager");
@@ -4145,7 +4148,6 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         restore.session = &sess_src->session;
         restore.share_file = posix_snapshot_share_file;
         restore.required_pid = (int32_t)span.pid;
-        restore.source_base = span.offset;
         error = kernel_snapshot_restore_source(&restore, &member_src);
         if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, background_fetch))
             error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,
@@ -4215,8 +4217,10 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             snapshot_lazy_init(&self->lazy, &self->space.memory, &self->lazy_source, &self->lazy_ops,
                                &self->lazy_host, 0);
             restore.lazy = &self->lazy;
+            error = kernel_snapshot_restore_source(&restore, &self->lazy_source);
+        } else {
+            error = kernel_snapshot_restore(&restore, data, (size_t)status.st_size);
         }
-        error = kernel_snapshot_restore(&restore, data, (size_t)status.st_size);
     }
     if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, background_fetch))
         error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,

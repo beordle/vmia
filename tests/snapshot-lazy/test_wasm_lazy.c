@@ -72,8 +72,7 @@ int32_t run_wasm_lazy_test(uint32_t total_size, uint32_t chunk_size) {
     snapshot_lazy_init(&lazy, &mem, &src, &ops, &whost, chunk);
     mem.lazy = &lazy;
 
-    MUST(snapshot_lazy_add(&lazy, (uint64_t)aligned, total, 0, total,
-                           SNAPSHOT_LAZY_CODEC_RAW, 0, NULL) == 0);
+    MUST(snapshot_lazy_add(&lazy, (uint64_t)aligned, total, 0, 0) == 0);
     MUST(snapshot_lazy_arm_all(&lazy) == 0);
 
     // 1. Zero payload bytes fetched before any access.

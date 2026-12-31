@@ -127,7 +127,6 @@ static int region(Member *m, SnapshotReader in) {
         break;
     case REGION_PERSONALITY_OBJECT: snapshot_get_view(&in, 16); break;
     case REGION_GPU_BACKING: snapshot_get_view(&in, 12); break;
-    case REGION_SYSV_SHM:
     case REGION_MEMORY: break;
     default: return 0;
     }
@@ -264,37 +263,30 @@ static int walk(Member *m, const SnapshotSource *src) {
         if (type == SNAPSHOT_END) return !length && pos == src->size && m->process && m->mounts &&
                                          m->mounts == m->inventory->count;
         if (!snapshot_section_supported(type, flags)) return 0;
-        uint64_t take = length;
+        size_t most = 3 * KERNEL_PATH_MAX;
         switch (type) {
         case SNAPSHOT_BASE_REF:
         case SNAPSHOT_PAGE_REF:
             m->inventory->external_pages = 1;
             pos += length;
             continue;
-        case SNAPSHOT_FILE:
-            // Non-path descriptions may include entire unlinked files.
-            if (take < 16 || src->read(src->context, pos, 16, header)) return 0;
-            in.position = 12;
-            unsigned kind = snapshot_get_u32(&in);
-            if (kernel_snapshot_kind_id(kind) != KERNEL_SNAPSHOT_FILE_PATH && kind != KERNEL_SNAPSHOT_FILE_IMAGE) take = 16;
-            break;
-        case SNAPSHOT_FILE_LOCK: take = 8; break;
-        case SNAPSHOT_PROCESS:
+        case SNAPSHOT_FILE_LOCK: most = 8; break;
+        case SNAPSHOT_PROCESS: most = 4u << 20; break;
+        case SNAPSHOT_FILE: // of a path; others may include entire unlinked files, and only their kind is looked at
         case SNAPSHOT_HEADER:
         case SNAPSHOT_REGION:
         case SNAPSHOT_MOUNT:
         case SNAPSHOT_ROOT_SOURCE:
         case SNAPSHOT_FILE_REFERENCE:
         case SNAPSHOT_DESCRIPTOR: break;
-        default: pos += length; continue; // includes all page runs and cold blobs
+        default: pos += length; continue; // includes all memory
         }
-        if (!take || take > length || take > (type == SNAPSHOT_PROCESS ? 4u << 20 : 3u * KERNEL_PATH_MAX)) return 0;
-        unsigned char *buf = malloc((size_t)take);
-        if (!buf) return 0;
-        in = (SnapshotReader){.data = buf, .size = (size_t)take};
-        int ok = !src->read(src->context, pos, in.size, buf) &&
-                 inspect(m, type, snapshot_version_of(flags), in, length);
-        free(buf);
+        unsigned char *payload;
+        if (!length || snapshot_section_read(src, flags, pos, length, most, &in, &payload)) return 0;
+        uint64_t whole = flags & SNAPSHOT_PACKED ? in.size : length;
+        int ok = (whole <= most || type == SNAPSHOT_FILE || type == SNAPSHOT_FILE_LOCK) &&
+                 inspect(m, type, snapshot_version_of(flags), in, whole);
+        free(payload);
         if (!ok) return 0;
         pos += length;
     }

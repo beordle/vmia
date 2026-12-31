@@ -4,6 +4,7 @@
 
 #include "check.h"
 #include "linux_errno.h"
+#include "snapshot_pool.h"
 #include "core/snapshot/format.h"
 #include "core/snapshot/personality.h"
 #include "core/snapshot/snapshot.h"
@@ -124,13 +125,13 @@ static void check_records(void) {
 }
 
 static void check_session_directory(void) {
-    SnapshotMember member[2] = {{.pid = 1}, {.pid = 2}};
+    static const uint32_t pids[2] = {1, 2};
     SnapshotBuffer pieces[2] = {0};
     for (unsigned i = 0; i < 2; ++i) {
         SnapshotWriter writer;
         snapshot_writer_init(&writer, snapshot_collect, &pieces[i]);
         snapshot_begin(&writer, SNAPSHOT_PROCESS, SNAPSHOT_REQUIRED);
-        snapshot_put_u32(&writer, member[i].pid);
+        snapshot_put_u32(&writer, pids[i]);
         snapshot_end(&writer);
         if (!i) {
             snapshot_begin(&writer, SNAPSHOT_TMPFS, SNAPSHOT_REQUIRED);
@@ -155,15 +156,16 @@ static void check_session_directory(void) {
         snapshot_end(&writer);
         CHECK_EQ(snapshot_writer_finish(&writer), 0);
         snapshot_writer_release(&writer);
-        member[i].image = (SnapshotReader){.data = pieces[i].data, .size = pieces[i].size};
     }
     SnapshotBuffer output = {0};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, snapshot_collect, &output);
-    CHECK_EQ(snapshot_session_write(&writer, member, 2), 0);
+    CHECK_EQ(snapshot_session_write(&writer, pids, pieces, 2), 0);
     snapshot_writer_release(&writer);
-    SnapshotSession session;
-    CHECK_EQ(snapshot_session_read(output.data, output.size, &session), 1);
+    static SnapshotSessionSource read;
+    CHECK_EQ(snapshot_session_read(output.data, output.size, &read), 1);
+    const SnapshotSession session = read.session;
+    CHECK(session.pool == NULL); // the members had no memory
     CHECK_EQ(session.members, 2);
     CHECK_EQ(session.objects, 7);
     CHECK_EQ(session.object[0].type, SNAPSHOT_TMPFS);
@@ -204,62 +206,170 @@ static void check_session_directory(void) {
         CHECK_EQ(end.write_end, (int)i);
         CHECK_EQ(end.capacity, i ? 65536u : 0u);
     }
-    CHECK(snapshot_session_read(output.data, output.size - 1, &session) < 0);
+    snapshot_session_source_release(&read);
+    uint32_t found[SNAPSHOT_SESSION_LIMIT];
+    SnapshotSource source;
+    SnapshotMemorySource memory;
+    snapshot_source_memory_init(&source, &memory, output.data, output.size);
+    CHECK_EQ(snapshot_pids(&source, found), 2);
+    CHECK(found[0] == 1 && found[1] == 2);
+    CHECK(snapshot_session_read(output.data, output.size - 1, &read) < 0);
     free(output.data);
     free(pieces[0].data);
     free(pieces[1].data);
 }
 
-// A save's pool of cold pages, in memory or in a store of the host's (SnapshotSpool): the same stream.
-enum { POOL_MEMBERS = 3, POOL_RUNS = 60, POOL_RUN = 60000 };
-typedef struct {
-    SnapshotColdPoolInternFn intern;
-    void *context;
-    unsigned char *part[64];
-    uint32_t size[64], parts, reads, held, most;
-    uint32_t full; // the number of parts it takes, 0: all
-} PoolHost;
-
-static void pool_set(void *host, SnapshotColdPoolInternFn intern, void *context) {
-    PoolHost *self = host;
-    self->intern = intern, self->context = context;
-}
-
-// Runs of bytes, half of them those of the member before.
-static int pool_capture(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role, SnapshotBuffer *out, char *message,
-                        size_t capacity) {
-    PoolHost *self = host;
-    (void)role, (void)message, (void)capacity;
-    static unsigned char run[POOL_RUN];
+// A process's image, as a worker takes it: its number, and `count` runs of memory by where they are in a pool, its
+// own, or the session's (`shared`). `alone`: the pool ends the image.
+static int put_image(int (*emit)(void *context, const void *data, size_t size), void *context, uint32_t pid,
+                     SnapshotPool *shared, int alone, const unsigned char *runs, size_t size, uint32_t count) {
+    SnapshotPool *pool = shared ? shared : snapshot_pool_create(NULL);
     SnapshotWriter writer;
-    snapshot_writer_init(&writer, snapshot_collect, out);
+    snapshot_writer_init(&writer, emit, context);
     snapshot_begin(&writer, SNAPSHOT_PROCESS, SNAPSHOT_REQUIRED);
     snapshot_put_u32(&writer, pid);
     snapshot_end(&writer);
-    snapshot_begin(&writer, SNAPSHOT_LAZY_TOC, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1));
-    int error = 0;
-    for (uint32_t i = 0; i < POOL_RUNS && !error; ++i) {
-        uint32_t number = index * POOL_RUNS / 2 + i, size = POOL_RUN - number % 7;
-        for (uint32_t b = 0; b < size; ++b) run[b] = (unsigned char)(number + (b >> 8) * 31 + b);
-        memcpy(run, &number, sizeof(number));
-        uint64_t offset = 0;
-        error = self->intern(self->context, run, size, &offset);
+    snapshot_begin(&writer, SNAPSHOT_COLD_PAGES, SNAPSHOT_REQUIRED);
+    snapshot_put_u32(&writer, count + 1);
+    int error = snapshot_pool_align(pool);
+    for (uint32_t i = 0; i < count && !error; ++i) {
+        uint64_t offset;
+        error = snapshot_pool_put(pool, runs + i * size, size, &offset);
+        snapshot_put_u64(&writer, 0x10000 * (uint64_t)(i + 1));
+        snapshot_put_u32(&writer, (uint32_t)size);
         snapshot_put_u64(&writer, offset);
+        snapshot_put_u8(&writer, 0);
     }
+    // Memory that the root pack has is no pool's: its offset is left as it is.
+    snapshot_put_u64(&writer, 0x1000);
+    snapshot_put_u32(&writer, 4096);
+    snapshot_put_u64(&writer, 0x123000);
+    snapshot_put_u8(&writer, SNAPSHOT_COLD_PACK);
     snapshot_end(&writer);
+    if (!error && alone) error = snapshot_pool_emit(pool, &writer);
     if (!error) error = snapshot_writer_finish(&writer);
     snapshot_writer_release(&writer);
+    if (!shared) snapshot_pool_destroy(pool);
     return error;
+}
+
+// Whether member `index` of a session has the runs that put_image put, in the session's pool.
+static void check_image(const SnapshotSession *session, unsigned index, const unsigned char *runs, size_t size, uint32_t count) {
+    SnapshotReader reader, record;
+    uint32_t type, flags;
+    CHECK_EQ(snapshot_reader_init(&reader, session->member[index].image.data, session->member[index].image.size), 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &record), 1);
+    CHECK_EQ(type, SNAPSHOT_PROCESS);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &record), 1);
+    CHECK_EQ(type, SNAPSHOT_COLD_PAGES);
+    CHECK_EQ(record.size, 4 + (count + 1) * SNAPSHOT_COLD_ENTRY);
+    CHECK_EQ(snapshot_get_u32(&record), count + 1);
+    const SnapshotSource *pool = snapshot_pool_source(session->pool);
+    unsigned char *got = malloc(size);
+    CHECK(got != NULL);
+    for (uint32_t i = 0; got && i < count; ++i) {
+        CHECK_EQ(snapshot_get_u64(&record), 0x10000 * (uint64_t)(i + 1));
+        CHECK_EQ(snapshot_get_u32(&record), size);
+        CHECK_EQ(pool->read(pool->context, snapshot_get_u64(&record), size, got), 0);
+        CHECK(!memcmp(got, runs + i * size, size));
+        CHECK_EQ(snapshot_get_u8(&record), 0);
+    }
+    free(got);
+    CHECK_EQ(snapshot_get_u64(&record), 0x1000);
+    CHECK_EQ(snapshot_get_u32(&record), 4096);
+    CHECK_EQ(snapshot_get_u64(&record), 0x123000);
+    CHECK_EQ(snapshot_get_u8(&record), SNAPSHOT_COLD_PACK);
+    CHECK_EQ(record.error, 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &record), 0); // its own pool went to the session's
+}
+
+// Two processes whose memory is the same: the session has one pool, after its members, which stores it once.
+static void check_session_shares_memory(void) {
+    enum { RUN = 32768, RUNS = 6 };
+    static const uint32_t pids[2] = {7, 9};
+    static unsigned char runs[2][RUNS][RUN];
+    static SnapshotSessionSource read;
+    pool_noise(runs[0][0], sizeof(runs[0]), 11);
+    memcpy(runs[1], runs[0], sizeof(runs[0]));
+    pool_noise(runs[1][5], RUN, 12); // but for the last
+    SnapshotBuffer images[2] = {0}, output = {0};
+    for (int i = 0; i < 2; ++i) CHECK_EQ(put_image(snapshot_collect, &images[i], pids[i], NULL, 1, runs[i][0], RUN, RUNS), 0);
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, snapshot_collect, &output);
+    CHECK_EQ(snapshot_session_write(&writer, pids, images, 2), 0);
+    snapshot_writer_release(&writer);
+    // Two runs a group: three groups of the first, and the second's last.
+    CHECK(output.size > 4 * 2 * RUN && output.size < 4 * 2 * RUN + 4096);
+    CHECK_EQ(snapshot_session_read(output.data, output.size, &read), 1);
+    CHECK(read.session.pool != NULL);
+    if (read.session.pool) {
+        CHECK_EQ(snapshot_pool_source(read.session.pool)->size, 2 * RUNS * RUN);
+        for (unsigned i = 0; i < 2; ++i) check_image(&read.session, i, runs[i][0], RUN, RUNS);
+        uint64_t offset, size;
+        snapshot_pool_place(read.session.pool, &offset, &size);
+        CHECK_EQ(offset + size + 16, output.size); // only the end follows
+    }
+    snapshot_session_source_release(&read);
+    CHECK(read.session.pool == NULL);
+
+    // A damaged pool is the session's damage, but for who wants only the names in it.
+    uint64_t offset = output.size - 16 - (4 * 2 * RUN + 8 + 4 * RUNS);
+    CHECK_EQ(output.data[offset - 16], SNAPSHOT_POOL);
+    output.data[offset] ^= 1;
+    CHECK_EQ(snapshot_session_read(output.data, output.size, &read), -LINUX_EINVAL);
+    SnapshotSource source;
+    SnapshotMemorySource memory;
+    snapshot_source_memory_init(&source, &memory, output.data, output.size);
+    CHECK_EQ(snapshot_session_read_metadata(&source, &read), 1);
+    CHECK(read.session.pool == NULL);
+    snapshot_session_source_release(&read);
+    free(images[0].data);
+    free(images[1].data);
+    free(output.data);
+}
+
+// A save's pool, which the members' captures put their memory into, in memory or in a store of the host's
+// (SnapshotSpool): the same stream. And without it, from pools of their own.
+enum { POOL_MEMBERS = 3, POOL_RUNS = 60, POOL_RUN = 60000 };
+typedef struct {
+    SnapshotPool *pool;
+    unsigned sets;
+    unsigned char *part[160];
+    uint32_t size[160], parts, reads, held;
+    uint32_t full; // the number of parts it takes, 0: all
+} PoolHost;
+
+static void pool_set(void *host, SnapshotPool *pool) {
+    PoolHost *self = host;
+    CHECK_EQ(pool != NULL, self->sets == 0); // it, then that it is no more
+    self->pool = pool;
+    ++self->sets;
+}
+
+// Runs of bytes, half of them those of the member before.
+static void pool_runs(unsigned index, unsigned char (*runs)[POOL_RUN]) {
+    for (uint32_t i = 0; i < POOL_RUNS; ++i) pool_noise(runs[i], POOL_RUN, index * POOL_RUNS / 2 + i);
+}
+
+static int pool_capture(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
+                        int (*emit)(void *context, const void *data, size_t size), void *context, char *message,
+                        size_t capacity) {
+    PoolHost *self = host;
+    (void)message, (void)capacity;
+    CHECK(self->pool || role != SNAPSHOT_STANDALONE);
+    static unsigned char runs[POOL_RUNS][POOL_RUN];
+    pool_runs(index, runs);
+    return put_image(emit, context, pid, self->pool, !self->pool || role == SNAPSHOT_STANDALONE, runs[0], POOL_RUN, POOL_RUNS);
 }
 
 static int pool_keep(void *context, const void *data, uint32_t size) {
     PoolHost *self = context;
     if (self->full && self->parts == self->full) return -LINUX_ENOSPC;
-    CHECK(self->parts < 64);
+    CHECK(self->parts < 160);
     self->part[self->parts] = malloc(size);
     memcpy(self->part[self->parts], data, size);
     self->size[self->parts++] = size;
-    if (++self->held > self->most) self->most = self->held;
+    ++self->held;
     return 0;
 }
 static int pool_read(void *context, uint32_t part, uint32_t offset, void *data, uint32_t size) {
@@ -276,29 +386,69 @@ static void pool_drop(void *context, uint32_t part) {
     self->part[part] = NULL, --self->held;
 }
 
-static void check_cold_pool_spool(void) {
+static void check_session_pool(void) {
     const uint32_t pids[POOL_MEMBERS] = {1, 2, 3};
     char message[256];
-    PoolHost here = {0}, there = {0}, full = {.full = 2};
-    KernelSnapshotSessionSaveOps ops = {.capture_member = pool_capture, .set_cold_pool = pool_set};
-    SnapshotBuffer in_memory = {0}, spooled = {0}, none = {0};
+    PoolHost here = {0}, there = {0}, alone = {0}, full = {.full = 2};
+    KernelSnapshotSessionSaveOps ops = {.capture_member = pool_capture};
+    SnapshotBuffer in_memory = {0}, spooled = {0}, adopted = {0}, none = {0};
+    CHECK_EQ(kernel_snapshot_session_save(snapshot_collect, &adopted, pids, POOL_MEMBERS, &ops, &alone, message, sizeof(message)), 0);
+    ops.set_pool = pool_set;
     CHECK_EQ(kernel_snapshot_session_save(snapshot_collect, &in_memory, pids, POOL_MEMBERS, &ops, &here, message, sizeof(message)), 0);
+    CHECK(here.sets == 2 && !here.pool);
     const SnapshotSpool spool = {&there, pool_keep, pool_read, pool_drop};
     ops.spool = &spool;
     CHECK_EQ(kernel_snapshot_session_save(snapshot_collect, &spooled, pids, POOL_MEMBERS, &ops, &there, message, sizeof(message)), 0);
-    CHECK(there.parts > 5 && there.reads > there.parts); // all but the last chunk, and what the next member had too
+    CHECK(there.parts > 5 && there.reads > there.parts); // all but the last block, and what the next member had too
     CHECK_EQ(there.held, 0);
     CHECK_EQ(in_memory.size, spooled.size);
-    CHECK(!memcmp(in_memory.data, spooled.data, spooled.size));
-    SnapshotSession session;
-    CHECK_EQ(snapshot_session_read(spooled.data, spooled.size, &session), 1);
-    CHECK(session.cold_pool_size > 100 * (POOL_RUN - 7) && session.cold_pool_size < 125 * POOL_RUN); // each once
+    CHECK(in_memory.size == spooled.size && !memcmp(in_memory.data, spooled.data, spooled.size));
+    CHECK(in_memory.size == adopted.size && !memcmp(in_memory.data, adopted.data, adopted.size));
+    static SnapshotSessionSource read;
+    CHECK_EQ(snapshot_session_read(spooled.data, spooled.size, &read), 1);
+    CHECK(read.session.pool != NULL);
+    if (read.session.pool) {
+        uint64_t offset, size;
+        snapshot_pool_place(read.session.pool, &offset, &size);
+        CHECK(size > 120 * POOL_RUN && size < 125 * POOL_RUN); // each once
+        static unsigned char runs[POOL_RUNS][POOL_RUN];
+        for (unsigned i = 0; i < POOL_MEMBERS; ++i) {
+            pool_runs(i, runs);
+            check_image(&read.session, i, runs[0], POOL_RUN, POOL_RUNS);
+        }
+    }
+    snapshot_session_source_release(&read);
     const SnapshotSpool small = {&full, pool_keep, pool_read, pool_drop};
     ops.spool = &small;
     CHECK_EQ(kernel_snapshot_session_save(snapshot_collect, &none, pids, POOL_MEMBERS, &ops, &full, message, sizeof(message)), -LINUX_ENOSPC);
     for (uint32_t i = 0; i < full.parts; ++i) free(full.part[i]);
+
+    // One process: its image, with the pool before its end.
+    PoolHost single = {0};
+    ops.spool = NULL;
+    SnapshotBuffer one = {0};
+    CHECK_EQ(kernel_snapshot_session_save(snapshot_collect, &one, pids, 1, &ops, &single, message, sizeof(message)), 0);
+    SnapshotReader reader, record;
+    uint32_t type = 0, flags;
+    CHECK_EQ(snapshot_reader_init(&reader, one.data, one.size), 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &record), 1);
+    CHECK_EQ(type, SNAPSHOT_PROCESS);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &record), 1);
+    CHECK_EQ(type, SNAPSHOT_COLD_PAGES);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &record), 1);
+    CHECK_EQ(type, SNAPSHOT_POOL);
+    CHECK(record.size > POOL_RUNS * POOL_RUN);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &record), 0);
+    CHECK(!snapshot_more(&reader));
+    uint32_t found[SNAPSHOT_SESSION_LIMIT];
+    SnapshotSource source;
+    SnapshotMemorySource memory;
+    snapshot_source_memory_init(&source, &memory, one.data, one.size);
+    CHECK(snapshot_pids(&source, found) < 0); // a process's snapshot begins with its header, which this has not
+    free(one.data);
     free(in_memory.data);
     free(spooled.data);
+    free(adopted.data);
     free(none.data);
 }
 
@@ -441,16 +591,18 @@ static void check_cache_pieces(void) {
     free(process);
 }
 
-// The sections of a mapping's bytes are of version 1 where the mapping allows no access (their bytes
-// are written there, opened meanwhile): this reader reads both, and a reader of version 0 refuses
-// version 1 rather than write into memory that allows nothing (core/snapshot/snapshot.c, begin_pages).
+// The sections of the memory are of version 0: a newer one is refused rather than read wrong. What format 2 had for it
+// (21, 22, 27) is no section any more: one that says it is required is refused.
 static void check_page_versions(void) {
-    const uint32_t kinds[] = {SNAPSHOT_PAGES, SNAPSHOT_PAGES_COMPRESSED, SNAPSHOT_PACK_PAGES};
+    const uint32_t kinds[] = {SNAPSHOT_PAGES, SNAPSHOT_PACK_PAGES, SNAPSHOT_COLD_PAGES, SNAPSHOT_POOL, SNAPSHOT_BASE_REF,
+                              SNAPSHOT_PAGE_REF};
     for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
         CHECK(snapshot_section_supported(kinds[i], SNAPSHOT_REQUIRED));
-        CHECK(snapshot_section_supported(kinds[i], SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1)));
-        CHECK(!snapshot_section_supported(kinds[i], SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(2)));
+        CHECK(!snapshot_section_supported(kinds[i], SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1)));
     }
+    CHECK(snapshot_section_supported(SNAPSHOT_PAGES, SNAPSHOT_REQUIRED | SNAPSHOT_PACKED));
+    const uint32_t gone[] = {21, 22, 27};
+    for (size_t i = 0; i < sizeof(gone) / sizeof(gone[0]); ++i) CHECK(!snapshot_section_supported(gone[i], SNAPSHOT_REQUIRED));
 }
 
 int main(void) {
@@ -459,7 +611,8 @@ int main(void) {
     check_cache_pieces();
     check_records();
     check_session_directory();
-    check_cold_pool_spool();
+    check_session_shares_memory();
+    check_session_pool();
     check_seccomp_snapshot();
     Stream stream = write_stream(0);
     // The stream's own header, then the first section's, all little-endian.

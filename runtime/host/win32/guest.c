@@ -2325,8 +2325,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     // file shows once the file systems are there: until then they are of the host's own machine's
     // guest, which most programs are.
     GuestMachine machine = engines[0]->machine;
-    if (restoring && windows_snapshot_machine(options->snapshot, options->start.restore_url,
-                                              options->snapshot_index, &machine))
+    if (restoring && windows_snapshot_machine(options->snapshot, options->start.restore_url, &machine))
         return reject("cannot read the snapshot");
     if (restoring && (choose_engine(self, machine) || !engine->thread_restore)) return reject("the snapshot is of a guest architecture this host cannot run");
     kernel_futex_init(&self->futex);

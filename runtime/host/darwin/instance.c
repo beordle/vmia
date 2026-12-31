@@ -12,6 +12,8 @@
 #include "rootfs.h"
 #include "worker_start.h"
 #include "core/snapshot/snapshot.h"
+#include "core/linux_errno.h"
+#include "host/posix/snapshot_lazy.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -346,45 +348,35 @@ static uint32_t read_restore_member_index(int start_fd) {
     return index;
 }
 
-static int snapshot_pid(int fd, int start_fd, pid_t *pid) {
+// The ids of the processes in the snapshot `fd`: 0 or an errno.
+static int snapshot_file_pids(int fd, uint32_t *count, uint32_t pids[SNAPSHOT_SESSION_LIMIT]) {
     struct stat status;
     if (fstat(fd, &status)) return errno;
     if (!S_ISREG(status.st_mode) || status.st_size <= 0) return EINVAL;
-    size_t size = (size_t)status.st_size;
-    void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (data == MAP_FAILED) return errno;
-    if (size >= 8 && memcmp(data, "VMIAWASM", 8) == 0) {
-        *pid = 1;
-        munmap(data, size);
+    char magic[8];
+    if (pread(fd, magic, sizeof(magic), 0) == sizeof(magic) && !memcmp(magic, "VMIAWASM", sizeof(magic))) {
+        *count = 1;
+        pids[0] = 1;
         return 0;
     }
-    SnapshotSession *session = calloc(1, sizeof(*session));
-    int is_session = session ? snapshot_session_read(data, size, session) : -ENOMEM;
-    int error = EINVAL;
-    if (is_session == 1) {
-        uint32_t member_idx = read_restore_member_index(start_fd);
-        if (member_idx < session->members) {
-            uint32_t recorded = session->member[member_idx].pid;
-            if (recorded > 0 && recorded <= INT32_MAX) {
-                *pid = (pid_t)recorded;
-                error = 0;
-            }
-        }
-    } else if (is_session == 0) {
-        SnapshotReader reader, section;
-        uint32_t type, flags;
-        if (!snapshot_reader_init(&reader, data, size)) {
-            while (snapshot_next(&reader, &type, &flags, &section) > 0) {
-                if (type != SNAPSHOT_PROCESS) continue;
-                uint32_t recorded = snapshot_get_u32(&section);
-                if (!section.error && recorded > 0 && recorded <= INT32_MAX) { *pid = (pid_t)recorded; error = 0; }
-                break;
-            }
-        }
-    }
-    free(session);
-    munmap(data, size);
-    return error;
+    PosixSnapshotFileSource file;
+    SnapshotSource source;
+    if (posix_snapshot_source_file_init(&source, &file, fd)) return EINVAL;
+    int found = snapshot_pids(&source, pids);
+    if (found == -LINUX_ENOMEM) return ENOMEM;
+    if (found <= 0) return EINVAL;
+    *count = (uint32_t)found;
+    return 0;
+}
+
+static int snapshot_pid(int fd, int start_fd, pid_t *pid) {
+    uint32_t count, pids[SNAPSHOT_SESSION_LIMIT];
+    int error = snapshot_file_pids(fd, &count, pids);
+    if (error) return error;
+    uint32_t member = count > 1 ? read_restore_member_index(start_fd) : 0;
+    if (member >= count) return EINVAL;
+    *pid = (pid_t)pids[member];
+    return 0;
 }
 
 static int start_member(Member *member, const char *worker, int broker, const int *fds, const StartFds *optional,
@@ -783,40 +775,6 @@ static int start_boot_worker(Member *member, const char *worker, int broker, con
     return error;
 }
 
-static int probe_session_file(int fd, uint32_t *out_count, uint32_t out_pids[SNAPSHOT_SESSION_LIMIT]) {
-    struct stat st;
-    if (fstat(fd, &st)) return errno;
-    if (!S_ISREG(st.st_mode) || st.st_size <= 0) return EINVAL;
-    size_t size = (size_t)st.st_size;
-    void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (data == MAP_FAILED) return errno;
-    if (size >= 8 && memcmp(data, "VMIAWASM", 8) == 0) {
-        *out_count = 1;
-        out_pids[0] = 1;
-        munmap(data, size);
-        return 0;
-    }
-    SnapshotSession *session = calloc(1, sizeof(*session));
-    if (!session) {
-        munmap(data, size);
-        return ENOMEM;
-    }
-    int is_session = snapshot_session_read(data, size, session);
-    int err = 0;
-    if (is_session == 1 && session->members > 0 && session->members <= SNAPSHOT_SESSION_LIMIT) {
-        *out_count = session->members;
-        for (uint32_t i = 0; i < session->members; ++i) out_pids[i] = session->member[i].pid;
-    } else if (is_session == 0) {
-        *out_count = 1;
-        out_pids[0] = 1;
-    } else {
-        err = EINVAL;
-    }
-    free(session);
-    munmap(data, size);
-    return err;
-}
-
 // The supervisor: the instance's service (instance_service.h) in this process, and the workers it
 // starts as the instance's members, each a host process of its own.
 static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, const InstanceSettings *settings,
@@ -901,7 +859,7 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
             } else {
                 uint32_t member_count = 0;
                 uint32_t member_pids[SNAPSHOT_SESSION_LIMIT] = {0};
-                error = probe_session_file(restore_fd, &member_count, member_pids);
+                error = snapshot_file_pids(restore_fd, &member_count, member_pids);
                 if (!error && member_count > MEMBER_LIMIT) error = E2BIG;
                 for (uint32_t i = 0; !error && i < member_count; ++i) {
                     WorkerStart start = {

@@ -42,5 +42,7 @@ int tls_closed_cleanly(const TlsConnection *connection);
 
 // Says goodbye (close_notify) and frees the connection.
 void tls_close(TlsConnection *connection);
+// Frees it without a word: in a process forked meanwhile, whose parent goes on with the connection.
+void tls_forget(TlsConnection *connection);
 
 #endif

@@ -1,7 +1,7 @@
-"""Offline size experiment for trusted VMIASNAP v2 test fixtures, never a restore path.
+"""Offline size experiment for trusted VMIASNAP v3 test fixtures, never a restore path.
 
 Keep all metadata intact. Substitute exact page references in the payloads
-of page runs, including nested cold streams. Recreate the original LZ4 bytes
+of page runs, in the processes and in the pool. Recreate the original LZ4 bytes
 and require a byte-for-byte match. No guest bytes leave the test process.
 """
 from collections import Counter
@@ -15,7 +15,7 @@ import struct
 
 PAGE = 4096
 HEADER = struct.Struct("<8sQ32s32s32s")  # version, original length, snapshot, pack and optional base digests
-RUN = struct.Struct("<BHI")  # original codec (1 raw, 2 LZ4), pages, stored residual length
+RUN = struct.Struct("<BBHI")  # original codec (1 raw, 2 LZ4), bytes before the pages, pages, stored residual length
 LITERAL = struct.Struct("<BI")  # tag 0, byte count
 
 
@@ -48,19 +48,38 @@ class Codec:
         return out.raw[:n.value]
 
     def decompress(self, data, size):
-        check(0 < size <= 64 * PAGE)
+        check(0 < size <= 64 * PAGE + 8)
         out = c.create_string_buffer(size)
         check(self.decode(data, len(data), out, size) == 0)
         return out.raw
 
 
 def runs(snapshot, codec):
-    """Yield disjoint byte offsets into the original stream and decoded run bytes."""
-    def walk(start, end, cold=False, depth=0):
-        check(depth <= 2 and snapshot[start:start+16] == struct.pack("<8sII", b"VMIASNAP", 2, 0))
+    """Yield disjoint byte offsets into the original stream, whether they are compressed, the
+    bytes before the pages, the decoded pages, and whether they lie in the pool."""
+    def pool(body, end):
+        check(body + 8 <= end)
+        group, count = struct.unpack_from("<II", snapshot, body)
+        check(0 < group <= 64 * PAGE and group % PAGE == 0)
+        pos = body + 8 + 4 * count
+        check(pos <= end)
+        for word, in struct.iter_unpack("<I", snapshot[body + 8:pos]):
+            method, start = word >> 30, pos
+            if method == 3:  # an earlier group's bytes
+                continue
+            pos += word & (1 << 30) - 1
+            check(method in (0, 2) and start < pos <= end)
+            raw = codec.decompress(snapshot[start:pos], group) if method else snapshot[start:pos]
+            check(len(raw) == group)
+            yield start, pos, method == 2, b"", raw, True
+        check(pos == end)
+
+    def walk(start, end, depth=0):
+        check(depth <= 1 and snapshot[start:start+16] == struct.pack("<8sII", b"VMIASNAP", 3, 0))
         pos = start + 16
         while pos < end:
-            kind, _, size = struct.unpack_from("<IIQ", snapshot, pos)
+            kind, flags, size = struct.unpack_from("<IIQ", snapshot, pos)
+            packed = flags & 1 << 8
             body = pos + 16
             pos = body + size
             check(pos <= end)
@@ -69,21 +88,26 @@ def runs(snapshot, codec):
                 return
             if kind == 1:
                 check(size >= 6 and struct.unpack_from("<I", snapshot, body + 2)[0] == PAGE)
-            elif kind in (16, 27):  # SESSION_MEMBER (pid prefix), COLD_BLOB
-                yield from walk(body + (4 if kind == 16 else 0), pos, kind == 27, depth + 1)
-            elif kind in (4, 22):  # PAGES, PAGES_COMPRESSED
-                offset = body + (8 if kind == 4 else 16)
+            elif kind == 16:  # SESSION_MEMBER (pid prefix)
+                check(not packed)
+                yield from walk(body + 4, pos, depth + 1)
+            elif kind == 35:  # POOL
+                check(not packed)
+                yield from pool(body, pos)
+            elif kind == 4:  # PAGES: an address, then pages. Packed, the address is compressed with them.
+                offset = body + (9 if packed else 8)
                 check(offset < pos)
-                raw = snapshot[offset:pos]
-                if kind == 22:
-                    length, method = struct.unpack_from("<IB", snapshot, body + 8)
+                head, raw = b"", snapshot[offset:pos]
+                if packed:
+                    length, method = struct.unpack_from("<QB", snapshot, body)
                     check(method == 2)
                     raw = codec.decompress(raw, length)
-                check(len(raw) <= 64 * PAGE and len(raw) % PAGE == 0)
-                yield offset, pos, kind == 22, raw, cold
+                    head, raw = raw[:8], raw[8:]
+                check(0 < len(raw) <= 64 * PAGE and len(raw) % PAGE == 0)
+                yield offset, pos, bool(packed), head, raw, False
             elif kind in (23, 24):
                 raise ValueError("external page sources are outside this experiment")
-        check(cold)  # the cold substream can end without an END record
+        check(False)  # no END
 
     yield from walk(0, len(snapshot))
 
@@ -114,7 +138,7 @@ def encode(snapshot, pack, index, codec, base=b""):
     # index unique pages in the preceding cut's stream order. Zero consumes a miss.
     prior = {}
     if base:
-        for _, _, _, raw, _ in runs(base, codec):
+        for _, _, _, _, raw, _ in runs(base, codec):
             for page in pages(raw):
                 prior.setdefault(page, -len(prior) - 1)
     wire = bytearray(HEADER.pack(b"MEASURE1", len(snapshot), digest(snapshot), digest(pack), digest(base)))
@@ -126,7 +150,7 @@ def encode(snapshot, pack, index, codec, base=b""):
             wire.extend(snapshot[start:end])
 
     cursor = 0
-    for start, end, compressed, raw, cold in runs(snapshot, codec):
+    for start, end, compressed, head, raw, cold in runs(snapshot, codec):
         stats["raw_bytes"] += len(raw)
         stats["cold_payload" if cold else "hot_payload"] += end - start
         stats["lz4_payload" if compressed else "raw_payload"] += end - start
@@ -152,12 +176,13 @@ def encode(snapshot, pack, index, codec, base=b""):
         residual = codec.compress(bytes(missing))
         if len(residual) >= len(missing):
             residual = missing
-        cost = RUN.size + len(offsets) * 8 + len(residual)
-        if cost + LITERAL.size >= end - start or (compressed and codec.compress(raw) != snapshot[start:end]):
+        cost = RUN.size + len(head) + len(offsets) * 8 + len(residual)
+        if cost + LITERAL.size >= end - start or (compressed and codec.compress(head + raw) != snapshot[start:end]):
             stats["fallback_payload"] += end - start
             continue
         literal(cursor, start)
-        wire.extend(RUN.pack(2 if compressed else 1, len(offsets), len(residual)))
+        wire.extend(RUN.pack(2 if compressed else 1, len(head), len(offsets), len(residual)))
+        wire.extend(head)
         wire.extend(struct.pack(f"<{len(offsets)}q", *offsets))
         wire.extend(residual)
         stats["residual_payload"] += len(residual)
@@ -176,7 +201,7 @@ def reconstruct(wire, pack, codec, base=b""):
     check(magic == b"MEASURE1" and root == digest(pack) and previous == digest(base))
     prior = []
     if base:
-        prior = list(dict.fromkeys(page for _, _, _, raw, _ in runs(base, codec) for page in pages(raw)))
+        prior = list(dict.fromkeys(page for _, _, _, _, raw, _ in runs(base, codec) for page in pages(raw)))
     pos = HEADER.size
     restored = bytearray()
     while pos < len(wire):
@@ -186,9 +211,11 @@ def reconstruct(wire, pack, codec, base=b""):
             restored.extend(wire[pos:pos + length])
             pos += length
             continue
-        kind, count, length = RUN.unpack_from(wire, pos)
-        check(kind in (1, 2) and 0 < count <= 64)
+        kind, prefix, count, length = RUN.unpack_from(wire, pos)
+        check(kind in (1, 2) and prefix in (0, 8) and 0 < count <= 64)
         pos += RUN.size
+        head = wire[pos:pos + prefix]
+        pos += prefix
         refs = struct.unpack_from(f"<{count}q", wire, pos)
         pos += count * 8
         remaining = refs.count(0) * PAGE
@@ -198,7 +225,7 @@ def reconstruct(wire, pack, codec, base=b""):
         missing = pages(codec.decompress(data, remaining) if length < remaining else data)
         raw = b"".join(pack[at:at+PAGE] if at > 0 else prior[-at-1] if at < 0 else next(missing) for at in refs)
         check(len(raw) == count * PAGE)
-        restored.extend(codec.compress(raw) if kind == 2 else raw)
+        restored.extend(codec.compress(bytes(head + raw)) if kind == 2 else head + raw)
     check(pos == len(wire) and len(restored) == size and digest(restored) == sha)
     return restored
 

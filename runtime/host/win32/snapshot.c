@@ -74,7 +74,7 @@ static KernelSnapshotSave capture_state(const WindowsSnapshotProcess *process, c
         .process = process->process, .files = process->files, .memory = memory,
         .brk_start = process->image->brk_start, .brk = process->image->brk, .cpu = process->cpu,
         .isa = process->isa, .proc = process->proc, .untouched = untouched_pages, .host = &process->image->memory,
-        .thread_state = process->thread_state, .extra_save = process->extra_save, .compress_blocks = 1};
+        .thread_state = process->thread_state, .extra_save = process->extra_save};
 }
 
 static uint64_t description_key(const GuestFdResource *file) {
@@ -296,6 +296,30 @@ static int take_local(int same_cpu, int (*emit)(void *, const void *, size_t), v
     return error;
 }
 
+// KernelSnapshotSessionSaveOps.capture_member: each worker captures its own process, when it is its turn, into a
+// section it leases to the broker.
+static int fetch_member(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
+                        int (*emit)(void *, const void *, size_t), void *context, char *message, size_t capacity) {
+    (void)host, (void)role;
+    WindowsCheckpointMember *member = &windows_checkpoint->member[index];
+    InterlockedExchange(&windows_checkpoint->capture_index, (LONG)index);
+    int error = wait_member(member, WIN_MEMBER_CAPTURED);
+    if (!error && (error = member->error)) {
+        member->message[sizeof(member->message) - 1] = 0; // its own account of why
+        return kernel_snapshot_fail(message, capacity, error, "%s", member->message);
+    }
+    int64_t handle;
+    if (!error) error = windows_broker_fetch(served->process->instance, member->lease, 1, &handle);
+    if (!error) {
+        member->lease = 0;
+        const void *data = MapViewOfFile((HANDLE)(uintptr_t)handle, FILE_MAP_READ, 0, 0, (size_t)member->size);
+        CloseHandle((HANDLE)(uintptr_t)handle);
+        error = data ? emit(context, data, (size_t)member->size) : -LINUX_EIO;
+        if (data) UnmapViewOfFile(data);
+    }
+    return error ? kernel_snapshot_fail(message, capacity, error, "cannot capture session guest %u", pid) : 0;
+}
+
 static int take_members(int same_cpu, int (*emit)(void *, const void *, size_t), void *context, char *message,
                         size_t capacity) {
     if (phase() == WIN_CHECKPOINT_RUN) InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_IDLE);
@@ -330,38 +354,10 @@ static int take_members(int same_cpu, int (*emit)(void *, const void *, size_t),
     if (error) return kernel_snapshot_fail(message, capacity, error, "a session worker did not freeze or membership changed");
     InterlockedExchange(&windows_checkpoint->capture_index, -1);
     InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_CAPTURE);
-    SnapshotMember image[SNAPSHOT_SESSION_LIMIT] = {0};
-    const char *return_message = NULL; // a member's own account of why it could not be captured
-    for (unsigned i = 0; !error && i < count; ++i) {
-        WindowsCheckpointMember *member = &windows_checkpoint->member[i];
-        InterlockedExchange(&windows_checkpoint->capture_index, (LONG)i);
-        error = wait_member(member, WIN_MEMBER_CAPTURED);
-        if (!error && (error = member->error)) {
-            member->message[sizeof(member->message) - 1] = 0;
-            return_message = member->message;
-        }
-        int64_t handle;
-        if (!error) error = windows_broker_fetch(served->process->instance, member->lease, 1, &handle);
-        if (!error) {
-            member->lease = 0;
-            const void *data = MapViewOfFile((HANDLE)(uintptr_t)handle, FILE_MAP_READ, 0, 0, (size_t)member->size);
-            CloseHandle((HANDLE)(uintptr_t)handle);
-            if (!data) error = -LINUX_EIO;
-            else image[i] = (SnapshotMember){.pid = member->pid, .image = {.data = data, .size = (size_t)member->size}};
-        }
-        if (error && return_message) kernel_snapshot_fail(message, capacity, error, "%s", return_message);
-        else if (error) kernel_snapshot_fail(message, capacity, error, "cannot capture session guest %u", member->pid);
-    }
-    if (!error) {
-        SnapshotWriter writer;
-        snapshot_writer_init(&writer, emit, context);
-        error = snapshot_session_write(&writer, image, count);
-        snapshot_writer_release(&writer);
-        if (error) kernel_snapshot_fail(message, capacity, error, "cannot write the session object directory");
-    }
-    for (unsigned i = 0; i < count; ++i)
-        if (image[i].image.data) UnmapViewOfFile(image[i].image.data);
-    return error;
+    uint32_t pids[SNAPSHOT_SESSION_LIMIT];
+    for (unsigned i = 0; i < count; ++i) pids[i] = windows_checkpoint->member[i].pid;
+    static const KernelSnapshotSessionSaveOps ops = {.capture_member = fetch_member};
+    return kernel_snapshot_session_save(emit, context, pids, count, &ops, NULL, message, capacity);
 }
 
 // The members are listed before the freeze, which a lone process takes itself (take_local) and
@@ -565,27 +561,13 @@ static int share_description(KernelSnapshotRestore *restore, unsigned id, GuestF
     return *file ? 1 : -LINUX_ENOMEM;
 }
 
-int windows_snapshot_machine(HANDLE file, const char *restore_url, unsigned index, GuestMachine *machine) {
+int windows_snapshot_machine(HANDLE file, const char *restore_url, GuestMachine *machine) {
     if (restore_url && !strncmp(restore_url, "tcp://", 6)) {
         SnapshotPostCopySource *pc = calloc(1, sizeof(*pc));
         SnapshotSource src;
         int error = -LINUX_EIO;
         if (pc && win32_postcopy_connect_tcp(restore_url, &src, pc, NULL, 0) == 0) {
-            SnapshotSessionSource *sess = calloc(1, sizeof(*sess));
-            int grouped = sess ? snapshot_session_read_source(&src, sess) : -LINUX_ENOMEM;
-            uint64_t offset = 0, msize = src.size;
-            if (grouped == 1 && index < sess->session.members) {
-                offset = sess->member_span[index].offset;
-                msize = sess->member_span[index].size;
-            }
-            if (grouped >= 0 && (!grouped || index < sess->session.members)) {
-                size_t probe = msize < 512 ? (size_t)msize : 512;
-                unsigned char buf[512];
-                if (probe >= 32 && src.read(src.context, offset, probe, buf) == 0)
-                    error = kernel_snapshot_machine(buf, probe, machine);
-            }
-            snapshot_session_source_release(sess);
-            free(sess);
+            error = kernel_snapshot_source_machine(&src, machine);
             snapshot_postcopy_client_destroy(pc);
         }
         free(pc);
@@ -597,39 +579,16 @@ int windows_snapshot_machine(HANDLE file, const char *restore_url, unsigned inde
         int allow_http = strncmp(restore_url, "http://", 7) == 0;
         int error = -LINUX_EIO;
         if (hsrc && snapshot_source_http_init(&src, hsrc, NULL, restore_url, allow_http) == 0) {
-            SnapshotSessionSource *sess = calloc(1, sizeof(*sess));
-            int grouped = sess ? snapshot_session_read_source(&src, sess) : -LINUX_ENOMEM;
-            uint64_t offset = 0;
-            uint64_t msize = src.size;
-            if (grouped == 1 && index < sess->session.members) {
-                offset = sess->member_span[index].offset;
-                msize = sess->member_span[index].size;
-            }
-            if (grouped >= 0 && (!grouped || index < sess->session.members)) {
-                size_t probe = msize < 512 ? (size_t)msize : 512;
-                unsigned char buf[512];
-                if (probe >= 32 && src.read(src.context, offset, probe, buf) == 0)
-                    error = kernel_snapshot_machine(buf, probe, machine);
-            }
-            snapshot_session_source_release(sess);
-            free(sess);
+            error = kernel_snapshot_source_machine(&src, machine);
             snapshot_source_http_destroy(hsrc);
         }
         free(hsrc);
         return error;
     }
-    const void *data;
-    size_t size;
-    if (windows_snapshot_open_file(file, &data, &size)) return -LINUX_EIO;
-    SnapshotSession session;
-    int grouped = snapshot_session_read(data, size, &session);
-    int error = -LINUX_EINVAL;
-    if (grouped >= 0 && (!grouped || index < session.members)) {
-        SnapshotReader image = grouped ? session.member[index].image : (SnapshotReader){.data = data, .size = size};
-        error = kernel_snapshot_machine(image.data + image.position, image.size - image.position, machine);
-    }
-    UnmapViewOfFile(data);
-    return error;
+    Win32SnapshotFileSource backing;
+    SnapshotSource source;
+    if (win32_snapshot_source_file_init(&source, &backing, file) < 0) return -LINUX_EIO;
+    return kernel_snapshot_source_machine(&source, machine);
 }
 
 const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url, int restore_lazy,
@@ -756,7 +715,7 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
             .open_base_source = snapshot_http_open_base_source,
             .extra_section = win32_extra_section_cb,
             .extra_section_ctx = &dev_inbox,
-            .lazy = lazy, .prefault_threads = !restore_url, .source_base = m_offset};
+            .lazy = lazy, .prefault_threads = !restore_url};
         int error = 0;
         if (grouped && index) {
             KernelProcessTable *table = kernel_process_table(process->process);
@@ -807,13 +766,15 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
     int opened = windows_snapshot_open_file(file, &data, &size);
     CloseHandle(file);
     if (opened) return "cannot read the snapshot";
-    SnapshotSession session;
-    int grouped = snapshot_session_read(data, size, &session);
-    if (grouped < 0 || (grouped && (!windows_checkpoint || index >= session.members))) {
+    SnapshotSessionSource *session = calloc(1, sizeof(*session));
+    int grouped = session ? snapshot_session_read(data, size, session) : -LINUX_ENOMEM;
+    if (grouped < 0 || (grouped && (!windows_checkpoint || index >= session->session.members))) {
+        snapshot_session_source_release(session);
+        free(session);
         UnmapViewOfFile(data);
         return "invalid session snapshot or unsupported snapshot format";
     }
-    SnapshotReader member_image = grouped ? session.member[index].image : (SnapshotReader){.data = data, .size = size};
+    SnapshotReader member_image = grouped ? session->session.member[index].image : (SnapshotReader){.data = data, .size = size};
     KernelSnapshotDeviceInbox dev_inbox;
     kernel_snapshot_device_inbox_init(&dev_inbox);
     KernelSnapshotRestore restore = {
@@ -821,18 +782,20 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
         .epolls = windows_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
         .translator = translator, .host_kinds = windows_file_snapshot_kinds,
         .host_kind_count = sizeof(windows_file_snapshot_kinds) / sizeof(windows_file_snapshot_kinds[0]),
-        .remap = remap, .thread = thread, .session = grouped ? &session : NULL,
+        .remap = remap, .thread = thread, .session = grouped ? &session->session : NULL,
         .share_file = grouped ? share_description : NULL,
         .host = grouped ? windows_checkpoint : NULL,
         .process_host = GetCurrentProcessId(),
         .open_base_source = snapshot_http_open_base_source,
         .extra_section = win32_extra_section_cb,
         .extra_section_ctx = &dev_inbox,
-        .required_pid = grouped ? (int32_t)session.member[index].pid : 0};
+        .required_pid = grouped ? (int32_t)session->member_span[index].pid : 0};
     if (grouped && index) {
         KernelProcessTable *table = kernel_process_table(process->process);
         if (!table || kernel_ptable_set_host(table, restore.required_pid, restore.process_host, 0)) {
             kernel_snapshot_device_inbox_destroy(&dev_inbox);
+            snapshot_session_source_release(session);
+            free(session);
             UnmapViewOfFile(data);
             return "cannot bind the session member to its worker";
         }
@@ -849,6 +812,8 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
         *isa = restore.isa;
     }
     kernel_snapshot_restore_release(&restore);
+    snapshot_session_source_release(session);
+    free(session);
     UnmapViewOfFile(data);
     if (error) {
         snprintf(message, capacity, "cannot restore the snapshot: %s", restore.message);

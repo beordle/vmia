@@ -2,6 +2,7 @@
 import hashlib
 import io
 from pathlib import Path
+import random
 import struct
 import sys
 import tempfile
@@ -16,7 +17,7 @@ def test_wire(work):
     owner = handoff.token()
     source = work / "cut.snap"
     prior = fixture(b"A" * PAGE)
-    # Change metadata but preserve the stored run in the nested cold stream.
+    # Change metadata but preserve the stored group in the pool.
     current = prior.replace(struct.pack("<HI", 62, PAGE), struct.pack("<HI", 183, PAGE))
     check(current != prior)
     source.write_bytes(current)
@@ -71,8 +72,7 @@ def test_wire(work):
     # An unchanged stored run between two changed runs should survive a
     # shifted start without matching the original offset or decoding LZ4.
     def mixed(a, b):
-        header = struct.pack("<8sII", b"VMIASNAP", 2, 0)
-        return header + record(4, a) + record(22, b"stored" * 100) + record(4, b) + record(0, b"")
+        return HEADER + record(4, a) + record(4, b"stored" * 100, PACKED) + record(4, b) + record(0, b"")
 
     base = mixed(b"X" * PAGE, b"Y" * PAGE)
     updated = mixed(b"Z" * (2 * PAGE), b"W" * PAGE)
@@ -84,7 +84,51 @@ def test_wire(work):
     wire.seek(0)
     handoff.receive(wire, work / "mixed", io.BytesIO(base))
     check((work / "mixed").read_bytes() == updated)
+    test_groups(work, owner)
     print("PASS full and incremental transfers, cache eviction and rejection of changed inputs")
+
+
+def test_groups(work, owner):
+    """Groups are found wherever they are in the pool, compressed ones whole, others page by page."""
+    size = 16 * PAGE
+    noise = [random.Random(n).randbytes(size) for n in range(6)]  # stored as they are
+    packed = [random.Random(-n).randbytes(9000) for n in range(1, 5)]  # as if LZ4 had made them
+
+    def cut(name, *groups):
+        path = work / name
+        path.write_bytes(HEADER + record(1, struct.pack("<HI", 62, PAGE)) + pool(size, *groups) + record(0, b""))
+        return path
+
+    def moved(old, new):
+        with old.open("rb") as base:
+            wire = io.BytesIO()
+            sent = handoff.transmit(new, wire, owner, indexed=handoff.index_runs(base))
+            wire.seek(0)
+            target = work / (new.name + ".back")
+            check(handoff.receive(wire, target, base) == (owner, handoff.digest(new), sent))
+            check(target.read_bytes() == new.read_bytes() and not wire.read())
+            return sent
+
+    old = cut("groups", noise[0], (2, packed[0]), noise[1], (3, 0), (2, packed[1]), noise[2], noise[3])
+    framing = 400  # the header, the index and the spans
+    check(moved(old, old) < framing)
+    # A new group first, so that all others have another number and offset, and one gone from the middle.
+    check(moved(old, cut("moved", (2, packed[2]), noise[0], (2, packed[0]), (3, 1), noise[2], noise[3]))
+          < len(packed[2]) + framing)
+    # A page changed in the first group, after a new one and in a group that follows such a group.
+    def dirty(data, page):
+        return data[:page * PAGE] + bytes(PAGE) + data[(page + 1) * PAGE:]
+    check(moved(old, cut("dirty", dirty(noise[0], 0), (2, packed[0]), noise[1], (3, 0), (2, packed[1]),
+                         dirty(noise[2], 15), dirty(noise[3], 7))) < 3 * PAGE + framing)
+    # A changed compressed group is sent whole. A group of the last cut may be named more than once.
+    check(9000 < moved(old, cut("again", noise[0], (2, packed[3]), noise[1], noise[0])) < 9000 + framing)
+    # No more is taken from the base than all of it, which is what a receiver allows.
+    once = cut("once", noise[0])
+    check(moved(once, cut("twice", noise[0], noise[0], noise[0])) > 2 * size)
+    # A damaged index leaves the rest literal.
+    broken = once.read_bytes().replace(struct.pack("<II", size, 1), struct.pack("<II", size, 1 << 29))
+    (work / "broken").write_bytes(broken)
+    check(moved(old, work / "broken") == len(broken))
 
 
 def test_large(work):
@@ -95,7 +139,7 @@ def test_large(work):
     dirty = body[:PAGE] + b"B" * PAGE + body[2*PAGE:]
     with old.open("wb") as a, new.open("wb") as b:
         for f in (a, b):
-            f.write(struct.pack("<8sII", b"VMIASNAP", 2, 0))
+            f.write(HEADER)
         for n in range(1024):
             addr = struct.pack("<Q", n * run)
             a.write(record(4, addr + body))
@@ -139,16 +183,31 @@ class Stored:
     compress = staticmethod(bytes)
 
 
-def record(kind, body):
-    return struct.pack("<IIQ", kind, 1, len(body)) + body
+HEADER = struct.pack("<8sII", b"VMIASNAP", 3, 0)
+PACKED = 1 << 8
+
+
+def record(kind, body, flags=0):
+    return struct.pack("<IIQ", kind, 1 | flags, len(body)) + body
+
+
+def pool(size, *groups):
+    """A pool of groups: bytes stored as they are, or (codec, stored), or (3, the same one's number)."""
+    words, stored = b"", b""
+    for group in groups:
+        codec, data = (0, group) if isinstance(group, bytes) else group
+        if codec == 3:
+            words += struct.pack("<I", 3 << 30 | data)
+        else:
+            words += struct.pack("<I", codec << 30 | len(data))
+            stored += data
+    return record(35, struct.pack("<II", size, len(groups)) + words + stored)
 
 
 def fixture(raw):
-    header = struct.pack("<8sII", b"VMIASNAP", 2, 0)
     end = record(0, b"")
-    cold = header + record(4, bytes(8) + raw)
-    member = header + record(1, struct.pack("<HI", 62, PAGE)) + record(27, cold) + end
-    return header + record(16, struct.pack("<I", 1) + member) + end
+    member = HEADER + record(1, struct.pack("<HI", 62, PAGE)) + end
+    return HEADER + record(16, struct.pack("<I", 1) + member) + pool(len(raw), raw, (3, 0)) + end
 
 
 def test(pack):
@@ -157,12 +216,12 @@ def test(pack):
     old, new = b"A" * PAGE, b"B" * PAGE
     check(old not in index and new not in index)
     prior = fixture(image + old)
-    current = fixture(image + old + new)
+    current = fixture(image + old + 2 * new)
     for base, extra in ((b"", 0), (prior, PAGE)):
         wire, stats, _ = encode(current, pack, index, Stored, base)
         check(stats["pack_bytes"] == PAGE and stats.get("prior_bytes", 0) == extra)
-        check(stats["mixed_payload"] == stats["cold_payload"] == 3 * PAGE)
-        check(stats["residual_payload"] == 2 * PAGE - extra)
+        check(stats["mixed_payload"] == stats["cold_payload"] == 4 * PAGE)
+        check(stats["residual_payload"] == 3 * PAGE - extra)
         check(len(wire) == stats["metadata"] + stats["framing"] + stats["residual_payload"] < len(current))
         check(reconstruct(wire, pack, Stored, base) == current)
         for data, root, previous in ((wire, pack + b"x", base), (wire, pack, current),

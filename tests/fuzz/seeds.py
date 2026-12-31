@@ -17,7 +17,7 @@ Writes OUT_DIR/HARNESS/NAME for each harness (tests/fuzz/run.sh builds MAKE_SNAP
   fuzz_http                responses as servers send them: Content-Length, chunked with a trailer,
                            100 Continue first, a 206 with its Content-Range, a redirection, a CONNECT
   fuzz_snapshot_restore,   the snapshots core's writer takes of the restore harness's world
-  fuzz_snapshot_inventory  (tests/fuzz/make_snapshots.c): raw pages, LZ4 pages, a session of two
+  fuzz_snapshot_inventory  (tests/fuzz/make_snapshots.c): as it is, with nothing packed, a session of two
   fuzz_lz4                 blocks of snapshot_lz4_compress's format, written by this script
   fuzz_ir_share            files of the IR JIT's kept translations (arch/ir/ir_jit_share_file.h),
                            written by this script: three blobs with their table, index and tail,

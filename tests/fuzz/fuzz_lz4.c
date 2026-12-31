@@ -1,13 +1,13 @@
-// The LZ4 blocks of a snapshot's compressed pages (SNAPSHOT_PAGES_COMPRESSED, core/snapshot/lazy.c's
-// snapshot_lz4_decompress): a restore, eager or lazy, decodes them from the snapshot into a buffer
-// of the length the section says (at most 4 GiB; a multiple of the page size).
+// The LZ4 blocks of a snapshot (core/snapshot/codec.c's snapshot_lz4_decompress): a restore, eager or
+// lazy, decodes the groups of its memory (SNAPSHOT_POOL) and its packed sections (SNAPSHOT_PACKED)
+// into a buffer of the length the snapshot says.
 //
-// The input: two bytes of the output's length, in 4 KiB pages (1 to 64, as the writer's 64 KiB runs),
-// then the block. Decoded into a buffer of exactly that length; what decodes is compressed again and
-// must decode to the same bytes.
+// The input: two bytes of the output's length, in 4 KiB pages (1 to 64; a worker's group is 16), then
+// the block. Decoded into a buffer of exactly that length; what decodes is compressed again and must
+// decode to the same bytes.
 
 #include "fuzz.h"
-#include "core/snapshot/lazy.h"
+#include "core/snapshot/codec.h"
 
 #include <string.h>
 

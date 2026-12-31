@@ -1,5 +1,5 @@
 // A guest snapshotted by vmia.wasm where it prints "ready", and restored in another vmia.wasm, at once
-// and lazily (--lazy): what the restored guest prints must be what the same program printed natively
+// and lazily (--lazy), from memory and from a source that answers later: what the restored guest prints must be what the same program printed natively
 // after its "ready" line (refactor/11-snapshot.md). tests/wasm/run.sh runs it (check V).
 //
 //   node tests/wasm/snapshot_ready.mjs VMIA_WASM PACK WANT PROGRAM [ARG...]
@@ -40,19 +40,27 @@ const status = await vm.run(['run', 'root', ...program], {
 assert.ok(snapshot && snapshot.length > 4096, `no snapshot at "ready" (status ${status}): ${out}${errors}`);
 assert.equal(out, 'ready\n', 'the guest printed more than "ready" before its snapshot');
 
-for (const lazy of [false, true]) {
+// `later`: from a source that answers later, a page of any site without SharedArrayBuffer (snapshotSourceAsync).
+for (const [lazy, later] of [[false, false], [true, false], [false, true], [true, true]]) {
   let output = '', stderr = '';
   const r = await Vmia.load(wasm, {
     stdout: b => { output += decoder.decode(b, {stream: true}); },
     stderr: b => { stderr += decoder.decode(b, {stream: true}); },
   });
   r.image('root', pack);
-  r.snapshotSource(snapshot.length, (offset, length, into) => {
-    into.set(snapshot.subarray(Number(offset), Number(offset) + length));
-    return 0;
-  });
+  if (later) {
+    r.snapshotSourceAsync(snapshot.length, async (offset, length) => {
+      await new Promise(done => setTimeout(done, 1));
+      return snapshot.slice(offset, offset + length);
+    }, {headBytes: 16384});
+  } else {
+    r.snapshotSource(snapshot.length, (offset, length, into) => {
+      into.set(snapshot.subarray(Number(offset), Number(offset) + length));
+      return 0;
+    });
+  }
   const result = await r.run(['restore', ...(lazy ? ['--lazy'] : []), '--root', 'root', 'mem://snap']);
-  const how = lazy ? 'restored lazily' : 'restored';
+  const how = `restored${lazy ? ' lazily' : ''}${later ? ' from a source that answers later' : ''}`;
   assert.equal(result, 0, `${how}: status ${result}\n${output}${stderr}`);
   assert.equal(output, after, `${how}: not what the native run printed after "ready"\n${stderr}`);
   console.log(`wasm: ${program.join(' ')}: ${how}, as natively (snapshot ${snapshot.length} bytes)`);

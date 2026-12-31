@@ -2704,13 +2704,20 @@ export class Vmia {
     return true;
   }
 
-  async #ensureAsyncRange(off, len) {
-    const s = this.#asyncSnapshot;
+  async #ensureAsyncRange(off, len, s = this.#asyncSnapshot) {
     if (!len || off >= s.size) return;
     const end = Math.min(s.size, off + len);
     const firstBlk = Math.floor(off / s.blockSize);
     const lastBlk = Math.floor((end - 1) / s.blockSize);
     await this.#fetchAsyncSourceBlocks(s, firstBlk, lastBlk);
+  }
+
+  // What opening a snapshot's memory reads (core/snapshot/pool.h): how large its groups are, at `pos` of `s`.
+  async #primePool(s, pos) {
+    const head = new Uint8Array(8);
+    await this.#ensureAsyncRange(pos, head.length, s);
+    if (this.#readAsyncSourceCached(s, pos, head.length, head))
+      await this.#ensureAsyncRange(pos + head.length, new DataView(head.buffer).getUint32(4, true) * 4, s);
   }
 
   async #primeAsyncSections(base, limit) {
@@ -2725,50 +2732,28 @@ export class Vmia {
       pos += 16;
       if (pos + length > limit) break;
       if (type === 0) break; // SNAPSHOT_END
-      if (type === 5 || type === 22) {
-        // SNAPSHOT_PAGES / SNAPSHOT_PAGES_COMPRESSED: prime only the 16-byte page header, skip cold payload.
-        await this.#ensureAsyncRange(pos, Math.min(length, 16));
+      if (type === 35) { // SNAPSHOT_POOL: the memory itself comes when it is used
+        await this.#primePool(this.#asyncSnapshot, pos);
       } else if (type === 23) {
-        // SNAPSHOT_BASE_REF: prime record and pre-open async base sources via onBaseSourceOpen if needed.
+        // SNAPSHOT_BASE_REF: open the base when it is not there yet, and have what opening its memory reads.
         await this.#ensureAsyncRange(pos, length);
-        if (this.#baseOpener && length >= 12) {
-          const rec = new Uint8Array(length);
-          this.#readAsyncSourceCached(this.#asyncSnapshot, pos, length, rec);
-          const rv = new DataView(rec.buffer);
-          const urlLen = rv.getUint32(4, true);
-          if (8 + urlLen + 4 <= length) {
-            const url = new TextDecoder().decode(rec.subarray(8, 8 + urlLen));
-            const etagLen = rv.getUint32(8 + urlLen, true);
-            const etag = (8 + urlLen + 4 + etagLen <= length)
-              ? new TextDecoder().decode(rec.subarray(8 + urlLen + 4, 8 + urlLen + 4 + etagLen)) : '';
-            if (!this.#baseSources.has(url)) {
-              const opened = await this.#baseOpener(url, etag);
-              this.#registerOpenedBase(url, etag, opened);
-            }
-          }
-        }
+        const record = new Uint8Array(length), fields = new DataView(record.buffer);
+        this.#readAsyncSourceCached(this.#asyncSnapshot, pos, length, record);
+        let at = 4; // after the base's number
+        const string = () => {
+          const size = Math.min(fields.getUint32(at, true), length - at - 4);
+          at += 4 + size;
+          return new TextDecoder().decode(record.subarray(at - size, at));
+        };
+        const url = string(), etag = string();
+        if (!this.#baseSources.has(url) && this.#baseOpener)
+          this.#registerOpenedBase(url, etag, await this.#baseOpener(url, etag));
+        const base = this.#baseSources.get(url)?.asyncSource;
+        if (base) await this.#primePool(base, Number(fields.getBigUint64(at, true)));
       } else if (type === 16) {
-        // SNAPSHOT_SESSION_MEMBER: prime member prefix + scan nested VMIASNAP headers.
-        await this.#ensureAsyncRange(pos, Math.min(length, 64));
-        const probe = new Uint8Array(Math.min(length, 64));
-        this.#readAsyncSourceCached(this.#asyncSnapshot, pos, probe.length, probe);
-        // Locate nested "VMIASNAP" magic inside the member record if present.
-        let nested = -1;
-        for (let i = 0; i + 8 <= probe.length; ++i) {
-          if (probe[i] === 0x56 && probe[i + 1] === 0x4d && probe[i + 2] === 0x49 && probe[i + 3] === 0x41 &&
-              probe[i + 4] === 0x53 && probe[i + 5] === 0x4e && probe[i + 6] === 0x41 && probe[i + 7] === 0x50) {
-            nested = i;
-            break;
-          }
-        }
-        if (nested >= 0) {
-          // Prime the member's eager head buffer (kernel_snapshot_restore_source reads up to
-          // head_cap = 256 KiB at offset 0 of each member) before walking its sections.
-          await this.#ensureAsyncRange(pos + nested, Math.min(length - nested, this.#asyncSnapshot.headBytes));
-          await this.#primeAsyncSections(pos + nested, pos + length);
-        } else {
-          await this.#ensureAsyncRange(pos, length);
-        }
+        // SNAPSHOT_SESSION_MEMBER: the process's number and its snapshot, whose first bytes the module reads at once.
+        await this.#ensureAsyncRange(pos + 4, Math.min(length - 4, this.#asyncSnapshot.headBytes));
+        await this.#primeAsyncSections(pos + 4, pos + length);
       } else {
         await this.#ensureAsyncRange(pos, length);
       }
@@ -2776,9 +2761,11 @@ export class Vmia {
     }
   }
 
-  async #primeAsyncSnapshot() {
+  // What a restore reads before the guest runs. `lazy`: the memory comes when it is used; otherwise all of it is that.
+  async #primeAsyncSnapshot(lazy) {
     const s = this.#asyncSnapshot;
     if (!s || !s.size) return;
+    if (!lazy) await this.#ensureAsyncRange(0, s.size);
     await this.#ensureAsyncRange(0, s.headBytes);
     await this.#primeAsyncSections(0, s.size);
   }
@@ -2918,35 +2905,6 @@ export class Vmia {
       return false;
     }
     return true;
-  }
-
-  // Streams each live process's VMIASNAP image one at a time directly to `onMemberChunk(idx, pid, chunk)`
-  // with zero member-buffer accumulation in wasm32 linear memory. Returns the array of PIDs, or null on error.
-  snapshotMembersStream(onMemberChunk) {
-    this.#snapshotError = '';
-    if (!this.#exports.vmia_snapshot_members_begin) {
-      this.#snapshotError = 'vmia_snapshot_members_begin not exported';
-      return null;
-    }
-    const n = this.#exports.vmia_snapshot_members_begin() | 0;
-    if (n <= 0) {
-      this.#snapshotError = this.#takeSnapshotError() || `snapshot begin failed (${n})`;
-      return null;
-    }
-    const pids = [];
-    for (let i = 0; i < n; i++) {
-      const pid = this.#exports.vmia_snapshot_member_pid(i) >>> 0;
-      pids.push(pid);
-      this.#snapshotEmit = chunk => onMemberChunk(i, pid, chunk);
-      let err = 0;
-      try { err = this.#exports.vmia_snapshot_member_stream(i) | 0; }
-      finally { this.#snapshotEmit = null; }
-      if (err !== 0) {
-        this.#snapshotError = this.#takeSnapshotError() || `member ${i} failed (${err})`;
-        return null;
-      }
-    }
-    return pids;
   }
 
   // `incremental`: what a lazy restore has not loaded yet is named in the snapshot by the address its source

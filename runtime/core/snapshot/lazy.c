@@ -2,8 +2,7 @@
 
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
-#include "core/util/sha256.h"
-#include "core/util/zstd_decompress.h"
+#include "core/snapshot/pool.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +41,36 @@ void snapshot_source_sub_init(SnapshotSource *source, SnapshotSubSource *backing
     source->size = size;
     source->read = sub_source_read;
     source->context = backing;
+}
+
+static int window_source_read(void *context, uint64_t offset, size_t length, void *out) {
+    SnapshotWindowSource *w = context;
+    if (offset > w->backing->size || length > w->backing->size - offset) return -LINUX_EINVAL;
+    if (offset < w->start || offset > w->end || length > w->end - offset) {
+        size_t size = w->bytes ? w->more : w->capacity;
+        if (length <= w->capacity && !w->bytes) w->bytes = malloc(w->capacity);
+        if (length > w->capacity || !w->bytes) return w->backing->read(w->backing->context, offset, length, out);
+        if (size < length) size = length;
+        if (size > w->backing->size - offset) size = (size_t)(w->backing->size - offset);
+        w->start = w->end = 0;
+        int error = w->backing->read(w->backing->context, offset, size, w->bytes);
+        if (error) return error;
+        w->start = offset;
+        w->end = offset + size;
+    }
+    if (length) memcpy(out, w->bytes + (offset - w->start), length);
+    return 0;
+}
+
+void snapshot_source_window_init(SnapshotSource *source, SnapshotWindowSource *window,
+                                 const SnapshotSource *backing, size_t capacity, size_t more) {
+    *window = (SnapshotWindowSource){.backing = backing, .capacity = capacity, .more = more < capacity ? more : capacity};
+    *source = (SnapshotSource){.size = backing->size, .read = window_source_read, .context = window};
+}
+
+void snapshot_source_window_destroy(SnapshotWindowSource *window) {
+    free(window->bytes);
+    window->bytes = NULL;
 }
 
 // ---- Locking helpers ----------------------------------------------------------------------------
@@ -114,6 +143,7 @@ void snapshot_lazy_init(SnapshotLazy *lazy, const GuestMemory *memory,
 
 static void base_release(SnapshotLazyBaseSource *base) {
     if (atomic_fetch_sub_explicit(&base->references, 1, memory_order_acq_rel) != 1) return;
+    snapshot_pool_release(base->pool);
     if (base->close) base->close(base->handle);
     free(base->url);
     free(base->etag);
@@ -135,6 +165,9 @@ void snapshot_lazy_destroy(SnapshotLazy *lazy) {
         lazy->bases[i] = NULL;
     }
     lazy->base_count = 0;
+    snapshot_pool_release(lazy->pool);
+    lazy->pool = NULL;
+    lazy->source = NULL;
     atomic_store_explicit(&lazy->missing_count, 0, memory_order_release);
 }
 
@@ -164,47 +197,57 @@ int snapshot_lazy_set_primary_ref(SnapshotLazy *lazy, const char *url, const cha
     return 0;
 }
 
-static int add_base(SnapshotLazy *lazy, const char *url, const char *etag, const SnapshotSource *source, void *handle,
-                    void (*close)(void *handle), int local) {
-    if (!lazy || !url || !*url || !source || !source->read) return -LINUX_EINVAL;
-    lazy_lock(lazy);
-    for (unsigned i = 0; i < lazy->base_count; ++i) {
-        if (!strcmp(lazy->bases[i]->url, url) && (!etag || !*etag || !strcmp(lazy->bases[i]->etag, etag))) {
-            lazy_unlock(lazy);
-            if (close) close(handle);
-            return (int)(i + 1);
-        }
-    }
-    if (lazy->base_count >= SNAPSHOT_LAZY_MAX_BASES) {
-        lazy_unlock(lazy);
-        return -LINUX_ENOSPC;
-    }
-    char *u = dup_str(url);
-    char *e = etag ? dup_str(etag) : dup_str("");
-    SnapshotLazyBaseSource *base = malloc(sizeof(*base));
-    if (!u || !e || !base) {
-        free(u);
-        free(e);
-        free(base);
-        lazy_unlock(lazy);
-        return -LINUX_ENOMEM;
-    }
-    *base = (SnapshotLazyBaseSource){
-        .url = u, .etag = e, .source = *source, .handle = handle, .close = close, .local = local != 0};
-    atomic_init(&base->references, 1);
-    unsigned idx = lazy->base_count++;
-    lazy->bases[idx] = base;
-    lazy_unlock(lazy);
-    return (int)(idx + 1);
+void snapshot_lazy_set_pool(SnapshotLazy *lazy, SnapshotPoolReader *pool) {
+    snapshot_pool_retain(pool);
+    snapshot_pool_release(lazy->pool);
+    lazy->pool = pool;
+    lazy->source = snapshot_pool_source(pool);
 }
 
-int snapshot_lazy_add_base(SnapshotLazy *lazy, const char *url, const char *etag,
-                           const SnapshotSource *source, void *handle, void (*close)(void *handle)) {
-    return add_base(lazy, url, etag, source, handle, close, 0);
+// The index of `*add`, whose strings are the caller's, or of the same source added before.
+static int add_base(SnapshotLazy *lazy, const SnapshotLazyBaseSource *add) {
+    lazy_lock(lazy);
+    int index = 0;
+    for (unsigned i = 0; i < lazy->base_count && !index; ++i)
+        if (!strcmp(lazy->bases[i]->url, add->url) && (!*add->etag || !strcmp(lazy->bases[i]->etag, add->etag)))
+            index = (int)i + 1;
+    SnapshotLazyBaseSource *base = NULL;
+    if (!index && lazy->base_count == SNAPSHOT_LAZY_MAX_BASES) index = -LINUX_ENOSPC;
+    if (!index) {
+        base = malloc(sizeof(*base));
+        char *url = dup_str(add->url), *etag = dup_str(add->etag);
+        if (base && url && etag) {
+            *base = *add;
+            base->url = url;
+            base->etag = etag;
+            atomic_init(&base->references, 1);
+            lazy->bases[lazy->base_count++] = base;
+            index = (int)lazy->base_count;
+        } else {
+            free(base);
+            free(url);
+            free(etag);
+            base = NULL;
+            index = -LINUX_ENOMEM;
+        }
+    }
+    lazy_unlock(lazy);
+    if (!base) { // not kept
+        snapshot_pool_release(add->pool);
+        if (add->close) add->close(add->handle);
+    }
+    return index;
+}
+
+int snapshot_lazy_add_base(SnapshotLazy *lazy, const char *url, const char *etag, SnapshotPoolReader *pool,
+                           void *handle, void (*close)(void *handle)) {
+    return add_base(lazy, &(SnapshotLazyBaseSource){.url = (char *)url, .etag = (char *)(etag ? etag : ""),
+                                                    .source = *snapshot_pool_source(pool), .pool = pool,
+                                                    .handle = handle, .close = close});
 }
 
 int snapshot_lazy_add_local(SnapshotLazy *lazy, const char *name, const SnapshotSource *source) {
-    return add_base(lazy, name, "", source, NULL, NULL, 1);
+    return add_base(lazy, &(SnapshotLazyBaseSource){.url = (char *)name, .etag = "", .source = *source});
 }
 
 static const SnapshotSource *lazy_chunk_source(const SnapshotLazy *lazy, uint8_t source_index) {
@@ -212,19 +255,6 @@ static const SnapshotSource *lazy_chunk_source(const SnapshotLazy *lazy, uint8_t
     unsigned idx = (unsigned)source_index - 1u;
     if (idx < lazy->base_count) return &lazy->bases[idx]->source;
     return NULL;
-}
-
-static void lazy_source_ref(const SnapshotLazy *lazy, uint8_t source_index,
-                            const char **url, const char **etag) {
-    *url = NULL;
-    *etag = NULL;
-    if (source_index == 0) {
-        *url = lazy->primary_url;
-        *etag = lazy->primary_etag ? lazy->primary_etag : "";
-    } else if ((unsigned)(source_index - 1u) < lazy->base_count) {
-        *url = lazy->bases[source_index - 1u]->url;
-        *etag = lazy->bases[source_index - 1u]->etag;
-    }
 }
 
 static size_t lower_bound_chunk(const SnapshotLazy *lazy, uint64_t address);
@@ -256,8 +286,12 @@ int snapshot_lazy_missing(SnapshotLazy *lazy, SnapshotLazyMissing **missing, siz
         }
         SnapshotLazyMissing *m = &list[(*count)++];
         *m = (SnapshotLazyMissing){.chunk = *c, .source = *source};
-        m->local = c->source_index && lazy->bases[c->source_index - 1u]->local;
-        if (!m->local) lazy_source_ref(lazy, c->source_index, &m->url, &m->etag);
+        const SnapshotLazyBaseSource *base = c->source_index ? lazy->bases[c->source_index - 1u] : NULL;
+        m->pool = base ? base->pool : lazy->pool;
+        if (m->pool) {
+            m->url = base ? base->url : lazy->primary_url;
+            m->etag = base ? base->etag : lazy->primary_etag;
+        }
     }
     lazy_unlock(lazy);
     if (error) free(list), list = NULL, *count = 0;
@@ -318,72 +352,30 @@ static int insert_chunk_locked(SnapshotLazy *lazy, const SnapshotLazyChunk *chun
 }
 
 int snapshot_lazy_add_from(SnapshotLazy *lazy, uint8_t source_index, uint64_t start, uint64_t length,
-                           uint64_t source_offset, uint64_t stored_length,
-                           uint8_t codec, int shared, const uint8_t sha256[32]) {
+                           uint64_t source_offset, int shared) {
     if (!lazy || !length) return -LINUX_EINVAL;
     const SnapshotSource *src = lazy_chunk_source(lazy, source_index);
     if (!src) return -LINUX_EINVAL;
-    if (codec != SNAPSHOT_LAZY_CODEC_RAW) {
-        if (!stored_length) return -LINUX_EINVAL;
-        if (codec != SNAPSHOT_LAZY_CODEC_LZ4 && codec != SNAPSHOT_LAZY_CODEC_ZSTD && (!lazy->ops || !lazy->ops->decompress)) return -LINUX_ENOTSUP;
-    } else if (stored_length != length) {
-        return -LINUX_EINVAL;
-    }
     if (start > UINT64_MAX - length) return -LINUX_EINVAL;
-    if (source_offset > src->size || stored_length > src->size - source_offset)
-        return -LINUX_EINVAL;
+    if (source_offset > src->size || length > src->size - source_offset) return -LINUX_EINVAL;
 
     size_t page = (lazy->memory && lazy->memory->page_size) ? lazy->memory->page_size : 4096u;
     if ((start % page) || (length % page)) return -LINUX_EINVAL;
 
     lazy_lock(lazy);
     int err = 0;
-    if (sha256 || codec != SNAPSHOT_LAZY_CODEC_RAW) {
-        // Verified or compressed chunks cannot be split because the digest/frame covers the whole chunk.
-        SnapshotLazyChunk c;
-        memset(&c, 0, sizeof(c));
-        c.start = start;
-        c.length = length;
-        c.source_offset = source_offset;
-        c.stored_length = stored_length;
-        c.codec = codec;
-        c.shared = shared ? 1 : 0;
-        c.source_index = source_index;
-        if (sha256) {
-            c.has_sha256 = 1;
-            memcpy(c.sha256, sha256, 32);
-        }
-        c.state = SNAPSHOT_CHUNK_MISSING;
-        err = insert_chunk_locked(lazy, &c);
-    } else {
-        uint64_t off = 0;
-        while (off < length) {
-            uint64_t piece = length - off;
-            if (piece > lazy->chunk_size) piece = lazy->chunk_size;
-            SnapshotLazyChunk c;
-            memset(&c, 0, sizeof(c));
-            c.start = start + off;
-            c.length = piece;
-            c.source_offset = source_offset + off;
-            c.stored_length = piece;
-            c.codec = codec;
-            c.shared = shared ? 1 : 0;
-            c.source_index = source_index;
-            c.has_sha256 = 0;
-            c.state = SNAPSHOT_CHUNK_MISSING;
-            err = insert_chunk_locked(lazy, &c);
-            if (err) break;
-            off += piece;
-        }
+    for (uint64_t off = 0, piece; off < length && !err; off += piece) {
+        piece = length - off < lazy->chunk_size ? length - off : lazy->chunk_size;
+        err = insert_chunk_locked(lazy, &(SnapshotLazyChunk){
+            .start = start + off, .length = piece, .source_offset = source_offset + off,
+            .shared = shared != 0, .state = SNAPSHOT_CHUNK_MISSING, .source_index = source_index});
     }
     lazy_unlock(lazy);
     return err;
 }
 
-int snapshot_lazy_add(SnapshotLazy *lazy, uint64_t start, uint64_t length,
-                      uint64_t source_offset, uint64_t stored_length,
-                      uint8_t codec, int shared, const uint8_t sha256[32]) {
-    return snapshot_lazy_add_from(lazy, 0, start, length, source_offset, stored_length, codec, shared, sha256);
+int snapshot_lazy_add(SnapshotLazy *lazy, uint64_t start, uint64_t length, uint64_t source_offset, int shared) {
+    return snapshot_lazy_add_from(lazy, 0, start, length, source_offset, shared);
 }
 
 static int fetch_and_fill_locked(SnapshotLazy *lazy, size_t idx, int reason, int report_fatal);
@@ -393,6 +385,36 @@ static int immutable_at(const GuestMemory *memory, uint64_t address) {
     size_t i = 0;
     return memory && mm_find_region(memory, address, &i) &&
            (guest_region_at(memory, i)->permissions & GUEST_IMAGE_COPY);
+}
+
+// Shared mappings (MAP_SHARED: e.g. libdispatch/logd firehose buffers, IOSurfaces) must be there before the restore
+// barrier opens, so that a later-faulting process cannot overwrite live writes made by an earlier process with stale
+// bytes. Of a file of a read-only root nobody writes them: where the host can serve that (lazy_images), they come when
+// they are read, as private memory does. All that has to be waited for is asked for at once.
+static int fill_shared_locked(SnapshotLazy *lazy) {
+    int waits = 0;
+    for (size_t i = 0; i < lazy->count; ++i) {
+        if (lazy->chunks[i].state != SNAPSHOT_CHUNK_MISSING || !lazy->chunks[i].shared ||
+            (lazy->ops->lazy_images && immutable_at(lazy->memory, lazy->chunks[i].start)))
+            continue;
+        int error = fetch_and_fill_locked(lazy, i, 1 /* FILL_REASON_READY */, 0);
+        if (error != -LINUX_EAGAIN || !lazy->ops->settles) {
+            if (error) return error;
+            continue;
+        }
+        waits = error;
+    }
+    return waits;
+}
+
+int snapshot_lazy_settle(SnapshotLazy *lazy) {
+    if (!lazy || !lazy->unsettled) return 0;
+    lazy_lock(lazy);
+    int error = fill_shared_locked(lazy);
+    if (!error) lazy->unsettled = 0;
+    lazy_unlock(lazy);
+    if (!error) maybe_notify_drained(lazy);
+    return error;
 }
 
 int snapshot_lazy_arm_all(SnapshotLazy *lazy) {
@@ -405,15 +427,10 @@ int snapshot_lazy_arm_all(SnapshotLazy *lazy) {
         err = lazy->ops->arm(lazy->host, c->start, (size_t)c->length, c->shared);
         if (err) break;
     }
-    // Shared mappings (MAP_SHARED: e.g. libdispatch/logd firehose buffers, IOSurfaces)
-    // must be hydrated eagerly before the restore barrier opens so a later-faulting
-    // process cannot overwrite live writes made by an earlier process with stale bytes.
-    // Of a file of a read-only root nobody writes them: where the host can serve that (lazy_images), they
-    // come when they are read, as private memory does.
-    for (size_t i = 0; !err && i < lazy->count; ++i) {
-        if (lazy->chunks[i].state == SNAPSHOT_CHUNK_MISSING && lazy->chunks[i].shared &&
-            !(lazy->ops->lazy_images && immutable_at(lazy->memory, lazy->chunks[i].start)))
-            err = fetch_and_fill_locked(lazy, i, 1 /* FILL_REASON_READY */, 0);
+    if (!err) err = fill_shared_locked(lazy);
+    if (err == -LINUX_EAGAIN && lazy->ops->settles) {
+        lazy->unsettled = 1;
+        err = 0;
     }
     if (!err) lazy->armed = 1;
     lazy_unlock(lazy);
@@ -458,7 +475,7 @@ enum {
 };
 
 // Fetches and installs chunk at `idx` (which MUST be in SNAPSHOT_CHUNK_MISSING state).
-// Drops `lazy_lock` during source->read + SHA-256 verification, re-acquires it before fill.
+// Drops `lazy_lock` during source->read, re-acquires it before fill.
 // Returns 0 on success (or if chunk was dropped concurrently), or negative Linux errno.
 static int fetch_and_fill_locked(SnapshotLazy *lazy, size_t idx, int reason, int report_fatal) {
     SnapshotLazyChunk snap = lazy->chunks[idx];
@@ -467,60 +484,27 @@ static int fetch_and_fill_locked(SnapshotLazy *lazy, size_t idx, int reason, int
     lazy_unlock(lazy);
 
     unsigned char *buf = malloc((size_t)snap.length);
-    unsigned char *raw = (snap.codec != SNAPSHOT_LAZY_CODEC_RAW) ? malloc((size_t)snap.stored_length) : NULL;
     int err = 0;
     int retries = 0;
     const char *why = "out of memory";
-    if (!buf || (snap.codec != SNAPSHOT_LAZY_CODEC_RAW && !raw)) {
+    if (!buf) {
         err = -LINUX_ENOMEM;
     } else {
         const SnapshotSource *chunk_src = lazy_chunk_source(lazy, snap.source_index);
-        if (!chunk_src || !chunk_src->read) {
-            err = -LINUX_EIO;
-            why = "missing base snapshot source";
-        } else for (int attempt = 0; attempt <= SNAPSHOT_LAZY_RETRIES; ++attempt) {
-            if (snap.codec == SNAPSHOT_LAZY_CODEC_RAW) {
-                err = chunk_src->read(chunk_src->context, snap.source_offset, (size_t)snap.stored_length, buf);
-            } else {
-                err = chunk_src->read(chunk_src->context, snap.source_offset, (size_t)snap.stored_length, raw);
-                if (!err) {
-                    if (snap.codec == SNAPSHOT_LAZY_CODEC_LZ4) {
-                        err = snapshot_lz4_decompress(raw, (size_t)snap.stored_length, buf, (size_t)snap.length);
-                        if (err) why = "decompression failed";
-                    } else if (snap.codec == SNAPSHOT_LAZY_CODEC_ZSTD) {
-                        err = snapshot_zstd_decompress(raw, (size_t)snap.stored_length, buf, (size_t)snap.length);
-                        if (err) why = "decompression failed";
-                    } else if (!lazy->ops || !lazy->ops->decompress) {
-                        err = -LINUX_ENOTSUP;
-                        why = "no decompressor";
-                    } else {
-                        err = lazy->ops->decompress(lazy->host, snap.codec, raw, (size_t)snap.stored_length,
-                                                    buf, (size_t)snap.length);
-                        if (err) why = "decompression failed";
-                    }
-                }
-            }
-            if (!err && snap.has_sha256) {
-                uint8_t digest[32];
-                sha256(buf, (size_t)snap.length, digest);
-                if (memcmp(digest, snap.sha256, 32) != 0) {
-                    err = -LINUX_EIO;
-                    why = "checksum mismatch";
-                }
-            } else if (err && strcmp(why, "decompression failed") != 0 && strcmp(why, "no decompressor") != 0) {
-                why = "source read failed";
-            }
+        why = "source read failed";
+        for (int attempt = 0; attempt <= SNAPSHOT_LAZY_RETRIES; ++attempt) {
+            err = chunk_src && chunk_src->read
+                      ? chunk_src->read(chunk_src->context, snap.source_offset, (size_t)snap.length, buf) : -LINUX_EINVAL;
             if (!err) break;
             if (err == -LINUX_EAGAIN || err == -LINUX_ESTALE || err == -LINUX_ENOTSUP || err == -LINUX_EINVAL) break;
             if (attempt < SNAPSHOT_LAZY_RETRIES) ++retries;
         }
     }
-    free(raw);
 
     lazy_lock(lazy);
     lazy->stats.source_reads += (uint64_t)(retries + (buf ? 1 : 0));
     lazy->stats.retries += (uint64_t)retries;
-    if (!err) lazy->stats.source_bytes += snap.stored_length;
+    if (!err) lazy->stats.source_bytes += snap.length;
 
     // Re-locate the chunk by address (the array may have been modified by drop/split while unlocked).
     size_t cur_idx = lower_bound_chunk(lazy, target_start);
@@ -595,6 +579,7 @@ static int fetch_and_fill_locked(SnapshotLazy *lazy, size_t idx, int reason, int
     else if (reason == FILL_REASON_PREFETCH) lazy->stats.prefetch_fills++;
     else lazy->stats.bg_fills++;
     update_missing_count(lazy, -1);
+    if (!atomic_load_explicit(&lazy->missing_count, memory_order_relaxed)) snapshot_pool_trim(lazy->pool);
     lazy_wake(lazy);
     return 0;
 }
@@ -651,15 +636,13 @@ int snapshot_lazy_fault(SnapshotLazy *lazy, uint64_t address) {
                 uint64_t gathered = 0;
                 for (size_t j = idx + 1; j < lazy->count && gathered < extra; ++j) {
                     const SnapshotLazyChunk *c = &lazy->chunks[j];
-                    if (c->state != SNAPSHOT_CHUNK_MISSING || c->codec != SNAPSHOT_LAZY_CODEC_RAW ||
-                        c->source_index != 0)
-                        break;
+                    if (c->state != SNAPSHOT_CHUNK_MISSING || c->source_index != 0) break;
                     if (gathered == 0) {
                         run_src_start = c->source_offset;
-                        run_src_end = c->source_offset + c->stored_length;
+                        run_src_end = c->source_offset + c->length;
                     } else {
                         if (c->source_offset != run_src_end) break;
-                        run_src_end += c->stored_length;
+                        run_src_end += c->length;
                     }
                     gathered += c->length;
                 }
@@ -718,53 +701,15 @@ int snapshot_lazy_prefetch(SnapshotLazy *lazy, const uint64_t *addresses, size_t
     return err;
 }
 
-int snapshot_lazy_fill_from_buffer(SnapshotLazy *lazy, const unsigned char *buf,
-                                   uint64_t buf_start, uint64_t buf_end,
-                                   uint64_t range_start, uint64_t range_end) {
-    if (!lazy || !buf || buf_end <= buf_start || range_end <= range_start || !snapshot_lazy_active(lazy))
-        return 0;
-    if (range_start < buf_start) range_start = buf_start;
-    if (range_end > buf_end) range_end = buf_end;
-    if (range_end <= range_start) return 0;
+// Populates every MISSING chunk whose bytes lie inside [start, end), which `buf` holds.
+static int fill_from_buffer(SnapshotLazy *lazy, const unsigned char *buf, uint64_t start, uint64_t end) {
     int filled = 0, err = 0;
     lazy_lock(lazy);
     for (size_t i = 0; i < lazy->count; ++i) {
         SnapshotLazyChunk *c = &lazy->chunks[i];
         if (c->state != SNAPSHOT_CHUNK_MISSING || c->source_index != 0) continue;
-        if (c->codec != SNAPSHOT_LAZY_CODEC_RAW && c->codec != SNAPSHOT_LAZY_CODEC_LZ4 &&
-            c->codec != SNAPSHOT_LAZY_CODEC_ZSTD && (!lazy->ops || !lazy->ops->decompress)) continue;
-        if (c->source_offset < range_start || c->source_offset >= range_end ||
-            c->stored_length > range_end - c->source_offset) continue;
-        const unsigned char *raw_payload = buf + (c->source_offset - buf_start);
-        unsigned char *decoded = NULL;
-        const unsigned char *payload = raw_payload;
-        if (c->codec != SNAPSHOT_LAZY_CODEC_RAW) {
-            decoded = malloc((size_t)c->length);
-            if (!decoded) continue;
-            int derr = (c->codec == SNAPSHOT_LAZY_CODEC_LZ4)
-                           ? snapshot_lz4_decompress(raw_payload, (size_t)c->stored_length, decoded, (size_t)c->length)
-                           : (c->codec == SNAPSHOT_LAZY_CODEC_ZSTD)
-                                 ? snapshot_zstd_decompress(raw_payload, (size_t)c->stored_length, decoded,
-                                                            (size_t)c->length)
-                                 : lazy->ops->decompress(lazy->host, c->codec, raw_payload, (size_t)c->stored_length,
-                                                         decoded, (size_t)c->length);
-            if (derr) {
-                free(decoded);
-                continue;
-            }
-            payload = decoded;
-        }
-        if (c->has_sha256) {
-            uint8_t digest[SHA256_DIGEST_BYTES];
-            Sha256 hash;
-            sha256_init(&hash);
-            sha256_update(&hash, payload, (size_t)c->length);
-            sha256_final(&hash, digest);
-            if (memcmp(digest, c->sha256, SHA256_DIGEST_BYTES) != 0) {
-                free(decoded);
-                continue;
-            }
-        }
+        if (c->source_offset < start || c->source_offset >= end || c->length > end - c->source_offset) continue;
+        const unsigned char *payload = buf + (c->source_offset - start);
         if (lazy->ops && lazy->ops->fill) {
             uint64_t cur_end = c->start + c->length;
             for (uint64_t at = c->start; at < cur_end;) {
@@ -785,7 +730,6 @@ int snapshot_lazy_fill_from_buffer(SnapshotLazy *lazy, const unsigned char *buf,
                 at = reg_end;
             }
         }
-        free(decoded);
         if (err < 0) break;
         c->state = SNAPSHOT_CHUNK_READY;
         lazy->stats.chunks_filled++;
@@ -797,14 +741,14 @@ int snapshot_lazy_fill_from_buffer(SnapshotLazy *lazy, const unsigned char *buf,
     return err < 0 ? err : filled;
 }
 
-int snapshot_lazy_prefetch_source_range(SnapshotLazy *lazy, uint64_t file_start, uint64_t file_end) {
-    if (!lazy || !lazy->source || !lazy->source->read || file_end <= file_start || !snapshot_lazy_active(lazy))
+int snapshot_lazy_prefetch_source_range(SnapshotLazy *lazy, uint64_t start, uint64_t end) {
+    if (!lazy || !lazy->source || !lazy->source->read || end <= start || !snapshot_lazy_active(lazy))
         return 0;
-    uint64_t span = file_end - file_start;
+    uint64_t span = end - start;
     if (span > (UINT64_C(16) << 20)) return 0; // cap single hot-bundle prefetch at 16 MiB
     unsigned char *buf = malloc((size_t)span);
     if (!buf) return -LINUX_ENOMEM;
-    int err = lazy->source->read(lazy->source->context, file_start, (size_t)span, buf);
+    int err = lazy->source->read(lazy->source->context, start, (size_t)span, buf);
     if (err < 0) {
         free(buf);
         return err;
@@ -813,7 +757,7 @@ int snapshot_lazy_prefetch_source_range(SnapshotLazy *lazy, uint64_t file_start,
     lazy->stats.source_reads++;
     lazy->stats.source_bytes += span;
     lazy_unlock(lazy);
-    int filled = snapshot_lazy_fill_from_buffer(lazy, buf, file_start, file_end, file_start, file_end);
+    int filled = fill_from_buffer(lazy, buf, start, end);
     free(buf);
     return filled;
 }
@@ -958,13 +902,6 @@ void snapshot_lazy_drop(SnapshotLazy *lazy, uint64_t start, uint64_t size) {
         uint64_t ov_start = start > c_start ? start : c_start;
         uint64_t ov_end = end < c_end ? end : c_end;
         int full_drop = (ov_start <= c_start && ov_end >= c_end);
-        // Compressed chunks cannot be byte-trimmed at uncompressed offsets: materialize first
-        // on partial drop so the surviving subrange keeps valid bytes.
-        if (!full_drop && c->codec != SNAPSHOT_LAZY_CODEC_RAW) {
-            (void)fetch_and_fill_locked(lazy, i, FILL_REASON_READY, 1);
-            i = lower_bound_chunk(lazy, ov_end);
-            continue;
-        }
         int shared_flag = c->shared;
         if (full_drop) {
             // Full drop.
@@ -978,15 +915,11 @@ void snapshot_lazy_drop(SnapshotLazy *lazy, uint64_t start, uint64_t size) {
             c->start = ov_end;
             c->length -= trimmed;
             c->source_offset += trimmed;
-            c->stored_length -= trimmed;
-            c->has_sha256 = 0; // digest no longer covers trimmed slice
             ++i;
         } else if (ov_start > c_start && ov_end >= c_end) {
             // Right trim: keep [c_start, ov_start).
             uint64_t keep = ov_start - c_start;
             c->length = keep;
-            c->stored_length = keep;
-            c->has_sha256 = 0;
             ++i;
         } else {
             // Middle split: keep [c_start, ov_start) and [ov_end, c_end).
@@ -995,13 +928,9 @@ void snapshot_lazy_drop(SnapshotLazy *lazy, uint64_t start, uint64_t size) {
             right.start = ov_end;
             right.length = c_end - ov_end;
             right.source_offset = c->source_offset + right_shift;
-            right.stored_length = right.length;
-            right.has_sha256 = 0;
             right.state = SNAPSHOT_CHUNK_MISSING;
 
             c->length = ov_start - c_start;
-            c->stored_length = c->length;
-            c->has_sha256 = 0;
 
             if (!ensure_capacity(lazy, lazy->count + 1)) {
                 if (i + 1 < lazy->count) {
@@ -1055,6 +984,7 @@ int snapshot_lazy_fork(SnapshotLazy *dst, SnapshotLazy *src, const GuestMemory *
                        const SnapshotLazyOps *ops, void *host) {
     if (!dst || !src || !child_memory || !snapshot_lazy_active(src)) return 0;
     snapshot_lazy_init(dst, child_memory, src->source, ops, host, src->chunk_size);
+    if (src->pool) snapshot_lazy_set_pool(dst, src->pool);
     lazy_lock(src);
     int err = 0;
     // The chunks name their sources by index, and a save of the child names the primary by its address.
@@ -1106,7 +1036,8 @@ void snapshot_lazy_rearm(SnapshotLazy *lazy, uint64_t start, uint64_t size) {
         for (size_t i = lower_bound_chunk(lazy, start); i < lazy->count; ++i) {
             SnapshotLazyChunk *c = &lazy->chunks[i];
             if (c->start >= end) break;
-            if (c->state != SNAPSHOT_CHUNK_MISSING) continue;
+            // One being fetched is no more there than a missing one.
+            if (c->state != SNAPSHOT_CHUNK_MISSING && c->state != SNAPSHOT_CHUNK_FETCHING) continue;
             uint64_t ov_start = start > c->start ? start : c->start;
             uint64_t ov_end = end < c->start + c->length ? end : c->start + c->length;
             if (ov_start < ov_end) {
@@ -1243,8 +1174,7 @@ void snapshot_block_cache_destroy(SnapshotBlockCache *cache) {
 
 // ---- The order a source is read in ----------------------------------------------------------------
 
-static int trace_read(void *context, uint64_t offset, size_t length, void *out) {
-    SnapshotSourceTrace *trace = context;
+void snapshot_source_trace_note(SnapshotSourceTrace *trace, uint64_t offset, uint64_t length) {
     kernel_mutex_lock(&trace->lock);
     if (trace->count == trace->capacity && trace->capacity < SNAPSHOT_TRACE_MOST) {
         size_t capacity = trace->capacity ? trace->capacity * 2 : 1024;
@@ -1253,14 +1183,10 @@ static int trace_read(void *context, uint64_t offset, size_t length, void *out) 
     }
     if (trace->count < trace->capacity) trace->reads[trace->count++] = (SnapshotTraceRead){offset, length};
     kernel_mutex_unlock(&trace->lock);
-    return trace->backing->read(trace->backing->context, offset, length, out);
 }
 
-void snapshot_source_trace_init(SnapshotSourceTrace *trace, const SnapshotSource *backing) {
-    *trace = (SnapshotSourceTrace){
-        .backing = backing,
-        .source = {.size = backing->size, .read = trace_read, .context = trace},
-    };
+void snapshot_source_trace_init(SnapshotSourceTrace *trace) {
+    *trace = (SnapshotSourceTrace){0};
     kernel_mutex_init(&trace->lock);
 }
 
@@ -1277,178 +1203,4 @@ void snapshot_source_trace_destroy(SnapshotSourceTrace *trace) {
     free(trace->reads);
     kernel_mutex_destroy(&trace->lock);
     *trace = (SnapshotSourceTrace){0};
-}
-
-// ---- Built-in zero-dependency LZ4 raw block codec (SNAPSHOT_LAZY_CODEC_LZ4) ---------------------
-
-static uint32_t lz4_read32(const unsigned char *p) {
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static size_t lz4_write_len(unsigned char *out, size_t out_pos, size_t out_cap, size_t len) {
-    while (len >= 255) {
-        if (out_pos >= out_cap) return (size_t)-1;
-        out[out_pos++] = 255;
-        len -= 255;
-    }
-    if (out_pos >= out_cap) return (size_t)-1;
-    out[out_pos++] = (unsigned char)len;
-    return out_pos;
-}
-
-int snapshot_lz4_compress(const void *src_ptr, size_t src_len, void *dst_ptr, size_t dst_cap, size_t *out_len) {
-    if (!src_ptr || !dst_ptr || !out_len) return -LINUX_EINVAL;
-    const unsigned char *src = src_ptr;
-    unsigned char *dst = dst_ptr;
-    if (!src_len) {
-        *out_len = 0;
-        return 0;
-    }
-    enum { HASH_BITS = 12, HASH_SIZE = 1 << HASH_BITS, MIN_MATCH = 4, MFLIMIT = 12, LAST_LITERALS = 5 };
-    uint32_t *table = calloc(HASH_SIZE, sizeof(*table));
-    if (!table) return -LINUX_ENOMEM;
-
-    size_t ip = 0, anchor = 0, op = 0;
-    size_t match_limit = src_len > LAST_LITERALS ? src_len - LAST_LITERALS : 0;
-    size_t mf_limit = src_len > MFLIMIT ? src_len - MFLIMIT : 0;
-
-    if (src_len >= MFLIMIT) {
-        table[(lz4_read32(src) * 2654435761u) >> (32 - HASH_BITS)] = 0;
-        ip = 1;
-        while (ip <= mf_limit) {
-            uint32_t h = (lz4_read32(src + ip) * 2654435761u) >> (32 - HASH_BITS);
-            uint32_t ref = table[h];
-            table[h] = (uint32_t)ip;
-            if (ip > ref && ip - ref <= 65535u && lz4_read32(src + ref) == lz4_read32(src + ip)) {
-                size_t lit_len = ip - anchor;
-                if (op >= dst_cap) {
-                    free(table);
-                    return -LINUX_ENOSPC;
-                }
-                size_t token_pos = op++;
-                if (lit_len >= 15) {
-                    dst[token_pos] = 0xf0;
-                    op = lz4_write_len(dst, op, dst_cap, lit_len - 15);
-                    if (op == (size_t)-1) {
-                        free(table);
-                        return -LINUX_ENOSPC;
-                    }
-                } else {
-                    dst[token_pos] = (unsigned char)(lit_len << 4);
-                }
-                if (op + lit_len + 2 > dst_cap) {
-                    free(table);
-                    return -LINUX_ENOSPC;
-                }
-                if (lit_len) memcpy(dst + op, src + anchor, lit_len);
-                op += lit_len;
-                uint16_t offset = (uint16_t)(ip - ref);
-                dst[op++] = (unsigned char)(offset & 0xffu);
-                dst[op++] = (unsigned char)(offset >> 8);
-
-                size_t mlen = MIN_MATCH;
-                while (ip + mlen < match_limit && src[ref + mlen] == src[ip + mlen]) ++mlen;
-                size_t extra = mlen - MIN_MATCH;
-                if (extra >= 15) {
-                    dst[token_pos] |= 0x0f;
-                    op = lz4_write_len(dst, op, dst_cap, extra - 15);
-                    if (op == (size_t)-1) {
-                        free(table);
-                        return -LINUX_ENOSPC;
-                    }
-                } else {
-                    dst[token_pos] |= (unsigned char)extra;
-                }
-                ip += mlen;
-                anchor = ip;
-                if (ip <= mf_limit) {
-                    table[(lz4_read32(src + ip - 2) * 2654435761u) >> (32 - HASH_BITS)] = (uint32_t)(ip - 2);
-                }
-                continue;
-            }
-            // After 1 KiB without a match, probe every eighth byte. Skipped
-            // bytes remain literals. Any match advances anchor and immediately
-            // restores the dense search, including in mixed page runs.
-            if (__builtin_expect(ip - anchor >= 1024, 0)) ip += 8;
-            else ++ip;
-        }
-    }
-
-    // Emit final literals.
-    size_t last_lit = src_len - anchor;
-    if (op >= dst_cap) {
-        free(table);
-        return -LINUX_ENOSPC;
-    }
-    if (last_lit >= 15) {
-        dst[op++] = 0xf0;
-        op = lz4_write_len(dst, op, dst_cap, last_lit - 15);
-        if (op == (size_t)-1) {
-            free(table);
-            return -LINUX_ENOSPC;
-        }
-    } else {
-        dst[op++] = (unsigned char)(last_lit << 4);
-    }
-    if (op + last_lit > dst_cap) {
-        free(table);
-        return -LINUX_ENOSPC;
-    }
-    if (last_lit) memcpy(dst + op, src + anchor, last_lit);
-    op += last_lit;
-
-    free(table);
-    *out_len = op;
-    return 0;
-}
-
-int snapshot_lz4_decompress(const void *src_ptr, size_t src_len, void *dst_ptr, size_t dst_len) {
-    if (!src_ptr || !dst_ptr) return -LINUX_EINVAL;
-    const unsigned char *src = src_ptr;
-    unsigned char *dst = dst_ptr;
-    size_t ip = 0, op = 0;
-    while (ip < src_len) {
-        unsigned token = src[ip++];
-        size_t lit_len = token >> 4;
-        if (lit_len == 15) {
-            unsigned b;
-            do {
-                if (ip >= src_len) return -LINUX_EINVAL;
-                b = src[ip++];
-                lit_len += b;
-            } while (b == 255);
-        }
-        if (lit_len > src_len - ip || lit_len > dst_len - op) return -LINUX_EINVAL;
-        if (lit_len) {
-            memcpy(dst + op, src + ip, lit_len);
-            ip += lit_len;
-            op += lit_len;
-        }
-        if (ip >= src_len) break; // end of block after last literals
-        if (src_len - ip < 2) return -LINUX_EINVAL;
-        size_t offset = (size_t)src[ip] | ((size_t)src[ip + 1] << 8);
-        ip += 2;
-        if (!offset || offset > op) return -LINUX_EINVAL;
-        size_t match_len = (token & 0x0f) + 4;
-        if ((token & 0x0f) == 15) {
-            unsigned b;
-            do {
-                if (ip >= src_len) return -LINUX_EINVAL;
-                b = src[ip++];
-                match_len += b;
-            } while (b == 255);
-        }
-        if (match_len > dst_len - op) return -LINUX_EINVAL;
-        // Byte-by-byte copy handles overlapping RLE matches (offset < match_len) safely.
-        size_t ref = op - offset;
-        for (size_t k = 0; k < match_len; ++k) dst[op++] = dst[ref + k];
-    }
-    return op == dst_len ? 0 : -LINUX_EINVAL;
-}
-
-int snapshot_zstd_decompress(const void *src, size_t src_len, void *dst, size_t dst_len) {
-    if (!src || !dst || !src_len || !dst_len) return -LINUX_EINVAL;
-    return kernel_zstd_decompress(src, src_len, dst, dst_len) ? -LINUX_EIO : 0;
 }

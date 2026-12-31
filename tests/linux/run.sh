@@ -17,8 +17,6 @@
 # process. LINUX_TEST_RUN_OPTIONS adds options to every guest's `vmia run` (below, where $run is set).
 # LINUX_TEST_ONLY="NAME ..." runs only the tests named (and builds everything): how a failure's
 # reproduction command runs one test alone (a test that reads what another wrote needs both named).
-# VMIA_PREVIOUS names the vmia of an earlier build (77d2a6b9b or before) for the snapshot tests
-# that cross versions (shadow-snapshot-listing-previous-*); without it they say that they skipped.
 # LINUX_TEST_SHARD=I/N runs only the I-th of N shards of the tests (and builds everything), so that
 # N machines share them (tests/linux/shard.sh). A test's shard follows from its family, the first
 # word of its name after the engine's prefix (shadow-compat-fuzz-smc, compat; park-native, park):
@@ -3179,9 +3177,6 @@ fi
 # A directory read part way when the snapshot is taken reads on from there after the restore: each
 # name once (refactor/11-snapshot.md, "FILE 记录"). An overlay's merged directory (a pack's here) is
 # at a name's cookie, which the FILE record's version 1 says. Checked on the host kernel first.
-# VMIA_PREVIOUS may name a vmia whose positions counted entries (77d2a6b9b or before): then its
-# snapshots part way are refused with the reason, those at the start or the end go on, and it refuses
-# this one's (which it would misread).
 listing_root=$out/listing-root
 listing_make() { # the directory the guest reads, 40 names, and the pack of its root
     rm -rf "$listing_root" "$out/listing-go" "$out/listing-native"
@@ -3210,36 +3205,6 @@ if selected "$test_name" || selected shadow-snapshot-listing; then
             listing_snapshot "$test_name" 24
             expect "$test_name" 0 $restore --root "$out/listing.pack" -v "$out/listing-go:/go" "$out/$test_name.snap"
             expect_line "$test_name" stdout 'listing kept'
-            if [ -z "${VMIA_PREVIOUS:-}" ]; then
-                echo "$test_name-previous: skipped (VMIA_PREVIOUS names no vmia of an earlier build)"
-            else
-                ours_run=$run ours_vmia=$vmia ours_home=$VMIA_HOME
-                previous_restore="$VMIA_PREVIOUS restore --debug no-translation-cache"
-                for count in 2 24 60; do
-                    test_name=shadow-snapshot-listing-previous-$count
-                    run="$VMIA_PREVIOUS run --debug no-translation-cache" vmia=$VMIA_PREVIOUS
-                    VMIA_HOME=$out/previous-home
-                    listing_snapshot "$test_name" "$count"
-                    run=$ours_run vmia=$ours_vmia VMIA_HOME=$ours_home
-                    if [ "$count" = 24 ]; then
-                        expect "$test_name" 125 $restore --root "$out/listing.pack" -v "$out/listing-go:/go" \
-                            "$out/$test_name.snap"
-                        expect_line "$test_name" stderr \
-                            'vmia: cannot restore .*: the directory /data/list was open part way through its listing (entry 24) .*'
-                    else
-                        expect "$test_name" 0 $restore --root "$out/listing.pack" -v "$out/listing-go:/go" \
-                            "$out/$test_name.snap"
-                        expect_line "$test_name" stdout 'listing kept'
-                    fi
-                done
-                test_name=shadow-snapshot-listing-to-previous
-                VMIA_HOME=$out/previous-home
-                expect "$test_name" 125 $previous_restore --root "$out/listing.pack" -v "$out/listing-go:/go" \
-                    "$out/shadow-snapshot-listing.snap"
-                VMIA_HOME=$ours_home
-                expect_line "$test_name" stderr \
-                    'vmia: cannot restore .*: the snapshot has an open file of kind 1 in a record of version 1, newer than this worker reads (0)'
-            fi
         fi
     else
         echo "$test_name: skipped (python3 is needed to pack the guest)"
@@ -3421,6 +3386,41 @@ for line in 'protnone kept' 'reservation kept' 'reservation zero' PASSED; do
 done
 expect "$test_name-lazy" 0 $restore --lazy --root "$protnone_root" "$out/$test_name.snap"
 expect_line "$test_name-lazy" stdout PASSED
+# Two processes' memory of every kind restored lazily from a server that is slow to answer, each process on a
+# connection of its own: the guest changes what mappings allow and reads them while their bytes are on the way.
+# Saved again meanwhile, what has not come yet is in the second snapshot.
+expect kept-twice-host 0 "$out/snapshot" kept-twice @0
+expect_line kept-twice-host stdout PASSED
+test_name=shadow-snapshot-slow-source
+rm -f "$out/$test_name.go".*
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" kept-twice "$out/$test_name.go"
+if ! command -v python3 >/dev/null 2>&1; then
+    printf '%s: skipped (no python3 to serve the snapshot)\n' "$test_name"
+elif selected "$test_name"; then
+    : >"$out/$test_name-server.out"
+    python3 "$here/../snapshot-lazy/mini_cos.py" --delay 0.05 --seed /slow/snap "$out/$test_name.snap" \
+        >"$out/$test_name-server.out" 2>"$out/$test_name-server.err" &
+    server=$!
+    wait_line "$out/$test_name-server.out" 'READY .*' || :
+    url=$(sed -n 's/^READY //p' "$out/$test_name-server.out")/slow/snap
+    touch "$out/$test_name.go.1"
+    : >"$out/$test_name-again.out"
+    timeout 60 $restore --lazy --name "$test_name-again" --root / "$url" \
+        >"$out/$test_name-again.out" 2>"$out/$test_name-again.err" </dev/null &
+    guest=$!
+    wait_line "$out/$test_name-again.out" split || :
+    unlink "$out/$test_name-again.snap" 2>/dev/null || :
+    timeout 30 "$vmia" snapshot "$test_name-again" "$out/$test_name-again.snap" \
+        >"$out/$test_name-snapshot.out" 2>"$out/$test_name-snapshot.err" </dev/null || :
+    touch "$out/$test_name.go.2"
+    wait "$guest" || :
+    kill "$server" 2>/dev/null || :
+    wait "$server" 2>/dev/null || :
+    expect "$test_name" 0 cat "$out/$test_name-again.out"
+    expect_line "$test_name" stdout PASSED
+    expect "$test_name-saved" 0 $restore --root / "$out/$test_name-again.snap"
+    expect_line "$test_name-saved" stdout PASSED
+fi
 # An open file of a host directory that the restore binds anew, as another host binds the same
 # directory: here a copy, whose files have other device and inode numbers. The file is found by its
 # path, at its offset. In the directory it was taken in, a file replaced since is refused.

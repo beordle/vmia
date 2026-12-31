@@ -33,6 +33,8 @@ typedef struct {
 int snapshot_source_http_init(SnapshotSource *source, SnapshotHttpSource *backing,
                               const FetchSettings *settings, const char *url, int allow_http);
 void snapshot_source_http_destroy(SnapshotHttpSource *backing);
+// In a process forked while nothing was read: its reads are on a connection of its own.
+void snapshot_source_http_forked(SnapshotHttpSource *backing);
 
 // KernelSnapshotRestore.open_base_source callback backed by SnapshotHttpSource (supports http/https).
 int snapshot_http_open_base_source(void *host, const char *url, const char *etag,

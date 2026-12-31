@@ -22,10 +22,12 @@
 // section whose type it does not know, unless its flags say SNAPSHOT_REQUIRED: then it refuses
 // the snapshot. A record may grow at its end: a reader reads the fields it knows and ignores the
 // rest of the payload. So a newer writer adds sections and fields without changing the format
-// number, which changes only when an older reader would misread the stream.
+// number, which changes only when an older reader would misread the stream. A section with
+// SNAPSHOT_PACKED in its flags is stored compressed (snapshot_unpack); its memory is one section
+// of its own (SNAPSHOT_POOL, core/snapshot/pool.h).
 //
-// Versions. A newer build restores what every older one wrote (refactor/11-snapshot.md, "兼容").
-// Every section is written field by field, never as a struct's memory, and has a version in the
+// Versions. A newer build restores what every older one of the same format wrote
+// (refactor/11-snapshot.md, "兼容"). Every section is written field by field, never as a struct's memory, and has a version in the
 // top 16 bits of its flags (SNAPSHOT_VERSION): 0 is the form each section had before sections had
 // versions. A section's version changes when its fields change other than by growing at the end;
 // the reader keeps reading every older version and makes it into what this build holds, with
@@ -34,6 +36,7 @@
 // a version of its own beside its kind id (KERNEL_SNAPSHOT_KIND).
 
 #include "abi/isa_policy.h"
+#include "core/snapshot/lazy.h"
 #include "core/snapshot/session_coord.h"
 #include "core/fd/files.h"
 #include "core/mm/mm.h"
@@ -46,7 +49,7 @@ struct KernelEpollRegistry;
 struct KernelProcFs;
 typedef struct GuestContext GuestContext;
 
-enum { SNAPSHOT_FORMAT = 2 };
+enum { SNAPSHOT_FORMAT = 3 };
 
 // Section types. Recorded: never renumber them.
 enum {
@@ -54,7 +57,9 @@ enum {
     SNAPSHOT_HEADER = 1,        // the guest's machine, page size and CPU model
     SNAPSHOT_CLOCK = 2,         // the guest's monotonic time when it was taken (core/task/clock.h)
     SNAPSHOT_REGION = 3,        // one mapping: start, size, permissions
-    SNAPSHOT_PAGES = 4,         // the contents of a run of pages; pages in no run are zero
+    // The contents of a run of pages, which are restored before the guest runs: what its threads are at
+    // work with, and what it may not touch. The other pages are SNAPSHOT_COLD_PAGES', and what is in neither is zero.
+    SNAPSHOT_PAGES = 4,
     SNAPSHOT_PROCESS = 5,       // dispositions, shared pending signals, cwd, umask, brk, comm, exe
     SNAPSHOT_PROCESS_TABLE = 6, // the instance's process table (core/snapshot/snapshot_process_table.h)
     SNAPSHOT_MOUNT = 7,         // a mount, by its kind and identity
@@ -71,20 +76,19 @@ enum {
     SNAPSHOT_TMPFS_REFERENCE = 18,
     // 19 is SNAPSHOT_OBJECT_PIPE, a session object.
     SNAPSHOT_FILE_LOCK = 20, // the advisory locks an open file description's section before it holds
-    // Optional (non-required): marks the end of physically contiguous Tier-0 Hot Bundle pages.
-    SNAPSHOT_HOT_BOUNDARY = 21,
-    // Compressed page run: u64 start, u32 raw_len, u8 codec (SNAPSHOT_LAZY_CODEC_*), u8 reserved[3], compressed bytes.
-    SNAPSHOT_PAGES_COMPRESSED = 22,
-    // Zero-drain incremental snapshot: remote base snapshot reference (u32 id, string url, string etag).
+    // 21, 22 and 27 were of format 2.
+    // Incremental snapshot: another snapshot, whose pool this one refers to (u32 id, string url, string etag,
+    // u64 offset and size of the pool's payload in it).
     SNAPSHOT_BASE_REF = 23,
-    // Zero-drain incremental snapshot: untouched cold chunk referencing a SNAPSHOT_BASE_REF entry.
+    // Incremental snapshot: pages not loaded since, by where they are in a SNAPSHOT_BASE_REF's pool (u32 id,
+    // u64 guest address, u64 length, u64 offset in the pool).
     SNAPSHOT_PAGE_REF = 24,
     // Host-side Wayland compositor & kernel socket state (display/wayland_kernel.h).
     SNAPSHOT_WAYLAND = 25,
-    // Compact index of cold page chunks (u32 count, entries...) placed before SNAPSHOT_COLD_BLOB.
-    SNAPSHOT_LAZY_TOC = 26,
-    // Contiguous cold-tier page sections skipped in O(1) during --lazy restore when SNAPSHOT_LAZY_TOC is present.
-    SNAPSHOT_COLD_BLOB = 27,
+    // Where the pages are that a lazy restore leaves for later: u32 count, then for each run of them u64 guest
+    // address, u32 length, u64 offset, u8 flags (SNAPSHOT_COLD_*). The offset is in SNAPSHOT_POOL's bytes: that of
+    // the session, or of this process's own image.
+    SNAPSHOT_COLD_PAGES = 26,
     // Generic virtual device state section (core/snapshot/device.h): device_type, instance_name,
     // format_version, flags (REQUIRED/OPTIONAL), and device-owned TLV stream.
     SNAPSHOT_DEVICE = 28,
@@ -104,8 +108,8 @@ enum {
     // instance's), which a process table of version 12 or older does not carry. A reader without it gives the
     // process its own caller's.
     SNAPSHOT_LIMITS = 34,
-    // Session-level content-addressed cold-page payload pool referenced by SNAPSHOT_LAZY_TOC v1.
-    SNAPSHOT_SESSION_COLD_POOL = 35,
+    // The memory SNAPSHOT_COLD_PAGES name (core/snapshot/pool.h): the last section before the end.
+    SNAPSHOT_POOL = 35,
     // The instance's virtio-gpu, before the memory that maps its resources: what the resources and contexts are,
     // then what the resources hold, a run of bytes a section (core/gpu/virtgpu_snapshot.c).
     SNAPSHOT_GPU = 36,
@@ -115,7 +119,15 @@ enum {
     SNAPSHOT_SYSV_IPC = 14,
 };
 
-enum { SNAPSHOT_REQUIRED = 1 };
+enum {
+    SNAPSHOT_REQUIRED = 1,
+    SNAPSHOT_PACKED = 1 << 8, // the payload is u64 its size, u8 codec (core/snapshot/codec.h), then it compressed
+};
+
+enum {
+    SNAPSHOT_COLD_PACK = 1,   // the offset is in the instance's root pack, which has the same bytes
+    SNAPSHOT_COLD_ENTRY = 21, // bytes of an entry
+};
 
 // A section's version in its flags, and back.
 #define SNAPSHOT_VERSION(version) ((uint32_t)(version) << 16)
@@ -129,6 +141,7 @@ typedef struct SnapshotWriter {
     size_t used, capacity;
     uint32_t type, flags;  // the open section's
     int open;
+    int pack;              // compresses what sections are worth it (SNAPSHOT_PACKED)
     int error;             // the first error; later calls do nothing
 } SnapshotWriter;
 
@@ -195,10 +208,7 @@ typedef struct {
     unsigned members, objects;
     SnapshotMember member[SNAPSHOT_SESSION_LIMIT];
     SnapshotSessionObject object[SNAPSHOT_SESSION_OBJECT_LIMIT];
-    const unsigned char *cold_pool_data;
-    const struct SnapshotSource *cold_pool_source;
-    uint64_t cold_pool_offset;
-    uint64_t cold_pool_size;
+    struct SnapshotPoolReader *pool; // the memory of all members, or NULL: they have none, or only names were read
 } SnapshotSession;
 
 typedef struct {
@@ -207,9 +217,10 @@ typedef struct {
 } SnapshotBuffer;
 
 int snapshot_collect(void *context, const void *data, size_t size);
-int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members, unsigned count);
-// Returns 1 for a session, 0 for a format-2 single process, or a negative Linux errno.
-int snapshot_session_read(const void *data, size_t size, SnapshotSession *session);
+// Makes a session of the images of its processes `pids`, each a whole snapshot of its own (SNAPSHOT_SESSION_LEADER,
+// SNAPSHOT_SESSION_PEER). Their memory is moved into the session's pool: the images are the caller's to free, but
+// restore nothing any more.
+int snapshot_session_write(SnapshotWriter *writer, const uint32_t *pids, SnapshotBuffer *images, unsigned count);
 
 typedef struct {
     uint32_t pid;
@@ -223,18 +234,21 @@ typedef struct {
     unsigned char *object_bufs[SNAPSHOT_SESSION_OBJECT_LIMIT];
 } SnapshotSessionSource;
 
-struct SnapshotSource;
 
 // Reads a VMIASNAP stream from a random-access SnapshotSource without loading member page payloads.
 // Returns 1 for a multi-process SNAPSHOT_SESSION (filling *out), 0 for a standalone snapshot, or
-// a negative Linux errno.
+// a negative Linux errno. Only what is 1 needs its release.
 int snapshot_session_read_source(const struct SnapshotSource *source, SnapshotSessionSource *out);
+// The same of a snapshot in memory, which must stay there: the members' images point into it.
+int snapshot_session_read(const void *data, size_t size, SnapshotSessionSource *out);
 void snapshot_session_source_release(SnapshotSessionSource *out);
+// The ids of the processes a snapshot holds, a session's in its members' order: how many, or a negative Linux errno.
+int snapshot_pids(const struct SnapshotSource *source, uint32_t pids[SNAPSHOT_SESSION_LIMIT]);
 
 struct KernelSnapshotRestore;
 struct KernelSnapshotObject;
 
-typedef int (*SnapshotColdPoolInternFn)(void *context, const unsigned char *data, uint32_t len, uint64_t *out_off);
+typedef struct SnapshotPool SnapshotPool; // pool.h
 
 // A store outside of this address space for what a save has made and the stream has no place for yet: a host whose
 // memory the guest may fill (4 GiB of WebAssembly) hands one in. Parts are numbered from 0 in the order they are kept.
@@ -246,14 +260,16 @@ typedef struct SnapshotSpool {
 } SnapshotSpool;
 
 // Unified multi-process snapshot session save (core/snapshot/session_format.c): every host
-// supplies only how it captures one member process into a SnapshotBuffer.
+// supplies only how it captures one member process.
 typedef struct KernelSnapshotSessionSaveOps {
+    // Hands the member's own stream to emit(context, ...).
     int (*capture_member)(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
-                          SnapshotBuffer *out_buf, char *err_msg, size_t err_cap);
-    // Optional: receives the session's shared ColdPool intern callback before capturing members
-    // so cold pages stream straight into the chunked ColdPool without buffering SNAPSHOT_COLD_BLOB.
-    void (*set_cold_pool)(void *host, SnapshotColdPoolInternFn intern, void *intern_ctx);
-    const SnapshotSpool *spool; // where the cold pool waits; NULL: in memory
+                          int (*emit)(void *context, const void *data, size_t size), void *context,
+                          char *err_msg, size_t err_cap);
+    // Optional: receives the pool that the captures put their memory in (KernelSnapshotSave.pool) before the first,
+    // and NULL after the last. Without it each capture has a pool of its own, which is taken over.
+    void (*set_pool)(void *host, SnapshotPool *pool);
+    const SnapshotSpool *spool; // where the pool waits; NULL: in memory
 } KernelSnapshotSessionSaveOps;
 
 // Saves 1..SNAPSHOT_SESSION_LIMIT processes (SNAPSHOT_STANDALONE if count == 1, else
@@ -285,6 +301,13 @@ int kernel_snapshot_session_restore(const struct SnapshotSource *source,
 // references of the tmpfs files and mappings they imported, and ends the loopback connections whose
 // other end none of them had.
 void kernel_snapshot_finish_session(struct Instance *instance, const KernelFiles *files);
+// What a section holds, from its flags and its payload in `reader`, which reads it afterwards: the payload as it
+// is, or, of a packed one, what it was made of, in *owned, which the caller frees (else NULL).
+int snapshot_unpack(uint32_t flags, SnapshotReader *reader, unsigned char **owned);
+// The same of a section's payload at [offset, offset + size) of a source, read into *owned. Of one that is not
+// packed only the first `most` bytes are read.
+int snapshot_section_read(const struct SnapshotSource *source, uint32_t flags, uint64_t offset, uint64_t size, size_t most,
+                          SnapshotReader *reader, unsigned char **owned);
 void snapshot_get_bytes(SnapshotReader *reader, void *out, size_t size);
 // `size` bytes in place, or NULL past the end.
 const void *snapshot_get_view(SnapshotReader *reader, size_t size);
@@ -411,25 +434,6 @@ typedef struct {
     uint64_t clear_child_tid; // set_tid_address's, or 0
 } KernelSnapshotThread;
 
-// Pluggable heat-tier policy for physical reordering of SNAPSHOT_PAGES (43-lazy-snapshot-cos.md):
-// returns 0 (hot, written first into a contiguous Hot Bundle), 1 (warm), or 2 (cold).
-typedef struct SnapshotHeatPolicy {
-    uint32_t (*tier)(void *context, uint64_t address, const GuestRegion *region);
-    void *context;
-} SnapshotHeatPolicy;
-
-// Built-in P0 static-registers heat policy: scores thread stack tops (RSP +/- 64 KiB), active
-// code (RIP +/- 64 KiB), TLS, and vDSO as Tier 0; writable memory as Tier 1; cold RO as Tier 2.
-typedef struct SnapshotStaticHeat {
-    uint64_t hot_ranges[32][2];
-    size_t hot_count;
-} SnapshotStaticHeat;
-
-struct KernelSnapshotSave;
-void snapshot_heat_static_init(SnapshotStaticHeat *heat, const struct KernelSnapshotSave *save,
-                               SnapshotHeatPolicy *policy);
-void snapshot_heat_static_add(SnapshotStaticHeat *heat, uint64_t address, uint64_t radius);
-
 typedef struct KernelSnapshotSave {
     KernelProcess *process;
     const struct KernelSnapshotPersonality *personality; // what it saves of its own (personality.h), or NULL
@@ -462,27 +466,14 @@ typedef struct KernelSnapshotSave {
     void (*thread_state)(void *host, KernelTask *task, KernelSnapshotThread *thread);
     SnapshotMemberRole session_member;
     uint64_t (*description_key)(const GuestFdResource *file);
-    // Optional pluggable heat policy: when non-NULL, SNAPSHOT_PAGES are physically reordered by
-    // tier (0 = hot, 1 = warm, 2 = cold) with SNAPSHOT_HOT_BOUNDARY marking the end of Tier 0.
-    const SnapshotHeatPolicy *heat;
-    // When nonzero, compress 64 KiB page runs with built-in LZ4 (SNAPSHOT_PAGES_COMPRESSED)
-    // whenever compression shrinks the section; falls back to RAW SNAPSHOT_PAGES otherwise.
-    int compress_blocks;
     // The process may hold memory that a lazy restore has not loaded (core/snapshot/lazy.h): what is stored of it
     // is copied into this snapshot as it is, without loading it. When nonzero, such memory of a source that has an
     // address (snapshot_lazy_set_primary_ref) is named there instead (SNAPSHOT_BASE_REF, SNAPSHOT_PAGE_REF): the
     // snapshot is small, and restores only while that source is there, unchanged.
     int incremental;
-    // When nonzero, stream compressed/raw page sections directly to the writer without
-    // buffering all Tier-1/2 cold pages in an in-memory SnapshotBuffer (avoids wasm32 OOM).
-    int stream_direct;
-#ifdef VMIA_HANDOFF_PROFILE
-    long long match_ns, compress_ns, matched_bytes, compressed_input, reused_bytes;
-#endif
-    // Optional: streams Tier-1/2 cold page payloads directly into a shared session ColdPool
-    // (emitting SNAPSHOT_LAZY_TOC v1 and no SNAPSHOT_COLD_BLOB) to avoid buffering 100+ MiB per process.
-    SnapshotColdPoolInternFn cold_pool_intern;
-    void *cold_pool_context;
+    // Optional: the pool that the memory goes into (core/snapshot/pool.h), which a session writes after its members;
+    // NULL: one of its own. A snapshot of one process has it before its end.
+    SnapshotPool *pool;
     // Optional: emits worker/subsystem sections (e.g. SNAPSHOT_WAYLAND) before SNAPSHOT_END.
     int (*extra_save)(void *host, SnapshotWriter *out);
     char message[256]; // why the snapshot failed
@@ -522,7 +513,6 @@ typedef struct {
 
 struct KernelSnapshotObject;
 struct SnapshotLazy;
-struct SnapshotSource;
 
 struct KernelSnapshotRestore {
     // The process to continue: set up by the worker as for a new program (its abi, host,
@@ -575,16 +565,16 @@ struct KernelSnapshotRestore {
     GuestCpuModel cpu;             // the guest's CPU model
     GuestIsaPolicy isa;            // and the instruction set to hold it to here, as it was held
     uint64_t brk_start, brk;
-    // Optional lazy-restore pager (core/snapshot/lazy.h). When non-NULL, SNAPSHOT_PAGES sections
-    // are registered for on-demand faulting instead of copied eagerly into guest memory; source_base
-    // is the byte offset of the snapshot stream's start within the pager's SnapshotSource.
+    // Optional lazy-restore pager (core/snapshot/lazy.h). When non-NULL, SNAPSHOT_COLD_PAGES
+    // are registered for on-demand faulting instead of copied eagerly into guest memory; the
+    // restore gives it the pool they are in.
     struct SnapshotLazy *lazy;
+    // Optional: every read of the snapshot's memory is noted in it (snapshot_pool_trace).
+    SnapshotSourceTrace *trace;
     // Local pagers whose fault path can temporarily expose a writable view.
     // Prefault code and mutable memory before releasing multiple threads.
     int prefault_threads;
-    uint64_t source_base;
-    // Optional cap in bytes on the initial offset-0 buffered fetch in kernel_snapshot_restore_source
-    // (0 uses the default 1 MiB Hot Bundle window; memory-constrained hosts can pass e.g. 64 KiB).
+    // How much of the snapshot's records is read at once (0: 1 MiB; a host with little memory less).
     size_t head_read_cap;
     // Keyed objects that the files of one restore share (the two ends of a pipe or PTY).
     // When shared_objects is non-NULL (a multi-process session restore), all members share one list
@@ -605,8 +595,8 @@ struct KernelSnapshotRestore {
 // exits).
 int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, size_t size);
 // Streamed restore from a random-access SnapshotSource (core/snapshot/lazy.h). When restore->lazy
-// is non-NULL, SNAPSHOT_PAGES payload bytes are never fetched during restore; only headers and
-// metadata sections are read, and page payloads are registered for on-demand faulting.
+// is non-NULL, SNAPSHOT_POOL's bytes are not fetched during the restore, but as they are used:
+// `source` must stay readable until then.
 int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const struct SnapshotSource *source);
 // The guest machine of the snapshot `data` (one process's image), from its header: what picks the
 // engine a worker restores it with. 0, or a negative errno for data that is not a snapshot.

@@ -98,7 +98,9 @@ core/task/timer.c
 core/snapshot/snapshot.c
 core/snapshot/preflight.c
 core/snapshot/device.c
+core/snapshot/codec.c
 core/snapshot/lazy.c
+core/snapshot/pool.c
 core/util/zstd_decompress.c
 third_party/zstd/zstd_decoder.c
 core/snapshot/postcopy.c
@@ -323,7 +325,9 @@ core/mm/placement.c
 core/mm/gap_tree.c
 core/mm/region_read.c
 core/mm/region_refs.c
+core/snapshot/codec.c
 core/snapshot/lazy.c
+core/snapshot/pool.c
 core/util/zstd_decompress.c
 third_party/zstd/zstd_decoder.c
 core/util/debug_options.c
@@ -1365,7 +1369,7 @@ include host/posix
 core/util/sha256.c
 tools/aot_build.c
 
-# Standalone session snapshot slimmer (pack-page back-references + Zstd cold pool).
+# Lays a snapshot out for others to fetch (refactor/43-lazy-snapshot-cos.md, sections 5.2 and 5.3).
 [snapshot-slim]
 tools/snapshot_slim.c
 

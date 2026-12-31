@@ -1,6 +1,7 @@
 // What `vmia restore FILE|https://...` reads of a snapshot before a worker restores it, all of it
 // in core/snapshot/ (refactor/11-snapshot.md): the stream's sections and a session's envelope of
-// members and objects (snapshot_session_read, snapshot_session_read_source and its metadata), the
+// members and objects (snapshot_session_read, snapshot_session_read_source and its metadata) with
+// the memory its members share (core/snapshot/pool.h), the processes' numbers (snapshot_pids), the
 // guest machine that chooses the worker (kernel_snapshot_source_machine), the inventory of mounts
 // and the files that use them (snapshot_inventory, snapshot_root_pack, snapshot_case_collision),
 // and the check of a handoff's pinned pack (snapshot_handoff_check). A shared link's snapshot is
@@ -12,6 +13,7 @@
 #include "fuzz.h"
 #include "core/snapshot/format.h"
 #include "core/snapshot/lazy.h"
+#include "core/snapshot/pool.h"
 #include "core/snapshot/preflight.h"
 #include "core/snapshot/snapshot.h"
 
@@ -29,6 +31,17 @@ static int exact_read(void *context, uint64_t offset, size_t length, void *out) 
     return 0;
 }
 
+// The memory of a session, as far as its index says it goes: at most 16 MiB of it, in pieces that no group's size
+// divides.
+static void read_pool(const SnapshotPoolReader *pool) {
+    enum { PIECE = 100000 };
+    const SnapshotSource *source = snapshot_pool_source(pool);
+    uint8_t *bytes = malloc(PIECE);
+    for (uint64_t at = 0; bytes && at < source->size && at < 16u << 20; at += PIECE)
+        (void)source->read(source->context, at, source->size - at < PIECE ? (size_t)(source->size - at) : PIECE, bytes);
+    free(bytes);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     uint8_t *copy = malloc(size ? size : 1);
     if (!copy) return 0;
@@ -41,30 +54,38 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         FUZZ_ASSERT(machine == GUEST_X86_64 || machine == GUEST_AARCH64);
     (void)kernel_snapshot_machine(copy, size, &machine);
 
-    SnapshotSession *session = calloc(1, sizeof(*session));
-    if (session) {
-        int grouped = snapshot_session_read(copy, size, session);
+    uint32_t *pids = malloc(SNAPSHOT_SESSION_LIMIT * sizeof(*pids));
+    if (pids) {
+        int count = snapshot_pids(&source, pids);
+        FUZZ_ASSERT(count && count <= SNAPSHOT_SESSION_LIMIT);
+        for (int i = 0; i < count; ++i) FUZZ_ASSERT(pids[i] && pids[i] <= INT32_MAX);
+        free(pids);
+    }
+
+    // From memory, through a source, and only the names in it.
+    for (int how = 0; how < 3; ++how) {
+        SnapshotSessionSource *session = calloc(1, sizeof(*session));
+        if (!session) break;
+        int grouped = how == 0   ? snapshot_session_read(copy, size, session)
+                      : how == 1 ? snapshot_session_read_source(&source, session)
+                                 : snapshot_session_read_metadata(&source, session);
         if (grouped == 1) {
-            FUZZ_ASSERT(session->members <= SNAPSHOT_SESSION_LIMIT && session->objects <= SNAPSHOT_SESSION_OBJECT_LIMIT);
-            for (unsigned i = 0; i < session->members; ++i) {
-                const SnapshotReader *image = &session->member[i].image;
-                FUZZ_ASSERT(image->data >= copy && image->size <= size &&
-                            (size_t)(image->data - copy) <= size - image->size);
+            FUZZ_ASSERT(session->session.members && session->session.members <= SNAPSHOT_SESSION_LIMIT &&
+                        session->session.objects <= SNAPSHOT_SESSION_OBJECT_LIMIT);
+            for (unsigned i = 0; i < session->session.members; ++i) {
+                const SnapshotSessionMemberSpan *span = &session->member_span[i];
+                FUZZ_ASSERT(span->offset <= size && span->size <= size - span->offset);
+                const SnapshotReader *image = &session->session.member[i].image;
+                if (!how) FUZZ_ASSERT(image->data == copy + span->offset && image->size == span->size);
             }
+            FUZZ_ASSERT(how < 2 || !session->session.pool);
+            if (how == 1 && session->session.pool) read_pool(session->session.pool);
+            snapshot_session_source_release(session);
+        } else {
+            // What is no session holds nothing that needs a release.
+            FUZZ_ASSERT(!session->session.pool);
         }
         free(session);
-    }
-    for (int metadata = 0; metadata < 2; ++metadata) {
-        SnapshotSessionSource *spans = calloc(1, sizeof(*spans));
-        if (!spans) break;
-        int grouped = metadata ? snapshot_session_read_metadata(&source, spans) : snapshot_session_read_source(&source, spans);
-        if (grouped == 1) {
-            for (unsigned i = 0; i < spans->session.members && i < SNAPSHOT_SESSION_LIMIT; ++i)
-                FUZZ_ASSERT(spans->member_span[i].offset <= size &&
-                            spans->member_span[i].size <= size - spans->member_span[i].offset);
-        }
-        snapshot_session_source_release(spans);
-        free(spans);
     }
 
     SnapshotInventory *inventory = snapshot_inventory(&source);

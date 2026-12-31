@@ -682,7 +682,7 @@ static const _Atomic uint64_t *read_epoch(void *context, uint64_t addr, unsigned
     const GuestMemory *memory = engine->host->memory;
     if (memory->lazy || memory->swap || !guest_memory_region_near(memory, addr, &engine->read_region)) return NULL;
     const GuestRegion *r = guest_region_at(memory, engine->read_region);
-    unsigned access = GUEST_READ | GUEST_WRITE | GUEST_SHARED | GUEST_SYSV_SHARED | GUEST_NO_ACCESS;
+    unsigned access = GUEST_READ | GUEST_WRITE | GUEST_SHARED | GUEST_NO_ACCESS;
     if ((r->permissions & access) != GUEST_READ || r->file || width > r->size - (addr - r->start.value))
         return NULL;
     // Exclude private mappings of external files without an owned image.
@@ -872,7 +872,7 @@ static int page_is_immutable(AArch64ShadowSpace *engine, const GuestMemory *memo
         if (FN_CODE_SIZE <= r.size - off) {
             // A code digest alone does not grant a data read. Reject
             // execute-only mappings, shared aliases and retained files.
-            *literal_data = !r.file && (r.permissions & (GUEST_READ | GUEST_SHARED | GUEST_SYSV_SHARED)) == GUEST_READ;
+            *literal_data = !r.file && (r.permissions & (GUEST_READ | GUEST_SHARED)) == GUEST_READ;
             return (r.permissions & (GUEST_EXEC | GUEST_WRITE | shared)) == GUEST_EXEC;
         }
     }

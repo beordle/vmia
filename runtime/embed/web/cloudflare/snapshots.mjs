@@ -52,7 +52,7 @@ const SECTION = 16; // u32 type, u32 flags, u64 length
 // SNAPSHOT_END, SNAPSHOT_HEADER, and SNAPSHOT_SESSION: the first section of a snapshot of more than one
 // process (a shell with a program running in it: core/snapshot/session_format.c).
 const SECTION_END = 0, SECTION_HEADER = 1, SECTION_SESSION = 14;
-const FORMATS = [2]; // SNAPSHOT_FORMAT: what a restore of today takes
+const FORMATS = [3]; // SNAPSHOT_FORMAT: what a restore of today takes
 const ID = /^[A-Za-z0-9_-]{22}$/;
 
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');

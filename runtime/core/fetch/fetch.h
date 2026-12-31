@@ -82,6 +82,8 @@ FetchRangeSession *fetch_range_session_new(const FetchSettings *settings, const 
 int fetch_range_session_read(FetchRangeSession *session, const FetchRangeRequest *req, void *out,
                              FetchRangeResult *res, char *message, size_t capacity);
 void fetch_range_session_free(FetchRangeSession *session);
+// In a process forked meanwhile: the connection stays the parent's, the next read makes one of its own.
+void fetch_range_session_forked(FetchRangeSession *session);
 
 // Whether NO_PROXY's `list` names `host` (a name in lower case, or an address): "*" names every
 // host; an entry names a host that is it or ends in "." and it (a leading "." or "*." of the

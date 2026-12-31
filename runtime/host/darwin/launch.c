@@ -655,27 +655,16 @@ static int member_record(const RunSpec *spec, RunStrings argv, RunStrings env, c
 static unsigned probe_restore_members(const RunSpec *spec, int image_fd,
                                       uint32_t member_pids[SNAPSHOT_SESSION_LIMIT]) {
     if (!spec->restore) return 1;
-    SnapshotSessionSource *sess = calloc(1, sizeof(*sess));
-    if (!sess) return 1;
-    unsigned members = 1;
+    int members = 0;
     if (image_fd >= 0) {
         PosixSnapshotFileSource fsrc;
         SnapshotSource src;
-        if (!posix_snapshot_source_file_init(&src, &fsrc, image_fd) &&
-            snapshot_session_read_source(&src, sess) == 1 && sess->session.members > 1) {
-            members = sess->session.members;
-            for (unsigned i = 0; i < members && i < SNAPSHOT_SESSION_LIMIT; ++i)
-                member_pids[i] = sess->member_span[i].pid;
-        }
-    } else if (spec->restore && !strncmp(spec->restore, "tcp://", 6)) {
+        if (!posix_snapshot_source_file_init(&src, &fsrc, image_fd)) members = snapshot_pids(&src, member_pids);
+    } else if (!strncmp(spec->restore, "tcp://", 6)) {
         SnapshotPostCopySource *pc = calloc(1, sizeof(*pc));
         SnapshotSource src;
         if (pc && !posix_postcopy_connect_tcp(spec->restore, &src, pc, NULL, 0)) {
-            if (snapshot_session_read_source(&src, sess) == 1 && sess->session.members > 1) {
-                members = sess->session.members;
-                for (unsigned i = 0; i < members && i < SNAPSHOT_SESSION_LIMIT; ++i)
-                    member_pids[i] = sess->member_span[i].pid;
-            }
+            members = snapshot_pids(&src, member_pids);
             snapshot_postcopy_client_destroy(pc);
         }
         free(pc);
@@ -684,18 +673,12 @@ static unsigned probe_restore_members(const RunSpec *spec, int image_fd,
         SnapshotSource src;
         int allow_http = strncmp(spec->restore, "http://", 7) == 0;
         if (hsrc && !snapshot_source_http_init(&src, hsrc, NULL, spec->restore, allow_http)) {
-            if (snapshot_session_read_source(&src, sess) == 1 && sess->session.members > 1) {
-                members = sess->session.members;
-                for (unsigned i = 0; i < members && i < SNAPSHOT_SESSION_LIMIT; ++i)
-                    member_pids[i] = sess->member_span[i].pid;
-            }
+            members = snapshot_pids(&src, member_pids);
             snapshot_source_http_destroy(hsrc);
         }
         free(hsrc);
     }
-    snapshot_session_source_release(sess);
-    free(sess);
-    return members;
+    return members > 1 ? (unsigned)members : 1;
 }
 
 typedef struct {

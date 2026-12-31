@@ -49,7 +49,8 @@ int posix_snapshot_leader_prepare(Instance *inst, int same_cpu, const uint32_t *
 
 // Leader: fetches a captured peer's snapshot image from the broker into `out_buf`.
 // Returns 0 on success, or a negative Linux errno on failure (with `err_msg` populated).
-int posix_snapshot_leader_fetch_peer(Instance *inst, unsigned member_index, SnapshotBuffer *out_buf, char *err_msg,
+int posix_snapshot_leader_fetch_peer(Instance *inst, unsigned member_index,
+                                     int (*emit)(void *context, const void *data, size_t size), void *context, char *err_msg,
                                      size_t err_cap);
 
 // Leader: commits the session snapshot so frozen peers exit cleanly.

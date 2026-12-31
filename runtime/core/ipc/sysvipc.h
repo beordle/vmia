@@ -339,16 +339,6 @@ void kernel_sysv_process_exit(struct Instance *instance, int32_t pid);
 // Writes nothing when there is no record.
 int kernel_sysv_snapshot_save(struct Instance *instance, struct SnapshotWriter *out);
 int kernel_sysv_snapshot_restore(struct Instance *instance, struct SnapshotReader *in);
-// A version 0 section (the macOS worker's before these records): its sets and segments, at their
-// ids, the segments' bytes into new tmpfs nodes; and its attaches, which its memory's
-// REGION_SYSV_SHM regions then map (kernel_sysv_snapshot_legacy_source: the segment's object, and
-// the offset in it of the region's start).
-int kernel_sysv_snapshot_restore_legacy(struct Instance *instance, const GuestMemory *memory,
-                                        struct SnapshotReader *in);
-struct MmSource;
-int kernel_sysv_snapshot_legacy_source(struct Instance *instance, const GuestRegion *region, struct MmSource *source,
-                                       uint64_t *offset);
-void kernel_sysv_snapshot_legacy_attached(struct Instance *instance, const GuestRegion *region);
 // A restored process's memory is back: each region that maps a segment from its start is an attach
 // of this process again (shm_nattch, KernelObjectHold.attaches).
 void kernel_sysv_snapshot_attached(struct Instance *instance, const GuestMemory *memory);

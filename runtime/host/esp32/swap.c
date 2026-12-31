@@ -3,6 +3,7 @@
 #include "host/esp32/swap.h"
 #include "core/linux_errno.h"
 #include "core/mm/guest_paged.h"
+#include "core/snapshot/codec.h"
 #include "core/snapshot/lazy.h"
 
 #include <stdlib.h>

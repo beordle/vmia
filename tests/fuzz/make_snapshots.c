@@ -4,11 +4,13 @@
 //
 //   make_snapshots DIR
 //
-// writes DIR/plain.snap (memory in raw pages), DIR/lz4.snap (the same with its pages compressed,
-// SNAPSHOT_PAGES_COMPRESSED), and DIR/session.snap (a session envelope of two members,
-// snapshot_session_write). The process has a mapping of data and code, a stack, two threads with
-// their registers, signal dispositions and a pending signal, and files: a tmpfs file it wrote and
-// holds open at an offset, a directory, both on descriptors, which the tmpfs section holds.
+// writes DIR/plain.snap (as a worker writes it: sections of 4 KiB and more packed, the cold memory in
+// a pool of LZ4 groups), DIR/open.snap (the same with no section packed, so that mutations reach what
+// is in them, and the pool in small groups of every kind: raw, LZ4, Zstandard and the same as an
+// earlier one), and DIR/session.snap (a session envelope of two members, snapshot_session_write). The
+// process has a mapping of data and code, a stack, two threads with their registers, signal
+// dispositions and a pending signal, and files: a tmpfs file it wrote and holds open at an offset, a
+// directory, both on descriptors, which the tmpfs section holds.
 
 #include "restore_world.h"
 
@@ -17,7 +19,9 @@
 #include "core/fd/sys_file.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
+#include "core/snapshot/codec.h"
 #include "core/snapshot/lazy.h"
+#include "core/snapshot/pool.h"
 
 #include <stdio.h>
 
@@ -62,6 +66,7 @@ static int populate(World *world, GuestContext regs[2], unsigned char (*xsave)[1
     world->memory.stack = (GuestRegion){.start = {stack}, .size = 0x10000, .permissions = GUEST_READ | GUEST_WRITE};
     unsigned char *bytes = world->bytes;
     for (int i = 0; i < 3 * PAGE; ++i) bytes[data - WORLD_LOW + i] = (unsigned char)(i * 7 + (i >> 9));
+    memcpy(bytes + data - WORLD_LOW + 3 * PAGE, bytes + data - WORLD_LOW, PAGE); // the last page is the first again
     memset(bytes + code - WORLD_LOW, 0x90, 300); // nops; the page's rest is zero
     memcpy(bytes + stack - WORLD_LOW + 0xff00, "stack of the main thread", 24);
     // Two threads, told apart by their registers.
@@ -87,7 +92,9 @@ static int populate(World *world, GuestContext regs[2], unsigned char (*xsave)[1
     return 0;
 }
 
-static int take(SnapshotBuffer *out, int compress, SnapshotMemberRole role) {
+static unsigned char taken[WORLD_HIGH - WORLD_LOW]; // the memory of the process that was taken last
+
+static int take(SnapshotBuffer *out, SnapshotMemberRole role) {
     World world;
     GuestContext regs[2];
     static _Alignas(64) unsigned char xsave[2][1024];
@@ -106,21 +113,96 @@ static int take(SnapshotBuffer *out, int compress, SnapshotMemberRole role) {
         KernelSnapshotThread threads[2] = {{tasks[0], &regs[0], 0x7000, 0, 0}, {tasks[1], &regs[1], 0x7100, 0, 0x7200}};
         KernelSnapshotSave save = {.process = &world.process, .files = &world.files, .memory = &world.space,
                                    .brk_start = WORLD_LOW + 0x100000, .brk = WORLD_LOW + 0x100000, .cpu = &world.cpu,
-                                   .isa = &isa, .threads = threads, .thread_count = 2, .compress_blocks = compress,
+                                   .isa = &isa, .threads = threads, .thread_count = 2,
                                    .session_member = role};
         SnapshotWriter writer;
         snapshot_writer_init(&writer, snapshot_collect, out);
         int error = kernel_snapshot_save(&save, &writer);
         snapshot_writer_release(&writer);
         if (error) status = fail(save.message, error);
+        memcpy(taken, world.bytes, sizeof(taken));
     }
     kernel_signal_queue_clear(&second.pending);
     world_end(&world);
     return status;
 }
 
+// The bytes of a pool in groups of 4 KiB: the same as an earlier one, a run of one byte as a Zstandard frame,
+// and of the others the first as it is, the rest in LZ4.
+static int put_small_groups(SnapshotWriter *out, const SnapshotSource *bytes) {
+    enum { SMALL = 4096, MOST = 64 };
+    static unsigned char groups[MOST][SMALL], stored[MOST][SMALL];
+    unsigned count = (unsigned)(bytes->size / SMALL), raw = 0;
+    if (count > MOST) return fail("the pool is larger than was thought", (int)count);
+    size_t size[MOST] = {0}, whole = 8 + (size_t)count * 4;
+    uint32_t words[MOST];
+    for (unsigned i = 0; i < count; ++i) {
+        if (bytes->read(bytes->context, i * (uint64_t)SMALL, SMALL, groups[i])) return fail("cannot read the pool", (int)i);
+        unsigned same = 0;
+        while (same < i && ((words[same] >> 30) == SNAPSHOT_POOL_SAME || memcmp(groups[same], groups[i], SMALL))) ++same;
+        if (same < i) {
+            words[i] = (uint32_t)SNAPSHOT_POOL_SAME << 30 | same;
+            continue;
+        }
+        unsigned codec = SNAPSHOT_CODEC_LZ4;
+        if (!memcmp(groups[i], groups[i] + 1, SMALL - 1)) {
+            // RFC 8878: the magic, a frame of one segment whose size is 256 and what the next two bytes say, and one
+            // block, the last (1), a run (1 << 1) of SMALL bytes.
+            const uint32_t block = 1 | 1 << 1 | SMALL << 3;
+            const unsigned char frame[] = {0x28, 0xb5, 0x2f, 0xfd, 0x60, (SMALL - 256) & 255, (SMALL - 256) >> 8,
+                                           block & 255, block >> 8 & 255, block >> 16, groups[i][0]};
+            memcpy(stored[i], frame, size[i] = sizeof(frame));
+            codec = SNAPSHOT_CODEC_ZSTD;
+        } else if (!raw || snapshot_lz4_compress(groups[i], SMALL, stored[i], SMALL - 1, &size[i])) {
+            memcpy(stored[i], groups[i], size[i] = SMALL);
+            codec = SNAPSHOT_CODEC_RAW;
+            raw = 1;
+        }
+        words[i] = (uint32_t)codec << 30 | (uint32_t)size[i];
+        whole += size[i];
+    }
+    snapshot_section_header(out, SNAPSHOT_POOL, SNAPSHOT_REQUIRED, whole);
+    for (unsigned i = 0; i < count + 2; ++i) {
+        uint32_t word = i == 0 ? SMALL : i == 1 ? count : words[i - 2];
+        const unsigned char le[4] = {word & 255, word >> 8 & 255, word >> 16 & 255, word >> 24};
+        snapshot_section_chunk(out, le, sizeof(le));
+    }
+    for (unsigned i = 0; i < count; ++i) snapshot_section_chunk(out, stored[i], size[i]);
+    return 0;
+}
+
+// `from` with nothing packed, and its pool in small groups.
+static int open_up(const SnapshotBuffer *from, SnapshotBuffer *out) {
+    SnapshotSource file;
+    SnapshotMemorySource memory;
+    snapshot_source_memory_init(&file, &memory, from->data, from->size);
+    SnapshotReader stream, section;
+    int error = snapshot_reader_init(&stream, from->data, from->size), more = 0;
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, snapshot_collect, out);
+    uint32_t type, flags;
+    while (!error && (more = snapshot_next(&stream, &type, &flags, &section)) > 0) {
+        if (type == SNAPSHOT_POOL) {
+            SnapshotPoolReader *pool;
+            error = snapshot_pool_open(&file, (uint64_t)(section.data - from->data), section.size, &pool);
+            if (!error) error = put_small_groups(&writer, snapshot_pool_source(pool));
+            snapshot_pool_release(pool);
+            continue;
+        }
+        unsigned char *owned;
+        if (!(error = snapshot_unpack(flags, &section, &owned)))
+            snapshot_section(&writer, type, flags & ~(uint32_t)SNAPSHOT_PACKED, section.data, section.size);
+        free(owned);
+    }
+    if (!error) error = more;
+    if (!error) error = snapshot_writer_finish(&writer);
+    snapshot_writer_release(&writer);
+    return error ? fail("cannot unpack the snapshot", error) : 0;
+}
+
 // A seed is only as good as how far it goes: each standalone snapshot must restore whole in the
-// world the harness restores it in, from memory and through a source.
+// world the harness restores it in, from memory, through a source, and leaving its memory for later:
+// two threads, and the memory it was taken of.
 typedef struct {
     const unsigned char *data;
     size_t size;
@@ -134,7 +216,8 @@ static int exact_read(void *context, uint64_t offset, size_t length, void *out) 
 }
 
 static int check_restores(const char *name, const SnapshotBuffer *snapshot) {
-    for (int streamed = 0; streamed < 2; ++streamed) {
+    static const char *const ways[] = {"", " through a source", " with its memory left for later"};
+    for (int way = 0; way < 3; ++way) {
         World world;
         KernelSnapshotRestore restore;
         int error = world_start(&world);
@@ -142,11 +225,17 @@ static int check_restores(const char *name, const SnapshotBuffer *snapshot) {
             world_restore_init(&world, &restore);
             Exact exact = {snapshot->data, snapshot->size};
             SnapshotSource source = {.size = snapshot->size, .read = exact_read, .context = &exact};
-            error = streamed ? kernel_snapshot_restore_source(&restore, &source)
-                             : kernel_snapshot_restore(&restore, snapshot->data, snapshot->size);
-            if (!error && world.thread_count != 2) error = -LINUX_EINVAL;
-            if (error) fprintf(stderr, "make_snapshots: %s does not restore%s: %s (%d)\n", name,
-                               streamed ? " through a source" : "", restore.message, error);
+            SnapshotLazy lazy;
+            if (way == 2) world_lazy_init(&world, &lazy, &restore);
+            error = way ? kernel_snapshot_restore_source(&restore, &source)
+                        : kernel_snapshot_restore(&restore, snapshot->data, snapshot->size);
+            if (way == 2) {
+                int left = snapshot_lazy_active(&lazy), drained = world_lazy_end(&world, &lazy, !error);
+                if (!error) error = left ? drained : -LINUX_EINVAL; // nothing was left for later
+            }
+            if (!error && (world.thread_count != 2 || memcmp(world.bytes, taken, sizeof(taken)))) error = -LINUX_EINVAL;
+            if (error) fprintf(stderr, "make_snapshots: %s does not restore%s: %s (%d)\n", name, ways[way],
+                               restore.message, error);
             kernel_snapshot_restore_release(&restore);
         }
         world_end(&world);
@@ -160,29 +249,27 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: make_snapshots DIR\n");
         return 2;
     }
-    SnapshotBuffer plain = {0}, lz4 = {0}, leader = {0}, peer = {0}, session = {0};
-    int status = take(&plain, 0, SNAPSHOT_STANDALONE) || take(&lz4, 1, SNAPSHOT_STANDALONE) ||
-                 take(&leader, 0, SNAPSHOT_SESSION_LEADER) || take(&peer, 1, SNAPSHOT_SESSION_PEER);
+    // The images of a session: a leader (which holds the instance's tmpfs) and a peer.
+    SnapshotBuffer plain = {0}, open = {0}, members[2] = {0}, session = {0};
+    int status = take(&members[0], SNAPSHOT_SESSION_LEADER) || take(&members[1], SNAPSHOT_SESSION_PEER) ||
+                 take(&plain, SNAPSHOT_STANDALONE) || open_up(&plain, &open);
     if (!status) {
-        // The member images whole, from their magic on: a leader (which holds the instance's tmpfs)
-        // and a peer.
-        SnapshotMember members[2] = {{WORLD_PID, {.data = leader.data, .size = leader.size}},
-                                     {WORLD_PID + 1, {.data = peer.data, .size = peer.size}}};
+        static const uint32_t pids[2] = {WORLD_PID, WORLD_PID + 1};
         SnapshotWriter writer;
         snapshot_writer_init(&writer, snapshot_collect, &session);
-        int error = snapshot_session_write(&writer, members, 2);
+        int error = snapshot_session_write(&writer, pids, members, 2);
         snapshot_writer_release(&writer);
         if (error) status = fail("cannot write the session", error);
     }
-    if (!status) status = check_restores("plain.snap", &plain) || check_restores("lz4.snap", &lz4);
+    if (!status) status = check_restores("plain.snap", &plain) || check_restores("open.snap", &open);
     if (!status)
         status = write_file(argv[1], "plain.snap", plain.data, plain.size) ||
-                 write_file(argv[1], "lz4.snap", lz4.data, lz4.size) ||
+                 write_file(argv[1], "open.snap", open.data, open.size) ||
                  write_file(argv[1], "session.snap", session.data, session.size);
     free(plain.data);
-    free(lz4.data);
-    free(leader.data);
-    free(peer.data);
+    free(open.data);
+    free(members[0].data);
+    free(members[1].data);
     free(session.data);
     return status;
 }

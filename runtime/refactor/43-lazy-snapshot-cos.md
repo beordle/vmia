@@ -11,7 +11,7 @@
 1. **全宿主惰性恢复**：同一份快照格式与 `core/snapshot/lazy` 分页状态机，覆盖 Linux、macOS（含 Rosetta x86-64）、Windows、WebAssembly（Node.js / 浏览器）。
 2. **无兼容模式双向迁移**：不修改原生宿主（Linux / macOS Rosetta / Windows）的 47 位 `core` 虚拟地址布局，由 Wasm 侧分页窗口原生承载 47 位地址，实现 **Rosetta / Linux / Windows ↔ COS ↔ Wasm** 无损双向迁移。
 3. **统一 COS Lazy 块存储**：将**快照内存页**、**`ELFROOT3` rootfs 镜像块**、**AOT `.wasm` 代码模块**统一到 COS Range / 内容寻址模型上按需拉取。
-4. **毫秒级冷启动与 Post-copy 演进**：结合工作集物理重排（Hot Bundle）、多层预取与双层执行（IR 解释器 0ms 起跑 + AOT `.wasm` 异步接管），并让 `SnapshotSource` 抽象平滑演进到实时 post-copy 迁移。
+4. **毫秒级冷启动与 Post-copy 演进**：结合按使用次序重排、多层预取与双层执行（IR 解释器 0ms 起跑 + AOT `.wasm` 异步接管），并让 `SnapshotSource` 抽象平滑演进到实时 post-copy 迁移。
 
 ---
 
@@ -27,16 +27,16 @@
                     +-------------------------v-------------------------+
                     |  core/snapshot/snapshot.c                         |
                     |  kernel_snapshot_restore_source(restore, source)  |
-                    |  只读 Header/Metadata，跳过 SNAPSHOT_PAGES 载荷    |
+                    |  读内存池之前的记录和池的目录，池的内容用到才读    |
                     +-------------------------+-------------------------+
                                               |
             +---------------------------------+---------------------------------+
             |                                                                   |
 +-----------v--------------------------+              +-------------------------v-------------------+
 |  SnapshotSource (随机读抽象)          |              |  core/snapshot/lazy.{h,c} (宿主无关状态机)  |
-|  - SnapshotMemorySource (内存)        |              |  - 排序 chunk 表 (64 KiB 默认粒度)         |
-|  - PosixSnapshotFileSource (pread)   |              |  - 三态: MISSING -> LOADING -> PRESENT      |
-|  - Win32SnapshotFileSource (ReadFile)|              |  - SHA-256 校验 + 瞬态错误重试               |
+|  - SnapshotMemorySource (内存)        |              |  - 排序 chunk 表 (冷页表的一项最多 64 KiB) |
+|  - PosixSnapshotFileSource (pread)   |              |  - MISSING -> FETCHING -> READY / DROPPED   |
+|  - Win32SnapshotFileSource (ReadFile)|              |  - 瞬态错误重试                              |
 |  - SnapshotHttpSource (HTTP 206+ETag)|              |  - fault / ready / drop / rearm / drain     |
 |  - WasmSnapshotImportSource (JS导入)  |              |  - mm.c / guest_memory.c 生命周期联动        |
 +--------------------------------------+              +-------------------------+-------------------+
@@ -55,8 +55,9 @@
 
 | 模块 | 文件 | 职责 |
 | --- | --- | --- |
-| 惰性分页器 | `runtime/core/snapshot/lazy.{h,c}` | chunk 表管理、并发去重（`MISSING/LOADING/PRESENT`）、SHA-256 校验、重试、`drop`（munmap/MADV_DONTNEED 裁剪与分裂）、`rearm`（mprotect 重布防）、`drain`、`prefetch`、`step`。 |
-| 流式恢复入口 | `runtime/core/snapshot/snapshot.{h,c}` | 新增 `kernel_snapshot_restore_source()`；`restore_pages` 在 lazy 模式下只登记偏移不下载载荷；`finish_memory` 统一 `arm_all`；`restore_tmpfs` 兼容 `--remap` 挂载点。 |
+| 惰性分页器 | `runtime/core/snapshot/lazy.{h,c}` | chunk 表管理、并发去重（`MISSING/FETCHING/READY/DROPPED`）、重试、`drop`（munmap/MADV_DONTNEED 裁剪与分裂）、`rearm`（mprotect 重布防）、`drain`、`prefetch`、`step`。 |
+| 内存池 | `runtime/core/snapshot/pool.{h,c}`、`core/snapshot/codec.{h,c}` | 冷页的内容：分组、压缩、去重，读的时候按组解码（5.3 节）。 |
+| 流式恢复入口 | `runtime/core/snapshot/snapshot.{h,c}` | 新增 `kernel_snapshot_restore_source()`；冷页表在 lazy 模式下只登记，不取内容；`finish_memory` 统一 `arm_all`；`restore_tmpfs` 兼容 `--remap` 挂载点。 |
 | 内存/IO 钩子 | `runtime/core/guest.h`、`core/mm/mm.c`、`core/mm/guest_memory.c`、`core/fd/file_io.c` | `guest_memory_ready`（内核读写与直读前自动补页）、`guest_memory_lazy_drop`（覆盖映射/释放/丢弃）、`guest_memory_lazy_rearm`（权限变更）。 |
 | HTTP/COS Range | `runtime/core/fetch/fetch.{h,c}`、`core/snapshot/http_source.{h,c}` | `fetch_range` 支持 `Range: bytes=start-end`、`If-Match: ETag`、`206 Partial Content`、`Content-Range` 解析；`412` 返回 `-LINUX_ESTALE`，`503`/网络错误自动重试。 |
 | POSIX / macOS 适配 | `runtime/host/posix/snapshot_lazy.{h,c}`、`host/darwin/shadow_x86_64.c`、`worker/darwin_x86_64.c` | `PROT_NONE` 布防；macOS 下用 `vm_remap` 原子覆盖页，并在 shadow 翻译页无 `VM_PROT_EXECUTE` 时自动去掉 `PROT_EXEC`；信号处理器经异步信号安全管道交给独立 pager 线程拉页。 |
@@ -94,7 +95,7 @@
 
 | 资源类型 | 当前状态 | COS Lazy 方案 |
 | --- | --- | --- |
-| **快照内存页** | **已实现** | 恢复只读元数据，64 KiB 块按需 HTTP `206 Range` + `If-Match: ETag` 拉取。 |
+| **快照内存页** | **已实现** | 恢复只读元数据，内存按组（5.3 节）按需 HTTP `206 Range` + `If-Match: ETag` 拉取。 |
 | **rootfs 镜像（`ELFROOT3`）** | **已实现**（`KernelImageBlockCache` + **1 MiB 默认 COS 网络块** + 4 MiB 连续合并 + `vmia.imageSource`） | 内存页表保持 64 KiB，COS 网络块默认对齐 **1 MiB**（契合 CDN 分片缓存且支持 2–4 路并发拉取）。实测 8.0 MB Alpine 3.21.3 `alpine.pack` 仅发 **4 次 Range**（从 64 KiB 的 32 次压到 4 次）、拉取 3.83 MB，**节省 52% 流量**。 |
 | **AOT `.wasm` 代码块** | **架构已原生懒加载**（`aot_load`） | 启动仅拉取 `aot.index`；按最多 **2048 块/模块**（`IR_WASM_MODULE_BLOCKS`，Alpine minirootfs 仅 5 个模块、gzip 后 1.0 MB）拆分，执行命中时先由解释器兜底，后台 `compileStreaming` 填进 `WebAssembly.Table` 后热切换。 |
 
@@ -128,7 +129,7 @@ worker 同时读要都放得下）。它在一个 `SharedArrayBuffer` 里，辅�
 
 ### 4.2 预读（`embed/js/read_ahead.mjs`）
 
-恢复一个 316 MB 的会话快照，`vmia_main` 要按 64 KiB 一次读一千多次，次序大体连续。以前每次是一个同步请求，
+恢复一个 316 MB 的会话快照，`vmia_main` 要一块一块读一千多次，次序大体连续。以前每次是一个同步请求，
 每个请求约 0.1–0.2 秒才有第一个字节，在公网上光恢复就要 125 秒，而带宽几乎没用上。
 
 现在一个只管取块的 worker（`read_ahead_worker.mjs`，`Vmia.readAhead()` 启动）跟着读的人走，把后面的块并行取回来，
@@ -221,46 +222,32 @@ worker 同时读要都放得下）。它在一个 `SharedArrayBuffer` 里，辅�
      - **已开 COOP/COEP（支持 `SharedArrayBuffer`）**：执行 Worker `Atomics.wait` + Fetch Worker `fetch(Range)`（已在 Node.js 实跑验证）；
      - **无 COOP/COEP（第三方嵌入页面）**：指令级协作式挂起——缺页时回退 PC 并从 `instance_step()` 返回 `INSTANCE_STEP_WAIT`，JS 侧异步 `await fetch(Range)` 填页后再继续 `instance_step()`（**全程仍是同一个 `vmia.wasm`，不产生任何小 `.wasm` 碎片**）。
 
-### 5.2 快照侧按热度物理重排（Hot Bundle）
-HTTP Range 只能一次拉取文件里**物理连续**的字节。如果热页按虚拟地址散落在文件各处，公网下 100+ 次串行 Range（每次 RTT 30–80ms）会直接把启动拖到数秒。
+### 5.2 按使用次序重排
+HTTP Range 只能一次拉取文件里**物理连续**的字节。恢复后先用到的页如果散落在文件各处，公网下 100+ 次串行 Range（每次 RTT 30–80ms）会直接把启动拖到数秒。所以文件里的次序是：
 
-因为 VMIA 掌控执行链路，**手握工作集（working set）**是核心优势：
+1. 会话的共享对象和各进程的记录。每个进程的几段热页（PC、SP、各线程 TLS、`brk` 顶、信号返回代码的附近，最多 32 段）直接在它的记录里
+   （`SNAPSHOT_PAGES`，不压缩），任何恢复都马上放好；其余内存在一张表里（`SNAPSHOT_COLD_PAGES`）。
+2. 最后是内存池，内容用到才读（5.3 节）。worker 拍的快照按地址排它，`snapshot_slim --order` 按第一次用到的先后重排它（类 PGO，适合
+   “一次快照、千次冷启动”的模板镜像）。
 
-1. **三类热度信号**：
-   - **P0 静态必热（零开销）**：各线程栈顶（`RSP` 附近 1–2 块）、当前 `RIP` 附近代码块、TLS（`FS_BASE`）块、vDSO 页；
-   - **P1 源端活跃/脏页**：Wasm `GuestPaged` 的 `dirty[]` 位图 / Linux `pagemap` `soft-dirty` / macOS `mincore`；
-   - **P0.5 历史恢复轨迹 Profile（最高精度）**：上次恢复前 500ms 缺页记录的 `(vaddr, seq)` 顺序。
-2. **重排后的快照物理布局**：
-
-```text
-┌──────────────────────────────────────────────────────────┐
-│ [0 .. 16 KB]      Header + Metadata + PageIndex          │  记录 hot_end 偏移与块索引
-├──────────────────────────────────────────────────────────┤
-│ [16 KB .. 420 KB] Hot Bundle（P0 + P1 热块，物理连续）     │  可整段 zstd 压缩至 ~120 KB
-├──────────────────────────────────────────────────────────┤
-│ [420 KB .. 50 MB] Cold Chunks（P2 冷块，64 KiB 对齐）     │  仅登记 SnapshotLazy，按需拉取
-└──────────────────────────────────────────────────────────┘
-```
-
-3. **两种生成路径**：
-   - **拍照时重排**：`kernel_snapshot_save` 先写 P0/P1 热块，再写 P2 冷块；恢复端直接盲拉前 512 KB（`Range: bytes=0-524287`），**1 个 RTT 拿齐元数据 + 全部热页**；
-   - **离线重排（`vmia-repack`，类 PGO）**：源端最快速度拍完上传 COS，后台工具结合线上恢复上报的缺页轨迹重排回写 COS，适合“一次快照、千次冷启动”的模板镜像。
+恢复按 1 MiB 的窗口读池之前的部分，所以小快照一两个 RTT 就拿齐记录和热页。
 
 #### 5.2.1 已实现：离线重排（`tools/snapshot_slim.c --order`）
 
-1. **记次序**。恢复用的 `SnapshotSource` 外面套一层 `SnapshotSourceTrace`（`core/snapshot/lazy.h`），按先后记下每次读的
-   `(偏移, 长度)`，恢复本身和之后所有进程的缺页都从它读，所以一份记录就是整个会话的次序。套在块缓存外面：记的是要了什么，
+1. **记次序**。`snapshot_pool_trace` 让池把每次读按先后记进 `SnapshotSourceTrace`（`core/snapshot/lazy.h`）：`(偏移, 长度)`，偏移是
+   解码后的池里的，与压缩和分组无关。恢复本身和之后所有进程的缺页都从池里读，所以一份记录就是整个会话的次序。记的是要了什么，
    不是网络上取了什么。最多记 2^20 次。只在训练时打开（页面的 `?aot=train`，`node.mjs --aot-regions`），和 AOT 的训练是
    同一次：`vmiaAotTraining()` 多给一个 `order`，每行 `偏移 长度`。
-2. **重排**。`snapshot_slim --order READS IN OUT` 把会话的冷池（`SNAPSHOT_SESSION_COLD_POOL`）按第一次被读的先后排，读过的在前、
-   连成一段，没读过的按原次序跟在后面；目录（TOC）里的偏移跟着改，格式不变，恢复端不用改。它和去重、zstd
-   （`--zstd N`，0 是原样保留）、引用根包（`--rootfs PACK`）能一起用。
+2. **重排**。`snapshot_slim --order READS IN OUT` 把池里的内容按第一次被读的先后排，读过的在前、连成一段，没读过的按原次序跟在后面，
+   重新分成 256 KiB 的组压缩；各进程的表里的偏移跟着改，恢复端不用改。它和 zstd 的级别（`--zstd N`，默认 19，0 是不压缩）、
+   引用根包（`--rootfs PACK`）能一起用。
 3. **根包引用只给没读过的页**。快照里近一半的页和根里某个文件的内容相同（exe、dll），记成包里的偏移就不占快照。但它们在包里
    是散的，开局要用的也这样记，等于把刚排好的又打散，所以读过的页留在池里。
 4. **取的一侧不用改**：顺序读由已有的预读（`embed/js/read_ahead.mjs`）放大窗口、并行往前取。
 
-实测（一个 32 位 Windows 游戏在 Wine 里，8 个进程的会话快照，恢复后 1.48 GB 客户机内存；4 核 Xeon 2.1 GHz、无 GPU，Chromium，
-空白资料的第一次访问，站点在公网上，代码镜像一样；"到流畅"是第一次测到正常帧率的时刻，每 5 秒左右测一次）：
+实测（用的是旧格式：每 64 KiB 一块、各自压缩；新格式的大小见 5.3 节，页面上没有重测。一个 32 位 Windows 游戏在 Wine 里，8 个进程的
+会话快照，恢复后 1.48 GB 客户机内存；4 核 Xeon 2.1 GHz、无 GPU，Chromium，空白资料的第一次访问，站点在公网上，代码镜像一样；
+"到流畅"是第一次测到正常帧率的时刻，每 5 秒左右测一次）：
 
 | 地图快照 | 大小 | 快照的请求 | 到流畅 |
 | --- | --- | --- | --- |
@@ -273,23 +260,23 @@ HTTP Range 只能一次拉取文件里**物理连续**的字节。如果热页�
 那 1.48 GB 里，按 4 KiB 页算：全零页 0（存的时候就去掉了），和根里文件相同的 680 MB，彼此重复的 23 MB，其余 778 MB
 （逐页 zstd 约 170 MB）。
 
-没有做：拍照时就按次序排；几份次序合成一份；引用根包的快照不记是哪个包，换了包就是错的内容（`--rootfs` 原来就这样，
+没有做：拍照时就按次序排（不知道次序）；几份次序合成一份；引用根包的快照不记是哪个包，换了包就是错的内容（`--rootfs` 原来就这样，
 包和快照要一起发布）；`snapshot_slim` 把整个文件读进内存。检查：`tests/core/test_snapshot_lazy.c`
 （`test_trace_remembers_the_order`），V 的 `tests/wasm/snapshot_order.mjs`（两个进程的快照，核对每一块的位置，再立刻、惰性各恢复
-一次；构建时不带 zstd，所以 zstd 一路只在上面的实测里跑过）。
+一次；那里的工具构建时不带 zstd）。
 
 #### 5.2.2 已实现：按页追踪（`snapshot_slim --pages`）
 
-5.2.1 的次序以块为单位：快照里一块最多 64 KiB，碰其中一页就整块取回，所以记下的是"哪些块被读过"，不是"哪些页被用到"。
+5.2.1 的次序以表里的一项为单位：一项最多 64 KiB，碰其中一页就整项读，所以记下的是"哪些项被读过"，不是"哪些页被用到"。
 运行时不知道、也不去猜里面跑的是什么程序，只能追踪它碰了哪些页。做法是多打开一次：
 
-1. **拆成一页一块**。`snapshot_slim --pages IN TRACED` 把每一页写成单独的一块，在池里不和别的页共用（内容相同也各存一份，
+1. **拆成一页一项**。`snapshot_slim --pages IN TRACED` 把每一页写成表里单独的一项，在池里不和别的页共用（内容相同也各存一份，
    否则分不清是谁读的）。格式不变，恢复端、缺页处理和各宿主都不用改；文件更大，恢复更慢，只用来追踪。
 2. **打开一次**，照 5.2.1 记次序。这时每次读就是一页，记录就是按先后的触页轨迹，包含所有进程，也包含系统调用读到的页。
 3. **照轨迹合块**。`snapshot_slim --order READS [--rootfs PACK] TRACED OUT` 把地址相邻、第一次被读的先后相差不到 4096 次的页
-   合成一块，最多 64 KiB。读过的和没读过的不放进同一块，也不跨映射。读过的按次序排在池的前面，没读过的跟在后面或引用根包。
+   合成一项，最多 64 KiB，整个在一组里。读过的和没读过的不放进同一项，也不跨映射。读过的按次序排在池的前面，没读过的跟在后面或引用根包。
 
-实测（和 5.2.1 同一个游戏；同一个引擎，从本机服务器惰性恢复，4 核 Xeon 2.1 GHz、无 GPU，Chromium，空白资料，到进入画面后 6 秒，
+实测（也是旧格式；和 5.2.1 同一个游戏；同一个引擎，从本机服务器惰性恢复，4 核 Xeon 2.1 GHz、无 GPU，Chromium，空白资料，到进入画面后 6 秒，
 数的是服务器送出的快照字节；每格两次，进入画面的时刻只记了一次）：
 
 | 快照 | 文件 | 取的字节 | 前 8 秒取的 | 进入画面 |
@@ -305,6 +292,11 @@ HTTP Range 只能一次拉取文件里**物理连续**的字节。如果热页�
 局限：轨迹只代表训练时走过的路，没走到的页照样能读，只是要另外发请求；几份轨迹还不能合成一份；没有标出"第一帧画面之前"
 这条界线，只有先后。检查：V 的 `tests/wasm/snapshot_order.mjs`（按页追踪、重排、再惰性和立刻各恢复一次，核对读的字节不多于
 碰过的页，并且都在池的开头）。
+
+**共享内存和答得晚的来源。** 可写的共享内存必须在任何进程运行之前全部就位。来源要等（`snapshotSourceAsync`，读返回
+`-EAGAIN`）时，恢复本身不能等：`snapshot_lazy_arm_all` 把缺的一次全部请求出去就返回，宿主（`SnapshotLazyOps.settles`）
+之后反复调 `snapshot_lazy_settle`，到它返回 0 才让 guest 跑（`instance_step` 的开头，辅助 worker 也等）。不加 `--lazy` 的恢复
+在开始之前先取来整个文件（`#primeAsyncSnapshot`）。检查 V 的 `tests/wasm/snapshot_ready.mjs` 对每个 guest 都这样恢复两次。
 
 #### 5.2.3 已实现：只读根文件的共享映射也惰性（WebAssembly）
 
@@ -326,13 +318,63 @@ POSIX 填共享页要先开放那段地址再拷贝，别的线程能读到零�
 `tests/core/test_snapshot_lazy.c`（能力开和关、fork 后父进程先退出、三种 `madvise`）。没有做：带真实共享映射、恢复后再 fork 的
 端到端测试。
 
-### 5.3 三层预取策略与 4 个工程防线
+### 5.3 内存池、冷页表和压缩的节（已实现）
 
-1. **L1 确定性工作集预取**：恢复首包直接拉完 Hot Bundle（1–2 个大 Range），并行流式编译 Hot AOT `.wasm`。
+快照的大小几乎都是内存。以前每 64 KiB 一块、各自压缩，每个进程的内存又可能在四种节里；现在只有一处，一种写法
+（`core/snapshot/pool.{h,c}`，`core/snapshot/codec.{h,c}`）。快照流的格式号因此是 3；不读更早的格式（11-snapshot.md "兼容"）。
+
+**池（`SNAPSHOT_POOL`，35）。** 一份快照一个，是最后一节；会话的所有进程共用它。它是一长串字节，分成一样大的组，每组单独压缩：
+
+| 内容 | 说明 |
+| --- | --- |
+| `u32` 组的大小，`u32` 组数 | 2 的幂，最大 4 MiB。每组解出来都是这么大，最后一组用零补齐 |
+| 每组一个 `u32` | 低 30 位是存储的长度，高 2 位是编码：0 原样，1 zstd，2 LZ4，3 和前面某一组相同（低 30 位是那一组的号，不另存） |
+| 各组存储的字节 | 一个接一个；一组在哪里由前面的长度加出来 |
+
+**冷页表（`SNAPSHOT_COLD_PAGES`，26）。** 每个进程一张：`u32` 项数，然后每项 21 字节：`u64` 地址、`u32` 长度、`u64` 解码后的池里的
+偏移、`u8` 标志（1：偏移在实例的根包里，不在池里）。偏移与压缩无关，所以重新分组、换编码不影响表的格式。
+
+**拍照的一侧。** worker 的组是 64 KiB，用 LZ4：这时 guest 停着，要快。一段连续的页最多 64 KiB，整个放进一组，放不下就另起一组。
+每个进程从新的一组开始，所以两个进程内存相同时组也相同，只存一次（散列找到后再逐字节比较）。压好的组按 256 KiB 一块放在
+模块的内存之外（WebAssembly：JavaScript 一侧，单进程的快照也是），内存里只留最后一块。
+
+**发布的一侧。** `tools/snapshot_slim.c` 把池解开，重新分成 256 KiB 的组，用 zstd 19 压缩，可以同时按使用次序排（5.2 节）。
+
+**读的一侧。** 打开时只读目录并核对：长度不出这一节，"相同"只能指前面真有内容的一组。立刻恢复按池里的次序读，每组解一次；
+惰性恢复缺一段（表里的一项）取一组、解一组，刚解过的 8 组留着，邻近的缺页不用再取再解。
+
+**其余的节。** 描述符、映射、GPU 资源等 4 KiB 到 512 MiB 的节整节压缩，变小了才用：节的标志加 `SNAPSHOT_PACKED`（位 8），内容是
+`u64` 原来的大小、`u8` 编码、压缩的字节。各节自己不再压缩（63-gpu-snapshot.md 的 GPU 内容写的是原样）。会话的每个成员在放进会话时
+同样处理。
+
+**为什么是组。** 相邻的页内容相像，一起压缩才看得见。组越大越小，但缺一页要取、要解的也越多。用旧格式的快照离线重排量出来的
+（一个 32 位 Windows 程序在 Wine 里的会话，1.48 GiB，其中冷页 849.6 MiB）：
+
+| 池 | 大小 | 比 |
+| --- | --- | --- |
+| 64 KiB 的块，zstd 6（以前） | 165.7 MiB | 1 |
+| 256 KiB 的组，zstd 19 | 138.9 MiB | 0.838 |
+| 1 MiB 的组，zstd 19 | | 0.817 |
+| 4 MiB 的组，zstd 19 | | 0.774 |
+
+取 256 KiB：再大只多省 2 到 6 个百分点，一次缺页却要取、要解 4 到 16 倍。解一组 0.21 毫秒（原生，1254 MB/s）。另外三个程序的快照，
+256 KiB 的组比以前的块小：Python 10%，Node 12%，Redis 21%。上面那个会话的其他节在 zstd 19 下从 24.5 MiB 变成 11.2 MiB。
+
+**没有做的。** 压缩前按 8 字节错位重排（byte shuffle）只让 Node 的快照再小 17%，别的 0 到 3%，先不做。
+**新格式端到端。** 同一个会话的两份已发布的快照，转成新格式再重排：停在地图里的 199.7 MB 变成 156.8 MB，停在登录画面的
+192.8 MB 变成 155.2 MB，在无头 Chromium 里都恢复到能用。worker 自己存的大小没有变（Python 程序 15.7 MB 对 15.6 MB，
+差在 0.5% 以内）：省下的都在发布的一侧。原生 Linux x86-64、4 核虚拟机、新旧交替各 4 次：这个 Python 程序拍照 113–117 毫秒
+对 114–145 毫秒，立刻恢复到第一行输出 84–93 毫秒对 99–105 毫秒，慢的约 10 毫秒没有细查。
+**没有跑过的。** macOS、Windows、iOS、ESP32 只编译过。
+检查：`tests/core/test_snapshot_pool.c`、`test_snapshot.c`、`test_snapshot_lazy.c`，V 的 `tests/wasm/snapshot_*.mjs`，F 的 `fuzz_snapshot_restore`。
+
+### 5.4 三层预取策略与 4 个工程防线
+
+1. **L1 确定性工作集预取**：重排过的快照，先用到的内存在池的开头连成一段（5.2 节），由预读并行取；同时流式编译 Hot AOT `.wasm`。
 2. **L2 缺页局部性合并预取**：触发同步缺页时，将相邻连续未加载块合并进同一 HTTP Range（64 KiB → 256 KiB，几乎零额外 RTT）；检测到连续顺序访问时自适应放大窗口（256K → 512K → 1M）。
 3. **L3 后台空闲预取**：走已预留的 `snapshot_lazy_step()` 低并发补齐剩余热块。
 4. **4 个防踩坑机制**：
-   - **Urgent 抢占 + 在途去重**：传输层双优先级队列，前台缺页永远抢占后台预取；复用 `MISSING → LOADING → PRESENT` 状态机，撞到在途 `LOADING` 块直接等待不重发 Range。
+   - **Urgent 抢占 + 在途去重**：传输层双优先级队列，前台缺页永远抢占后台预取；复用 `MISSING → FETCHING → READY` 状态机，撞到在途 `FETCHING` 块直接等待不重发 Range。
    - **浏览器 RSS 预算阀**：因 Wasm 线性内存只涨不缩，后台预取达到 RSS 预算（如 64–128 MB）即停止，冷页永不主动拉。
    - **命中率负反馈熔断**：监控 `预取后实际访问块 / 总预取块`，对随机访问区域（命中率 < 20%）自动将预取窗口缩回 64 KiB。
    - **一实例一 Worker 硬回收**：实例迁走或退出时直接 `worker.terminate()`，由操作系统 100% 回收 Wasm 线性内存、页表与全部 AOT JIT 代码页，再由 Warm Worker 池补充新实例。
@@ -342,7 +384,7 @@ POSIX 填共享页要先开放那段地址再拷贝，别的线程能读到零�
 ## 6. 增量快照与 Post-copy 实时迁移演进
 
 ### 6.1 引用式增量快照（消除双向迁移的 `drain` 浪费）
-再拍快照时没有拉回的冷页不拉回：默认把源快照里存储的字节照抄进新快照（自包含），要求增量时写成引用。规则在 11-snapshot.md "恢复之后再存"。
+再拍快照时没有拉回的冷页不放进 guest 内存：默认从源快照读出来、写进新快照自己的池（自包含），要求增量时写成引用。规则在 11-snapshot.md "恢复之后再存"。
 
 演进方案：**基于 `GuestPaged` `dirty[]` 位图的 COS 引用链**——拍快照时只上传本轮改脏的块（例如 128 KB），未修改的冷块在快照索引里直接写源快照引用 `(cos_key, etag, offset)`。回迁到 Rosetta / Linux 时只传增量 diff，冷页继续由目标端按需从原 COS 对象拉取。
 
@@ -362,13 +404,12 @@ POSIX 填共享页要先开放那段地址再拷贝，别的线程能读到零�
 | --- | --- | --- | --- |
 | **数据源（去哪拉）** | `SnapshotSource`（已实现：`read` / `size`） | `MemorySource`、POSIX `pread`、Win32 `ReadFile`、COS HTTP `206 Range + ETag`、Wasm JS Fetch Worker、未来 **Post-copy `FETCH_PAGE` 源端拉取**、**增量 Overlay 链式源** | 初始化 `snapshot_lazy_init` 时注入 |
 | **缺页机制（怎么拦/怎么填）** | `SnapshotLazyOps`（已实现：`arm` / `fill` / `fatal`） | Linux `userfaultfd`、POSIX/macOS `SIGBUS + vm_remap`、Win32 `VEH`、Wasm `GuestPaged` 软件拦截（同步 SAB / 协作式 `INSTANCE_STEP_WAIT`） | 各宿主 worker 启动时注入 |
-| **热度评分与重排（哪些算热）** | `SnapshotHeatPolicy`（`score(region, vaddr) -> tier/seq`） | `StaticRegsHeat`（栈顶/`RIP`/TLS/vDSO）、`DirtyMapHeat`（`GuestPaged.dirty` / Linux `soft-dirty` / macOS `mincore`）、`ProfileHeat`（历史恢复缺页轨迹 PGO）、组合加权策略 | 拍照 `KernelSnapshotSave` 或离线 `vmia-repack` 注入 |
 | **预取决策（拉多少、什么时候停）** | `SnapshotPrefetchPolicy`（已落地：`core/snapshot/lazy.h`，`on_fault` / `on_idle` / `on_prefetch_done`） | 默认 `NULL`（纯按需单块）、内置 `SnapshotSequentialPrefetch`（邻近块 Range 合并，HTTP 默认 1 MiB 窗口） | 通过 `snapshot_lazy_set_policies()` 注入 |
 | **预算与回收（内存红线怎么守）** | `SnapshotBudgetPolicy`（已落地：`core/snapshot/lazy.h`，`allow_prefetch(bytes)`） | 默认 `NULL`（无上限）、内置 `SnapshotByteBudget`（达到字节预算后自动停止后台预取） | 通过 `snapshot_lazy_set_policies()` 注入 |
 | **代码执行层（解释 vs AOT）** | `ExecTierPolicy` | `InterpOnly`、`BootInterpThenAot`（0ms 解释器起跑 + 热模块流式 `compileStreaming` 接管）、`AotProfileRecord`（录制热点反馈给离线编译） | `--debug aot=off\|stats\|profile` 与 `aot_load` 回调 |
 
 ### 核心原则
-1. **`core/snapshot/lazy.c` 只管机制不管策略**：核心层只维护 chunk 状态机（`MISSING → LOADING → PRESENT`）、并发去重、校验与重试、`mm.c` 生命周期一致性；**不写死**预取窗口大小、不写死 RSS 阈值、不写死网络协议。
+1. **`core/snapshot/lazy.c` 只管机制不管策略**：核心层只维护 chunk 状态机（`MISSING → FETCHING → READY / DROPPED`）、并发去重与重试、`mm.c` 生命周期一致性；**不写死**预取窗口大小、不写死 RSS 阈值、不写死网络协议。
 2. **默认策略安全降级**：任何可选策略指针为 `NULL` 时自动退化为最保守、零假设行为（纯按需单块拉取、无后台预取、无重排），保证单元测试和离线本地文件恢复零依赖。
 3. **策略可观测与可灰度**：每次 `on_fault` / `on_prefetch` / `on_hit` 统一记入 `SnapshotLazyStats`（缺页次数、预取命中率、合并 Range 次数、节省字节数、P99 缺页延迟），便于在真实公网与移动端对比不同策略组合。
 
@@ -379,7 +420,6 @@ POSIX 填共享页要先开放那段地址再拷贝，别的线程能读到零�
 1. **47 位 AOT 内联双窗口快速路径已落地（`IR_WASM_ABI = 5`）**：
    - 在 `IrWasmContext`（`arch/ir/wasm.h`）增加 `bands[2]`（两个 64 MiB 高地址段内联缓存，槽 0 存程序/数据段，槽 1 存栈/mmap 段），`arch/ir/wasm.c` 的 `host_address` 对 `>= 4 GiB` 地址优先内联命中 `bands[0..1]` 直接查 `GuestPaged` 页表，未命中或 COW/Lazy 时才走 `vmia_aot_access` 并自动回填缓存；
    - 实测 `tests/snapshot-lazy/test_wasm_aot_47bit.mjs`：2000 轮 Alpine `busybox sh` 算术循环命中 **11,340,833 个 AOT 块**（`1152.4ms -> 675.5ms`，`1.71×` 加速，与 32 位 `shloop` 跨模块跳转瓶颈一致），快照恢复后命中 **1,030,689 个 AOT 块**。
-   - **已落地 Hot Bundle 物理重排**：`core/snapshot/snapshot.{h,c}` 实现可插拔 `SnapshotHeatPolicy` 与默认 P0 策略 `SnapshotStaticHeat` + 可选 `SNAPSHOT_HOT_BOUNDARY`（section 21），`core/snapshot/lazy.{h,c}` 实现 `snapshot_lazy_prefetch_source_range()`，在恢复时 **1 次 HTTP Range 拉走全部 Tier-0 热页（176 KiB）**。
 2. **模块拆分粒度权衡**：每个 `.wasm` 实例都有页对齐原生代码开销、实例元数据和跨模块跳转惩罚（`return_call_indirect`）；不能按页拆，须保持 2048 块/模块或按热点粗粒度分桶。
 3. **小进程 64 KiB 块放大效应**：1.5 MB 的小 Alpine `busybox` 进程工作集高度集中，纯按需 64 KiB 块仅节省 7%–24% 流量；Lazy 的主要收益场景是几十 MB～数百 MB 的大进程（Python / Node / JVM 等）。
 4. **~~macOS Rosetta 忙循环信号 steering~~（已修复）**：在 `host/darwin/shadow_x86_64.c` 的 `on_fault` 中放宽 `SIGTRAP` 判定为 `info->si_code == TRAP_TRACE || (ts->__rflags & 0x100)`（Rosetta 2 在 `RFLAGS.TF` 单步陷阱时 `si_code` 可能不为 `TRAP_TRACE`），无需退回单线程轮询即可在纯 CPU 忙循环中稳定拍照；`tests/snapshot-lazy/run_rosetta_alpine.sh` 已实跑通过（`froze at "tick 3 sum=102", resumed 9 ticks -> done sum=1326, eager==lazy`）。
@@ -392,7 +432,7 @@ POSIX 填共享页要先开放那段地址再拷贝，别的线程能读到零�
 | --- | --- | --- | --- |
 | 布局与依赖检查 | `sh runtime/tools/check_layout.sh` | 检查 include 边界与 `sources.txt` 注册 | **已通过** |
 | Mini COS 惰性回归（Native + Wasm） | `tests/snapshot-lazy/run.sh` | 本地零依赖 `mini_cos.py` 验证 HTTP `206 Range`、`503` 重试、`412 ETag` 失效；覆盖 macOS `SIGBUS+vm_remap` 与 `wasm32-wasi`/Node Fetch Worker | **已通过**（Native + Wasm 双通过） |
-| Wasm 真 Alpine COS 惰性恢复 | `tests/snapshot-lazy/run_wasm_alpine_cos.sh` | 真 Alpine 3.21.3 `busybox sh` 在 `vmia.wasm` 拍快照（Hot Bundle 重排）→ 上传 Mini COS → 新 `vmia.wasm` 经 1-RTT Hot Bundle + 按需 `206 Range` 惰性恢复并续跑校验 | **已通过**（`range_reqs: 129 -> 8`, `done sum=935`） |
+| Wasm 真 Alpine COS 惰性恢复 | `tests/snapshot-lazy/run_wasm_alpine_cos.sh` | 真 Alpine 3.21.3 `busybox sh` 在 `vmia.wasm` 拍快照 → 上传 Mini COS → 新 `vmia.wasm` 经按需 `206 Range` 惰性恢复并续跑校验 | **已通过**（`range_reqs: 129 -> 8`, `done sum=935`） |
 | Rosetta CLI 直连 COS URL 惰性恢复 | `tests/snapshot-lazy/run_rosetta_cos_url.sh` | 真 Alpine 3.21.3 忙循环拍照 → `PUT` 至 Mini COS → 删除本地 `.snap` → `vmia restore --lazy http://127.0.0.1:<port>/bucket/rosetta.snap`（1 MiB `SnapshotSequentialPrefetch`）直接恢复续跑 | **已通过**（`froze at "tick 3 sum=102", resumed 9 ticks -> done sum=1326, range_reqs=9`） |
 | Rosetta ↔ COS ↔ Wasm 双向迁移 | `tests/snapshot-lazy/run_rosetta_wasm_roundtrip.sh` | 无兼容模式原生 47 位 Rosetta 写 `/dev/shm/mig.txt` + 内存变量 → Mini COS → `vmia.wasm` 惰性恢复（129 次 Range）修改文件与内存 → Mini COS → Rosetta `--lazy` 恢复并校验最终状态 | **已通过**（`FINAL_MEM=xx-rosetta-secret-42+wasm+rosetta`, `FINAL_FILE=stage1:rosetta\|stage2:wasm\|stage3:rosetta`） |
 | Rosetta 真 Alpine 忙循环拍照 + 惰性恢复 | `tests/snapshot-lazy/run_rosetta_alpine.sh` | 真 Alpine 3.21.3 忙循环下经 Rosetta TF 单步 steering 冻结拍照，对比 `--eager` 与 `--lazy` | **已通过**（`snap=1525689B, done sum=1326, eager==lazy`） |
@@ -405,20 +445,19 @@ POSIX 填共享页要先开放那段地址再拷贝，别的线程能读到零�
 - **Wasm 等价硬件 `PROT_NONE`（`GUEST_WINDOW_PAGE_LAZY = 64`）**：`arch/window.h` 零额外分支拦截；`core/mm/guest_paged.c` 对含 `LAZY` 页 chunk 置 `load[c]=store[c]=0`，热 chunk 保持 AOT/直查表满速；`host/wasm/snapshot_lazy.c` 维护 `LAZY` 与按 64 KiB chunk 切片的 `dirty[]`。
 - **零拉取 `fork()` & 共享冷块缓存**：`snapshot_lazy_fork()` 仅克隆剩余 `MISSING` chunk 描述符；`SnapshotBlockCache`（64 KiB × 256 槽 LRU）消除父子重复拉取；`host/posix/snapshot_lazy.c` 通过 `service_pid` 隔离 `fork()` 子进程自服务缺页。
 - **通用 parked-syscall 规范化 & 时钟换算**：`kernel_snapshot_prepare_parked()` 复用 `GuestAbi` 重启表；`worker/wasm_x86_64.c` `instance_step()` 将 guest 单调时钟截止时间换算回宿主 WASI 单调时钟。
-- **可插拔解压回调**：`SnapshotLazyOps.decompress` 支持 `SNAPSHOT_LAZY_CODEC_ZSTD = 1` + SHA-256 校验（当前快照写入侧仍输出 `RAW`）。
 - **三条核心不变量**：
   1. `ARMED ⇔ MISSING`：`fill` / `drop`（含 `MADV_DONTNEED`）原子伴随解绑，不留悬空 `PROT_NONE` / `LAZY`。
-  2. 压缩块原子性：非 `RAW` 块遇部分 drop 先物化再裁。
+  2. 块可以随处裁开：它的内容按解码后的池偏移取，与压缩的组无关。
   3. 单点生命周期：`mm_reset()`（含 `memory.stack`）由 `core/mm/mm.c` 统一驱动 `guest_memory_lazy_drop_all()`。
-- **跨宿主同步与新增能力**：Darwin / Linux / Win64 / Wasm 全部开启 `compress_blocks = 1`（64 KiB LZ4 块压缩）；ESP32 对齐 `GUEST_WINDOW_PAGE_LAZY` 快路径与 `mm_reset()`；`SNAPSHOT_THREAD` v2 序列化 `park.timeout_ns` 以精确保留 parked 相对超时剩余时长；`KERNEL_SNAPSHOT_FILE_PTY = 14`（`core/tty/pty.c`）支持 PTY master/replica 与 Wasm `-t` 控制台快照恢复；修复 macOS `kernel_rwlock_init`/`kernel_mutex_init` 在 `fork()` 后未清零导致的 `kernel_locks_after_fork()` 死锁（Rosetta `run` / eager `restore` / `--lazy` `restore` 后 `fork()` 全部实测通过）。
+- **跨宿主同步与新增能力**：所有宿主写同样的内存池（64 KiB 的组，LZ4，5.3 节）；ESP32 对齐 `GUEST_WINDOW_PAGE_LAZY` 快路径与 `mm_reset()`；`SNAPSHOT_THREAD` v2 序列化 `park.timeout_ns` 以精确保留 parked 相对超时剩余时长；`KERNEL_SNAPSHOT_FILE_PTY = 14`（`core/tty/pty.c`）支持 PTY master/replica 与 Wasm `-t` 控制台快照恢复；修复 macOS `kernel_rwlock_init`/`kernel_mutex_init` 在 `fork()` 后未清零导致的 `kernel_locks_after_fork()` 死锁（Rosetta `run` / eager `restore` / `--lazy` `restore` 后 `fork()` 全部实测通过）。
 - **多进程会话快照统一建模（`SNAPSHOT_SESSION`）**：
   - `core/snapshot/session_format.c` 提供宿主无关的 `kernel_snapshot_session_save()`、`kernel_snapshot_session_restore()` 与 `snapshot_session_read_source()`（流式跳过成员页载荷，原生支持多进程 `--lazy` 按需缺页）；
   - `core/snapshot/session_coord.h` 提供放入 `KernelInstanceShared` 的无指针多宿主进程协同状态机 `KernelSnapshotCoord`（冻结 / 采集 / commit-abort / 恢复 barrier），并通过 `Instance.hold_handle`/`fetch_handle` 传递成员镜像，无需额外自定义 IPC；
   - `core/event/shared_pipe.c` 与 `core/tty/pty.c` 在多宿主进程恢复时直接通过 `KernelInstanceShared` 的 `inode` / PTY 槽号重连跨进程管道与 PTY；
-  - **全宿主基线统一**：`worker/wasm_x86_64.c`、`worker/esp32_x86_64.c`、`host/darwin/` + `worker/darwin_{x86_64,aarch64}.c`、`worker/linux_x86_64.c`（含多宿主进程与 `--debug window` 单宿主多进程）以及 `host/win32/`（接入 `win32_snapshot_lazy`、`snapshot_source_http_init` 与 `snapshot_session_read_source`）全部对齐到 **LZ4 64 KiB 压缩 + Hot Bundle 热页重排与 1-RTT 预拉 + 多进程 `SNAPSHOT_SESSION` + `--lazy` 按需缺页 + HTTP/COS URL 快照与 `--root http(s)://.../pack` 懒加载 `ELFROOT3` rootfs + PTY / parked 相对超时保留** 同一基线；
-  - **原生宿主 COS 懒加载 rootfs & 热页重排统一**：`core/snapshot/http_source.{h,c}` 提供 `snapshot_http_imagefs_open()`（复用 `KernelImageBlockCache` 1 MiB 块 + `SnapshotHttpSource`），`cli/main.c` 将 `--root http(s)://...` 识别为 `RUN_ROOT_PACK`，macOS（Rosetta + AArch64，实测通过）、Linux（compiled only）与 Windows（compiled only）统一支持直接从 HTTP/COS URL 按需启动 `ELFROOT3` rootfs；`core/snapshot/snapshot.c` 在 `compress_blocks == 1` 时默认启用 `SnapshotStaticHeat`（自动纳入 `GuestAbi` 的 `PC`/`SP`、`brk`、`tls` 与 `vdso_sigreturn`），全宿主自动产出 `SNAPSHOT_HOT_BOUNDARY` 并在 `--lazy` 恢复时 1-RTT 预拉 Tier 0 热页；
+  - **全宿主基线统一**：`worker/wasm_x86_64.c`、`worker/esp32_x86_64.c`、`host/darwin/` + `worker/darwin_{x86_64,aarch64}.c`、`worker/linux_x86_64.c`（含多宿主进程与 `--debug window` 单宿主多进程）以及 `host/win32/`（接入 `win32_snapshot_lazy`、`snapshot_source_http_init` 与 `snapshot_session_read_source`）全部对齐到 **同一个内存池和冷页表（5.3 节）+ 多进程 `SNAPSHOT_SESSION` + `--lazy` 按需缺页 + HTTP/COS URL 快照与 `--root http(s)://.../pack` 懒加载 `ELFROOT3` rootfs + PTY / parked 相对超时保留** 同一基线；
+  - **原生宿主 COS 懒加载 rootfs**：`core/snapshot/http_source.{h,c}` 提供 `snapshot_http_imagefs_open()`（复用 `KernelImageBlockCache` 1 MiB 块 + `SnapshotHttpSource`），`cli/main.c` 将 `--root http(s)://...` 识别为 `RUN_ROOT_PACK`，macOS（Rosetta + AArch64，实测通过）、Linux（compiled only）与 Windows（compiled only）统一支持直接从 HTTP/COS URL 按需启动 `ELFROOT3` rootfs；热页（`GuestAbi` 的 `PC`/`SP`、`brk`、`tls` 与 `vdso_sigreturn` 附近）写在每个进程的 `SNAPSHOT_PAGES` 里，恢复时马上放好；
   - **macOS AArch64 实机对齐**：移除 `fixed_native.c` `fork()` 后清零 `space->snapshots` 的旧限制，默认 PIE 进程无需 `--debug window` 即可多进程拍照；`snapshot_gate.c` 补齐 `--debug window` 单宿主多进程（`KernelInprocess`）`SNAPSHOT_SESSION` 拍照；
-  - **引用式增量快照（免 `drain` 双向回迁，已实现并实测）**：`SnapshotLazy` 支持最多 8 路外部基础源（`SNAPSHOT_LAZY_MAX_BASES`），`core/snapshot/snapshot.c` 新增 `SNAPSHOT_BASE_REF`（23）与 `SNAPSHOT_PAGE_REF`（24），要求增量时（`KernelSnapshotSave.incremental`，`vmia.snapshot({incremental: true})`）未拉取的远端冷页写成引用（不再 `drain`），恢复端按需回源基础 COS 快照；全宿主（含 Wasm 作为 `src` 和 `dst`）已接线；实测 4 MiB 冷内存进程 `Rosetta → COS base.snap (5.18 MB) → Wasm --lazy → delta.snap (1.07 MB，省 79%) → Wasm / Rosetta 双端 --lazy 恢复` 全通过（`COLD_DONE sum=523775`）。
-  - **Post-copy 实时迁移（`VMIAPC01`，已实现并实测）**：`core/snapshot/postcopy.{h,c}` 实现宿主无关的 `VMIAPC01` 协议（首包直推 512 KiB 元数据 + Tier 0 热页，冷页按需 `OP_FETCH`，结束发 `OP_DONE`）；`host/posix/postcopy_tcp.{h,c}` 与 `host/win32/postcopy_tcp.{h,c}`（compiled only）支持多进程 `SNAPSHOT_SESSION` 并发连接的 `vmia snapshot --exit NAME tcp://HOST:PORT` 与 `vmia restore --lazy tcp://HOST:PORT`；`embed/js/postcopy.mjs` 提供 `servePostCopyTcp` / `connectPostCopyTcp` / `connectPostCopyWs`，`embed/web/serve.mjs` 内置 RFC 6455 `/postcopy?target=HOST:PORT` WebSocket 桥接；自动化回归套件 `tests/snapshot-lazy/run_live_migration.sh`（LM1–LM5）全部实测通过：零 `drain` 增量省 79%、多进程 `SNAPSHOT_SESSION` Post-copy、Rosetta ↔ Wasm TCP 双向 Post-copy、以及 Rosetta → `serve.mjs /postcopy` WebSocket → Wasm Post-copy。
-  - 自动化回归脚本 `tests/snapshot-lazy/run_multiprocess.sh` 扩展至 **8 组端到端用例（MP1–MP8 全部 PASS）**：覆盖 Wasm `sh+sleep4` / `4 进程 pipe` / `-t PTY`、Rosetta ↔ Rosetta / Wasm 双向迁移、Rosetta `ELFROOT3` pack → Wasm 同 pack **零 `--remap /`** 迁移（并校验 `SNAPSHOT_HOT_BOUNDARY`）、以及 macOS AArch64 默认 PIE + `--debug window` 多进程 `--lazy` 恢复，并在真实 Chromium 浏览器验证 Rosetta 2 进程热迁移（`ROSETTA_MP_DONE`, `status 0`）。
+  - **引用式增量快照（免 `drain` 双向回迁，已实现并实测）**：`SnapshotLazy` 支持最多 8 路外部基础源（`SNAPSHOT_LAZY_MAX_BASES`），`core/snapshot/snapshot.c` 新增 `SNAPSHOT_BASE_REF`（23）与 `SNAPSHOT_PAGE_REF`（24），要求增量时（`KernelSnapshotSave.incremental`，`vmia.snapshot({incremental: true})`）未拉取的远端冷页写成引用（不再 `drain`；`SNAPSHOT_BASE_REF` 带源快照的池在文件里的位置，`SNAPSHOT_PAGE_REF` 是那个池里的偏移），恢复端按需回源基础 COS 快照；全宿主（含 Wasm 作为 `src` 和 `dst`）已接线；实测 4 MiB 冷内存进程 `Rosetta → COS base.snap (5.18 MB) → Wasm --lazy → delta.snap (1.07 MB，省 79%) → Wasm / Rosetta 双端 --lazy 恢复` 全通过（`COLD_DONE sum=523775`）。
+  - **Post-copy 实时迁移（`VMIAPC01`，已实现并实测）**：`core/snapshot/postcopy.{h,c}` 实现宿主无关的 `VMIAPC01` 协议（首包直推快照的前 512 KiB，记录和热页在前；冷页按需 `OP_FETCH`，结束发 `OP_DONE`）；`host/posix/postcopy_tcp.{h,c}` 与 `host/win32/postcopy_tcp.{h,c}`（compiled only）支持多进程 `SNAPSHOT_SESSION` 并发连接的 `vmia snapshot --exit NAME tcp://HOST:PORT` 与 `vmia restore --lazy tcp://HOST:PORT`；`embed/js/postcopy.mjs` 提供 `servePostCopyTcp` / `connectPostCopyTcp` / `connectPostCopyWs`，`embed/web/serve.mjs` 内置 RFC 6455 `/postcopy?target=HOST:PORT` WebSocket 桥接；自动化回归套件 `tests/snapshot-lazy/run_live_migration.sh`（LM1–LM5）全部实测通过：零 `drain` 增量省 79%、多进程 `SNAPSHOT_SESSION` Post-copy、Rosetta ↔ Wasm TCP 双向 Post-copy、以及 Rosetta → `serve.mjs /postcopy` WebSocket → Wasm Post-copy。
+  - 自动化回归脚本 `tests/snapshot-lazy/run_multiprocess.sh` 扩展至 **8 组端到端用例（MP1–MP8 全部 PASS）**：覆盖 Wasm `sh+sleep4` / `4 进程 pipe` / `-t PTY`、Rosetta ↔ Rosetta / Wasm 双向迁移、Rosetta `ELFROOT3` pack → Wasm 同 pack **零 `--remap /`** 迁移、以及 macOS AArch64 默认 PIE + `--debug window` 多进程 `--lazy` 恢复，并在真实 Chromium 浏览器验证 Rosetta 2 进程热迁移（`ROSETTA_MP_DONE`, `status 0`）。
 - **剩余已知快照限制**：AF_UNIX / FUSE 不支持快照；Linux / Win64 / ESP32 为交叉编译验证（未在本机实跑）。

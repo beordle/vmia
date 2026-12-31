@@ -165,7 +165,7 @@ class Cache {
   const body = new Uint8Array(16 + 16 + 8 + 16);
   body.set(new TextEncoder().encode('VMIASNAP'));
   const view = new DataView(body.buffer);
-  view.setUint32(8, 2, true);
+  view.setUint32(8, 3, true); // SNAPSHOT_FORMAT
   view.setUint32(16, 1, true);
   view.setUint32(24, 8, true);
   const upload = await site.fetch(new Request('https://play.example/s', {method: 'POST', body, duplex: 'half',
