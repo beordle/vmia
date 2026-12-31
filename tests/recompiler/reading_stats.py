@@ -70,3 +70,23 @@ for params, b in zip(heads, bodies):
         if len(declared.get(y, ())) == 1 and y not in assigned and y not in at_head and declared[y][0] == kind(t) and len(declared[x])== 1:
             second += 1
 print("reading: %d values given a second name" % second)
+
+# The text is indented by its braces, four spaces a level, a label or a case one level out: the
+# passes over it go by that (runtime/recompiler/skips.h).
+depth, inside, off = 0, False, 0
+for line in open(sys.argv[1]).read().split("\n"):
+    s = line.strip()
+    if not inside:
+        if re.match(r"^[A-Za-z_].*\bf_[0-9a-f]+\(.*\) \{$", line):
+            inside, depth = True, 1
+        continue
+    if not s:
+        continue
+    want = (depth - (1 if s.startswith("}") else 0)) * 4
+    if s.startswith(("L_", "case ", "default:")):
+        want -= 4
+    off += len(line) - len(line.lstrip()) != want and not s.startswith("#")
+    depth += s.count("{") - s.count("}")
+    inside = depth > 0
+print("reading: %d lines not indented by their braces" % off)
+

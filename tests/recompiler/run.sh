@@ -130,19 +130,24 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
         "$cc" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-unused -Wno-type-limits -Wno-maybe-uninitialized -Wno-uninitialized \
             -Wno-int-conversion -Wno-incompatible-pointer-types -I "$runtime" -fsyntax-only "$dir/reading.c"
         if [ "$level" -eq 9 ]; then
-            # The reading form run (63-recompiler.md, section 0.54): each function that leaves only
-            # by returning is called by itself where the interpreter is, from the same memory, and
-            # what it gives and what it stores outside its frame is the interpreter's. Its variables
-            # at constant addresses are the guest's (reading.ld). A function that does not return
-            # on every path is an error here.
+            # The reading form run (63-recompiler.md, sections 0.54 and 0.55): each function is called
+            # by itself where the interpreter is, with the functions it calls, from the same memory,
+            # and what it gives and what it stores outside its frame is the interpreter's. Its
+            # variables at constant addresses are the guest's (reading.ld). What a call needs that
+            # is not there (a call by address, a helper, what a call left in a register) ends that
+            # call uncompared; -finstrument-functions lets the support count how deep the calls
+            # are (rc_reading.c). A function that does not return on every path is an error here.
             reading_flags="-std=c11 -D_GNU_SOURCE -O1 -shared -fPIC -fno-strict-aliasing -fwrapv -ffp-contract=off -Werror=return-type"
-            reading_flags="$reading_flags -Wno-int-conversion -Wno-incompatible-pointer-types -I $runtime"
+            reading_flags="$reading_flags -finstrument-functions -Wno-int-conversion -Wno-incompatible-pointer-types -I $runtime"
             # shellcheck disable=SC2086 # the flags are words
             (cd "$dir" && "$cc" $reading_flags reading_run.c reading.ld -o reading.so)
             "$out/rc_guest" read "$dir" 20 "$out/guest" >"$out/read.out" 2>"$out/read.log"
             cmp "$out/native.out" "$out/read.out"
-            grep -q ' reading form by itself: 14 of 35 functions leave only by returning, 14 of them were called; [1-9][0-9]* calls compared, 0 differ; [0-9]* need what is not there; 0 left another way$' \
+            grep -q ' reading form run: 25 of 35 functions compared (12 of them with calls or what the model does not say runs by itself; it says so of 20); [1-9][0-9]* calls compared, 0 differ; .*; 0 against what the model says$' \
                 "$out/read.log" || { cat "$out/read.log"; exit 1; }
+            # Why a function is not said to run by itself stands beside it in the table.
+            grep -q ', 0}, // not: a system call or a trap$' "$dir/reading_run.c" && grep -q ', 0}, // not: a call or jump by address$' "$dir/reading_run.c" ||
+                { echo "recompiler: the table of the reading form's functions does not say why one does not run by itself" >&2; exit 1; }
             # And a reading form that is wrong is found so: hash() with another multiplier gives
             # another result, fill() with another increment stores other bytes.
             for wrong in 's/0x1000193ull/0x1000195ull/:its result' 's/0x3c6ef35full/0x3c6ef35dull/:memory'; do
@@ -157,7 +162,7 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
                 fi
                 grep -q " differs in ${wrong#*:} " "$out/read.wrong.log" || { cat "$out/read.wrong.log"; exit 1; }
             done
-            sed -n 's/^rc_guest: reading form by itself: /recompiler: reading form by itself: /p' "$out/read.log"
+            sed -n 's/^rc_guest: reading form run: /recompiler: reading form run: /p; s/^rc_guest:   needed /recompiler:   needed /p' "$out/read.log"
         fi
         if grep -q '^ *[^=]* = (uint64_t)&\?[a-z_][a-z0-9_]*\(->f_[0-9a-f]*\)*;$\|^ *[^=]* = S[0-9]*([a-z0-9_]*);$\|\bf_[0-9a-f]*((uint64_t)[a-z_][a-z0-9_]*[,)]' "$dir/reading.c"; then
             echo "recompiler: the reading form writes a conversion that is all of what is assigned or handed" >&2; exit 1
@@ -212,6 +217,8 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
                 { echo "recompiler: the reading form gives a variable a value nobody reads" >&2; exit 1; }
             # One value has one name: which register held it is nothing a reader is told (the emitter's
             # variables: one that only copies another is that one; a value put into one is declared as it).
+            python3 "$here/reading_stats.py" "$dir/reading.c" | grep -q '^reading: 0 lines not indented by their braces$' ||
+                { echo "recompiler: the reading form is not indented by its braces, which the pass over its jumps goes by" >&2; exit 1; }
             python3 "$here/reading_stats.py" "$dir/reading.c" | grep -q '^reading: 0 values given a second name$' ||
                 { echo "recompiler: the reading form gives a value a second name" >&2; exit 1; }
             # A value put into a variable with other writers is given to it where it is computed

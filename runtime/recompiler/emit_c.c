@@ -165,6 +165,14 @@ static void slots_declare(const Ctx *c) {
 
 
 static void expression(const Ctx *c, IrValue v, int top);
+static void lo(const Ctx *c, IrValue v);
+// A value between brackets of its own (an index): its expression where it is written where it is
+// used, else its name. Never the expression of a value that has a name: what it read may have
+// been stored to since.
+static void inside(const Ctx *c, IrValue v) {
+    if (v != IR_NONE && c->folded && c->folded[v]) expression(c, v, 1);
+    else lo(c, v);
+}
 static void load_reading(const Ctx *c, uint32_t k);
 
 // Whether value v of the block is, in a framed function, an address of the frame: where.
@@ -225,7 +233,7 @@ static void frame_name(const Ctx *c, IrValue v, unsigned bytes) {
     const RcObject *o = frame_named(c, v, bytes, &index);
     if (index != IR_NONE) {
         fprintf(c->out, "frame_%" PRId64 "[", -o->at);
-        expression(c, index, 1);
+        inside(c, index);
         fputs("]", c->out);
         return;
     }
@@ -1367,6 +1375,15 @@ static void signature(FILE *out, const RcStack *st, const RcTypes *types, const 
     fputs(n ? ")" : "void)", out);
 }
 
+// The k-th function that function fi calls or jumps to directly, or RC_NO_FUNC when there are fewer.
+static uint32_t run_callee(const RcProgram *p, size_t fi, size_t k) {
+    const RcFunc *f = p->funcs[fi];
+    if (k < f->ncalls) return rc_program_func(p, f->calls[k].target);
+    k -= f->ncalls;
+    return k < p->jumps_of[fi + 1] - p->jumps_of[fi] ? p->jumps[p->jumps_of[fi] + k].callee : RC_NO_FUNC;
+}
+static size_t run_callees(const RcProgram *p, size_t fi) { return p->funcs[fi]->ncalls + (p->jumps_of[fi + 1] - p->jumps_of[fi]); }
+
 void rc_emit_c_reading_run(FILE *out, const RcStack *st, const RcTypes *types, const RcRecords *records, const uint8_t *written,
                            const char *reading) {
     const RcProgram *p = st->v->p;
@@ -1376,11 +1393,11 @@ void rc_emit_c_reading_run(FILE *out, const RcStack *st, const RcTypes *types, c
     for (size_t fi = 0; fi < p->nfuncs; ++fi) {
         const RcFuncStack *fs = &st->funcs[fi];
         const RcSlots *sl = &st->v->funcs[fi].slots;
-        if (!written[fi]) continue;
+        if (!(written[fi] & 1)) continue;
         uint32_t r = UINT32_MAX;
         for (uint32_t o = 0; o / 8 < st->words * 64 && r == UINT32_MAX; o += 8)
             if (rc_stack_bit(fs->gives, o)) r = o;
-        fprintf(out, "static void rc_run_%" PRIx64 "(const unsigned char *s, unsigned char *r) {\n    (void)s, (void)r;\n    ", p->funcs[fi]->entry);
+        fprintf(out, "__attribute__((no_instrument_function)) static void rc_run_%" PRIx64 "(const unsigned char *s, unsigned char *r) {\n    (void)s, (void)r;\n    ", p->funcs[fi]->entry);
         if (r != UINT32_MAX) fputs(vector_at(st, r) ? "IrV128 v = " : "uint64_t v = (uint64_t)(uintptr_t)", out);
         fprintf(out, "f_%" PRIx64 "(", p->funcs[fi]->entry);
         int n = 0;
@@ -1400,22 +1417,69 @@ void rc_emit_c_reading_run(FILE *out, const RcStack *st, const RcTypes *types, c
         if (r != UINT32_MAX) fputs("    __builtin_memcpy(r, &v, sizeof v);\n", out);
         fputs("}\n", out);
     }
+    // Which run by themselves: the model has the function leave only by returning, its calls are
+    // direct ones of functions of the program, and its text names nothing a call would have to
+    // bring back. Called by another (`inner`) it also reads nothing as it was entered: only the
+    // first function run has the state it was entered with.
+    uint8_t *own = calloc(p->nfuncs + 1, 1), *inner = calloc(p->nfuncs + 1, 1);
+    for (size_t fi = 0; own && inner && fi < p->nfuncs; ++fi) {
+        const RcFunc *f = p->funcs[fi];
+        int ok = (written[fi] & 1) && !(written[fi] & (RC_NAMES_LEFT | RC_NAMES_MACHINE)) && !f->open && !f->truncated &&
+                 st->funcs[fi].returns.kind == RC_SP_PLUS;
+        for (uint32_t j = p->jumps_of[fi]; j < p->jumps_of[fi + 1]; ++j) ok &= !p->jumps[j].seen;
+        for (size_t i = 0; i < f->nblocks; ++i) ok &= f->blocks[i]->term.kind != IR_TERM_SYSCALL && f->blocks[i]->term.kind != IR_TERM_TRAP;
+        for (size_t k = 0; k < f->ncalls; ++k) ok &= !f->calls[k].indirect && rc_program_func(p, f->calls[k].target) != RC_NO_FUNC;
+        own[fi] = (uint8_t)ok;
+        inner[fi] = (uint8_t)(ok && !(written[fi] & RC_NAMES_ENTRY));
+    }
+    for (int changed = 1; own && inner && changed;) {
+        changed = 0;
+        for (size_t fi = 0; fi < p->nfuncs; ++fi)
+            for (size_t k = 0; inner[fi] && k < run_callees(p, fi); ++k)
+                if (!inner[run_callee(p, fi, k)]) inner[fi] = 0, changed = 1;
+    }
     fputs("\nconst RcReadingRun rc_reading_run[] = {\n", out);
     size_t count = 0;
     for (size_t fi = 0; fi < p->nfuncs; ++fi) {
         const RcFunc *f = p->funcs[fi];
         const RcFuncStack *fs = &st->funcs[fi];
-        if (!written[fi]) continue;
+        if (!(written[fi] & 1)) continue;
         uint32_t r = UINT32_MAX;
         for (uint32_t o = 0; o / 8 < st->words * 64 && r == UINT32_MAX; o += 8)
             if (rc_stack_bit(fs->gives, o)) r = o;
         RcType ty = types && r != UINT32_MAX && r == types->result ? rc_types_gives(types, fi) : (RcType){64, 0, 0};
         unsigned bytes = r == UINT32_MAX ? 0 : vector_at(st, r) ? 16 : result_layout(st, types, records, fi) != UINT32_MAX || ty.address || !ty.bits ? 8 : ty.bits / 8u;
-        int alone = !f->ncalls && !f->open && !f->truncated && p->jumps_of[fi] == p->jumps_of[fi + 1] && fs->returns.kind == RC_SP_PLUS;
-        for (size_t i = 0; i < f->nblocks; ++i) alone &= f->blocks[i]->term.kind != IR_TERM_SYSCALL && f->blocks[i]->term.kind != IR_TERM_TRAP;
-        fprintf(out, "    {UINT64_C(0x%" PRIx64 "), rc_run_%" PRIx64 ", %" PRIu32 "u, %u, %d},\n", f->entry, f->entry, r, bytes, alone);
+        int alone = own && inner && own[fi];
+        for (size_t k = 0; alone && k < run_callees(p, fi); ++k) alone = inner[run_callee(p, fi, k)];
+        fprintf(out, "    {UINT64_C(0x%" PRIx64 "), rc_run_%" PRIx64 ", %" PRIu32 "u, %u, %d},", f->entry, f->entry, r, bytes, alone ? run_callees(p, fi) ? 2 : 1 : 0);
+        // Why not, the first that holds.
+        const char *why = NULL;
+        uint64_t callee = 0;
+        int syscalls = 0, by_address = 0, outside = 0;
+        for (size_t i = 0; i < f->nblocks; ++i) syscalls |= f->blocks[i]->term.kind == IR_TERM_SYSCALL || f->blocks[i]->term.kind == IR_TERM_TRAP;
+        for (uint32_t j = p->jumps_of[fi]; j < p->jumps_of[fi + 1]; ++j) by_address |= p->jumps[j].seen;
+        for (size_t k = 0; k < f->ncalls; ++k) by_address |= f->calls[k].indirect, outside |= !f->calls[k].indirect && rc_program_func(p, f->calls[k].target) == RC_NO_FUNC;
+        if (alone) why = NULL;
+        else if (syscalls) why = "a system call or a trap";
+        else if (fs->returns.kind != RC_SP_PLUS) why = "it does not return";
+        else if (f->open || f->truncated) why = "it jumps out";
+        else if (by_address) why = "a call or jump by address";
+        else if (outside) why = "a call of what is no function of the program";
+        else if (written[fi] & RC_NAMES_MACHINE) why = "its text names the machine";
+        else if (written[fi] & RC_NAMES_LEFT) why = "what a call left in a register";
+        else
+            for (size_t k = 0; own && inner && !why && k < run_callees(p, fi); ++k) {
+                uint32_t to = run_callee(p, fi, k);
+                if (inner[to]) continue;
+                callee = p->funcs[to]->entry;
+                why = !own[to] ? "a callee that does not run by itself:" : (written[to] & RC_NAMES_ENTRY) ? "a callee that reads a register as entered:" : "a callee whose callees do not:";
+            }
+        if (why && callee) fprintf(out, " // not: %s %" PRIx64, why, callee);
+        else if (why) fprintf(out, " // not: %s", why);
+        fputs("\n", out);
         count++;
     }
+    free(own), free(inner);
     if (!count) fputs("    {0, 0, 0, 0, 0},\n", out);
     fprintf(out, "};\nconst size_t rc_reading_run_count = %zu;\n", count);
 }
@@ -1949,7 +2013,7 @@ static int element_name(const Ctx *c, uint32_t k) {
     const RcGlobal *g = c->globals && rc_globals_access(c->b, k, &at, &bytes, &index) ? rc_globals_at(c->globals, at, bytes) : NULL;
     if (g) {
         fprintf(c->out, "g_%" PRIx64, at);
-        if (index != IR_NONE) fputs("[", c->out), expression(c, index, 1), fputs("]", c->out);
+        if (index != IR_NONE) fputs("[", c->out), inside(c, index), fputs("]", c->out);
         else if (g->array) fputs("[0]", c->out);
         return 1;
     }
@@ -1966,7 +2030,7 @@ static int element_name(const Ctx *c, uint32_t k) {
         fprintf(c->out, bytes == 16 ? "v128s(" : "u%us(", 8 * bytes);
         lo(c, base);
         fputs(")[", c->out);
-        expression(c, scaled->a, 1);
+        inside(c, scaled->a);
         fputs("]", c->out);
         return 1;
     }
@@ -3098,7 +3162,33 @@ static int by_pc(const void *a, const void *b) {
 
 static int word(char ch) { return isalnum((unsigned char)ch) || ch == '_'; }
 
-static int tidy_reading(const char *text, FILE *out) {
+// The text with a brace that closes what an earlier line opened starting a line of its own
+// (`a; }` and `a; } else {` are two lines each): the text is indented by its braces, a line at a
+// time, and the pass after this one goes by that indentation (skips.h). NULL without memory.
+static char *split_closers(const char *text) {
+    size_t n = strlen(text), extra = 0;
+    for (const char *p = text; *p; ++p) extra += *p == '}';
+    char *out = malloc(n + extra + 1), *q = out;
+    if (!out) return NULL;
+    int level = 0, started = 0; // braces this line opened that are still open; whether it has anything yet
+    for (const char *p = text; *p; ++p) {
+        if (*p == '\n') level = 0, started = 0;
+        else if (*p == '{') level++, started = 1;
+        else if (*p == '}') {
+            if (level) level--;
+            else if (started) *q++ = '\n';
+            started = level != 0; // more closers may follow it on its line
+        } else if (*p != ' ') started = 1;
+        *q++ = *p;
+    }
+    *q = 0;
+    return out;
+}
+
+static int tidy_reading(const char *whole, FILE *out) {
+    char *split = split_closers(whole);
+    if (!split) return -1;
+    const char *text = split;
     size_t ngoto = 0, most = 0;
     for (const char *p = text; (p = strstr(p, "goto L_")) != NULL; p += 7) ngoto++;
     for (const char *p = text; *p; ++p)
@@ -3108,7 +3198,7 @@ static int tidy_reading(const char *text, FILE *out) {
         }
     uint64_t *jumped = malloc((ngoto + 1) * sizeof *jumped);
     uint32_t *names = calloc(most + 2, sizeof *names);
-    if (!jumped || !names) return free(jumped), free(names), -1;
+    if (!jumped || !names) return free(jumped), free(names), free(split), -1;
     ngoto = 0;
     for (const char *p = text; (p = strstr(p, "goto L_")) != NULL; p += 7) jumped[ngoto++] = strtoull(p + 7, NULL, 16);
     qsort(jumped, ngoto, sizeof *jumped, by_pc);
@@ -3161,7 +3251,7 @@ static int tidy_reading(const char *text, FILE *out) {
         fputc('\n', out);
         if (to[-1] == '{') depth++;
     }
-    free(jumped), free(names);
+    free(jumped), free(names), free(split);
     return 0;
 }
 
@@ -3189,9 +3279,25 @@ int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, 
     char *skipped = NULL;
     size_t skipped_size = 0;
     FILE *mid = fclose(e->out) || !text ? NULL : open_memstream(&skipped, &skipped_size);
+    char *tidied = NULL;
+    size_t tidied_size = 0;
+    FILE *last = NULL;
+    e->names = 0;
     if (!mid) e->failed = 1;
-    else if ((!r && rc_skips(text, mid)) | fclose(mid) || !skipped || (!r && rc_tidy(skipped, out))) e->failed = 1;
-    free(skipped);
+    else if ((!r && rc_skips(text, mid)) | fclose(mid) || !skipped || !(last = open_memstream(&tidied, &tidied_size))) e->failed = 1;
+    else if ((!r && rc_tidy(skipped, last)) | fclose(last) || !tidied) e->failed = 1;
+    else if (!r) {
+        // What the text as it stands names of the machine besides memory and its own variables.
+        static const struct { const char *word; unsigned names; } of[] = {
+            {"rc_entry", RC_NAMES_ENTRY}, {"rc_frame(", RC_NAMES_ENTRY}, {"rc_left", RC_NAMES_LEFT},   {"rc_call(", RC_NAMES_MACHINE},
+            {"rc_jump", RC_NAMES_MACHINE}, {"rc_stack(", RC_NAMES_MACHINE}, {"rc_syscall(", RC_NAMES_MACHINE}, {"rc_helper(", RC_NAMES_MACHINE},
+            {"rc_trap(", RC_NAMES_MACHINE}, {"st[", RC_NAMES_MACHINE}, {"(st + ", RC_NAMES_MACHINE},
+        };
+        for (size_t i = 0; i < sizeof of / sizeof *of; ++i)
+            if (strstr(tidied, of[i].word)) e->names |= of[i].names;
+        fputs(tidied, out);
+    }
+    free(skipped), free(tidied);
     e->out = out;
     free(text);
     return r;

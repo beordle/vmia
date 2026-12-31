@@ -8,9 +8,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Before a function is run: the state at its entry (`size` bytes, the stack pointer's value in
-// it `sp`), and where to go when the function names what is not there (`needs` is called with
-// what; it does not return).
-void rc_reading_enter(const unsigned char *state, size_t size, uint64_t sp, void (*needs)(const char *what));
+// Before a function is run: the state at its entry (`size` bytes, the stack pointer at
+// `sp_offset` of it), and where to go when the function names what is not there (`needs` is
+// called with what; it does not return). `other` is what a register reads as in a function the
+// first one calls, where it is read as that function was entered with it and is no parameter:
+// nobody keeps that, so the caller runs the call twice with two values, and rc_reading_poisoned
+// says after a run whether any was read.
+void rc_reading_enter(const unsigned char *state, size_t size, uint32_t sp_offset, uint64_t other, void (*needs)(const char *what));
+int rc_reading_poisoned(void);
 
 #endif
