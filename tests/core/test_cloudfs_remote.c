@@ -1,0 +1,235 @@
+// cloudfs's packs, versions and terms (core/fs/cloudfs/remote.h) over a metadata engine and an object
+// store in memory, which fail when they are told to.
+#include "check.h"
+#include "core/fs/cloudfs/remote.h"
+#include "core/linux_errno.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    char name[CLOUDFS_OBJECT_NAME];
+    unsigned char *bytes;
+    uint64_t size;
+} Object;
+
+typedef struct {
+    Object objects[512];
+    size_t count;
+    CloudfsPackRef packs[256];
+    size_t pack_count;
+    uint64_t term, version, committed_term, log_position, last_commit;
+    int fail_put, fail_commit, lose_answer; // the next one
+} Store;
+
+static Object *find(Store *store, const char *name) {
+    for (size_t i = 0; i < store->count; ++i)
+        if (!strcmp(store->objects[i].name, name)) return &store->objects[i];
+    return NULL;
+}
+
+static int put(void *context, const char *name, const CloudfsSource *source) {
+    Store *store = context;
+    if (store->fail_put) return store->fail_put = 0, -LINUX_ECONNRESET;
+    Object *object = find(store, name);
+    if (!object) object = &store->objects[store->count++];
+    else free(object->bytes);
+    snprintf(object->name, sizeof(object->name), "%s", name);
+    object->size = source->size;
+    object->bytes = malloc((size_t)source->size + 1);
+    // In parts that no block ends at: a store may read any.
+    for (uint64_t at = 0; at < source->size;) {
+        size_t part = source->size - at < 5000 ? (size_t)(source->size - at) : 5000;
+        int error = source->read(source->context, at, object->bytes + at, part);
+        if (error) return error;
+        at += part;
+    }
+    return 0;
+}
+
+static int get(void *context, const char *name, uint64_t offset, void *buffer, size_t size) {
+    Object *object = find(context, name);
+    if (!object) return -LINUX_ENOENT;
+    if (offset > object->size || size > object->size - offset) return -LINUX_EIO;
+    memcpy(buffer, object->bytes + offset, size);
+    return 0;
+}
+
+static int drop(void *context, const char *name) {
+    Store *store = context;
+    Object *object = find(store, name);
+    if (!object) return 0;
+    free(object->bytes);
+    *object = store->objects[--store->count];
+    return 0;
+}
+
+static int list(void *context, const char *prefix, int (*found)(void *, const char *), void *argument) {
+    Store *store = context;
+    for (size_t i = store->count; i-- > 0;) {
+        char name[CLOUDFS_OBJECT_NAME];
+        strcpy(name, store->objects[i].name);
+        if (!strncmp(name, prefix, strlen(prefix))) found(argument, name);
+    }
+    return 0;
+}
+
+static int open_session(void *context, const char *session, CloudfsOpening *out) {
+    (void)session;
+    Store *store = context;
+    *out = (CloudfsOpening){++store->term, store->version, store->committed_term, store->log_position, store->pack_count};
+    return 0;
+}
+
+static int64_t manifest(void *context, const char *session, uint64_t version, uint64_t first, CloudfsPackRef *out,
+                        size_t capacity) {
+    (void)session;
+    Store *store = context;
+    if (version != store->version) return -LINUX_EEXIST;
+    size_t count = 0;
+    while (count < capacity && count < 3 && first + count < store->pack_count) {
+        out[count] = store->packs[first + count];
+        ++count;
+    }
+    return (int64_t)count;
+}
+
+static int commit(void *context, const char *session, const CloudfsCommit *change, uint64_t *version) {
+    (void)session;
+    Store *store = context;
+    if (store->fail_commit) return store->fail_commit = 0, -LINUX_ETIMEDOUT;
+    if (change->commit != store->last_commit) {
+        if (change->term != store->term) return -LINUX_ESTALE;
+        if (change->base_version != store->version) return -LINUX_EEXIST;
+        size_t kept = 0;
+        for (size_t i = 0; i < store->pack_count; ++i) {
+            size_t r = 0;
+            while (r < change->removed_count && change->removed[r] != store->packs[i].id) ++r;
+            if (r == change->removed_count) store->packs[kept++] = store->packs[i];
+        }
+        store->packs[kept++] = change->added;
+        store->pack_count = kept;
+        ++store->version;
+        store->committed_term = change->term;
+        store->log_position = change->log_position;
+        store->last_commit = change->commit;
+    }
+    *version = store->version;
+    if (store->lose_answer) return store->lose_answer = 0, -LINUX_ETIMEDOUT;
+    return 0;
+}
+
+static int buffer_read(void *context, uint64_t offset, void *buffer, size_t size) {
+    memcpy(buffer, (const unsigned char *)context + offset, size);
+    return 0;
+}
+
+// Block `block` of file 1 becomes all `value`; the root and "a" are its names.
+static int write_block(CloudfsRemote *remote, uint64_t block, unsigned char value, uint64_t size) {
+    unsigned char bytes[CLOUDFS_BLOCK];
+    memset(bytes, value, sizeof(bytes));
+    CloudfsIndex index;
+    uint64_t id = cloudfs_remote_next_pack(remote);
+    cloudfs_index_begin(&index, id, 0, 3);
+    if (!remote->image.file_count) cloudfs_index_file(&index, &(CloudfsFile){.id = 2, .mode = 040755}, 0);
+    cloudfs_index_file(&index, &(CloudfsFile){.id = 1, .mode = 0100644, .size = size, .modified = 7,
+                                              .attributes = (unsigned char *)"xy", .attribute_bytes = 2}, UINT64_MAX);
+    cloudfs_index_block(&index, block, &(CloudfsPlace){id, 0, cloudfs_checksum(bytes, sizeof(bytes))});
+    if (!remote->image.name_count)
+        cloudfs_index_names(&index, (CloudfsName[]){{(char *)"", 2}, {(char *)"a", 1}}, 2);
+    CHECK_EQ(cloudfs_index_end(&index), 0);
+    int error = cloudfs_remote_commit(remote, &(CloudfsSource){bytes, sizeof(bytes), buffer_read}, &index, 9);
+    cloudfs_index_free(&index);
+    return error;
+}
+
+static int block_value(const CloudfsRemote *remote, uint64_t block) {
+    unsigned char bytes[CLOUDFS_BLOCK];
+    const CloudfsFile *file = cloudfs_image_file(&remote->image, 1);
+    if (!file || cloudfs_remote_read(remote, file, block, 1, bytes)) return -1;
+    for (size_t i = 1; i < sizeof(bytes); ++i)
+        if (bytes[i] != bytes[0]) return -2;
+    return bytes[0];
+}
+
+int main(void) {
+    static Store store;
+    const CloudfsMetadata metadata = {&store, open_session, manifest, commit};
+    const CloudfsObjects objects = {&store, put, get, drop, list};
+    CHECK_EQ(cloudfs_checksum("123456789", 9), 0xcbf43926u);
+
+    CloudfsRemote one, two;
+    CHECK_EQ(cloudfs_remote_open(&one, &metadata, &objects, "s"), 0);
+    CHECK_EQ(one.opening.term, 1);
+    CHECK_EQ(write_block(&one, 0, 'a', 3 * CLOUDFS_BLOCK), 0);
+    CHECK_EQ(write_block(&one, 2, 'c', 3 * CLOUDFS_BLOCK), 0);
+    CHECK_EQ(block_value(&one, 0), 'a');
+    CHECK_EQ(block_value(&one, 1), 0); // a hole
+    CHECK_EQ(block_value(&one, 2), 'c');
+
+    // What did not arrive is sent again, and what arrived without an answer is not done twice.
+    store.fail_put = 1;
+    CHECK_EQ(write_block(&one, 0, 'b', 3 * CLOUDFS_BLOCK), -LINUX_ECONNRESET);
+    store.fail_commit = 1;
+    CHECK_EQ(write_block(&one, 0, 'b', 3 * CLOUDFS_BLOCK), -LINUX_ETIMEDOUT);
+    store.lose_answer = 1;
+    CHECK_EQ(write_block(&one, 0, 'b', 3 * CLOUDFS_BLOCK), -LINUX_ETIMEDOUT);
+    CHECK_EQ(write_block(&one, 0, 'b', 3 * CLOUDFS_BLOCK), 0);
+    CHECK_EQ(store.version, 3);
+    CHECK_EQ(one.version, 3);
+
+    // A second opener sees all of it, and the first commits nothing from then on.
+    CHECK_EQ(cloudfs_remote_open(&two, &metadata, &objects, "s"), 0);
+    CHECK_EQ(two.opening.term, 2);
+    CHECK_EQ(two.opening.committed_term, 1);
+    CHECK_EQ(two.opening.log_position, 9);
+    CHECK_EQ(block_value(&two, 0), 'b');
+    CHECK_EQ(block_value(&two, 2), 'c');
+    CHECK_EQ(two.image.name_count, 2);
+    CHECK(!strcmp(two.image.names[1].path, "a"));
+    CHECK_EQ(cloudfs_image_file(&two.image, 1)->attribute_bytes, 2);
+    CHECK_EQ(write_block(&one, 0, 'z', 3 * CLOUDFS_BLOCK), -LINUX_ESTALE);
+    CHECK_EQ(block_value(&two, 0), 'b');
+    // The pack it left is swept; those of the version are not.
+    size_t before = store.count;
+    cloudfs_remote_sweep(&two);
+    CHECK_EQ(store.count, before - 1);
+    CHECK_EQ(block_value(&two, 2), 'c');
+    cloudfs_remote_close(&one);
+
+    // Shorter, then longer again: the blocks beyond are gone.
+    CHECK_EQ(write_block(&two, 0, 'd', CLOUDFS_BLOCK), 0);
+    CHECK_EQ(write_block(&two, 0, 'e', 3 * CLOUDFS_BLOCK), 0);
+    CHECK_EQ(block_value(&two, 2), 0);
+
+    // Many commits stay few packs, and read the same after.
+    int merges = 0;
+    for (int i = 0; i < 200; ++i) {
+        CHECK_EQ(write_block(&two, (uint64_t)i % 100, (unsigned char)(i + 1), 100 * CLOUDFS_BLOCK), 0);
+        if (cloudfs_remote_should_merge(&two)) {
+            CHECK_EQ(cloudfs_remote_merge(&two), 0);
+            ++merges;
+        }
+    }
+    CHECK(merges > 0 && merges < 20);
+    CHECK(two.image.pack_count <= CLOUDFS_PACKS_MOST);
+    CHECK_EQ(store.count, two.image.pack_count);
+    CHECK_EQ(cloudfs_remote_open(&one, &metadata, &objects, "s"), 0);
+    for (int i = 0; i < 100; ++i) CHECK_EQ(block_value(&one, (uint64_t)i), (i + 101) & 255);
+
+    // A changed bit is found, in a block and in an index.
+    const CloudfsPlace *place = &cloudfs_image_file(&one.image, 1)->places[5];
+    char name[CLOUDFS_OBJECT_NAME];
+    cloudfs_pack_name(name, "s", place->pack);
+    find(&store, name)->bytes[place->offset + 9] ^= 1;
+    CHECK_EQ(block_value(&one, 5), -1);
+    cloudfs_remote_close(&two);
+    cloudfs_pack_name(name, "s", one.image.packs[one.image.pack_count - 1].ref.id);
+    Object *last = find(&store, name);
+    last->bytes[last->size - CLOUDFS_PACK_TRAILER - 3] ^= 1;
+    CHECK_EQ(cloudfs_remote_open(&two, &metadata, &objects, "s"), -LINUX_EIO);
+    cloudfs_remote_close(&one);
+    for (size_t i = 0; i < store.count; ++i) free(store.objects[i].bytes);
+    return check_result();
+}

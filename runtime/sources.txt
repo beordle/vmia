@@ -218,6 +218,8 @@ core/task/syscall_user_dispatch.c
 core/fs/binfmt_misc.c
 core/fs/cgroup.c
 core/fs/cloudfs.c
+core/fs/cloudfs/image.c
+core/fs/cloudfs/remote.c
 core/fs/isa_dev.c
 core/fs/swap_dev.c
 core/fs/vmia_ctl.c
