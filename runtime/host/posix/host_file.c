@@ -1204,14 +1204,13 @@ void host_statfs_to_kernel(const struct statvfs *host, KernelStatfs *out) {
 // resolution, or the clock tick for those that stamp times from the kernel's coarse clock (Linux's
 // local ones), whichever is coarser. -1 for a file system not known here (a network one, FUSE),
 // for which core/ assumes the coarsest.
-static int64_t file_time_granularity(void *object) {
-    const HostFile *file = object;
+int64_t host_file_fd_time_granularity(int fd) {
     enum { MICROSECOND = 1000, MILLISECOND = 1000000 };
     const int64_t second = 1000000000;
 #ifdef __linux__
     struct statfs fs;
     struct timespec resolution;
-    if (fstatfs(file->fd, &fs)) return -1;
+    if (fstatfs(fd, &fs)) return -1;
     int64_t tick = clock_getres(CLOCK_REALTIME_COARSE, &resolution) ? 10 * MILLISECOND
                                                                    : resolution.tv_sec * second + resolution.tv_nsec;
     switch ((uint32_t)fs.f_type) {
@@ -1230,7 +1229,7 @@ static int64_t file_time_granularity(void *object) {
     }
 #elif defined(__APPLE__)
     struct statfs fs;
-    if (fstatfs(file->fd, &fs)) return -1;
+    if (fstatfs(fd, &fs)) return -1;
     if (!strcmp(fs.f_fstypename, "apfs")) return MICROSECOND; // stamped from the microsecond clock
     if (!strcmp(fs.f_fstypename, "exfat")) return 10 * MILLISECOND;
     if (!strcmp(fs.f_fstypename, "hfs")) return second;
@@ -1241,6 +1240,8 @@ static int64_t file_time_granularity(void *object) {
     return -1;
 #endif
 }
+
+static int64_t file_time_granularity(void *object) { return host_file_fd_time_granularity(((const HostFile *)object)->fd); }
 
 static int file_statfs(void *object, KernelStatfs *out) {
     const HostFile *file = object;

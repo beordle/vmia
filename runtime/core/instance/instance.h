@@ -279,8 +279,8 @@ static inline KernelPerf *kernel_process_perf(const KernelProcess *process) {
 // record, KernelCodeShare), then the channel and pipe payloads, then the index of those
 // translations (KernelCodeShareArea). Both are host state of the live instance: no snapshot saves
 // or restores them, so they never hold another instance's lock word or the broker's hold ids of
-// another broker; a restored process does not share, and its fork children find what this
-// instance's own processes recorded, or nothing. The channels' message bytes
+// another broker; a restored process and its fork children find what this instance's own
+// processes recorded, or nothing. The channels' message bytes
 // (KernelChannelPayloads) are attached separately by kernel_channels_attach. Both payload areas
 // are transient: no snapshot ever saves them. Today a snapshot saves `processes`, `dns` and the
 // files of the tmpfs mounts of `tmpfs` (not the records' bytes), and refuses while a runtime mount

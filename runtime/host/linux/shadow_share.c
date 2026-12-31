@@ -9,7 +9,9 @@
 //   commits as it starts, so that a fork makes it the child's own as any bank's code.
 // - Its code: one memfd for all the banks (vmia-code), mapped shared and read-execute in full,
 //   and once more shared and read-write in full where the engine writes it. A fork does not make it
-//   the process's own: it is the instance's.
+//   the process's own: it is the instance's. What it starts with of an earlier instance's kept
+//   translations runs from their file instead, whose pages every instance of the program has in
+//   common: the instance has a copy of its own in the memfd only of the parts it changes (own_code).
 // - Its cells: a private, copy-on-write mapping of the template, another memfd (vmia-cells), whose
 //   pages the engine fills with empty cells as it hands them out: a cell is the template's until the
 //   process writes it, and the template's again once the engine gives its page back (reset_cells).
@@ -58,7 +60,12 @@ enum {
     SHARED_PLACES = 64,
     SHARED_VIEWS = 128,
     PAGE_BYTES = 4096,
+    // What becomes the instance's own of code that runs from the file, at once: small, for the memory
+    // the copy takes, but each is a mapping of its own.
+    OWN_BYTES = 16384,
+    OWN_CHUNKS = SHADOW_SHARED_BANK_BYTES / OWN_BYTES,
 };
+_Static_assert(OWN_CHUNKS <= SHADOW_SHARED_HEADER_BYTES, "a byte for each in the header's part of the memfd");
 
 // The banks mapped again for another engine of this process (ShadowSharedBanks.view): a guest window's
 // process other than the first one this process runs (refactor/22-single-process.md, section 15).
@@ -95,6 +102,7 @@ static struct {
         uint64_t file_offset;
         size_t size;
     } cache_map[SHADOW_SHARED_MAX_BANKS];
+    uint64_t own[SHADOW_SHARED_MAX_BANKS][OWN_CHUNKS / 64]; // the chunks this process runs from the memfd
 } shared = {.code_fd = -1, .cells_fd = -1, .cache_fd = -1, .views_lock = PTHREAD_MUTEX_INITIALIZER};
 
 // Where `address` is in the shared banks, at base or in a view: 0, with its offset from the banks'
@@ -132,6 +140,65 @@ int linux_shadow_share_readonly(const void *address) {
     return bank < shared.count && shared.cache_map[bank].size &&
            in_bank >= (size_t)SHADOW_SHARED_HEADER_BYTES &&
            in_bank - (size_t)SHADOW_SHARED_HEADER_BYTES < shared.cache_map[bank].size;
+}
+
+static void shared_lock(void) { kernel_ptable_lock_word(shared.processes, &shared.area->lock); }
+static int shared_try_lock(void) { return kernel_ptable_try_lock_word(shared.processes, &shared.area->lock); }
+static void shared_unlock(void) { kernel_ptable_unlock_word(&shared.area->lock); }
+
+// Which chunks of bank `bank`'s code the memfd holds, a byte for each: in the memfd itself, for the
+// instance's processes, where the banks have their headers, which are each process's own memory.
+static unsigned char *owned_chunks(size_t bank) { return shared.code + bank * (size_t)SHADOW_SHARED_BANK_BYTES; }
+
+// Where chunk `chunk` of bank `bank`'s code is from the banks' start (*at), and its size.
+static size_t chunk_place(size_t bank, size_t chunk, size_t *at) {
+    size_t in_code = chunk * OWN_BYTES, left = shared.cache_map[bank].size - in_code;
+    *at = bank * (size_t)SHADOW_SHARED_BANK_BYTES + (size_t)SHADOW_SHARED_HEADER_BYTES + in_code;
+    return left < OWN_BYTES ? left : OWN_BYTES;
+}
+
+// This process runs chunk `chunk` of bank `bank` from the memfd, where it runs the file's now: 0, or -1.
+// The bytes are the same, so a thread in them goes on.
+static int run_own_chunk(size_t bank, size_t chunk) {
+    size_t at, size = chunk_place(bank, chunk, &at);
+    unsigned char *owned = &owned_chunks(bank)[chunk];
+    if (!__atomic_load_n(owned, __ATOMIC_ACQUIRE)) {
+        memcpy(shared.code + at, shared.base + at, size);
+        __atomic_store_n(owned, 1, __ATOMIC_RELEASE); // whole, should the process die before
+    }
+    size_t views = __atomic_load_n(&shared.view_count, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; i <= views; ++i) {
+        unsigned char *base = i ? shared.views[i - 1].base : shared.base;
+        if (mmap(base + at, size, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, shared.code_fd, (off_t)at) == MAP_FAILED)
+            return -1;
+    }
+    shared.own[bank][chunk / 64] |= UINT64_C(1) << (chunk % 64);
+    return 0;
+}
+
+// A new view at `base`, which has the file's code: the chunks this process runs from the memfd.
+static void map_own_chunks(unsigned char *base) {
+    if (shared.cache_fd < 0) return;
+    shared_lock();
+    for (size_t bank = 0; bank < shared.count; ++bank)
+        for (size_t chunk = 0; chunk * OWN_BYTES < shared.cache_map[bank].size; ++chunk) {
+            if (!(shared.own[bank][chunk / 64] >> (chunk % 64) & 1)) continue;
+            size_t at, size = chunk_place(bank, chunk, &at);
+            // Without it, the view runs the file's code there, which is right as it is.
+            (void)mmap(base + at, size, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, shared.code_fd, (off_t)at);
+        }
+    shared_unlock();
+}
+
+// ShadowSharedBanks.own_code, under the instance's lock word.
+static int shared_own_code(uintptr_t address, size_t size) {
+    size_t offset;
+    if (shared.cache_fd < 0 || !size || shared_offset(address, &offset)) return 0;
+    size_t bank = offset / (size_t)SHADOW_SHARED_BANK_BYTES;
+    size_t first = offset % (size_t)SHADOW_SHARED_BANK_BYTES - (size_t)SHADOW_SHARED_HEADER_BYTES, last = first + size - 1;
+    for (size_t chunk = first / OWN_BYTES; chunk <= last / OWN_BYTES && chunk * OWN_BYTES < shared.cache_map[bank].size; ++chunk)
+        if (!(shared.own[bank][chunk / 64] >> (chunk % 64) & 1) && run_own_chunk(bank, chunk)) return -1;
+    return 0;
 }
 
 static unsigned char *shared_cells_template(uintptr_t address, size_t size) {
@@ -185,10 +252,6 @@ static int shared_image_identity(uint64_t slot, uint64_t generation, uint64_t id
     memcpy(identity, words, sizeof(words));
     return 0;
 }
-
-static void shared_lock(void) { kernel_ptable_lock_word(shared.processes, &shared.area->lock); }
-static int shared_try_lock(void) { return kernel_ptable_try_lock_word(shared.processes, &shared.area->lock); }
-static void shared_unlock(void) { kernel_ptable_unlock_word(&shared.area->lock); }
 
 // A memfd of `size` bytes, sparse. -1 when there is none.
 static int sparse_memfd(const char *name, size_t size) {
@@ -259,21 +322,20 @@ static ShadowCacheBanks cache_banks(void *area, void (*lock)(void), void (*unloc
     return banks;
 }
 
-// Bank `bank`'s first `size` bytes of code are the shared memory's again, not the cache file's. The
+// Bank `bank`'s first `size` bytes of code are the shared memory's again, not the kept file's. The
 // file's are no translation of this instance's, so a worker that could not take them out would run them.
 static void unmap_bank_file(size_t bank, size_t size) {
     size_t at = bank * (size_t)SHADOW_SHARED_BANK_BYTES + (size_t)SHADOW_SHARED_HEADER_BYTES;
     if (mmap(shared.base + at, size, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, shared.code_fd, (off_t)at) ==
-            MAP_FAILED ||
-        mmap(shared.code + at, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, shared.code_fd, (off_t)at) ==
-            MAP_FAILED) {
+        MAP_FAILED) {
         perror("vmia: shared translations");
         abort();
     }
     shared.cache_map[bank].size = 0;
 }
 
-#if defined(__aarch64__)
+// ShadowCacheBanks.map_bank: the code runs from the file, and is read there; the memfd has none of it
+// until the instance changes it (own_code).
 static int linux_map_bank(void *context, size_t bank_index, uint64_t file_offset, size_t size) {
     int fd = *(const int *)context;
     long ps = sysconf(_SC_PAGESIZE);
@@ -284,10 +346,6 @@ static int linux_map_bank(void *context, size_t bank_index, uint64_t file_offset
     if (mmap(shared.base + at, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, (off_t)file_offset) ==
         MAP_FAILED)
         return 1;
-    if (mmap(shared.code + at, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, (off_t)file_offset) == MAP_FAILED) {
-        unmap_bank_file(bank_index, size); // before falling back to read
-        return 1;
-    }
     if (lseek(fd, (off_t)(file_offset + size), SEEK_SET) < 0) {
         unmap_bank_file(bank_index, size);
         return -1;
@@ -296,7 +354,6 @@ static int linux_map_bank(void *context, size_t bank_index, uint64_t file_offset
     shared.cache_map[bank_index].size = size;
     return 0;
 }
-#endif
 
 // The instance's first worker, before anything runs: the file for `program` names this instance's
 // file, and what it holds goes into the banks and `area`. The broker opens it (host/linux/broker.h,
@@ -319,9 +376,7 @@ static void cache_load(const char *program, const LinuxShadowShare *settings, Ke
     struct stat status;
     if (!fstat(fd, &status)) {
         ShadowCacheBanks banks = cache_banks(area->bytes, no_lock, no_lock);
-#if defined(__aarch64__)
         banks.map_bank = linux_map_bank;
-#endif
         shared.loaded = shadow_cache_load(&banks, read_all, &fd, (uint64_t)status.st_size);
         if (shared.loaded > 0) {
             for (size_t i = 0; i < shared.count; ++i)
@@ -369,7 +424,17 @@ void linux_shadow_share_keep(void) {
     int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, LINUX_BROKER_CACHE_SHADOW, NULL);
     ShadowCacheSaved saved = SHADOW_CACHE_FAILED;
     if (fd >= 0) {
+        // What the file gets of the banks is what this process runs: the parts of an earlier file
+        // that another process changed come into it here.
+        shared_lock();
+        for (size_t bank = 0; shared.cache_fd >= 0 && bank < shared.count; ++bank)
+            for (size_t chunk = 0; chunk * OWN_BYTES < shared.cache_map[bank].size; ++chunk)
+                if (owned_chunks(bank)[chunk] && !(shared.own[bank][chunk / 64] >> (chunk % 64) & 1) &&
+                    run_own_chunk(bank, chunk))
+                    break;
+        shared_unlock();
         ShadowCacheBanks banks = cache_banks(shared.banks.area, shared_lock, shared_unlock);
+        banks.code = shared.base;
         saved = shadow_cache_save(&banks, shared.loaded, limit, write_all, &fd);
         close(fd);
     }
@@ -493,6 +558,7 @@ void linux_shadow_share_start(const LinuxEngineConfig *config) {
         .cells_template = L->cell_bytes > 0 ? shared_cells_template : NULL,
         .reset_cells = L->cell_bytes > 0 ? shared_reset_cells : NULL,
         .prepare_code = shared_prepare_code,
+        .own_code = shared_own_code,
         .written_cells = L->cell_bytes > 0 ? shared_written_cells : NULL,
         .image_identity = shared_image_identity,
     };
@@ -530,6 +596,7 @@ static const ShadowSharedBanks *shared_view_make(void) {
         view->banks = shared.banks;
         view->banks.view = (uintptr_t)base;
         __atomic_store_n(&shared.view_count, number + 1, __ATOMIC_RELEASE);
+        map_own_chunks(base);
         made = &view->banks;
     }
     pthread_mutex_unlock(&shared.views_lock);

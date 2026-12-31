@@ -1103,6 +1103,18 @@ else
         '[ "$(cache_taken shadow-cache-warm)" -ge 500 ] &&
          [ $(( 4 * $(cache_blocks shadow-cache-warm) )) -le "$(cache_blocks shadow-cache-cold)" ]'
 fi
+# Kept translations run from their file, which no process writes: processes that fork and link code
+# there at once each go on in what one of them changed (runtime/refactor/27-shared-translations.md, 17).
+cache_forks='f() { i=0; s=0; while [ $i -lt 3000 ]; do s=$((s + i % 7)); i=$((i + 1)); done; echo $1 $s; }
+    for n in 1 2 3 4 5 6; do f $n & done; wait; /bin/ls / >/dev/null; f 7'
+for name in shadow-cache-cold-forks shadow-cache-warm-forks shadow-cache-warm-forks; do
+    expect $name 0 env VMIA_HOME="$cache_home" $cached --debug shadow-trace --debug shadow-stats --root / \
+        /bin/sh -c "$cache_forks"
+    for n in 1 2 3 4 5 6 7; do expect_line $name stdout "$n 8994"; done
+done
+[ "$sharing" = 0 ] ||
+    share_check shadow-cache-warm-forks "the later run took the first one's translations" \
+        '[ "$(cache_taken shadow-cache-warm-forks)" -ge 500 ]'
 cp "$out/libdlopen3.so" "$out/libcache.so.new" && mv "$out/libcache.so.new" "$out/libcache.so"
 cache_run shadow-cache-renamed "$out/libcache.so"
 expect_line shadow-cache-renamed stdout 'value 3'
@@ -3068,6 +3080,25 @@ if selected "$test_name"; then
         if grep FAILED "$out/$test_name.out"; then failed="$failed $test_name-memory-$again"; fi
     done
     cmp "$out/$test_name.snap" "$out/$test_name-before.snap" || failed="$failed $test_name-file"
+fi
+# The instances of one snapshot file share the translations the first of them kept, and what a
+# program finds in its memory is the same with them.
+test_name=shadow-snapshot-mappable-cache
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot_memory"
+if selected "$test_name"; then
+    rm -rf "$out/snapshot-cache-home"
+    sleep 1 # a file written this moment is not one to know code by (core/task/image.h)
+    cached_restore="$vmia restore"
+    [ "$sharing" = 1 ] || cached_restore="$cached_restore --debug shadow-no-share"
+    for again in 1 2 3; do
+        expect "$test_name" 0 timeout 30 env VMIA_HOME="$out/snapshot-cache-home" $cached_restore \
+            --debug shadow-trace --root / "$out/$test_name.snap"
+        expect_line "$test_name" stdout done
+        if grep FAILED "$out/$test_name.out"; then failed="$failed $test_name-memory-$again"; fi
+    done
+    [ "$sharing" = 0 ] ||
+        share_check "$test_name" "a later restore took the first one's translations" \
+            '[ "$(cache_taken shadow-snapshot-mappable-cache)" -ge 50 ]'
 fi
 test_name=shadow-snapshot-mappable-again
 snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot_memory" twice

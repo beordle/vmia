@@ -501,6 +501,12 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
     return linux_memory_map(context, args, source);
 }
 
+static ShadowFileIdentity file_identity(const KernelStat *status) {
+    return (ShadowFileIdentity){.dev = status->dev, .ino = status->ino, .size = (uint64_t)status->size,
+                                .mtime_sec = status->mtime.sec, .mtime_nsec = status->mtime.nsec,
+                                .ctime_sec = status->ctime.sec, .ctime_nsec = status->ctime.nsec};
+}
+
 // A private mapping of host file `host` at `address` (mmap's `args`): when it is executable and not
 // writable, and the file was settled as it was mapped (core/task/image.h, kernel_file_settled), the
 // engine may share its translations with the instance's other processes that map the same file
@@ -516,9 +522,7 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
     if (clock_gettime(CLOCK_REALTIME, &now) || host->ops->stat(host->metadata, &status)) return;
     int64_t tick = host->ops->time_granularity ? host->ops->time_granularity(host->metadata) : -1;
     if (!kernel_file_settled(&status, (int64_t)now.tv_sec * 1000000000 + now.tv_nsec, tick)) return;
-    ShadowFileIdentity file = {.dev = status.dev, .ino = status.ino, .size = (uint64_t)status.size,
-                               .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
-                               .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
+    ShadowFileIdentity file = file_identity(&status);
     uint64_t mask = self->space.memory.page_size - 1;
     worker.engine->mapped_file(self->engine, address, (args[1] + mask) & ~mask, args[5], &file);
 }
@@ -4021,7 +4025,23 @@ static int snapshot_is_tcp(const char *path) {
     return strncmp(path, "tcp://", 6) == 0;
 }
 
-static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineConfig *config) {
+// The identity of the file `fd`, whose `status` this is, when its last change was settled before now
+// (core/task/image.h, kernel_file_settled): 1 with it in *file, or 0.
+static int snapshot_file_identity(int fd, const struct stat *status, ShadowFileIdentity *file) {
+    struct timespec now;
+    KernelStat seen;
+    host_stat_to_kernel(status, &seen);
+    if (clock_gettime(CLOCK_REALTIME, &now) ||
+        !kernel_file_settled(&seen, (int64_t)now.tv_sec * 1000000000 + now.tv_nsec, host_file_fd_time_granularity(fd)))
+        return 0;
+    *file = file_identity(&seen);
+    return 1;
+}
+
+// Returns 1 with the identity of the snapshot's file in *file when the restored process may share the
+// translations of its code (share_restored_code): it is the instance's only one, and all of its
+// memory came from that file, a settled one of this host.
+static int restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineConfig *config, ShadowFileIdentity *file) {
     int is_tcp = snapshot_is_tcp(path);
     int is_http = snapshot_is_http(path);
     int fd = -1;
@@ -4207,7 +4227,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         self->space.brk_start = restore.brk_start;
         self->space.brk = restore.brk;
         show_cpu(&self->process);
-        return;
+        return 0;
     }
 
     snapshot_session_source_release(sess_src);
@@ -4266,12 +4286,26 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
     }
     kernel_snapshot_restore_release(&restore);
     free(remap);
+    int shares = data != MAP_FAILED && !lazy_mode && snapshot_file_identity(fd, &status, file);
     if (data != MAP_FAILED) munmap(data, (size_t)status.st_size);
     if (!is_http && !lazy_mode && fd >= 0) close(fd);
     if (is_http && !lazy_mode) snapshot_source_http_destroy(&self->lazy_http);
     self->space.brk_start = restore.brk_start;
     self->space.brk = restore.brk;
     show_cpu(&self->process);
+    return shares;
+}
+
+// The code of a process restored from the snapshot `file`, which nothing has changed since: the
+// engine shares its translations as those of a file's private mapping (mapped_code). Where the memory
+// is says which bytes of the snapshot it has, so the address stands for the file's offset.
+static void share_restored_code(WorkerProcess *self, const ShadowFileIdentity *file) {
+    if (!worker.engine->mapped_file) return;
+    const GuestMemory *memory = &self->space.memory;
+    for (const GuestRegion *r = guest_region_overlapping(memory, 0, UINT64_MAX, NULL); r;
+         r = guest_region_overlapping(memory, 0, UINT64_MAX, r))
+        if ((r->permissions & (GUEST_EXEC | GUEST_WRITE | GUEST_SHARED)) == GUEST_EXEC)
+            worker.engine->mapped_file(self->engine, r->start.value, r->size, r->start.value, file);
 }
 
 // Starts the restored threads; the first runs on this host thread once it calls run_thread. The
@@ -4949,7 +4983,20 @@ int instance_run(const RunSpec *spec) {
         worker.multi ? NULL : linux_zygote_start(processes(), &worker.process_host, zygote_fork, self);
     if (started) restore = 0;
     if (restore) {
-        restore_snapshot(self, spec->restore, &config);
+        ShadowFileIdentity snapshot;
+        const int shares = restore_snapshot(self, spec->restore, &config, &snapshot) &&
+                           chosen_engine() == &linux_shadow_engine;
+        // The shared banks, now that the restored memory has the addresses it needs. What an instance
+        // keeps of its translations is for the next one of the same snapshot. The zygote was forked
+        // before: programs its workers start translate for themselves, forks of this process share.
+        if (shares) {
+            char name[128];
+            snprintf(name, sizeof(name), "snapshot %llx:%llx %llx %llx.%llx", (unsigned long long)snapshot.dev,
+                     (unsigned long long)snapshot.ino, (unsigned long long)snapshot.size,
+                     (unsigned long long)snapshot.ctime_sec, (unsigned long long)snapshot.ctime_nsec);
+            const LinuxShadowShare kept = {.cache_directory = share.cache_directory};
+            linux_shadow_share_reserve(name, &kept, &worker.instance.shared->code_share_area);
+        }
         // Snapshot file is now closed: lock restored worker into the same seccomp-bpf cage.
         enter_worker_cage(spec, 0);
         GuestFileDescription *restored_pty = NULL;
@@ -4991,6 +5038,7 @@ int instance_run(const RunSpec *spec) {
             kernel_wake_ring_self(&worker.instance.wake);
         }
         worker.engine = start_engine(self, self->process.abi->machine, &config);
+        if (shares) share_restored_code(self, &snapshot);
         start_restored_threads(self);
         if (restored_pty_notify) {
             // Now that start_restored_threads has registered host PID/TID and armed signal delivery,
