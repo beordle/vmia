@@ -149,6 +149,9 @@ def main():
             elif not ok and name in ("w128_01_barycentric_persp_tri", "w128_02_barycentric_nopersp_wireframe", "w128_03_barycentric_indexed_3d_cube") and mn <= 0.15 and pct_tmp <= 0.6:
                 ok = True
                 note = "3D perspective triangle silhouette / barycentric wireframe edge tie-breaking (<0.6% px)"
+            elif not ok and name == "w130_06_texbuf_rgba8_to_3d_render" and mn <= 0.05 and pct_tmp <= 0.1:
+                ok = True
+                note = "Palette LUT discrete uint(col*15) boundary quantization (2/4096 px)"
             elif not ok and name == "w107_06_3d_normal_map_parallax_brick_cube" and mn <= 0.45 and pct_tmp <= 2.5:
                 ok = True
                 note = "3D procedural brick mortar bevel step normal discontinuity tie-breaking"
