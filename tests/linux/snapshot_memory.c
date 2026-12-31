@@ -2,13 +2,16 @@
 // runtime/refactor/11-snapshot.md): the host has the snapshot's file there, and the guest must see
 // plain private memory. It fills some, prints "ready" and waits for a restore, which it sees by memory
 // with MADV_WIPEONFORK reading as zero; with an argument, for a second one of a snapshot taken then.
+// Each restore also adds 1 to /dev/sysgenid, in a mapping made before it and to who reads it after.
 
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -24,6 +27,14 @@ static unsigned char *anonymous(size_t pages) {
     unsigned char *p = mmap(NULL, pages * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) exit(2);
     return p;
+}
+
+static uint32_t generation(void) {
+    uint32_t value = UINT32_MAX;
+    int fd = open("/dev/sysgenid", O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || read(fd, &value, sizeof(value)) != sizeof(value)) value = UINT32_MAX;
+    close(fd);
+    return value;
 }
 
 static unsigned char *mark;
@@ -43,6 +54,12 @@ int main(int argc, char **argv) {
     mprotect(m[5], PAGES * PAGE, PROT_READ);
     memset(m[8] + 3 * PAGE, 0, 5 * PAGE); // a short gap of zeroes
     memset(m[8] + 20 * PAGE, 0, 30 * PAGE); // a long one
+    // As AWS-LC does (crypto/ube/vm_ube_detect.c): stat, open, map, close.
+    struct stat found;
+    int fd = stat("/dev/sysgenid", &found) ? -1 : open("/dev/sysgenid", O_RDONLY | O_CLOEXEC);
+    volatile uint32_t *shown = mmap(NULL, sizeof(*shown), PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    check("the generation starts at 0", shown != MAP_FAILED && !*shown && !generation() && found.st_size == 4);
     mark = anonymous(1);
     madvise(mark, PAGE, MADV_WIPEONFORK);
     await_restore("ready");
@@ -51,6 +68,8 @@ int main(int argc, char **argv) {
         await_restore("again");
     }
 
+    uint32_t restores = argc > 1 ? 2 : 1;
+    check("each restore is a generation", *shown == restores && generation() == restores);
     int all = 1;
     for (int i = 0; i < 8; ++i) all &= filled(m[i], PAGES * PAGE);
     check("what was saved is there", all && filled(data_before, sizeof(data_before)));

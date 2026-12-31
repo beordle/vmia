@@ -655,7 +655,15 @@ vmia restore --root ROOT agent-1.2.snap                          # 每个实例�
 
 **文件在用时不能改。** 截短它，正在用它的实例会收到 SIGBUS。`vmia snapshot` 写临时文件再改名，替换总是新文件。旧版本的文件在不再有新实例从它启动时就可以删：正在跑的实例还持有它，最后一个退出时宿主收回空间。
 
-**模板里不能有的东西。** 每个实例都带着模板内存的一份，所以拍摄前不能有用户的数据和密钥。宿主目录上的 SQLite WAL 有共享映射，拍摄会拒绝，所以要在打开用户的会话之前拍。**随机数会重复**：内核的随机数和 `MADV_WIPEONFORK` 的状态在恢复后是新的，但程序自己存着的种子和预取的随机字节不是。Node 22 的 `Math.random` 和 `crypto.randomUUID` 在同一个文件起的实例里给出相同的值（2026-12-31 实测）。这还没有解决，见"尚缺"。
+**模板里不能有的东西。** 每个实例都带着模板内存的一份，所以拍摄前不能有用户的数据和密钥。宿主目录上的 SQLite WAL 有共享映射，拍摄会拒绝，所以要在打开用户的会话之前拍。
+
+**随机数。** 内核的随机数和 `MADV_WIPEONFORK` 的状态在恢复后是新的，但程序自己存着的种子和预取的随机字节不是，同一个文件起的实例会给出相同的值，密钥也一样。只有程序知道自己的状态在哪，所以 vmia 只告诉它"你是新的一份"：`/dev/sysgenid` 是一个 4 字节小端计数，快照恢复一次加一，在 guest 的任何线程运行之前。名字和用法取自 Linux 上提出过、没有合入的 sysgenid 驱动，AWS-LC（`crypto/ube/vm_ube_detect.c`）已经认它：映射一次，每次取随机数前比较。它是 devfs 可写部分里的一个 tmpfs 文件（core/fs/devfs.c `KERNEL_SYSGENID`），第一次有程序找它时才建，所以读、共享映射、随快照保存都是 tmpfs 的。和那个驱动不同，它是普通文件：没有 `poll`、确认和 ioctl，`read` 立即返回当前值。所有从快照恢复的实例都加一，不只是 `--mappable`。
+
+程序分三种（2026-12-31 实测，每种从同一个文件起两个实例比较）：
+
+- 不用做什么：每次向内核要随机数的、用 `MADV_WIPEONFORK` 的、认 `/dev/sysgenid` 的。Codex 0.180.0 的会话 id 和 TLS 握手的随机数在两个实例里不同。
+- Node 22 要自己处理：它启动时就给 OpenSSL 播了种，之前没用过随机数也会重复，连 ECDH 私钥都相同。接到第一件工作之前比较 `/dev/sysgenid`，变了就：用一个小的原生模块调用 `RAND_poll()`（node 导出了自己的 OpenSSL；其他线程的生成器在下次取数前从它重新取种）；调用 128 次 `crypto.randomUUID()` 用完预取的；把 `Math.random` 换成取自 `crypto.getRandomValues` 的（V8 只播一次种）。这样做以后 `randomBytes`、`randomUUID`、ECDH、WebCrypto、`Math.random` 都不同。
+- 别的程序：拍模板之前先按上面的办法比较两个实例。哈希表的种子也会相同，vmia 不处理。
 
 **数字**（2026-12-31，4 核 x86-64，每实例是整机内存增量除以实例数）：
 
@@ -672,7 +680,7 @@ Codex 跑起来以后不比 `vmia run` 省：恢复的进程不用共享的翻�
 
 **和原地热迁移的关系**（47-hostfs-handoff.md）。共用的：停住所有线程、保存和重建线程、描述符、定时器这些节，以及这里的内存映射。不共用的：热迁移要把唯一的写权从旧进程交给新进程、保住还连着的外部连接和身份；从模板启动正好相反，要的是新的身份，也不带外部连接。
 
-检查：`shadow-snapshot-mappable`、`shadow-snapshot-mappable-again`（tests/linux/snapshot_memory.c）。没有测：AArch64 宿主，几千个实例同时跑，内存紧张时的表现。
+检查：`shadow-snapshot-mappable`、`shadow-snapshot-mappable-again`（tests/linux/snapshot_memory.c，也看映射着的 `/dev/sysgenid`），`tests/core/test_tmpfs.c` 的 `test_sysgenid`。Node 和 Codex 的比较是手工做的，不在检查里。没有测：AArch64 宿主，几千个实例同时跑，内存紧张时的表现。
 
 ## 兼容
 
@@ -815,7 +823,7 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 
 ## 尚缺
 
-- **从同一个文件起的实例，随机数会重复**（"从一个文件起许多实例"）。需要一个告诉 guest "你是新的一份"的办法。
+- **不认 `/dev/sysgenid` 的程序仍会重复随机数**（"从一个文件起许多实例"）：Node 要在模板的脚本里自己处理。
 - **恢复的进程不共享翻译**：要让引擎能以只读的方式用同一份翻译缓存，`vmia run` 的实例之间也会因此共享。
 
 | 缺口 | 现状 |

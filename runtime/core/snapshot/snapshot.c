@@ -3166,6 +3166,8 @@ static int restore_tmpfs(KernelSnapshotRestore *restore, RestoreState *state, ui
     state->tmpfs[state->tmpfs_count++] = fs;
     error = kernel_tmpfs_snapshot_restore(fs, in);
     if (error == -LINUX_EEXIST) return FAIL(restore, error, "the tmpfs %s holds files already here", name);
+    const KernelMount *mount = tmpfs_mount_named(restore->files, name);
+    if (!error && mount->ops == &kernel_devfs_ops) error = kernel_devfs_restored(mount->fs);
     return error ? FAIL(restore, error, "cannot restore the files of the tmpfs %s (%d)", name, error) : 0;
 }
 
