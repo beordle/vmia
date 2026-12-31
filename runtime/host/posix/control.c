@@ -401,6 +401,17 @@ static int sink_publish(void *context) {
     return sink->hold ? handoff_exchange("FROZEN\n", 7, 'C') : 0;
 }
 
+// What a command without a file answers is text for who gave it.
+static int print_data(void *sink, const void *data, size_t size) {
+    (void)sink;
+    return fwrite(data, 1, size, stdout) == size ? 0 : -linux_errno_from_posix(errno);
+}
+
+static int print_end(void *sink) {
+    (void)sink;
+    return fflush(stdout) ? -linux_errno_from_posix(errno) : 0;
+}
+
 // Connects to the instance `name` of `state_dir`: the descriptor, or -1 with the reason in `message`
 // and what it means in *result (CONTROL_REJECTED: no instance has the name; CONTROL_BROKEN).
 static int connect_instance(const char *state_dir, const char *name, int *result, char *message, size_t capacity) {
@@ -440,8 +451,8 @@ int posix_control_request(const char *state_dir, const char *name, const char *c
     sink.defer_sync = !strcmp(command, "snapshot-hold-deferred");
     sink.hold = sink.defer_sync || !strcmp(command, "snapshot-hold");
     if (sink.hold) command = "snapshot-exit";
-    ControlSink control_sink = {sink_write, sink_publish, &sink};
-    result = kernel_control_request(&stream, command, file ? &control_sink : NULL, message, capacity);
+    const ControlSink to_file = {sink_write, sink_publish, &sink}, to_output = {print_data, print_end, NULL};
+    result = kernel_control_request(&stream, command, file ? &to_file : &to_output, message, capacity);
     if (sink.fd >= 0) close(sink.fd);
     if (sink.partial[0]) unlink(sink.partial);
     close(fd);

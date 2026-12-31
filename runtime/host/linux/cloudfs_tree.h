@@ -6,6 +6,7 @@
 // volume's lock, or no guest runs yet.
 
 #include "core/fs/cloudfs/remote.h"
+#include "host/linux/cloudfs_absent.h"
 
 #include <sys/stat.h>
 
@@ -30,12 +31,14 @@ int cloudfs_tree_scan(CloudfsTree *tree, int root);
 // Reads again what is said of `entry`'s file.
 int cloudfs_tree_refresh(int root, CloudfsEntry *entry);
 void cloudfs_tree_free(CloudfsTree *tree);
-// What the files count for, each once.
-uint64_t cloudfs_tree_charge(const CloudfsTree *tree);
-// Opens a regular file of it to read, whatever its mode. A descriptor or a negative Linux errno.
-int cloudfs_tree_open(int root, const CloudfsEntry *entry);
+// What the files count for, each once, without what is absent.
+uint64_t cloudfs_tree_charge(const CloudfsTree *tree, CloudfsAbsent *absent);
+// Opens regular file `path` below `root` with `access` (O_RDONLY, O_RDWR), whatever its mode. A descriptor or a
+// negative Linux errno.
+int cloudfs_tree_open(int root, const char *path, int access);
 
-// Makes the version's files in the empty directory `root`.
-int cloudfs_tree_restore(const CloudfsRemote *remote, int root);
+// Makes the version's files in the empty directory `root`, their bytes absent; but for `most` bytes of what is
+// likely wanted first, which it brings: of the files that changed last, small ones whole, and the ends of others.
+int cloudfs_tree_restore(const CloudfsRemote *remote, int root, CloudfsAbsent *absent, uint64_t most);
 
 #endif

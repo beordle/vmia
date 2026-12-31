@@ -51,6 +51,7 @@ int instance_start(const RunSpec *spec);
 int64_t instance_step(int64_t budget_ns, int *status);
 // Sends `command` to the instance `name` of `state_dir` over its control channel
 // (core/instance/control.h); a snapshot command's snapshot goes to `file`, whole or not at all.
+// Text that another command answers goes to standard output.
 // Returns core/instance/control.h's CONTROL_OK, CONTROL_REJECTED or CONTROL_BROKEN, the last two
 // with why in `message`.
 int instance_request(const char *state_dir, const char *name, const char *command, const char *file, char *message,

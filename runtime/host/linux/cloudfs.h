@@ -19,6 +19,7 @@
 //     change of a name and fsync is EIO. Reads go on.
 
 #include "core/fs/hostfs.h"
+#include "core/instance/control.h"
 #include "core/instance/instance.h"
 #include "core/util/debug_options.h"
 
@@ -28,8 +29,11 @@ typedef struct LinuxCloudfs LinuxCloudfs;
 
 // Opens the session that host directory `store` keeps, and its working files, before the broker and the
 // first process part (linux_broker_start), both of which have it then. `limit`: the bytes the
-// files may take. NULL with why in `message`.
-LinuxCloudfs *linux_cloudfs_open(const char *store, uint64_t limit, char *message, size_t capacity);
+// files may take here, until linux_cloudfs_control changes it. `guest`, where the guest sees them, stays the caller's.
+// `base`: the template (linux_cloudfs_template) that the session is to begin as, which then has no version yet; or NULL.
+// NULL with why in `message`.
+LinuxCloudfs *linux_cloudfs_open(const char *store, const char *guest, uint64_t limit, const char *base, char *message,
+                                 size_t capacity);
 
 // ---- In the instance's processes ----------------------------------------------------------------
 
@@ -43,13 +47,29 @@ const KernelHostfsLower *linux_cloudfs_lower(void);
 // What /dev/vmia says of it and asks of it (core/instance/instance.h).
 InstanceWorkspace linux_cloudfs_workspace(LinuxCloudfs *volume);
 
+// Commits what the files are now, and keeps that in the object store as a template of its own: sessions may begin with it
+// (linux_cloudfs_open), and this one goes on. From then on the volume's KernelFsOps.snapshot has its identity, in every
+// process. Waits until the store has it. Called while the guest's threads are stopped, for the template to go with their
+// memory. 0, or a negative Linux errno with why in `message`.
+int linux_cloudfs_template(LinuxCloudfs *volume, char *message, size_t capacity);
+
 // ---- In the broker's process --------------------------------------------------------------------
 
-// Starts committing every volume that was opened, once the process has forked the first member.
-void linux_cloudfs_start(KernelProcessTable *processes);
-// Once every member has ended: commits what is left. 0, or -1 when some of it could not be, having said so
-// on standard error; it stays on this machine, for the next opening here.
-int linux_cloudfs_finish(void);
+// Starts committing every volume that was opened, once the process has forked the first member. `end`, called
+// from any thread, ends the instance: once another has opened one of its sessions.
+void linux_cloudfs_start(KernelProcessTable *processes, void (*end)(void));
+
+// Answers `line` when it is a command about volumes (core/instance/control.h), without waiting for what it starts:
+// whether it was one.
+int linux_cloudfs_control(const ControlStream *stream, const char *line);
+
+typedef enum {
+    CLOUDFS_KEPT,       // everything
+    CLOUDFS_LEFT_HERE,  // some of it is on this machine alone, for the next opening here
+    CLOUDFS_TAKEN_OVER, // another instance has opened a session: what was not committed is lost
+} CloudfsEnd;
+// Once every member has ended: commits what is left, and says on standard error what it could not.
+CloudfsEnd linux_cloudfs_finish(void);
 
 extern const DebugOptionInfo linux_cloudfs_debug_options[];
 
