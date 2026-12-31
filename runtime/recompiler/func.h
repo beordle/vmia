@@ -48,6 +48,11 @@ typedef struct RcSource {
     // (stack.h), whatever the code looks like; one no run saw it depend on may still be read on a
     // path the runs did not take.
     int (*depends)(void *ctx, uint64_t entry, uint32_t offset, uint32_t on);
+    // How many arguments the system call that ends the block at `pc` reads: the most of the calls
+    // a run saw made there, which is the kernel's to know (what each call reads). Negative: no run
+    // made one there, or made one whoever answers does not know. NULL: nobody says. Without it a
+    // system call is handed the registers as somebody unknown is (stack.h).
+    int (*syscall_arguments)(void *ctx, uint64_t pc);
 } RcSource;
 #define RC_ON_MEMORY (UINT32_MAX - 1)
 #define RC_ON_LEAVING (UINT32_MAX - 2)

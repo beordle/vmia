@@ -368,6 +368,18 @@ typedef struct IrGuest {
     // Optional guest stack/frame pointer offsets (e.g. RSP/RBP or SP/X29) routed to the stack superpage lane.
     uint16_t stack_offsets[2];
     uint8_t stack_offset_count;
+    // The registers of the guest's system call, for whoever reads the code (no engine does: the
+    // kernel reads the state itself): the offsets of the i64 that hold its number, its arguments in
+    // order and its result. syscall_argument_count 0: not said. A front end with a second way into
+    // the kernel that ends a block the same (x86-64: INT 0x80, with the 32-bit registers) says the
+    // usual one's here. Saying them also says that the kernel leaves every other register as it
+    // was (what the instruction itself writes, x86-64's rcx and r11, the front end writes before
+    // the block ends): true of Linux but for the few calls that are there to change them (a return
+    // from a signal handler, a new thread's stack, the thread pointer), which a reader is told
+    // nothing of.
+    uint16_t syscall_number_offset, syscall_result_offset;
+    uint16_t syscall_argument_offsets[6];
+    uint8_t syscall_argument_count;
     // Where the guest must say which code it changed before that code runs (AArch64: IC IVAU, with
     // CTR_EL0.DIC clear), the offset of two i64 in its state that name it since it was last taken:
     // the bitwise NOT of the lowest address, then the end (0, 0: nothing named). A front end widens

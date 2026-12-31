@@ -193,6 +193,11 @@ const IrGuest x86_ir_guest = {
     .vpinned_count = 8,
     .stack_offsets = {X86_SLOT_GPR(X86_RSP), X86_SLOT_GPR(X86_RBP)},
     .stack_offset_count = 2,
+    .syscall_number_offset = X86_SLOT_GPR(X86_RAX),
+    .syscall_result_offset = X86_SLOT_GPR(X86_RAX),
+    .syscall_argument_offsets = {X86_SLOT_GPR(X86_RDI), X86_SLOT_GPR(X86_RSI), X86_SLOT_GPR(X86_RDX),
+                                 X86_SLOT_GPR(10),      X86_SLOT_GPR(8),       X86_SLOT_GPR(9)},
+    .syscall_argument_count = 6,
 };
 _Static_assert(offsetof(X86CpuState, scratch) == offsetof(X86CpuState, xtmp) + 16, "the scratch is one span");
 _Static_assert(X86_SLOT_XMM(X86_SSE_REG_YMMH) == X86_SLOT_YMMH(0) && X86_SLOT_XMM(X86_SSE_REG_XTMP) == X86_SLOT_XTMP &&

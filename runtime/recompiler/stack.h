@@ -70,6 +70,9 @@ typedef struct RcFuncStack {
     // All of these are in `takes`. `by_run` are those the code alone had not put there when the
     // run's word did.
     uint64_t *seen, *by_run;
+    // By block, for a function that makes system calls (else NULL): 1 + how many arguments the
+    // system call that ends the block reads (RcSource.syscall_arguments), 0 where that is not said.
+    uint8_t *syscalls;
     uint32_t probed; // calls of it the run could ask so (0: the run says nothing of it)
     uint64_t stack_takes; // bit n: it loads the 8 bytes n * 8 above where the stack pointer is when it returns
 } RcFuncStack;
@@ -83,6 +86,9 @@ typedef struct RcStack {
     RcSp guess;         // what an unknown callee is taken to move the stack pointer by (RC_SP_NOT: nothing)
     uint64_t *guess_keeps;
     uint64_t *every;    // all bits
+    // What a system call of n arguments reads: `words` words for each n from 0 to the guest's
+    // count (the register of its number, and of its first n arguments). NULL: the guest does not say.
+    uint64_t *syscall_wants;
     uint64_t *registers; // what some function holds as 8 bytes of its own, the flags aside
     uint64_t *ambient;  // what no function of the program writes: it passes between none of them
     // Every register (its offset), in the order arguments are read in: first those some function
@@ -101,13 +107,16 @@ const uint64_t *rc_stack_call(const RcStack *s, uint64_t target, RcSp *returns, 
 static inline int rc_stack_bit(const uint64_t *bits, uint32_t offset) { return (int)(bits[offset / 8 / 64] >> (offset / 8 % 64) & 1); }
 
 // Who the end of a block hands the registers to: a callee (what it takes), the function's callers
-// at a return (what it gives), or somebody unknown (an indirect call or jump, a system call, a jump
-// out of the program's functions): then every register the program's functions do not keep for
-// their callers.
+// at a return (what it gives), the kernel at a system call whose arguments are counted (its number
+// and those), or somebody unknown (an indirect call or jump, a system call nobody counted the
+// arguments of, a jump out of the program's functions): then every register the program's functions
+// do not keep for their callers.
 typedef struct RcLeave {
     const uint64_t *wants; // bits by state offset / 8, or NULL: unknown
     uint32_t callee;       // RC_NO_FUNC: none, or not known
     uint8_t unknown, callers, call;
+    uint8_t syscall; // a system call: `arguments` of them are read
+    uint8_t arguments;
 } RcLeave;
 // 0 when block `block` of function fi ends inside the function or in a trap; else 1 and *leave.
 // *site runs over the function's calls: 0 before its first block, and the blocks in order.

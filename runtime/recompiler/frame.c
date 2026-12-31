@@ -76,10 +76,13 @@ static void indexed(RcFrame *f, int64_t at, uint32_t step) {
 
 static int objects(RcFrame *out) {
     if (!out->whole || out->left_lost) return 0;
-    // Where something starts or ends for certain: an address that left; a cell that is apart; a cell
-    // no such address reaches; the return address. And where it is only read to: a cell after a
-    // gap. What starts where an address left goes on to the next certain place, gaps and all:
-    // whoever has the address can reach that far (the run says so: tests/recompiler, "objects").
+    // Where something starts or ends for certain (2): a cell that is apart; a cell no address that
+    // left reaches; the return address. Where something may start (1): an address that left. And
+    // where it is only read to (0): a cell after a gap. What starts where an address left goes on
+    // to the next certain place, gaps and all: whoever has the address can reach that far (the run
+    // says so: tests/recompiler, "objects"), and so past another address that left, which may be
+    // of something inside it as well as of the next thing (a record's array given to one callee,
+    // the record to another: the reading form's own run found the two taken apart).
     size_t cap = out->nleft + 2 * out->ncells + 1, n = 0;
     int64_t *at = malloc(2 * cap * sizeof *at); // the place, then 1 when it is certain
     RcObject *obj = malloc(cap * sizeof *obj);
@@ -90,10 +93,10 @@ static int objects(RcFrame *out) {
         const RcCell *c = &out->cells[i];
         if (c->at >= 0) continue;
         int certain = apart(c) || alone(c);
-        if (certain || !i || apart(c - 1) || (c - 1)->at + (int64_t)(c - 1)->bytes < c->at) at[2 * n] = c->at, at[2 * n++ + 1] = certain;
-        if (certain) at[2 * n] = c->at + (int64_t)c->bytes < 0 ? c->at + (int64_t)c->bytes : 0, at[2 * n++ + 1] = 1;
+        if (certain || !i || apart(c - 1) || (c - 1)->at + (int64_t)(c - 1)->bytes < c->at) at[2 * n] = c->at, at[2 * n++ + 1] = 2 * certain;
+        if (certain) at[2 * n] = c->at + (int64_t)c->bytes < 0 ? c->at + (int64_t)c->bytes : 0, at[2 * n++ + 1] = 2;
     }
-    at[2 * n] = 0, at[2 * n++ + 1] = 1;
+    at[2 * n] = 0, at[2 * n++ + 1] = 2;
     qsort(at, n, 2 * sizeof *at, by_place);
     size_t m = 0;
     for (size_t i = 0; i < n; ++i) { // once each, and none inside a cell
@@ -110,7 +113,7 @@ static int objects(RcFrame *out) {
         int leaves = 0;
         for (size_t k = 0; k < out->nleft; ++k) leaves |= out->left[k] == at[2 * i];
         next = i + 1;
-        while (leaves && next + 1 < m && !at[2 * next + 1]) next++;
+        while (leaves && next + 1 < m && at[2 * next + 1] < 2) next++;
         const RcCell *first = NULL, *last = NULL;
         size_t ncells = 0;
         int hole = 0;

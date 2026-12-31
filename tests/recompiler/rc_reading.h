@@ -15,7 +15,14 @@
 // nobody keeps that, so the caller runs the call twice with two values, and rc_reading_poisoned
 // says after a run whether any was read.
 void rc_reading_enter(const unsigned char *state, size_t size, uint32_t sp_offset, uint64_t other, void (*needs)(const char *what));
+// The stacks of called functions are `lower` bytes below their usual place from now on (less than
+// a page): a function that gives the same wherever its frames are does not use an address of one
+// as a number.
+void rc_reading_place(size_t lower);
 int rc_reading_poisoned(void);
+// A function that asks for a system call (values[0] its number, then the n - 1 arguments it gives)
+// is given what `of` returns: the call is not made. Without one, it needs what is not there.
+void rc_reading_syscalls(uint64_t (*of)(unsigned n, const uint64_t *values));
 void *rc_reading_last(void); // the function of the reading form entered last: where a run failed, or near it
 const char *rc_reading_first(void); // the first such read of the last run, in words
 

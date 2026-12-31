@@ -250,10 +250,19 @@ NI void print(u32 k, u32 v) {
     sys3(1, 1, (long)b, n);
 }
 
+// A system call that writes where the function's own frame is: the system's name (uname).
+NI u32 named(u32 k) {
+    char name[390];
+    name[0] = 0;
+    sys3(63, (long)name, 0, 0);
+    return k + (u32)name[0] * 3 + (u32)name[4];
+}
+
 __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
     u32 s = 1;
     for (u32 k = 0; k < ROUNDS; k++) {
         s = k < ROUNDS / 2 ? round_(buf, 65536, s) : round_(small, 2100 + k % 8 * 9, s);
+        if (named(k) != k + 'L' * 3u + 'x') s++;
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);

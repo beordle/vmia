@@ -479,6 +479,11 @@ const IrGuest aarch64_ir_guest = {
     .vpinned_count = 8,
     .stack_offsets = {AARCH64_SLOT_SP, AARCH64_SLOT_X(29)},
     .stack_offset_count = 2,
+    .syscall_number_offset = AARCH64_SLOT_X(8),
+    .syscall_result_offset = AARCH64_SLOT_X(0),
+    .syscall_argument_offsets = {AARCH64_SLOT_X(0), AARCH64_SLOT_X(1), AARCH64_SLOT_X(2),
+                                 AARCH64_SLOT_X(3), AARCH64_SLOT_X(4), AARCH64_SLOT_X(5)},
+    .syscall_argument_count = 6,
     .code_sync_offset = AARCH64_SLOT_SYNC_NLO,
 };
 _Static_assert(AARCH64_SLOT_SYNC_HI == AARCH64_SLOT_SYNC_NLO + 8u, "IrGuest.code_sync_offset names two i64");

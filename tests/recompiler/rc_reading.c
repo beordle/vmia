@@ -40,6 +40,8 @@ static int depth;
 enum { DEPTHS = 48, STACK_BYTES = 1 << 15, STACK_ABOVE = 1 << 12 };
 static _Alignas(16) unsigned char stacks[DEPTHS][STACK_BYTES];
 static unsigned char fresh[DEPTHS + 2];
+static size_t placed; // how far below their usual place the stacks of called functions are
+void rc_reading_place(size_t lower) { placed = lower & ~(size_t)15; }
 static void *last; // the function entered last
 void *rc_reading_last(void) { return last; }
 void __cyg_profile_func_enter(void *fn, void *site) {
@@ -87,11 +89,11 @@ static uint64_t stack_entered(void) {
         fresh[depth] = 0;
     }
     nobodys("the stack of a called function", "", 0);
-    return (uint64_t)(uintptr_t)(mine + STACK_BYTES - STACK_ABOVE + 8); // as a call leaves it
+    return (uint64_t)(uintptr_t)(mine + STACK_BYTES - STACK_ABOVE - placed + 8); // as a call leaves it
 }
 uint64_t rc_frame(int64_t plus) {
     if (depth <= 1) return sp_entered + (uint64_t)plus;
-    if (plus < -(int64_t)(STACK_BYTES - STACK_ABOVE - 64) || plus > STACK_ABOVE - 64) needed("more of a called function's stack than is kept for it");
+    if (plus < -(int64_t)(STACK_BYTES - STACK_ABOVE - 64 - placed) || plus > STACK_ABOVE - 64) needed("more of a called function's stack than is kept for it");
     return stack_entered() + (uint64_t)plus;
 }
 uint64_t rc_entry_u64(uint32_t offset) {
@@ -154,7 +156,22 @@ _Noreturn void rc_never(void) {
     needed("a call that does not return");
     __builtin_unreachable();
 }
-void rc_syscall(void) { needed("a system call"); }
+// A system call is not made again: whoever runs the function says what the call made beside it
+// gave (rc_reading_syscalls), or it is something that is not there.
+static uint64_t (*syscall_of)(unsigned n, const uint64_t *values);
+void rc_reading_syscalls(uint64_t (*of)(unsigned n, const uint64_t *values)) { syscall_of = of; }
+uint64_t rc_syscall_n(unsigned n, ...) {
+    uint64_t values[8] = {0};
+    va_list args;
+    va_start(args, n);
+    for (unsigned k = 0; k < n; ++k) {
+        uint64_t x = va_arg(args, uint64_t);
+        if (k < 8) values[k] = x;
+    }
+    va_end(args);
+    if (!syscall_of || !n) needed("a system call");
+    return syscall_of(n < 8 ? n : 8, values);
+}
 uint64_t rc_helper(const char *name, uint64_t a, uint64_t b, uint64_t c) { return (void)name, (void)a, (void)b, (void)c, needed("a helper"), 0; }
 _Noreturn void rc_trap(unsigned trap, uint64_t pc) {
     (void)trap, (void)pc, needed("a trap");

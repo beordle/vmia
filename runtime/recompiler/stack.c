@@ -21,12 +21,14 @@ void rc_stack_destroy(RcStack *s) {
         free(s->funcs[i].maybe);
         free(s->funcs[i].seen);
         free(s->funcs[i].by_run);
+        free(s->funcs[i].syscalls);
     }
     free(s->funcs);
     free(s->guess_keeps);
     free(s->order);
     free(s->ambient);
     free(s->every);
+    free(s->syscall_wants);
     free(s->registers);
     memset(s, 0, sizeof *s);
 }
@@ -130,12 +132,17 @@ static void frame_store(Frame *fr, RcSp *now, int64_t at, unsigned bytes, RcSp v
 // Whether the slot of the definition d, made after something that may write any register, holds
 // after it what it held before: a helper that says it writes no state and a store from the state
 // write nothing, a load into the state its span; a jump writes no register (where its indirect jump
-// was seen to go, they are as they were); a call, what the callee does not keep.
+// was seen to go, they are as they were); a call, what the callee does not keep; a system call,
+// where the guest says which its registers are (IrGuest), all but its result.
 static int carried(const RcStack *s, size_t fi, const RcDef *d) {
     const RcFunc *f = s->v->p->funcs[fi];
     const RcSlot *slot = &s->v->funcs[fi].slots.slots[d->slot];
     if (d->kind != RC_DEF_AFTER) return 0;
     if (d->after == RC_AFTER_JUMP) return 1;
+    if (d->after == RC_AFTER_SYSCALL) {
+        uint32_t result = f->guest->syscall_result_offset;
+        return f->guest->syscall_argument_count && (slot->offset + slot->bytes <= result || slot->offset >= result + 8u);
+    }
     if (d->after == RC_AFTER_HELPER) {
         const IrOp *op = &f->blocks[d->block]->ops[d->op];
         const IrHelper *helper = op->op == IR_CALL || op->op == IR_CALL_IF ? (const IrHelper *)(uintptr_t)op->imm : NULL;
@@ -197,7 +204,6 @@ static int function(RcStack *s, size_t fi) {
                         x = meet(x, st->of[ssa->phi_args[d->args + a]]);
                     }
                 }
-                if (d->kind == RC_DEF_AFTER && d->after == RC_AFTER_SYSCALL && d->slot == st->slot) x = was;
                 if (d->kind == RC_DEF_AFTER && (d->after != RC_AFTER_CALL || d->slot != st->slot) && carried(s, fi, d)) x = was;
                 if (d->kind == RC_DEF_AFTER && d->after == RC_AFTER_CALL && d->slot == st->slot) {
                     for (size_t site = 0; site < f->ncalls; ++site) {
@@ -436,6 +442,10 @@ int rc_stack_leave(const RcStack *s, size_t fi, size_t block, size_t *site, RcLe
     } else if (t->kind == IR_TERM_JUMP && !rc_func_block(f, t->pc)) {
         leave->callee = rc_program_func(p, t->pc);
         leave->unknown = leave->callee == RC_NO_FUNC;
+    } else if (t->kind == IR_TERM_SYSCALL && s->syscall_wants && s->funcs[fi].syscalls && s->funcs[fi].syscalls[block]) {
+        leave->syscall = 1, leave->arguments = (uint8_t)(s->funcs[fi].syscalls[block] - 1);
+        leave->wants = s->syscall_wants + (size_t)leave->arguments * s->words;
+        return 1;
     } else if (t->kind == IR_TERM_JUMP_IND || t->kind == IR_TERM_SYSCALL ||
                (t->kind == IR_TERM_BRANCH && (!rc_func_block(f, t->pc) || !rc_func_block(f, t->pc_false)))) {
         leave->unknown = 1;
@@ -598,7 +608,7 @@ static int uses(RcStack *s, size_t fi) {
     RcLeave leave;
     for (size_t i = 0; i < f->nblocks; ++i) {
         if (!rc_stack_leave(s, fi, i, &site, &leave) || !reached(st, i)) continue;
-        if (leave.callee != RC_NO_FUNC) changed |= hands_on(s, fi, i, leave.wants, st->takes);
+        if (leave.callee != RC_NO_FUNC || leave.syscall) changed |= hands_on(s, fi, i, leave.wants, st->takes);
         // A function a run saw the call go to takes what it takes, whoever else the call may reach.
         if (leave.call && leave.callee == RC_NO_FUNC) {
             uint32_t e, end = seen_callees(s, fi, site - 1, &e);
@@ -959,6 +969,16 @@ int rc_stack_build(RcStack *s, const RcValues *v, const RcSource *run) {
     if (s->every) memset(s->every, 0xff, s->words * sizeof *s->every);
     s->ambient = calloc(s->words, sizeof *s->ambient);
     if (!s->funcs || !s->guess_keeps || !s->ambient || !s->every || !s->registers) return rc_stack_destroy(s), -1;
+    const IrGuest *g = p->guest;
+    if (g->syscall_argument_count && run && run->syscall_arguments) {
+        s->syscall_wants = calloc((g->syscall_argument_count + 1u) * s->words, sizeof *s->syscall_wants);
+        if (!s->syscall_wants) return rc_stack_destroy(s), -1;
+        for (unsigned n = 0; n <= g->syscall_argument_count; ++n) {
+            uint64_t *wants = s->syscall_wants + n * s->words;
+            add(wants, g->syscall_number_offset);
+            for (unsigned k = 0; k < n; ++k) add(wants, g->syscall_argument_offsets[k]);
+        }
+    }
     for (size_t i = 0; i < p->nfuncs; ++i) {
         const RcFuncValues *fv = &v->funcs[i];
         const RcFunc *f = p->funcs[i];
@@ -982,6 +1002,12 @@ int rc_stack_build(RcStack *s, const RcValues *v, const RcSource *run) {
         st->seen = calloc(s->words, sizeof *st->seen);
         st->by_run = calloc(s->words, sizeof *st->by_run);
         st->probed = s->run ? (uint32_t)s->run->depends(s->run->ctx, f->entry, 0, RC_ON_CALLS) : 0;
+        for (size_t b = 0; s->syscall_wants && b < nblocks; ++b) {
+            int n = f->blocks[b]->term.kind == IR_TERM_SYSCALL ? run->syscall_arguments(run->ctx, f->blocks[b]->pc) : -1;
+            if (n < 0) continue;
+            if (!st->syscalls && !(st->syscalls = calloc(nblocks, 1))) return rc_stack_destroy(s), -1;
+            st->syscalls[b] = (uint8_t)(1 + (n < g->syscall_argument_count ? n : g->syscall_argument_count));
+        }
         if (!st->of || !st->in || !st->end || !st->pre || !st->keeps || !st->takes || !st->gives || !st->through || !st->maybe || !st->seen || !st->by_run) return rc_stack_destroy(s), -1;
         // Each slot's writer where a block ends, before what its terminator does.
         for (size_t b = 0; b < nblocks; ++b) {

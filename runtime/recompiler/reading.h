@@ -59,7 +59,10 @@ uint64_t rc_jump(uint64_t pc);
 // Where a call that does not return would return to: nothing is written from there on.
 _Noreturn void rc_never(void);
 IrV128 rc_jump_vector(uint64_t pc);
-void rc_syscall(void);
+// A system call: its number, then the arguments the function gave it, and its result.
+// (rc_syscall_n is the same with their count, so that it can be run.)
+uint64_t rc_syscall_n(unsigned n, ...);
+#define rc_syscall(...) rc_syscall_n(RC_COUNT_(0, ##__VA_ARGS__, 8, 7, 6, 5, 4, 3, 2, 1, 0), ##__VA_ARGS__)
 // A helper of the guest's front end, by its name, and its three operands (what it reads and
 // writes of the state besides is the helper's own).
 uint64_t rc_helper(const char *name, uint64_t a, uint64_t b, uint64_t c);

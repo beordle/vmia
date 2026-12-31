@@ -235,6 +235,11 @@ const IrGuest aarch32_ir_guest = {
     .pinned_count = 4,
     .stack_offsets = {AARCH64_SLOT_X(13)},
     .stack_offset_count = 1,
+    .syscall_number_offset = AARCH64_SLOT_X(7),
+    .syscall_result_offset = AARCH64_SLOT_X(0),
+    .syscall_argument_offsets = {AARCH64_SLOT_X(0), AARCH64_SLOT_X(1), AARCH64_SLOT_X(2),
+                                 AARCH64_SLOT_X(3), AARCH64_SLOT_X(4), AARCH64_SLOT_X(5)},
+    .syscall_argument_count = 6,
     .code_sync_offset = AARCH64_SLOT_SYNC_NLO,
 };
 

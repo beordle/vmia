@@ -1843,6 +1843,56 @@ static void reading_left(const Ctx *c, uint32_t result) {
     }
 }
 
+// The system call the block ends with: `rc_syscall(number, arguments...)`, the registers the guest's
+// description says (IrGuest), as many arguments as the kernel is said to read (stack.h), or where
+// nobody says for as long as each holds something this function put there for the call (fresh(),
+// as for a call by address), its result given to the variable that reads it. Returns the result's register where that
+// statement gave it, else UINT32_MAX; without a description it is `rc_syscall()` and what the
+// kernel leaves is what a call leaves.
+static uint32_t reading_syscall(const Ctx *c) {
+    const IrGuest *g = c->f->guest;
+    const RcSsa *ssa = &c->values->ssa;
+    const RcSlots *vs = &c->values->slots;
+    RcValue nops = ssa->base[c->f->nblocks];
+    FILE *out = c->out;
+    if (!g->syscall_argument_count || !c->own || !c->web) return fputs("rc_syscall();", out), UINT32_MAX;
+    uint32_t given = UINT32_MAX, layout = UINT32_MAX;
+    for (size_t k = 0; k < ssa->ndefs && given == UINT32_MAX; ++k) {
+        const RcDef *d = &ssa->defs[k];
+        if (d->kind != RC_DEF_AFTER || d->block != c->bi || d->op != c->b->nops || d->after != RC_AFTER_SYSCALL) continue;
+        RcValue w = nops + (RcValue)k;
+        if (vs->slots[d->slot].offset != g->syscall_result_offset || !c->web[w] || !ssa->live[w]) continue;
+        const Slot *s = &c->slots[c->web_slot[c->web[w]]];
+        if (hidden(c, s)) continue;
+        var_target(c, s, w);
+        fputs(" = ", out);
+        given = g->syscall_result_offset;
+        layout = var_layout(c, w);
+    }
+    if (layout != UINT32_MAX) fprintf(out, "S%" PRIu32 "(", layout);
+    fputs("rc_syscall(", out);
+    size_t count = 0, site = 0;
+    RcLeave leave = {.callee = RC_NO_FUNC};
+    for (uint32_t i = 0; i <= c->bi; ++i)
+        if (!rc_stack_leave(c->stack, c->fi, i, &site, &leave)) leave = (RcLeave){.callee = RC_NO_FUNC};
+    if (leave.syscall) count = leave.arguments;
+    for (size_t i = 0; !leave.syscall && i < g->syscall_argument_count && count == i; ++i) {
+        size_t vq = 0;
+        while (vq < vs->n && vs->slots[vq].offset != g->syscall_argument_offsets[i]) vq++;
+        if (slot_at(c, g->syscall_argument_offsets[i]) && vq < vs->n && fresh(c, c->own->pre[c->bi * vs->n + vq], 0)) count = i + 1;
+    }
+    for (size_t i = 0; i <= count; ++i) { // the number, then the arguments
+        uint32_t o = i ? g->syscall_argument_offsets[i - 1] : g->syscall_number_offset;
+        const Slot *s = slot_at(c, o);
+        if (i) fputs(", ", out);
+        if (s) var_number(c, s, end_of(c, s));
+        else if (rc_stack_bit(c->own->takes, o)) fprintf(out, "p_%s", register_name(c, o));
+        else fprintf(out, "rc_entry(%s, %" PRIu32 ")", register_name(c, o), o);
+    }
+    fputs(layout != UINT32_MAX ? "));" : ");", out);
+    return given;
+}
+
 // `return` with the function's result.
 static void reading_return(const Ctx *c) {
     uint32_t r = result_of(c, c->own);
@@ -2642,8 +2692,7 @@ static void terminator(const Ctx *c) {
         break;
     case IR_TERM_SYSCALL:
         if (c->reading) {
-            fputs("rc_syscall();", out);
-            reading_left(c, UINT32_MAX);
+            reading_left(c, reading_syscall(c));
             fputs("\n    ", out);
             if (!rc_func_block(c->f, t->pc)) reading_call(c, t->pc, 1, 0);
             else if (c->structure) fputs("{ ", out), jump(c, t->pc, 1), fputs("}", out);
