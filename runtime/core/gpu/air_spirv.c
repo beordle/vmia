@@ -3788,7 +3788,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             tg_arr_ekind[k] = ek;
             if (mod->tg_global_elem_tys[k] < mod->type_count) {
                 const AirType *at = &mod->types[mod->tg_global_elem_tys[k]];
-                if (at->kind == AIR_TY_HALF || (at->kind == AIR_TY_INT && at->bits < 32u)) tg_arr_is_subword[k] = 1;
+                if (at->kind == AIR_TY_HALF) tg_arr_is_subword[k] = 2;
+                else if (at->kind == AIR_TY_INT && at->bits < 32u) tg_arr_is_subword[k] = 1;
             }
             uint32_t ety = (ek == SPV_VAL_VEC2) ? id_vec2 :
                            ((ek == SPV_VAL_VEC3) ? id_vec3 :
@@ -3837,6 +3838,32 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     else if (et->kind == AIR_TY_VEC) {
                         SpvValKind pk = spv_air_type_to_kind(mod, pt->elem_type);
                         if (pk >= SPV_VAL_VEC2 && pk <= SPV_VAL_VEC4) ek = pk;
+                    }
+                    if (et->kind == AIR_TY_HALF) {
+                        tg_arr_is_subword[k] = 2;
+                    } else if (et->kind == AIR_TY_INT && et->bits < 32u) {
+                        tg_arr_is_subword[k] = 1;
+                    }
+                }
+            }
+            if (!tg_arr_is_subword[k]) {
+                // Under LLVM opaque pointers (ptr addrspace(3)), pt->elem_type is void;
+                // detect subword threadgroup arrays from GEP stride (< 4) or f16 simdgroup ops on this arg.
+                uint32_t assa_chk = (uint32_t)(ssa_base_arg + b->arg_index);
+                for (size_t ii = 0; ii < mod->inst_count && tg_arr_is_subword[k] < 2; ++ii) {
+                    const AirInst *ti = &mod->insts[ii];
+                    if (ti->op == AIR_OP_GEP && ti->op_count >= 1u && ti->ops[0] == assa_chk) {
+                        for (uint32_t j = 0; j + 1u < ti->op_count && j < 7u; ++j) {
+                            if (ti->gep_strides[j] > 0u && ti->gep_strides[j] < 4u && !tg_arr_is_subword[k]) {
+                                tg_arr_is_subword[k] = 1;
+                            }
+                        }
+                    } else if (ti->op == AIR_OP_CALL && ti->op_count >= 1u && ti->ops[0] == assa_chk &&
+                               ti->callee_func_idx < mod->func_count) {
+                        const char *cn = mod->funcs[ti->callee_func_idx].name;
+                        if (cn && strncmp(cn, "air.simdgroup_matrix_8x8_load.", 30) == 0 && strstr(cn, "f16") != NULL) {
+                            tg_arr_is_subword[k] = 2;
+                        }
                     }
                 }
             }
@@ -6067,7 +6094,31 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         spv_push(&body, lv);
                         spv_push(&body, aptr);
                         SpvValKind rk = ek;
-                        if (ek == SPV_VAL_U32 && (lk == SPV_VAL_F32 || lk == SPV_VAL_I32)) {
+                        if (tg_arr_is_subword[k] == 2 && (ek == SPV_VAL_F32 || ek == SPV_VAL_U32) &&
+                            (lk == SPV_VAL_U32 || lk == SPV_VAL_I32) &&
+                            ins->type_idx < mod->type_count &&
+                            mod->types[ins->type_idx].kind == AIR_TY_INT && mod->types[ins->type_idx].bits == 16u) {
+                            uint32_t lf = lv;
+                            if (ek == SPV_VAL_U32) {
+                                lf = next_id++;
+                                spv_op(&body, SPV_OP_BITCAST, 4);
+                                spv_push(&body, id_f32); spv_push(&body, lf); spv_push(&body, lv);
+                            }
+                            uint32_t pk = spv_pack_half2_inf_safe(&ctx, id_glsl, lf, id_c_zero);
+                            uint32_t cmask = spv_emit_u32_const(&ctx, 0xFFFFu);
+                            uint32_t h16 = next_id++;
+                            spv_op(&body, SPV_OP_BITWISE_AND, 5);
+                            spv_push(&body, id_u32); spv_push(&body, h16); spv_push(&body, pk); spv_push(&body, cmask);
+                            if (lk == SPV_VAL_I32) {
+                                uint32_t bc = next_id++;
+                                spv_op(&body, SPV_OP_BITCAST, 4);
+                                spv_push(&body, id_i32); spv_push(&body, bc); spv_push(&body, h16);
+                                lv = bc;
+                            } else {
+                                lv = h16;
+                            }
+                            rk = lk;
+                        } else if (ek == SPV_VAL_U32 && (lk == SPV_VAL_F32 || lk == SPV_VAL_I32)) {
                             uint32_t bc = next_id++;
                             spv_op(&body, SPV_OP_BITCAST, 4);
                             spv_push(&body, spv_kind_type_id(&ctx, lk)); spv_push(&body, bc); spv_push(&body, lv);
