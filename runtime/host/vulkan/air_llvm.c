@@ -216,6 +216,10 @@ typedef struct {
     LLVMValueRef (*build_load2)(void *, LLVMTypeRef, LLVMValueRef, const char *);
     LLVMValueRef (*build_icmp)(void *, unsigned, LLVMValueRef, LLVMValueRef, const char *);
     LLVMValueRef (*build_cond_br)(void *, LLVMValueRef, LLVMBasicBlockRef, LLVMBasicBlockRef);
+    LLVMValueRef (*build_br)(void *, LLVMBasicBlockRef);
+    LLVMValueRef (*build_phi)(void *, LLVMTypeRef, const char *);
+    void (*add_incoming)(LLVMValueRef, LLVMValueRef *, LLVMBasicBlockRef *, unsigned);
+    LLVMValueRef (*build_ret)(void *, LLVMValueRef);
     LLVMValueRef (*build_ret_void)(void *);
     LLVMValueRef (*build_addrspace_cast)(void *, LLVMValueRef, LLVMTypeRef, const char *);
     LLVMValueRef (*build_bitcast)(void *, LLVMValueRef, LLVMTypeRef, const char *);
@@ -417,6 +421,10 @@ static int air_llvm_load(void) {
     g_llvm.build_load2 = air_llvm_dlsym(h, "LLVMBuildLoad2");
     g_llvm.build_icmp = air_llvm_dlsym(h, "LLVMBuildICmp");
     g_llvm.build_cond_br = air_llvm_dlsym(h, "LLVMBuildCondBr");
+    g_llvm.build_br = air_llvm_dlsym(h, "LLVMBuildBr");
+    g_llvm.build_phi = air_llvm_dlsym(h, "LLVMBuildPhi");
+    g_llvm.add_incoming = air_llvm_dlsym(h, "LLVMAddIncoming");
+    g_llvm.build_ret = air_llvm_dlsym(h, "LLVMBuildRet");
     g_llvm.build_ret_void = air_llvm_dlsym(h, "LLVMBuildRetVoid");
     g_llvm.build_addrspace_cast = air_llvm_dlsym(h, "LLVMBuildAddrSpaceCast");
     g_llvm.build_bitcast = air_llvm_dlsym(h, "LLVMBuildBitCast");
@@ -1001,6 +1009,8 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             struct_info_md = ops[i + 1];
         } else if (slen == 11 && memcmp(s, "air.texture", 11) == 0) {
             desc.kind = AIR_BIND_TEXTURE_2D; has_kind = 1;
+        } else if (slen == 26 && memcmp(s, "air.visible_function_table", 26) == 0) {
+            desc.kind = AIR_BIND_BUFFER; desc.addr_space = 1u; has_kind = 1;
         } else if (slen == 11 && memcmp(s, "air.sampler", 11) == 0) {
             desc.kind = AIR_BIND_SAMPLER; has_kind = 1;
         } else if (slen == 16 && memcmp(s, "air.vertex_input", 16) == 0) {
@@ -2461,6 +2471,159 @@ static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t 
                         g_llvm.add_attr_at_idx(target, 0xFFFFFFFFu, a_always);
                     g_llvm.replace_all_uses(fn, target);
                 }
+            }
+            // Also lower MTLVisibleFunctionTable dynamic calls:
+            //   %fp = call i8* @air.get_function_pointer_visible_function_table(%vft, i32 %slot)
+            //   %bc = bitcast i8* %fp to Ret(Args...)*
+            //   %res = call Ret %bc(args...)
+            // into a load of uint32 fn_id from %vft[slot] + an alwaysinline dispatch helper calling linked_defs[].
+            if (g_llvm.builder_create && g_llvm.builder_dispose && g_llvm.pos_builder_before &&
+                g_llvm.pos_builder_at_end && g_llvm.append_bb_in_ctx && g_llvm.build_gep2 &&
+                g_llvm.build_load2 && g_llvm.build_icmp && g_llvm.build_cond_br && g_llvm.build_br &&
+                g_llvm.build_phi && g_llvm.add_incoming && g_llvm.build_ret && g_llvm.build_ret_void &&
+                g_llvm.build_call2 && g_llvm.fn_type && g_llvm.add_fn && g_llvm.int32_ty_in_ctx &&
+                g_llvm.global_val_ty && g_llvm.erase_inst && g_llvm.const_null) {
+                LLVMTypeRef i32_ty = g_llvm.int32_ty_in_ctx(lctx);
+                LLVMTypeRef i32_p1 = g_llvm.ptr_type ? g_llvm.ptr_type(i32_ty, 1u)
+                                                     : (g_llvm.ptr_type_in_ctx ? g_llvm.ptr_type_in_ctx(lctx, 1u) : NULL);
+                void *bdr = g_llvm.builder_create(lctx);
+                uint32_t disp_seq = 0;
+                for (LLVMValueRef efn = g_llvm.first_fn(lmod); efn && i32_p1 && bdr; efn = g_llvm.next_fn(efn)) {
+                    if (g_llvm.is_decl(efn)) continue;
+                    int is_linked = 0;
+                    for (uint32_t di = 0; di < linked_def_cnt; ++di) {
+                        if (linked_defs[di] == efn) { is_linked = 1; break; }
+                    }
+                    if (is_linked) continue;
+                    // Pass 1: locate all air.get_function_pointer_visible_function_table calls in efn.
+                    struct { LLVMValueRef fp_call; LLVMValueRef fn_id; } vft_loads[32];
+                    uint32_t vft_load_cnt = 0;
+                    for (LLVMBasicBlockRef bb = g_llvm.first_bb(efn); bb; bb = g_llvm.next_bb(bb)) {
+                        for (LLVMValueRef ins = g_llvm.first_inst(bb); ins; ins = g_llvm.next_inst(ins)) {
+                            if (g_llvm.inst_opcode(ins) != LLVM_OP_CALL) continue;
+                            LLVMValueRef cv = g_llvm.get_called_val(ins);
+                            if (!cv) continue;
+                            size_t clen = 0;
+                            const char *cn = g_llvm.val_name2(cv, &clen);
+                            if (!cn || strncmp(cn, "air.get_function_pointer_visible_function_table", 47) != 0) continue;
+                            if (g_llvm.get_num_arg_ops(ins) < 2u || vft_load_cnt >= 32u) continue;
+                            LLVMValueRef vft_ptr = g_llvm.get_operand(ins, 0);
+                            LLVMValueRef slot_v = g_llvm.get_operand(ins, 1);
+                            g_llvm.pos_builder_before(bdr, ins);
+                            LLVMValueRef p1 = (g_llvm.build_bitcast && g_llvm.type_of(vft_ptr) != i32_p1)
+                                                  ? g_llvm.build_bitcast(bdr, vft_ptr, i32_p1, "vft.p")
+                                                  : vft_ptr;
+                            LLVMValueRef gep = g_llvm.build_gep2(bdr, i32_ty, p1, &slot_v, 1u, "vft.gep");
+                            LLVMValueRef fn_id = g_llvm.build_load2(bdr, i32_ty, gep, "vft.id");
+                            vft_loads[vft_load_cnt].fp_call = ins;
+                            vft_loads[vft_load_cnt].fn_id = fn_id;
+                            vft_load_cnt++;
+                        }
+                    }
+                    if (vft_load_cnt == 0u) continue;
+                    // Pass 2: rewrite indirect calls whose callee traces back to vft_loads[].
+                    LLVMValueRef dead_insts[96];
+                    uint32_t dead_cnt = 0;
+                    for (LLVMBasicBlockRef bb = g_llvm.first_bb(efn); bb; bb = g_llvm.next_bb(bb)) {
+                        for (LLVMValueRef ins = g_llvm.first_inst(bb); ins; ) {
+                            LLVMValueRef next_i = g_llvm.next_inst(ins);
+                            if (g_llvm.inst_opcode(ins) == LLVM_OP_CALL) {
+                                LLVMValueRef cv = g_llvm.get_called_val(ins);
+                                LLVMValueRef orig = cv;
+                                for (int hops = 0; hops < 4 && orig; ++hops) {
+                                    unsigned opc = g_llvm.inst_opcode(orig);
+                                    if (opc == LLVM_OP_BITCAST || opc == LLVM_OP_ADDRSPACECAST) {
+                                        orig = g_llvm.get_operand(orig, 0);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                LLVMValueRef matched_id = NULL;
+                                for (uint32_t vi = 0; vi < vft_load_cnt; ++vi) {
+                                    if (vft_loads[vi].fp_call == orig) { matched_id = vft_loads[vi].fn_id; break; }
+                                }
+                                if (matched_id) {
+                                    unsigned nargs = g_llvm.get_num_arg_ops(ins);
+                                    if (nargs <= 11u) {
+                                        LLVMTypeRef ret_ty = g_llvm.type_of(ins);
+                                        int is_void = (g_llvm.type_kind(ret_ty) == LLVM_TK_VOID);
+                                        LLVMTypeRef disp_ptys[12];
+                                        LLVMValueRef call_args[12];
+                                        disp_ptys[0] = i32_ty;
+                                        call_args[0] = matched_id;
+                                        for (unsigned k = 0; k < nargs; ++k) {
+                                            LLVMValueRef av = g_llvm.get_operand(ins, k);
+                                            disp_ptys[1u + k] = g_llvm.type_of(av);
+                                            call_args[1u + k] = av;
+                                        }
+                                        LLVMTypeRef disp_fty = g_llvm.fn_type(ret_ty, disp_ptys, 1u + nargs, 0);
+                                        char dname[64];
+                                        snprintf(dname, sizeof(dname), "__vmia_vft_disp_%u", disp_seq++);
+                                        LLVMValueRef dfn = g_llvm.add_fn(lmod, dname, disp_fty);
+                                        if (a_always && g_llvm.add_attr_at_idx)
+                                            g_llvm.add_attr_at_idx(dfn, 0xFFFFFFFFu, a_always);
+                                        LLVMBasicBlockRef bb_cur = g_llvm.append_bb_in_ctx(lctx, dfn, "entry");
+                                        LLVMBasicBlockRef bb_merge = g_llvm.append_bb_in_ctx(lctx, dfn, "merge");
+                                        LLVMValueRef phi_vals[17];
+                                        LLVMBasicBlockRef phi_bbs[17];
+                                        uint32_t phi_cnt = 0;
+                                        LLVMValueRef p_id = g_llvm.get_param(dfn, 0);
+                                        LLVMValueRef fwd_args[11];
+                                        for (unsigned k = 0; k < nargs; ++k) fwd_args[k] = g_llvm.get_param(dfn, 1u + k);
+                                        for (uint32_t di = 0; di < linked_def_cnt; ++di) {
+                                            if (g_llvm.count_params(linked_defs[di]) != nargs) continue;
+                                            LLVMTypeRef cfty = g_llvm.global_val_ty(linked_defs[di]);
+                                            if (!cfty || g_llvm.get_ret_ty(cfty) != ret_ty) continue;
+                                            if (k_noinline && g_llvm.remove_enum_attr_at_idx)
+                                                g_llvm.remove_enum_attr_at_idx(linked_defs[di], 0xFFFFFFFFu, k_noinline);
+                                            if (a_always && g_llvm.add_attr_at_idx)
+                                                g_llvm.add_attr_at_idx(linked_defs[di], 0xFFFFFFFFu, a_always);
+                                            LLVMBasicBlockRef bb_case = g_llvm.append_bb_in_ctx(lctx, dfn, "vft.case");
+                                            LLVMBasicBlockRef bb_next = g_llvm.append_bb_in_ctx(lctx, dfn, "vft.next");
+                                            g_llvm.pos_builder_at_end(bdr, bb_cur);
+                                            LLVMValueRef cid = g_llvm.const_int(i32_ty, (unsigned long long)(di + 1u), 0);
+                                            LLVMValueRef cmp = g_llvm.build_icmp(bdr, 32u /* LLVMIntEQ */, p_id, cid, "vft.eq");
+                                            g_llvm.build_cond_br(bdr, cmp, bb_case, bb_next);
+                                            g_llvm.pos_builder_at_end(bdr, bb_case);
+                                            LLVMValueRef cres = g_llvm.build_call2(bdr, cfty, linked_defs[di], fwd_args, nargs, is_void ? "" : "vft.r");
+                                            g_llvm.build_br(bdr, bb_merge);
+                                            if (!is_void && phi_cnt < 16u) {
+                                                phi_vals[phi_cnt] = cres;
+                                                phi_bbs[phi_cnt] = bb_case;
+                                                phi_cnt++;
+                                            }
+                                            bb_cur = bb_next;
+                                        }
+                                        g_llvm.pos_builder_at_end(bdr, bb_cur);
+                                        g_llvm.build_br(bdr, bb_merge);
+                                        if (!is_void && phi_cnt < 17u) {
+                                            phi_vals[phi_cnt] = g_llvm.const_null(ret_ty);
+                                            phi_bbs[phi_cnt] = bb_cur;
+                                            phi_cnt++;
+                                        }
+                                        g_llvm.pos_builder_at_end(bdr, bb_merge);
+                                        if (is_void) {
+                                            g_llvm.build_ret_void(bdr);
+                                        } else {
+                                            LLVMValueRef phi = g_llvm.build_phi(bdr, ret_ty, "vft.res");
+                                            g_llvm.add_incoming(phi, phi_vals, phi_bbs, phi_cnt);
+                                            g_llvm.build_ret(bdr, phi);
+                                        }
+                                        g_llvm.pos_builder_before(bdr, ins);
+                                        LLVMValueRef ncall = g_llvm.build_call2(bdr, disp_fty, dfn, call_args, 1u + nargs, is_void ? "" : "vft.out");
+                                        if (!is_void) g_llvm.replace_all_uses(ins, ncall);
+                                        g_llvm.erase_inst(ins);
+                                        if (cv && cv != orig && dead_cnt < 96u) dead_insts[dead_cnt++] = cv;
+                                    }
+                                }
+                            }
+                            ins = next_i;
+                        }
+                    }
+                    for (uint32_t di = 0; di < dead_cnt; ++di) g_llvm.erase_inst(dead_insts[di]);
+                    for (uint32_t vi = 0; vi < vft_load_cnt; ++vi) g_llvm.erase_inst(vft_loads[vi].fp_call);
+                }
+                if (bdr) g_llvm.builder_dispose(bdr);
             }
         }
     }
