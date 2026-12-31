@@ -6796,7 +6796,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     uint32_t rt_lv = natt ? rp_lvs[0] : 0u;
                     uint32_t rt_w = rt ? (rt->width >> rt_lv) : 0u; if (rt && !rt_w) rt_w = 1u;
                     uint32_t rt_h = rt ? (rt->height >> rt_lv) : 0u; if (rt && !rt_h) rt_h = 1u;
-                    VkFramebuffer rt_fb = rt ? ((rt->mip_levels > 1u && rt_lv < 16u && rt->mip_fbs[rt_lv]) ? rt->mip_fbs[rt_lv] : rt->fb) : 0;
+                    VkFramebuffer rt_fb = rt ? ((rt_lv > 0u) ? ((rt_lv < 16u) ? rt->mip_fbs[rt_lv] : 0)
+                                                             : (rt->mip_fbs[0] ? rt->mip_fbs[0] : rt->fb))
+                                             : 0;
                     uint32_t ds_handle = rp.depth_texture ? rp.depth_texture : rp.stencil_texture;
                     VkGpuTexture *dt = ds_handle
                                            ? (VkGpuTexture *)kernel_gpu_lookup(gctx, ds_handle, VMIA_GPU_OBJ_TEXTURE)
