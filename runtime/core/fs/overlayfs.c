@@ -106,7 +106,9 @@ static int open_in(const KernelOverlayFs *fs, unsigned layer, KernelFsNode dir, 
                    uint32_t mode, const KernelNewOwner *owner, KernelOpened *out) {
     const KernelFsLayer *at = layer_of(fs, layer);
     *out = (KernelOpened){0};
-    return at->ops->open(at->fs, dir, path, kflags, mode, owner, out);
+    int error = at->ops->open(at->fs, dir, path, kflags, mode, owner, out);
+    if (!error && layer) out->resource.read_only = 1;
+    return error;
 }
 
 // The owner of a copy of a file with `status`: the file's own (KernelNewOwner).

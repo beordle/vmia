@@ -383,6 +383,10 @@ struct GuestFdResource {
     uint32_t mount_id;
     unsigned mount_root;
     unsigned immutable_data;
+    // The file is one that nothing may change through this description, whatever its host would allow: a
+    // layer below an overlay's upper one (core/fs/overlayfs.c). Of a read-only mount the mount says so;
+    // kernel_files_read_only asks both. It goes with the description to other processes.
+    unsigned read_only;
 };
 
 // What fcntl's signal-driven I/O commands keep with an open file description (core/fd/fasync.h).

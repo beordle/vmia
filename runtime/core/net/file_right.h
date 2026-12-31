@@ -41,7 +41,7 @@ typedef struct {
     uint8_t kind;
     uint8_t maker;       // STATUS: what makes the file again (KERNEL_REMADE_BY_*)
     uint8_t inet;        // HANDLE: adopt the shared INET state together with the broker handle
-    uint8_t reserved;
+    uint8_t read_only;   // HANDLE: GuestFdResource.read_only
     uint32_t open_flags; // the open file's status flags (O_ACCMODE, O_APPEND, O_NONBLOCK)
     uint32_t endpoint;   // ENDPOINT: the socket; DMABUF: the GPU resource
     // HANDLE, STATUS: the mount whose file system opened it (kernel_files_mount_key), or 0

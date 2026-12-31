@@ -351,7 +351,7 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 | CPU 时间的定时器 | `ITIMER_VIRTUAL`、`ITIMER_PROF` 是 `ENOSYS`，`CLOCK_PROCESS_CPUTIME_ID`、`CLOCK_THREAD_CPUTIME_ID` 的 `timer_create` 是 `EINVAL`（`core/task/timer.c`）；macOS worker 原来借宿主 `setitimer` 有前两种，随定时器进 core 一起没有了 | 31-timers.md 2.5：`HostProc.cpu_time` 采样，定时器线程按最早可能到期的墙钟时间醒来 |
 | tmpfs：容量 | 一个实例所有 tmpfs 共 16384 个节点、16384 个名字（`KERNEL_TMPFS_NODES`、`KERNEL_TMPFS_ENTRIES`），超过时 `ENOSPC`；记录放在实例共享内存里（约 7 MiB，按需分页）（`core/fs/tmpfs.h`） | 按需扩展的记录区 |
 | ~~overlayfs：属主和权限~~ | ~~复制上提的文件和目录属于 guest 的用户~~ | 已消除：复制上提把属主、属组和模式一起复制到上层（`copy_attributes`），上层用自己的方式保存（宿主目录的属主记录）；`tests/linux/run.sh` 的 `shadow-overlay-users` 和 2026-12-19 的手工验证（下层 1234:4321 的文件和目录复制上提后属主不变，nobody 仍写不进）。真正丢属主的是镜像的安装：`vmia import` 和 `vmia shell` 下载的镜像把 tar 里的 uid、gid 和 set-ID 位全丢了，同日修复（15-credentials.md 第 4 节） |
-| overlayfs：复制上提 | 一次复制整个文件（大文件也是）；之前以只读打开的描述符继续读旧数据；非目录的 `st_ino` 在复制上提后改变；下层的硬链接复制上提后不再共享 | 按需：元数据先上提、数据延迟复制，见 overlayfs 的 `metacopy` |
+| overlayfs：复制上提 | 一次复制整个文件（大文件也是）；之前以只读打开的描述符继续读旧数据；非目录的 `st_ino` 在复制上提后改变；下层的硬链接复制上提后不再共享 | 按需：元数据先上提、数据延迟复制，见 overlayfs 的 `metacopy`；描述符和 `st_ino` 的设计在 63-overlay-objects.md 第 6.2、7 节，不做的理由在第 8 节 |
 | overlayfs：目录改名 | 下层有的目录改名是 `EXDEV`（没有 `redirect_dir`）；打开的 overlay 目录按路径记位置，目录被改名后它看到的是新路径上的东西 | 需要时实现 redirect 标记 |
 | `/proc/self/fd/N` 的描述 | 宿主文件的路径经 worker 的回调（`describe_host_file`）取得 | `KernelFileOps` 加 `describe` 槽位，打开它的文件系统负责 |
 | 打开时阻塞期间的当前目录 | `dir_fs` 的 `open` 阻塞时会释放进程锁，此时另一个线程 `chdir` 可能释放起点目录的描述符 | 起点节点带引用计数，或打开前复制描述符 |
@@ -501,7 +501,7 @@ Per-thread credentials live in the process table (record v3); core/ makes every 
 | --- | --- | --- |
 | ~~`nosuid` does not reach `execve`~~ | Fixed: `kernel_files_mount_flags` queries the executed binary's mount flags in `core/task/sys_exec.c`, records `KernelExec.nosuid`, and `exec_credentials` passes it to `kernel_cred_on_exec` -> `kernel_cred_exec`. | |
 | The standard user's files have no record | A file of the `--user` identity without special bits stores nothing, so it changes owner with the next instance's `--user` | by design (15-credentials.md, section 4); a shared directory used under different `--user`s sees it |
-| `fchown`/`fchmod` through an overlay's lower-layer descriptor | A read-only open of a lower file returns the lower file system's descriptor: the change reaches the lower layer (or fails on an image) where Linux copies up | wrap lower descriptors, or copy up on `fchown`/`fchmod` |
+| `fchown`/`fchmod` through an overlay's lower-layer descriptor | A read-only open of a lower file returns the lower file system's descriptor: the change is refused with `EROFS` where Linux copies up. The lower layer never changes | by need, with the rest of the first copy-up's differences (63-overlay-objects.md, sections 7.5 and 8) |
 | Start directory and root not search-checked | Only the directories a path passes through are; `chdir` checks its target | check the cwd and root when a relative or absolute walk starts |
 | Tar owners through the macOS CLI | `vmia import`/`vmia pull` extract with the host's tar as the host user: owners are lost (the standard user's). `windows/build.py pack_rootfs_tar` keeps them in `ELFROOT3` | write `user.vmia.owner` after extraction, or pack from the tar |
 | Windows EAs untested | `nt_owner_read`/`nt_set_owner` are linked, not run: Wine has neither `NtQueryEaFile` nor `NtSetEaFile`, so the wine smoke covers only the fallback (standard user, `EPERM` for another owner) | run tests/linux/cred.c's host-directory cases on Windows |

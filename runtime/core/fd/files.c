@@ -1582,6 +1582,10 @@ uint32_t kernel_files_mount_flags(const KernelFiles *files, const GuestFdResourc
     return mount ? mount->flags : 0;
 }
 
+int kernel_files_read_only(const KernelFiles *files, const GuestFdResource *file) {
+    return file->read_only || (kernel_files_mount_flags(files, file) & KERNEL_MOUNT_READ_ONLY) != 0;
+}
+
 // A file another process sent, opened again here through the same mount: the mount it is of.
 static int adopted(const KernelMount *mount, int error, GuestFdResource *out) {
     if (!error) out->mount_id = mount->mountinfo_id;

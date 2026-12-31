@@ -310,6 +310,10 @@ int kernel_files_set_file_flags(KernelFiles *files, int fd, const char *path, ui
 // those of the instance's mount namespace their record's id.
 uint32_t kernel_files_mount_key(const KernelFiles *files, const GuestFdResource *file);
 uint32_t kernel_files_mount_flags(const KernelFiles *files, const GuestFdResource *file);
+// Whether open file `file` lies where nothing is changed (GuestFdResource.read_only, or a read-only
+// mount): its mode, owner, times and attributes then answer EROFS, and so does opening it again to write.
+// The host is no judge of that: it opened the file to read and would change these all the same.
+int kernel_files_read_only(const KernelFiles *files, const GuestFdResource *file);
 int kernel_files_adopt(const KernelFiles *files, uint32_t key, int64_t handle, uint64_t kflags, GuestFdResource *out);
 int kernel_files_adopt_description(const KernelFiles *files, uint32_t key, struct Instance *instance, KernelObjectId id,
                                    uint64_t identity, GuestFdResource *out);

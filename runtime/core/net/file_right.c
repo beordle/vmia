@@ -73,7 +73,7 @@ static int take_host_file(const KernelFilePlace *place, const GuestFdResource *r
     if (error) return error;
     const GuestSockets *sockets = place->sockets;
     *right = (KernelFileRight){
-        .kind = KERNEL_FILE_RIGHT_HANDLE, .inet = (uint8_t)inet,
+        .kind = KERNEL_FILE_RIGHT_HANDLE, .inet = (uint8_t)inet, .read_only = resource->read_only != 0,
         .open_flags = open_flags < 0 ? KOPEN_RDWR : (unsigned)open_flags,
         .mount = sockets->kernel_files ? kernel_files_mount_key(sockets->kernel_files, resource) : 0,
         .hold = hold, .description = shared};
@@ -229,6 +229,7 @@ static int install_host_file(const KernelFilePlace *place, const KernelFileRight
                 ? kernel_files_adopt(sockets->kernel_files, right->mount, handle, right->open_flags, &resource)
                 : -LINUX_ENOENT;
     if (error == -LINUX_ENOENT) error = instance->open_handle(instance, handle, right->open_flags, &resource);
+    if (!error) resource.read_only = right->read_only;
     int joined = 0;
     if (!error && wrappers && resource.ops && resource.ops->join_description &&
         !kernel_object_hold(objects, id, objects->processes->self, 0)) {

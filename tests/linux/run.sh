@@ -171,6 +171,7 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 "$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/spawn_limit.c" -o "$out/spawn_limit"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_many.c" -o "$out/nofile_many"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/overlay_race.c" -o "$out/overlay_race"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/readonly_fd.c" -o "$out/readonly_fd"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_inherit.c" -o "$out/nofile_inherit"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/memfd_many.c" -o "$out/memfd_many"
 # mmap, mprotect, madvise and munmap among 32768 mappings cost what they cost among 64: the region
@@ -2137,6 +2138,18 @@ expect native-overlay_race 0 over_empty "$layers/race-native" sh -c '"$1" make "
 expect_line native-overlay_race stdout "overlay_race ok"
 expect shadow-overlay_race 0 over_empty "$layers/race-upper" $run --upper $layers/race-upper --root $layers/race /bin/overlay_race run /d
 expect_line shadow-overlay_race stdout "overlay_race ok"
+# A descriptor opened to read where nothing is changed changes nothing. Its native oracle is a read-only
+# bind mount, which takes root: run by hand (refactor/63-overlay-objects.md, section 7.5).
+mkdir -p "$layers/kept/bin" "$layers/kept/m"
+cp "$out/readonly_fd" "$layers/kept/bin/"
+echo kept >"$layers/kept/f"
+for place in "--root $layers/kept:ro /bin/readonly_fd /f" \
+    "--root $layers/kept --upper $layers/kept-upper /bin/readonly_fd /f" \
+    "--root $layers/kept -v $layers/kept:/m:ro /bin/readonly_fd /m/f"; do
+    # shellcheck disable=SC2086
+    expect shadow-readonly_fd 0 over_empty "$layers/kept-upper" $run $place
+    expect_line shadow-readonly_fd stdout "readonly_fd ok"
+done
 
 # An immutable root (--root DIR:immutable, core/fs/indexfs.h): the same lower layer with
 # links and a FIFO, read-only, its names and stats from memory. Every entry looks as it does without

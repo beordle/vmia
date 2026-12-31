@@ -1529,6 +1529,7 @@ static int policy_chmod_mode(uint32_t mode, int stat_error, const KernelStat *st
 }
 
 static int chmod_open_file(KernelFiles *files, const GuestFdResource *resource, uint32_t mode) {
+    if (kernel_files_read_only(files, resource)) return -LINUX_EROFS;
     if (!resource->ops || !resource->ops->chmod) return -LINUX_EPERM;
     int error = policy_open_file(files, KERNEL_POLICY_WRITE_MODE, resource, NULL, NULL);
     if (error) return error;
@@ -1619,6 +1620,7 @@ static int chown_ids(uint64_t guest_uid, uint64_t guest_gid, uint32_t *uid, uint
 static int64_t sys_fchown(KernelFiles *files, const uint64_t args[6]) {
     const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
     if (!resource) return -LINUX_EBADF;
+    if (kernel_files_read_only(files, resource)) return -LINUX_EROFS;
     KernelStat status;
     if (!resource->ops || !resource->ops->stat || !resource->ops->chown) return -LINUX_EPERM;
     int error = policy_fd(files, KERNEL_POLICY_WRITE_OWNER, (int)args[0]);
@@ -1729,6 +1731,7 @@ int64_t kernel_files_set_times(KernelFiles *files, const GuestMemory *memory, in
         const GuestFdResource *resource = guest_fd_get(files->table, fd);
         if (!resource) return -LINUX_EBADF;
         if (nothing) return 0;
+        if (kernel_files_read_only(files, resource)) return -LINUX_EROFS;
         int error = policy_fd(files, KERNEL_POLICY_WRITE_TIMES, fd);
         if (error) return error;
         KernelStat status;
@@ -2777,6 +2780,7 @@ static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFil
         if (!file) return -LINUX_EBADF;
         if (op == KFILE_GETXATTR && file->ops && file->ops->getxattr)
             return get_open_xattr(files, file, name, buffer, size);
+        if (writing && kernel_files_read_only(files, file)) return -LINUX_EROFS;
         result = policy_open_file(files, writing ? KERNEL_POLICY_WRITE_XATTR
                                                          : KERNEL_POLICY_READ_XATTR, file, NULL, name);
         if (!result && restricted_acl)

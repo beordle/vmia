@@ -3255,6 +3255,7 @@ static int share_core_file(Instance *instance, unsigned id, int image, GuestFdRe
     if (error) kernel_object_put(objects, object);
     else {
         adopted.mount_id = resource->mount_id; // the same file, at the same place
+        adopted.read_only = resource->read_only;
         guest_resource_close(*resource);
         *resource = adopted;
     }

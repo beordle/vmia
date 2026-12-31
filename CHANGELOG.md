@@ -475,6 +475,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- A file of a read-only root, a read-only `-v` or the root under `--upper` that a program opened to read can no
+  longer be changed through that descriptor on macOS, Windows and WebAssembly hosts: its mode, owner, times and
+  extended attributes answer `EROFS` there as well. On Linux hosts vmia refused already. Not run on macOS or
+  Windows yet (`runtime/refactor/63-overlay-objects.md`, section 7.5).
 - With `--upper` and in `vmia shell`, processes that change one name at once no longer undo or repeat
   each other's change: of two renames or removals of a file one succeeds, a file removed while another
   process changes it stays removed, and a directory is not removed from under a file just made in it
