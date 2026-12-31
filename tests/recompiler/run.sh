@@ -175,6 +175,8 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             # One value has one name: which register held it is nothing a reader is told (tidy.c).
             python3 "$here/reading_stats.py" "$dir/reading.c" | grep -q '^reading: 0 values given a second name$' ||
                 { echo "recompiler: the reading form gives a value a second name" >&2; exit 1; }
+            grep -q '\b\([rv][a-z0-9_]*\) = \1;' "$dir/reading.c" &&
+                { echo "recompiler: the reading form gives a name its own value" >&2; exit 1; }
             # A variable given its one value is declared there.
             grep -q '^ *uint64_t r_[a-z0-9_]* = ' "$dir/reading.c" ||
                 { echo "recompiler: the reading form declares no variable where it is given its value" >&2; exit 1; }
@@ -223,7 +225,7 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             grep -q '[( ][vr][a-z0-9_]* [=!]= 0[) ]' "$dir/reading.c" && grep -q '[( ]&[vr][a-z0-9_]*->f_' "$dir/reading.c" ||
                 { echo "recompiler: the reading form compares no address as one, or writes no field's address" >&2; exit 1; }
 # A value that is a structure's address is declared as one, and its fields are read through it.
-            grep -q '^ *struct s[0-9]* \*const v[0-9]* = .*;$' "$dir/reading.c" && grep -q '[ (]v[0-9]*->f_[0-9a-f]*' "$dir/reading.c" ||
+            grep -q '^ *struct s[0-9]* \*const v[0-9]* = .*;$' "$dir/reading.c" && grep -q '[ (][rv][a-z0-9_]*->f_[0-9a-f]*' "$dir/reading.c" ||
                 { echo "recompiler: the reading form declares no value as a structure's address" >&2; exit 1; }
             # A load or a store at a constant address is the variable there, at a constant plus a
             # scaled value an element of the array there (globals.h): both are declared and used.

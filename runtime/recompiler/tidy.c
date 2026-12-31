@@ -500,7 +500,7 @@ static size_t name_at(const char *p, const char *end) {
 // Whether the line is `TYPE name = ...;`: the name, its type, and where what it is given starts.
 static unsigned given_once(const Line *l, const char **name, size_t *name_n, const char **value) {
     const char *t = text_of(l), *end = t + l->n, *p = t + indent_of(l), *q;
-    if (p == t || end - p < 8) return 0;
+    if (end - p < 8) return 0;
     unsigned type = type_at(p, end, &q);
     size_t n = type ? name_at(q, end) : 0;
     if (!n || end - (q + n) < 4 || memcmp(q + n, " = ", 3)) return 0;
@@ -538,7 +538,81 @@ static unsigned one_value(const Line *lines, size_t n, const char *name, size_t 
     return type;
 }
 
+// Whether the name is a word at p.
+static int word_at(const char *t, const char *p, const char *end, const char *name, size_t len) {
+    return end - p >= (ptrdiff_t)len && !memcmp(p, name, len) && (p == t || !word(p[-1])) && (p + len == end || !word(p[len]));
+}
+
+// What the line does with the name: 1 names it, 2 gives it a value (`name = `, declared there or not).
+static int does(const Line *l, const char *name, size_t len) {
+    const char *t = text_of(l), *end = t + l->n;
+    int r = 0;
+    for (const char *p = t; end - p >= (ptrdiff_t)len; ++p) {
+        if (!word_at(t, p, end, name, len)) continue;
+        r |= 1;
+        if (end - (p + len) >= 3 && !memcmp(p + len, " = ", 3)) r |= 2;
+    }
+    return r;
+}
+
+// The type the name is declared with, wherever that is: the signature, the head, or where it is
+// given a value. 0 when it is none of the two kinds, or declared twice differently.
+static unsigned type_of(const Line *lines, size_t n, const char *name, size_t len) {
+    unsigned type = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const Line *l = &lines[i];
+        if (l->gone) continue;
+        const char *t = text_of(l), *end = t + l->n, *q;
+        unsigned its = 0;
+        if (!i) {
+            for (const char *p = t; p < end && !its; ++p) {
+                if (!word_at(t, p, end, name, len)) continue;
+                const char *from = p;
+                while (from > t && from[-1] != '(' && !(from[-1] == ' ' && from - 2 >= t && from[-2] == ',')) from--;
+                if (!(its = type_at(from, p, &q)) || q != p) return 0;
+            }
+        } else {
+            const char *p = t + indent_of(l);
+            if (!(its = type_at(p, end, &q))) continue;
+            if (word_at(t, q, end, name, len) && end - (q + len) >= 3 && !memcmp(q + len, " = ", 3)) {
+                // declared where it is given a value
+            } else if (declares(&(Line){.at = t, .n = l->n})) { // a list at the head
+                int found = 0;
+                for (const char *c = q; c < end && !found; ++c) found = word_at(t, c, end, name, len);
+                if (!found) continue;
+            } else continue;
+        }
+        if (!its) continue;
+        if (type && type != its) return 0;
+        type = its;
+    }
+    return type;
+}
+
+// How many braces each line is inside (a line that starts by closing one is outside it): the text's
+// indentation does not say, where a call's line opens braces of its own.
+static size_t *levels(const Line *lines, size_t n) {
+    size_t *level = malloc((n ? n : 1) * sizeof *level), open = 0;
+    if (!level) return NULL;
+    for (size_t i = 0; i < n; ++i) {
+        const Line *l = &lines[i];
+        level[i] = open;
+        if (l->gone) continue;
+        const char *t = text_of(l), *end = t + l->n, *p = t + indent_of(l);
+        if (p < end && *p == '}') level[i] = open ? open - 1 : 0;
+        for (; p < end; ++p) {
+            if (*p == '"') {
+                for (++p; p < end && *p != '"'; ++p) {}
+            } else if (*p == '{') open++;
+            else if (*p == '}' && open) open--;
+        }
+    }
+    return level;
+}
+
 static int same(Line *lines, size_t n) {
+    size_t *level = levels(lines, n);
+    if (!level) return -1;
     for (size_t i = 1; i < n; ++i) {
         const char *x, *value;
         size_t x_n;
@@ -548,25 +622,53 @@ static int same(Line *lines, size_t n) {
         if (*end != ';') continue;
         size_t y_n = name_at(value, end);
         if (!y_n || value + y_n != end || isdigit((unsigned char)*value)) continue;
-        if (one_value(lines, n, value, y_n) != type) continue;
-        // x is y in every line after.
+        if (y_n == x_n && !memcmp(x, value, x_n)) continue;
+        // Where x is known: to the end of the braces it is declared in.
+        size_t depth = level[i], scope = i + 1, last = i;
+        int again = 0; // x is given another value
+        for (; scope < n; ++scope) {
+            const Line *l = &lines[scope];
+            if (l->gone || label_line(l)) continue;
+            if (level[scope] < depth) break;
+            int d = does(l, x, x_n);
+            if (d) last = scope;
+            again |= d & 2;
+        }
+        if (again) continue;
+        if (one_value(lines, n, value, y_n) != type) {
+            // y is given values elsewhere: x is y while none of them can come between this
+            // statement and where x is read. That is so when no statement from here to the last
+            // of them, and on to where its braces close, gives y a value, and nothing jumps in.
+            if (!tracked(value, value + y_n) || type_of(lines, n, value, y_n) != type) continue;
+            size_t stop = last;
+            while (stop + 1 < scope && (lines[stop + 1].gone || label_line(&lines[stop + 1]) || level[stop + 1] > depth)) stop++;
+            int blocked = 0;
+            for (size_t k = i + 1; k <= stop && !blocked; ++k) {
+                const Line *l = &lines[k];
+                if (l->gone) continue;
+                const char *p = text_of(l) + indent_of(l);
+                size_t left = l->n - indent_of(l);
+                blocked = (left && *p != '#' && label_line(l)) || (does(l, value, y_n) & 2);
+            }
+            if (blocked) continue;
+        }
+        // x is y in every line it is known in.
         char *y = malloc(y_n + 1), *was = malloc(x_n + 1);
-        if (!y || !was) return free(y), free(was), -1;
+        if (!y || !was) return free(y), free(was), free(level), -1;
         memcpy(y, value, y_n), y[y_n] = 0;
         memcpy(was, x, x_n), was[x_n] = 0;
         lines[i].gone = 1;
-        for (size_t k = i + 1; k < n; ++k) {
+        for (size_t k = i + 1; k < scope; ++k) {
             Line *l = &lines[k];
             if (l->gone) continue;
             const char *t = text_of(l), *e = t + l->n;
             size_t hits = 0;
-            for (const char *p = t; e - p >= (ptrdiff_t)x_n; ++p)
-                hits += !memcmp(p, was, x_n) && (p == t || !word(p[-1])) && (p + x_n == e || !word(p[x_n]));
+            for (const char *p = t; e - p >= (ptrdiff_t)x_n; ++p) hits += word_at(t, p, e, was, x_n);
             if (!hits) continue;
             char *text = malloc(l->n + hits * y_n + 1), *o = text;
-            if (!text) return free(y), free(was), -1;
+            if (!text) return free(y), free(was), free(level), -1;
             for (const char *p = t; p < e;) {
-                if (e - p >= (ptrdiff_t)x_n && !memcmp(p, was, x_n) && (p == t || !word(p[-1])) && (p + x_n == e || !word(p[x_n]))) memcpy(o, y, y_n), o += y_n, p += x_n;
+                if (word_at(t, p, e, was, x_n)) memcpy(o, y, y_n), o += y_n, p += x_n;
                 else *o++ = *p++;
             }
             free(l->own);
@@ -574,6 +676,7 @@ static int same(Line *lines, size_t n) {
         }
         free(y), free(was);
     }
+    free(level);
     return 0;
 }
 
