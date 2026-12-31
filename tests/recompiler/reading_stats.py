@@ -49,7 +49,9 @@ print("reading: %d statements only give one name's value to another" % len(moved
 
 # A value given a second name: `T x = y;` where y is given a value once at most (a parameter no
 # statement assigns, or a name declared where it is given its one value) and is declared as x is.
-# tidy.c writes y for x; one left is a mistake.
+# The emitter gives such a value one name (a register's variable that only copies another is that
+# one; a value put into a variable with no other writer is declared as it); what is left has a
+# writer the text does not show, or is declared differently in the emitter than it reads here.
 second = 0
 heads = re.findall(r"(?m)^(?:void |IrV128 |ptr_t |u?int(?:8|16|32|64)_t |struct s[0-9]+ \*)f_[0-9a-f]+\(([^;{]*)\) \{\n", text)
 kind = lambda t: re.sub(r"\bconst |\s", "", t).replace("ptr_t", "uint64_t")
@@ -64,7 +66,7 @@ for params, b in zip(heads, bodies):
     at_head = set()
     for m in re.finditer(r"(?m)^    (?:uint64_t|struct s\d+ \*)\s*((?:\w+(?:, )?)+);$", b):
         at_head.update(m.group(1).split(", "))
-    for t, x, y in re.findall(r"(?m)^ +((?:const )?(?:uint64_t |struct s\d+ \*(?:const )?))([rv]\w*) = ([a-z_]\w*);$", b):
-        if len(declared.get(y, ())) == 1 and y not in assigned and y not in at_head and declared[y][0] == kind(t) and len(declared[x]) == 1:
+    for t, x, y in re.findall(r"(?m)^ +((?:const )?(?:uint64_t |struct s\d+ \*(?:const )?))([rv]\w*) = (r_\w+|v\d+);$", b):
+        if len(declared.get(y, ())) == 1 and y not in assigned and y not in at_head and declared[y][0] == kind(t) and len(declared[x])== 1:
             second += 1
 print("reading: %d values given a second name" % second)

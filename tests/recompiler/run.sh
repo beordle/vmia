@@ -172,7 +172,8 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             # Nothing is given a value nobody reads (tidy.c).
             python3 "$here/reading_stats.py" "$dir/reading.c" | grep -q '^reading: 0 variables given a value nobody reads$' ||
                 { echo "recompiler: the reading form gives a variable a value nobody reads" >&2; exit 1; }
-            # One value has one name: which register held it is nothing a reader is told (tidy.c).
+            # One value has one name: which register held it is nothing a reader is told (the emitter's
+            # variables: one that only copies another is that one; a value put into one is declared as it).
             python3 "$here/reading_stats.py" "$dir/reading.c" | grep -q '^reading: 0 values given a second name$' ||
                 { echo "recompiler: the reading form gives a value a second name" >&2; exit 1; }
             grep -q '\b\([rv][a-z0-9_]*\) = \1;' "$dir/reading.c" &&
