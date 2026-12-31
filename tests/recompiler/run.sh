@@ -134,7 +134,7 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
             # by itself where the interpreter is, with the functions it calls, from the same memory,
             # and what it gives and what it stores outside its frame is the interpreter's. Its
             # variables at constant addresses are the guest's (reading.ld). What a call needs that
-            # is not there (a call by address, a helper, what a call left in a register) ends that
+            # is not there (a helper, a system call, where a called function's stack is) ends that
             # call uncompared; -finstrument-functions lets the support count how deep the calls
             # are (rc_reading.c). A function that does not return on every path is an error here.
             reading_flags="-std=c11 -D_GNU_SOURCE -O1 -shared -fPIC -fno-strict-aliasing -fwrapv -ffp-contract=off -Werror=return-type"
@@ -143,8 +143,14 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
             (cd "$dir" && "$cc" $reading_flags reading_run.c reading.ld -o reading.so)
             "$out/rc_guest" read "$dir" 20 "$out/guest" >"$out/read.out" 2>"$out/read.log"
             cmp "$out/native.out" "$out/read.out"
-            grep -q ' reading form run: 25 of 35 functions compared (12 of them with calls or what the model does not say runs by itself; it says so of 20); [1-9][0-9]* calls compared, 0 differ; .*; 0 against what the model says$' \
+            grep -q ' reading form run: 26 of 35 functions compared (13 of them with calls or what the model does not say runs by itself; it says so of 20); [1-9][0-9]* calls compared, 0 differ; .*; 0 against what the model says$' \
                 "$out/read.log" || { cat "$out/read.log"; exit 1; }
+            # A call by address is a call of the function at that address, its arguments by position
+            # (section 0.56): the one in the guest is run so, and no call is left for want of it.
+            grep -q ' = rc_call(r_rdi, r_rdi, p_rsi, r_rdx[_0-9]*);$' "$dir/reading.c" ||
+                { echo "recompiler: a call by address is not written with its arguments by position" >&2; exit 1; }
+            ! grep -q 'needed [0-9]* times: a call by address' "$out/read.log" ||
+                { echo "recompiler: a call by address in the reading form was not run" >&2; exit 1; }
             # Why a function is not said to run by itself stands beside it in the table.
             grep -q ', 0}, // not: a system call or a trap$' "$dir/reading_run.c" && grep -q ', 0}, // not: a call or jump by address$' "$dir/reading_run.c" ||
                 { echo "recompiler: the table of the reading form's functions does not say why one does not run by itself" >&2; exit 1; }

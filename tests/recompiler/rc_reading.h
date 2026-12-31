@@ -17,4 +17,9 @@
 void rc_reading_enter(const unsigned char *state, size_t size, uint32_t sp_offset, uint64_t other, void (*needs)(const char *what));
 int rc_reading_poisoned(void);
 
+// The functions of the reading form (its table), so that a call by address finds the one called,
+// and where in a state the registers arguments are passed in are, in their order.
+struct RcReadingRun;
+void rc_reading_functions(const struct RcReadingRun *table, size_t n, const uint32_t *passing, size_t count);
+
 #endif

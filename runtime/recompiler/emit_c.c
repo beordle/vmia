@@ -1451,7 +1451,14 @@ void rc_emit_c_reading_run(FILE *out, const RcStack *st, const RcTypes *types, c
         unsigned bytes = r == UINT32_MAX ? 0 : vector_at(st, r) ? 16 : result_layout(st, types, records, fi) != UINT32_MAX || ty.address || !ty.bits ? 8 : ty.bits / 8u;
         int alone = own && inner && own[fi];
         for (size_t k = 0; alone && k < run_callees(p, fi); ++k) alone = inner[run_callee(p, fi, k)];
-        fprintf(out, "    {UINT64_C(0x%" PRIx64 "), rc_run_%" PRIx64 ", %" PRIu32 "u, %u, %d},", f->entry, f->entry, r, bytes, alone ? run_callees(p, fi) ? 2 : 1 : 0);
+        uint32_t passing = 0, others = fs->stack_takes != 0;
+        for (size_t at = 0; at < st->norder; ++at)
+            if (rc_stack_bit(fs->takes, st->order[at])) {
+                if (at < st->passing && at < 32) passing |= UINT32_C(1) << at;
+                else others = 1;
+            }
+        fprintf(out, "    {UINT64_C(0x%" PRIx64 "), rc_run_%" PRIx64 ", %" PRIu32 "u, %u, %d, 0x%" PRIx32 ", %" PRIu32 "},", f->entry, f->entry, r, bytes,
+                alone ? run_callees(p, fi) ? 2 : 1 : 0, passing, others);
         // Why not, the first that holds.
         const char *why = NULL;
         uint64_t callee = 0;
@@ -1480,8 +1487,12 @@ void rc_emit_c_reading_run(FILE *out, const RcStack *st, const RcTypes *types, c
         count++;
     }
     free(own), free(inner);
-    if (!count) fputs("    {0, 0, 0, 0, 0},\n", out);
+    if (!count) fputs("    {0, 0, 0, 0, 0, 0, 0},\n", out);
     fprintf(out, "};\nconst size_t rc_reading_run_count = %zu;\n", count);
+    // Where in a state the registers arguments are passed in are, in their order.
+    fputs("const uint32_t rc_reading_passing[] = {", out);
+    for (size_t i = 0; i < st->passing; ++i) fprintf(out, "%s%" PRIu32, i ? ", " : "", st->order[i]);
+    fprintf(out, "%s};\nconst size_t rc_reading_passing_count = %zu;\n", st->passing ? "" : "0", st->passing);
 }
 
 void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *types, const RcRecords *records, const RcGlobals *globals) {
@@ -1638,14 +1649,19 @@ static void reading_call_by_address(const Ctx *c, IrValue target, int never) {
     lo(c, target);
     const RcSlots *vs = &c->values->slots;
     int guessed = 1;
+    size_t count = 0;
+    // What the function wrote for the call, in the order arguments are passed; and whatever a
+    // function a run saw called here takes. They are written by position, as the arguments of a
+    // call are: up to the last of them, a register between that is neither is written too.
     for (size_t i = 0; i < st->passing; ++i) {
         const Slot *s = slot_at(c, st->order[i]);
         size_t vq = 0;
         while (vq < vs->n && vs->slots[vq].offset != st->order[i]) vq++;
-        // What the function wrote for the call, in the order arguments are passed; and whatever a
-        // function a run saw called here takes.
         if (!s || vq == vs->n || !fresh(c, c->own->pre[c->bi * vs->n + vq], 0)) guessed = 0;
-        if (!guessed && !rc_stack_seen_takes(st, c->fi, c->bi, st->order[i])) continue;
+        if (guessed || rc_stack_seen_takes(st, c->fi, c->bi, st->order[i])) count = i + 1;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const Slot *s = slot_at(c, st->order[i]);
         fputs(", ", out);
         if (s) var_number(c, s, end_of(c, s));
         else if (rc_stack_bit(c->own->takes, st->order[i])) fprintf(out, "p_%s", register_name(c, st->order[i]));

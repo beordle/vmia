@@ -198,12 +198,15 @@ static inline uint64_t rc_cmpxchg(unsigned char *p, uint64_t expected, uint64_t 
 // (`bytes` of it are the function's to give; none when it has no result). `alone`: it can be: the
 // program's model has it leave only by returning, with no jump to another function, no system
 // call and no call but direct ones of functions that can be called so (1: it calls none; 2: some).
-typedef struct RcReadingRun {
+typedef struct RcReadingRun RcReadingRun;
+struct RcReadingRun {
     uint64_t entry;
     void (*run)(const unsigned char *state, unsigned char *result);
     uint32_t result; // the state's offset of the register the result comes in, or UINT32_MAX
     uint32_t bytes;
     uint32_t alone;
-} RcReadingRun;
+    uint32_t passing; // bit i: it takes the i-th register arguments are passed in (rc_reading_passing[])
+    uint32_t others;  // it takes something else: another register, or words of the stack
+};
 
 #endif

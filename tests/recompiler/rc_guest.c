@@ -361,7 +361,7 @@ static void guest_exit(int status) {
         for (size_t i = 0; i < reading_count; ++i) alone += reading[i].alone != 0;
         fprintf(stderr, "rc_guest: reading form run: %" PRIu64 " of %zu functions compared (%" PRIu64 " of them with calls or what the model does not "
                         "say runs by itself; it says so of %zu); %" PRIu64 " calls compared, %" PRIu64 " differ; %" PRIu64
-                        " addresses of a frame were the other's; %" PRIu64 " run with two values where a called function reads what it was entered with; not compared: %" PRIu64 " need what is not there, %" PRIu64
+                        " addresses of a frame were the other's; %" PRIu64 " run with two values for what nobody keeps (a register as a called function was entered with it, or as a call left it); not compared: %" PRIu64 " need what is not there, %" PRIu64
                         " ran too long, %" PRIu64 " did not return; %" PRIu64 " against what the model says\n",
                 n_read_functions, reading_count, n_read_calling, alone, n_read, n_read_differ, n_read_addresses, n_read_twice, n_read_needs, n_read_long,
                 n_read_other, n_read_refuted);
@@ -830,7 +830,7 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
                 depends = !(rg[i].at + o >= STACK && rg[i].at + o < dead) && q[o] != *(const unsigned char *)(uintptr_t)(rg[i].at + o);
         free(mine);
         n_read_twice++;
-        if (depends) broke = 2, read_needs = "a register as a called function was entered with it";
+        if (depends) broke = 2, read_needs = "a register nobody keeps: as a called function was entered with it, or as a call left it";
     }
     const char *what = NULL;
     uint64_t where = 0, had = 0, wanted = 0; // the 8 bytes around the first difference
@@ -1826,6 +1826,10 @@ int main(int argc, char **argv) {
             _exit(125);
         }
         reading_count = *count;
+        const uint32_t *passing = dlsym(lib, "rc_reading_passing");
+        const size_t *npassing = dlsym(lib, "rc_reading_passing_count");
+        if (!passing || !npassing) die("the reading form's library does not say where arguments are passed", 0);
+        rc_reading_functions(reading, reading_count, passing, *npassing);
         reading_of = calloc((size_t)(text1 - text0), sizeof *reading_of);
         read_times = calloc(reading_count + 1, sizeof *read_times);
         read_same = calloc(reading_count + 1, 1), read_gave_up = calloc(reading_count + 1, 1);

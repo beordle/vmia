@@ -49,7 +49,11 @@ IrV128 rc_left_v128(const char *name);
 
 // Leaving for code that is not a function of the program, by address: a call, and a jump (which
 // does not come back; its value is for `return`).
-uint64_t rc_call(uint64_t pc, ...); // a call by address: what it is read to take, and its result
+// A call by address: its arguments by position, in the registers arguments are passed in, and its
+// result. (rc_call_n is the same with their count, so that it can be run.)
+uint64_t rc_call_n(uint64_t pc, unsigned n, ...);
+#define RC_COUNT_(zero, a, b, c, d, e, f, g, h, n, ...) n
+#define rc_call(pc, ...) rc_call_n(pc, RC_COUNT_(0, ##__VA_ARGS__, 8, 7, 6, 5, 4, 3, 2, 1, 0), ##__VA_ARGS__)
 uint64_t rc_stack(unsigned n);     // the n-th word on the stack at a call, where the frame is not known
 uint64_t rc_jump(uint64_t pc);
 // Where a call that does not return would return to: nothing is written from there on.
