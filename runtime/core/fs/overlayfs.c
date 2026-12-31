@@ -54,6 +54,7 @@ enum {
 
 static const char WHITEOUT_PREFIX[] = ".wh.";
 static const char OPAQUE_NAME[] = ".wh..wh..opq";
+static const char COPY_PREFIX[] = ".wh..wh..copy."; // a copy in progress
 static uint32_t next_device = 0x80; // st_dev minors of overlays, after tmpfs's
 
 static int is_type(const KernelStat *status, uint32_t type) { return (status->mode & MODE_TYPE) == type; }
@@ -108,10 +109,18 @@ static KernelNewOwner owner_of(const KernelStat *status) {
     return (KernelNewOwner){.uid = status->uid, .gid = status->gid};
 }
 
+// 1 or 0, or a negative errno when the layer could not say: that is no "no", or an I/O error would
+// show a removed name again.
+static int marker_answer(int error) {
+    if (!error) return 1;
+    return error == -LINUX_ENOENT || error == -LINUX_ENOTDIR || error == -LINUX_ENAMETOOLONG ||
+                   error == -LINUX_EACCES || error == -LINUX_EPERM ? 0 : error;
+}
+
 // Whether `layer` has a file named `name` (a reserved name) in its directory `dir`.
 static int has_marker(const KernelOverlayFs *fs, unsigned layer, KernelFsNode dir, const char *name) {
     KernelStat status;
-    return !ask(fs, layer, dir, name, &status, NULL);
+    return marker_answer(ask(fs, layer, dir, name, &status, NULL));
 }
 
 static int has_whiteout(const KernelOverlayFs *fs, unsigned layer, KernelFsNode dir, const char *name) {
@@ -127,7 +136,7 @@ static int is_opaque(const KernelOverlayFs *fs, unsigned layer, KernelFsNode dir
     char path[KERNEL_NAME_MAX + sizeof(OPAQUE_NAME) + 1];
     KernelStat status;
     snprintf(path, sizeof(path), "%s/%s", name, OPAQUE_NAME);
-    return !stat_in(fs, layer, dir, path, &status);
+    return marker_answer(stat_in(fs, layer, dir, path, &status));
 }
 
 static int unlink_upper(const KernelOverlayFs *fs, KernelFsNode dir, const char *path, int directory) {
@@ -142,17 +151,28 @@ static int rename_upper(const KernelOverlayFs *fs, KernelFsNode from, const char
 }
 
 // Makes an empty file `name` in directory `dir` of the upper layer; one that exists already will
-// do. `name` may be a path below `dir`.
-static int make_marker(const KernelOverlayFs *fs, KernelFsNode dir, const char *name) {
+// do: 1 when it was made, 0 when it was there, or a negative errno. `name` may be a path below `dir`.
+static int put_marker(const KernelOverlayFs *fs, KernelFsNode dir, const char *name) {
     KernelOpened opened;
     int error = open_in(fs, 0, dir, name, KOPEN_WRONLY | KOPEN_CREAT | KOPEN_EXCL, 0644, NULL, &opened);
-    if (!error) kernel_opened_release(&opened);
-    return error == -LINUX_EEXIST ? 0 : error;
+    if (error) return error == -LINUX_EEXIST ? 0 : error;
+    kernel_opened_release(&opened);
+    return 1;
+}
+
+// The same where it does not matter which: 0 or a negative errno.
+static int make_marker(const KernelOverlayFs *fs, KernelFsNode dir, const char *name) {
+    int made = put_marker(fs, dir, name);
+    return made < 0 ? made : 0;
+}
+
+static void whiteout_name(char out[KERNEL_NAME_MAX + sizeof(WHITEOUT_PREFIX)], const char *name) {
+    snprintf(out, KERNEL_NAME_MAX + sizeof(WHITEOUT_PREFIX), "%s%s", WHITEOUT_PREFIX, name);
 }
 
 static int make_whiteout(const KernelOverlayFs *fs, KernelFsNode dir, const char *name) {
     char marker[KERNEL_NAME_MAX + sizeof(WHITEOUT_PREFIX)];
-    snprintf(marker, sizeof(marker), "%s%s", WHITEOUT_PREFIX, name);
+    whiteout_name(marker, name);
     return make_marker(fs, dir, marker);
 }
 
@@ -256,11 +276,12 @@ static int install_upper(KernelOverlayFs *fs, OverlayNode *node, KernelFsNode fo
     return upper_of(node) ? 0 : -LINUX_ENOMEM;
 }
 
-// The directory at overlay path `path` in `layer` alone (not "" : its root is the layer's), with
-// an owned node of it.
-static int walk_layer(const KernelOverlayFs *fs, unsigned layer, const char *path, KernelFsNode *out,
-                      KernelStat *status) {
-    KernelFsNode at = layer_of(fs, layer)->root;
+// The upper directory at overlay path `path` (not "" : the root has one), with an owned node of it,
+// as long as it and every directory above it merge the layers below: one that is opaque or has a
+// whiteout beside it is another directory than the lower one of its path (ENOENT).
+static int walk_merged(const KernelOverlayFs *fs, const char *path, KernelFsNode *out) {
+    KernelStat status;
+    KernelFsNode at = upper(fs)->root;
     int owned = 0, error = *path ? 0 : -LINUX_EINVAL;
     char name[KERNEL_NAME_MAX + 1];
     while (!error && *path) {
@@ -273,28 +294,27 @@ static int walk_layer(const KernelOverlayFs *fs, unsigned layer, const char *pat
         name[length] = 0;
         path += length + (path[length] == '/');
         KernelFsNode next = {0};
-        error = ask(fs, layer, at, name, status, &next);
-        if (!error && !is_directory(status)) error = -LINUX_ENOTDIR;
+        error = ask(fs, 0, at, name, &status, &next);
+        if (!error && !is_directory(&status)) error = -LINUX_ENOTDIR;
         if (error) break;
-        if (owned) layer_release(fs, layer, at);
+        int other = has_whiteout(fs, 0, at, name);
+        if (!other) other = has_marker(fs, 0, next, OPAQUE_NAME);
+        if (other) error = other < 0 ? other : -LINUX_ENOENT;
+        if (owned) layer_release(fs, 0, at);
         at = next;
         owned = 1;
     }
-    if (error && owned) layer_release(fs, layer, at);
+    if (error && owned) layer_release(fs, 0, at);
     if (!error) *out = at;
     return error;
 }
 
 // Looks for the upper directory a node without one may have got since (a copy-up of another
-// process): one made opaque is a new directory where this one was, which stays as it is.
+// process). A new directory where this one was is not it: the node stays as it is.
 static int find_upper(KernelOverlayFs *fs, OverlayNode *node) {
     KernelFsNode found;
-    KernelStat status;
     const char *path = atomic_load_explicit(&node->path, memory_order_acquire)->text;
-    if (walk_layer(fs, 0, path, &found, &status)) return 0;
-    if (!has_marker(fs, 0, found, OPAQUE_NAME)) return install_upper(fs, node, found);
-    layer_release(fs, 0, found);
-    return 0;
+    return walk_merged(fs, path, &found) ? 0 : install_upper(fs, node, found);
 }
 
 // Checks a node again once a directory changed what it is (see above). While another thread copies
@@ -327,7 +347,7 @@ static int root_ready(KernelOverlayFs *fs) {
     for (unsigned layer = 0; layer < fs->count; ++layer) {
         merge |= bit(layer);
         bottom = layer;
-        if (layer + 1 < fs->count && has_marker(fs, layer, root->layers[layer], OPAQUE_NAME)) break;
+        if (layer + 1 < fs->count && has_marker(fs, layer, root->layers[layer], OPAQUE_NAME) > 0) break;
     }
     KernelStat status;
     for (unsigned layer = 0; layer < fs->count; ++layer) {
@@ -393,7 +413,8 @@ typedef struct {
     unsigned merge;
     unsigned bottom;
     uint64_t bottom_dev, bottom_ino;
-    int below;         // a layer under `layer` has the name too: removing it needs a whiteout
+    int below;         // a layer under `layer` would show the name without it: removing it needs a whiteout
+    int covered;       // a whiteout beside the upper layer's own entry hides those layers already
     // A directory's node in each layer of `merge`, when they were asked for (`nodes`); the
     // ones in `owned` are released with it.
     unsigned nodes, owned;
@@ -440,12 +461,16 @@ enum {
 };
 
 // Looks `name` up in directory `dir`: each layer it merges is asked by its node, top down, until
-// one has a file that is not a directory, a whiteout, or an opaque directory. A layer that does
-// not have the name is asked for a whiteout of it only once a layer below turns out to have it.
+// one has a file that is not a directory, a whiteout, or an opaque directory. A layer's whiteout
+// hides the name in the layers below, whether or not the layer has the name itself; it is asked
+// for one only once a layer below turns out to have the name. The questions are not one moment: a
+// layer that lacked the name and then has a whiteout may have got the name and the whiteout in
+// between, so the name is only missing when that layer, asked again, still lacks it.
 static int step(KernelOverlayFs *fs, const View *dir, const char *name, unsigned flags, Found *out) {
+again:
     *out = (Found){.layer = -1};
     if (reserved(name)) return 0;
-    unsigned missed = 0;
+    unsigned unasked = 0; // layers above this one that were not asked for a whiteout yet
     int merging = 0;
     for (unsigned layer = 0; layer < fs->count; ++layer) {
         if (!(dir->merge & bit(layer))) continue;
@@ -467,16 +492,30 @@ static int step(KernelOverlayFs *fs, const View *dir, const char *name, unsigned
                 found_release(fs, out);
                 return error;
             }
-            if (more) missed |= bit(layer);
+            if (more) unasked |= bit(layer);
             continue;
         }
         int has_child = need_node && is_directory(&status);
-        // A whiteout hides the name in its layer and every layer below.
+        // The device form of a whiteout has the name's place: it hides the name in its layer too.
         int hidden = whiteout_device(&status);
-        for (unsigned above = 0; !hidden && above < layer; ++above)
-            hidden = (missed & bit(above)) && has_whiteout(fs, above, dir->layers[above], name);
-        missed = 0;
+        for (unsigned above = 0; !hidden && above < layer; ++above) {
+            if (!(unasked & bit(above))) continue;
+            hidden = has_whiteout(fs, above, dir->layers[above], name);
+            if (!hidden) continue;
+            if (hidden < 0) {
+                if (has_child) layer_release(fs, layer, child);
+                found_release(fs, out);
+                return hidden;
+            }
+            KernelStat now;
+            if (out->layer < 0 && !ask(fs, above, dir->layers[above], name, &now, NULL)) {
+                if (has_child) layer_release(fs, layer, child);
+                goto again; // nothing was found yet: there is nothing to release
+            }
+        }
+        unasked = more ? bit(layer) : 0;
         if (hidden) {
+            out->covered = !out->layer;
             if (has_child) layer_release(fs, layer, child);
             break;
         }
@@ -501,7 +540,12 @@ static int step(KernelOverlayFs *fs, const View *dir, const char *name, unsigned
                 out->nodes |= bit(layer);
                 out->owned |= bit(layer);
             }
-            if (more && is_opaque(fs, layer, dir->layers[layer], name, has_child ? &child : NULL)) merging = 0;
+            int opaque = more ? is_opaque(fs, layer, dir->layers[layer], name, has_child ? &child : NULL) : 0;
+            if (opaque < 0) {
+                found_release(fs, out);
+                return opaque;
+            }
+            if (opaque) merging = 0;
         } else if (has_child) {
             layer_release(fs, layer, child);
         }
@@ -577,7 +621,7 @@ static int probe_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
     fs.layers[0] = above;
     fs.layers[1] = below;
     View parent = {.merge = bit(0) | bit(1), .layers = {above.root, below.root}};
-    if (has_marker(&fs, 0, above.root, OPAQUE_NAME)) parent.merge = bit(0);
+    if (has_marker(&fs, 0, above.root, OPAQUE_NAME) > 0) parent.merge = bit(0);
     Found held = {0};
     const char *start = path;
     int search_all = (flags & KERNEL_TREE_SEARCH_ALL) != 0;
@@ -927,14 +971,97 @@ static int list_merged(const KernelOverlayFs *fs, const KernelFsNode *layers, un
     return 0;
 }
 
-// Removes the reserved files from upper directory `dir`, so that it can be removed or replaced
-// once the overlay shows it empty.
-static int clear_markers(const KernelOverlayFs *fs, KernelFsNode dir) {
+// ---- Removing names -----------------------------------------------------------------------------
+//
+// Every change of a name has one step in the upper layer that decides what the name is, and what
+// comes before it changes nothing anyone sees: a name is covered (its whiteout made) while it is
+// still there, and a whiteout stays where it is when the name is made again. So a process that ends
+// between two steps leaves the old state or the new one, never a removed file back.
+
+// Covers `name` of upper directory `dir`: what the layers below have under it is hidden from now
+// on, with or without the name in `dir`. 1 when it was not yet, 0 when it was, or a negative errno.
+static int cover(const KernelOverlayFs *fs, KernelFsNode dir, const char *name) {
+    char marker[KERNEL_NAME_MAX + sizeof(WHITEOUT_PREFIX)];
+    whiteout_name(marker, name);
+    return put_marker(fs, dir, marker);
+}
+
+// Whether the name of the entry needs a whiteout once it leaves the upper layer, or already has one:
+// another call that failed to remove the entry may take that one away again (put_back).
+static int lies_over(const Found *found) { return found->layer > 0 || found->below || found->covered; }
+
+// An upper directory on its way out: whether its name was covered for that, whether it must stay so
+// (it is not what it was, or not there), which directory it is in the upper layer, and what
+// make_empty took from it.
+typedef struct {
+    int covered, stays;
+    KernelStat was;
+    Listing cleared;
+} Emptied;
+
+// Puts back what make_empty took from upper directory `child`, the entry `found` of `at`, which
+// stays after all. The name is uncovered last, when the whiteouts inside hide again what the layers
+// below have, and only while it is still this directory's: one that another call removed or moved
+// away meanwhile needs the whiteout. (Between the look and the unlink it may still go: what a
+// change announced to the whole instance is for, refactor/63-overlay-objects.md, section 5.)
+static void put_back(const KernelOverlayFs *fs, const Where *at, const Found *found, KernelFsNode child,
+                     Emptied *taken) {
+    KernelFsNode dir = at->dir.layers[0];
+    int error = 0;
+    for (size_t index = 0; index < taken->cleared.count; ++index) {
+        const Entry *entry = &taken->cleared.entries[index];
+        int failed = entry->whiteout ? make_whiteout(fs, child, entry->name) : make_marker(fs, child, entry->name);
+        if (failed) error = failed;
+    }
+    KernelStat now;
+    if (!error && taken->covered && !taken->stays && !ask(fs, 0, dir, at->name, &now, NULL) && now.dev == taken->was.dev &&
+        now.ino == taken->was.ino) {
+        char marker[KERNEL_NAME_MAX + sizeof(WHITEOUT_PREFIX)];
+        whiteout_name(marker, at->name);
+        (void)unlink_upper(fs, dir, marker, 0);
+    }
+    listing_free(&taken->cleared);
+    if (!taken->covered) return;
+    // While its name was covered the directory was one of the upper layer's alone, with another
+    // identity. What was learned of either is asked again.
+    kernel_files_entry_changed(view_id(fs, &at->dir), at->name);
+    kernel_files_node_changed(found_id(fs, found));
+    kernel_files_node_changed((KernelNodeId){fs->device, merged_ino(0, taken->was.ino)});
+}
+
+// Makes upper directory `child`, the entry `found` of `at`, which the overlay shows empty, empty in
+// the upper layer too, so that it can be removed or replaced. Its name is covered before
+// (`covered`: by this call), so that nothing the whiteouts in it hid shows meanwhile. The upper
+// layer decides at the removal whether it is still empty; put_back follows when it was not.
+static int make_empty(const KernelOverlayFs *fs, const Where *at, const Found *found, KernelFsNode child, int covered,
+                      Emptied *out) {
+    *out = (Emptied){.covered = covered};
     Listing raw = {0};
-    int error = read_layer(fs, 0, dir, &raw);
-    for (size_t index = 0; !error && index < raw.count; ++index)
-        if (reserved(raw.entries[index].name)) error = unlink_upper(fs, dir, raw.entries[index].name, 0);
+    int error = ask(fs, 0, at->dir.layers[0], at->name, &out->was, NULL);
+    if (error == -LINUX_ENOENT) { // another call took it: the name is free, and stays covered
+        out->stays = 1;
+        return 0;
+    }
+    if (!error) error = read_layer(fs, 0, child, &raw);
+    // The opaque marker last: it hides what is below where the name could not be covered, and for a
+    // version of vmia that does not know a whiteout beside a directory.
+    for (int last = 0; !error && last < 2; ++last) {
+        for (size_t index = 0; !error && index < raw.count; ++index) {
+            Entry *entry = &raw.entries[index];
+            KernelStat status;
+            int device = !reserved(entry->name) && entry->type == KERNEL_DT_CHR &&
+                         !stat_in(fs, 0, child, entry->name, &status) && whiteout_device(&status);
+            if ((!device && !reserved(entry->name)) || last != !strcmp(entry->name, OPAQUE_NAME)) continue;
+            error = unlink_upper(fs, child, entry->name, 0);
+            if (error == -LINUX_ENOENT) error = 0;
+            // A copy in progress is not put back: its maker finds it gone.
+            if (error || !strncmp(entry->name, COPY_PREFIX, sizeof(COPY_PREFIX) - 1)) continue;
+            error = listing_add(&out->cleared, entry->name, 0, entry->type, 0, device);
+            if (error) out->stays = 1; // it cannot be put back
+        }
+    }
     listing_free(&raw);
+    if (error) put_back(fs, at, found, child, out);
     return error;
 }
 
@@ -1064,6 +1191,24 @@ static int make_copy(const KernelOverlayFs *fs, KernelFsNode from, const char *n
     }
 }
 
+// Gives the finished copy `temporary` of upper directory `dir` its name, which must be free: EEXIST,
+// and the copy stays where it is, when it is taken. A file system that cannot rename without
+// replacing gives it the name as a link; one that has no links either is asked for the name first.
+static int place_copy(const KernelOverlayFs *fs, KernelFsNode dir, const char *temporary, const char *name) {
+    const KernelFsLayer *at = upper(fs);
+    int error = rename_upper(fs, dir, temporary, dir, name, KERNEL_RENAME_NOREPLACE);
+    if (error != -LINUX_EINVAL && error != -LINUX_EOPNOTSUPP && error != -LINUX_ENOSYS) return error;
+    error = at->ops->link ? at->ops->link(at->fs, dir, temporary, dir, name, 0) : -LINUX_EPERM;
+    if (!error) {
+        (void)unlink_upper(fs, dir, temporary, 0);
+        return 0;
+    }
+    if (error == -LINUX_EEXIST) return error;
+    KernelStat status;
+    if (!ask(fs, 0, dir, name, &status, NULL)) return -LINUX_EEXIST;
+    return rename_upper(fs, dir, temporary, dir, name, 0);
+}
+
 // Copies file `name` of directory `from` of a lower layer (what `found` says it is) into upper
 // directory `dir`. A regular file keeps its data unless `truncate`.
 static int copy_object(KernelOverlayFs *fs, KernelFsNode from, const char *name, const Found *found, KernelFsNode dir,
@@ -1081,7 +1226,7 @@ static int copy_object(KernelOverlayFs *fs, KernelFsNode from, const char *name,
     char temporary[64];
     int error;
     for (unsigned tries = 0;; ++tries) {
-        snprintf(temporary, sizeof(temporary), "%s%s.copy.%llu", WHITEOUT_PREFIX, WHITEOUT_PREFIX,
+        snprintf(temporary, sizeof(temporary), "%s%llu", COPY_PREFIX,
                  (unsigned long long)atomic_fetch_add_explicit(&fs->copies, 1, memory_order_relaxed) + 1);
         error = make_copy(fs, from, name, found, target, truncate, dir, temporary);
         if (error != -LINUX_EEXIST) break;
@@ -1091,8 +1236,7 @@ static int copy_object(KernelOverlayFs *fs, KernelFsNode from, const char *name,
     if (!error && is_type(&found->status, MODE_REGULAR) && !truncate)
         error = copy_file_caps(fs, (unsigned)found->layer, from, name, dir, temporary);
     if (!error) {
-        error = rename_upper(fs, dir, temporary, dir, name, KERNEL_RENAME_NOREPLACE);
-        if (error == -LINUX_EINVAL) error = rename_upper(fs, dir, temporary, dir, name, 0);
+        error = place_copy(fs, dir, temporary, name);
         // Another copy-up was first: its copy stands.
         if (error == -LINUX_EEXIST) error = 1;
     }
@@ -1207,8 +1351,9 @@ static int upper_entry(KernelOverlayFs *fs, Where *at, const Found *found, Kerne
 }
 
 // Readies the upper layer for a new name, which the overlay does not show: its directory is copied
-// up, and a whiteout there removed. Sets *covered when there was one, which may hide a directory of
-// a lower layer that a new directory must not merge with.
+// up. *covered: a whiteout there hides the name, which a lower layer may have. It stays: the new
+// file is over it, and it goes on hiding what is below. The device form of one has the name's place
+// and makes way, once the name is covered by the other form.
 static int prepare_new(KernelOverlayFs *fs, Where *at, int *covered) {
     *covered = 0;
     if (reserved(at->name)) return -LINUX_EINVAL;
@@ -1217,26 +1362,61 @@ static int prepare_new(KernelOverlayFs *fs, Where *at, int *covered) {
     if (error || (error = view_load(fs, at->dir.node, &at->dir))) return error;
     KernelFsNode dir = at->dir.layers[0];
     KernelStat status;
-    // A whiteout another call took away meanwhile (ENOENT) is gone as this one wants it.
     if (!ask(fs, 0, dir, at->name, &status, NULL) && whiteout_device(&status)) {
+        // A name too long for the other form has only this one: until the call makes the name, it
+        // shows what the layers below have.
+        int bare = (error = make_whiteout(fs, dir, at->name)) == -LINUX_ENAMETOOLONG;
+        if (error && !bare) return error;
+        // One another call took away meanwhile (ENOENT) is gone as this one wants it.
         if ((error = unlink_upper(fs, dir, at->name, 0)) && error != -LINUX_ENOENT) return error;
+        if (bare) kernel_files_entry_changed(view_id(fs, &at->dir), at->name);
         *covered = 1;
+        return 0;
     }
-    if (has_whiteout(fs, 0, dir, at->name)) {
-        char marker[KERNEL_NAME_MAX + sizeof(WHITEOUT_PREFIX)];
-        snprintf(marker, sizeof(marker), "%s%s", WHITEOUT_PREFIX, at->name);
-        if ((error = unlink_upper(fs, dir, marker, 0)) && error != -LINUX_ENOENT) return error;
-        *covered = 1;
-    }
-    // Until the call makes the name, it shows what the layers below have.
-    if (*covered) kernel_files_entry_changed(view_id(fs, &at->dir), at->name);
-    return 0;
+    int there = has_whiteout(fs, 0, dir, at->name);
+    *covered = there > 0;
+    return there < 0 ? there : 0;
 }
 
-// After the entry left the upper layer: a whiteout, when a lower layer may still show the name.
+// Before the entry leaves the upper layer: covers it, when a lower layer would show the name then.
 static int hide_below(const KernelOverlayFs *fs, const Where *at, const Found *found) {
-    if (!found->layer && !found->below) return 0;
-    return make_whiteout(fs, at->dir.layers[0], at->name);
+    if (!lies_over(found)) return 0;
+    int covered = cover(fs, at->dir.layers[0], at->name);
+    // The entry of a lower layer had no whiteout when it was found: another call removed it first.
+    if (!covered && found->layer > 0) return -LINUX_ENOENT;
+    return covered < 0 ? covered : 0;
+}
+
+// Removes the directory `found`, which the overlay shows empty. Covering the name is all it takes
+// for a directory of a lower layer; the upper layer's rmdir decides about one it has, also one that
+// another call copied up meanwhile to make something in it.
+static int remove_empty(KernelOverlayFs *fs, Where *at, const Found *found) {
+    int error = copy_up_directory(fs, at->dir.node);
+    if (!error) error = view_load(fs, at->dir.node, &at->dir);
+    if (error) return error;
+    KernelFsNode dir = at->dir.layers[0], child;
+    KernelStat status;
+    int covered = lies_over(found) ? cover(fs, dir, at->name) : 0;
+    if (covered < 0) return covered;
+    if (!covered && found->layer > 0) return -LINUX_ENOENT; // another call removed it first
+    error = ask(fs, 0, dir, at->name, &status, &child);
+    if (error) return error == -LINUX_ENOENT && found->layer > 0 ? 0 : error;
+    if (!is_directory(&status)) return found->layer > 0 ? 0 : -LINUX_ENOTDIR; // `child` is nothing to release
+    // An opaque one was made after this call took the name away.
+    if (found->layer > 0 && has_marker(fs, 0, child, OPAQUE_NAME) > 0) {
+        layer_release(fs, 0, child);
+        return 0;
+    }
+    Emptied taken;
+    error = make_empty(fs, at, found, child, covered, &taken);
+    if (!error) {
+        error = unlink_upper(fs, dir, at->name, 1);
+        if (error == -LINUX_ENOENT) taken.stays = 1; // another call removed it
+        if (error) put_back(fs, at, found, child, &taken);
+        else listing_free(&taken.cleared);
+    }
+    layer_release(fs, 0, child);
+    return error;
 }
 
 // ---- Open directories ---------------------------------------------------------------------------
@@ -1902,8 +2082,15 @@ static int overlay_mkdir(void *instance, KernelFsNode node, const char *path, ui
     int error = prepare_make(fs, node, path, layer->ops->mkdir != NULL, &at, &found, &covered);
     if (error) return error;
     error = layer->ops->mkdir(layer->fs, at.dir.layers[0], at.name, mode, owner);
-    // Where a whiteout was, the new directory must not show what a lower layer has there.
-    if (!error && covered) error = make_opaque(fs, at.dir.layers[0], at.name);
+    // A whiteout beside it hides what a lower layer has there. The marker says so again to a version
+    // of vmia that does not know one beside a directory: without it the directory is made all the same.
+    if (!error && covered) {
+        int marked = make_opaque(fs, at.dir.layers[0], at.name);
+        if (marked && has_whiteout(fs, 0, at.dir.layers[0], at.name) <= 0) { // the name is too long for one
+            (void)unlink_upper(fs, at.dir.layers[0], at.name, 1);
+            error = marked;
+        }
+    }
     done(fs, &at, &found);
     return error;
 }
@@ -1947,13 +2134,14 @@ static int overlay_unlink(void *instance, KernelFsNode node, const char *path, i
     else if (!remove_directory && directory) error = -LINUX_EISDIR;
     else if (found.status.file_flags & KERNEL_FILE_NOUNLINK) error = -LINUX_EPERM;
     else if (directory) error = check_empty(fs, &found);
-    if (!error) error = copy_up_directory(fs, at.dir.node);
-    if (!error) error = view_load(fs, at.dir.node, &at.dir);
-    if (!error && !found.layer) {
-        if (directory) error = clear_markers(fs, found.child[0]);
-        if (!error) error = unlink_upper(fs, at.dir.layers[0], at.name, directory);
+    if (!error && directory) {
+        error = remove_empty(fs, &at, &found);
+    } else if (!error) {
+        error = copy_up_directory(fs, at.dir.node);
+        if (!error) error = view_load(fs, at.dir.node, &at.dir);
+        if (!error) error = hide_below(fs, &at, &found);
+        if (!error && !found.layer) error = unlink_upper(fs, at.dir.layers[0], at.name, 0);
     }
-    if (!error) error = hide_below(fs, &at, &found);
     done(fs, &at, &found);
     return error;
 }
@@ -1982,6 +2170,11 @@ static int rename_entries(KernelOverlayFs *fs, Where *source, Found *moved, Wher
         if ((error = copy_up(fs, source, moved, 0)) || (error = copy_up(fs, target, replaced, 0))) return error;
         // The source's directory may be the target's, which the second copy-up may have changed.
         if ((error = view_load(fs, source->dir.node, &source->dir))) return error;
+        // Neither directory may merge what a lower layer has under the name it gets. Both names stay in
+        // the upper layer: they need no whiteout.
+        if ((moves_directory && lies_over(replaced) && (error = make_marker(fs, moved->child[0], OPAQUE_NAME))) ||
+            (replaces_directory && lies_over(moved) && (error = make_marker(fs, replaced->child[0], OPAQUE_NAME))))
+            return error;
         error = rename_upper(fs, source->dir.layers[0], source->name, target->dir.layers[0], target->name,
                              KERNEL_RENAME_EXCHANGE);
         if (!error && moves_directory) kernel_files_node_changed(found_id(fs, moved));
@@ -1993,26 +2186,41 @@ static int rename_entries(KernelOverlayFs *fs, Where *source, Found *moved, Wher
         if (!moves_directory && replaces_directory) return -LINUX_EISDIR;
         if (replaces_directory && (error = check_empty(fs, replaced))) return error;
     }
-    if ((error = copy_up(fs, source, moved, 0))) return error;
+    // The source is covered before the target is touched: its name may be too long for that.
+    if ((error = copy_up(fs, source, moved, 0)) || (error = view_load(fs, source->dir.node, &source->dir)) ||
+        (error = hide_below(fs, source, moved)))
+        return error;
     int covered = 0;
     if (exists) {
         if ((error = copy_up_directory(fs, target->dir.node)) || (error = view_load(fs, target->dir.node, &target->dir)))
             return error;
-        if (!replaced->layer && replaces_directory && (error = clear_markers(fs, replaced->child[0]))) return error;
     } else if ((error = prepare_new(fs, target, &covered))) {
         return error;
     }
     if ((error = view_load(fs, source->dir.node, &source->dir))) return error;
     // A directory taking a name a lower layer shows must hide what that layer has under it.
-    if (moves_directory && (covered || (exists && (replaced->layer || replaced->below))) &&
+    if (moves_directory && (covered || (exists && lies_over(replaced))) &&
         (error = make_marker(fs, moved->child[0], OPAQUE_NAME)))
         return error;
+    Emptied taken = {0};
+    int empties = replaces_directory && !replaced->layer;
+    if (empties) {
+        KernelFsNode dir = target->dir.layers[0];
+        int hides = lies_over(replaced) ? cover(fs, dir, target->name) : 0;
+        // The new directory takes the name, so one too long for a whiteout can do without: the old one
+        // is opaque until the last of its markers goes.
+        if (hides == -LINUX_ENAMETOOLONG) hides = make_marker(fs, replaced->child[0], OPAQUE_NAME);
+        if (hides < 0) return hides;
+        if ((error = make_empty(fs, target, replaced, replaced->child[0], hides, &taken))) return error;
+    }
     error = rename_upper(fs, source->dir.layers[0], source->name, target->dir.layers[0], target->name,
                          flags & KERNEL_RENAME_NOREPLACE);
+    if (error && empties) put_back(fs, target, replaced, replaced->child[0], &taken);
+    else listing_free(&taken.cleared);
     if (error) return error;
     // Its nodes now have another path (refresh).
     if (moves_directory) kernel_files_node_changed(found_id(fs, moved));
-    return hide_below(fs, source, moved);
+    return 0;
 }
 
 KERNEL_SPARE_POOL(where_pair, Where, 4, 2 * sizeof(Where))

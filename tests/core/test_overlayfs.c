@@ -520,10 +520,11 @@ static void test_whiteouts(void) {
     CHECK(!strcmp(listing("/bin"), ". .. busybox sh "));
     CHECK(exists("/upper/bin/.wh.ls"));
     CHECK_EQ(unlink_at("/bin/ls", 0), -LINUX_ENOENT);
-    // A new file where the whiteout is takes the name back.
+    // A new file where the whiteout is takes the name back; the whiteout goes on hiding the image's.
     make_file("/bin/ls", "new-ls");
     CHECK(!strcmp(contents("/bin/ls"), "new-ls"));
-    CHECK(!exists("/upper/bin/.wh.ls"));
+    CHECK(!strcmp(listing("/bin"), ". .. busybox ls sh "));
+    CHECK(exists("/upper/bin/.wh.ls"));
     // Removing a file only the upper layer has leaves no whiteout.
     CHECK_EQ(unlink_at("/etc/new", 0), 0);
     CHECK(!exists("/upper/etc/.wh.new"));

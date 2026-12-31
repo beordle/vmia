@@ -17,8 +17,8 @@
 // access or O_TRUNC (which skips the data), truncate, chmod, utimens, link and rename; it writes
 // the whole file at once, under a hidden name, and renames it into place, so no one sees half a
 // copy. Devices and FIFOs open in their layer for writing too. Removing a name a lower
-// layer has leaves a whiteout in the upper layer, which hides the name below; a directory made
-// where a whiteout was is opaque: it hides what the lower layers have under its name.
+// layer has leaves a whiteout in the upper layer, which hides the name below from then on: a file
+// or directory made there again is the upper layer's alone.
 //
 // Renaming a directory that a lower layer has is EXDEV, as on Linux without redirect_dir, and so
 // is exchanging one; programs such as mv then copy it. Hard links to lower files copy them up
@@ -39,8 +39,12 @@
 // ---- How layers hold it -----------------------------------------------------------------------
 //
 // Whiteouts and opaque directories are files with reserved names, which any file system can hold
-// (the format of OCI image layers): ".wh.NAME" in a directory hides NAME of the layers below, and
-// ".wh..wh..opq" makes its directory opaque. A character device 0:0 named NAME is a whiteout too,
+// (the format of OCI image layers): ".wh.NAME" in a directory hides NAME of the layers below,
+// whether or not its own layer has NAME, and ".wh..wh..opq" makes its directory opaque.
+// Every call has one step in the upper layer that decides (refactor/63-overlay-objects.md, section
+// 4): a name is whited out while it is still there, and a whiteout is never taken away for a new
+// name, so a process that ends in the middle of a call never leaves a removed file back.
+// A character device 0:0 named NAME is a whiteout too,
 // as Linux's overlayfs writes it. Names starting with ".wh." are not shown, and cannot be made
 // (EINVAL). Lower layers may hold whiteouts of their own, for the layers under them. A copy in
 // progress is named ".wh..wh..copy.N", which hides nothing; several processes may share an upper
@@ -51,9 +55,9 @@
 // Every layer must have a lookup (KernelFsOps.lookup): the overlay is walked node by node, as Linux's
 // ovl_lookup. A directory node holds the directory's node in each layer it merges; looking a name up
 // asks each of those layers once, top down, and stops at a file, a whiteout or an opaque directory.
-// A layer that lacks the name is asked for its whiteout only when a layer below has the name, and a
-// directory found above a lower layer is asked whether it is opaque: a name only a lower layer has,
-// in a directory the upper layer has too, costs the upper layer two lookups.
+// A layer is asked for its whiteout only when a layer below has the name, and a directory found
+// above a lower layer is asked whether it is opaque: a name only a lower layer has, in a directory
+// the upper layer has too, costs the upper layer two lookups, and a directory both have three.
 //
 // What the directory entry cache keeps of it (KernelFsOps.cache_policy, core/fs/dcache.h) is what every
 // layer allows: an image (IMMUTABLE) under a tmpfs or a host directory the instance owns (TRUST) is
@@ -62,8 +66,7 @@
 // Changes made through the overlay are reported as any file system's are (kernel_path_changed),
 // and what the overlay changes beyond the name a call gives is reported by the overlay: a copy-up
 // of a file (its name), a copy-up of a directory and a directory renamed (the directory: its nodes
-// are no longer what they were, kernel_files_node_changed), and a whiteout taken away for a new
-// name. A node held outside the cache (a working directory, an open directory, a walk in progress)
+// are no longer what they were, kernel_files_node_changed). A node held outside the cache (a working directory, an open directory, a walk in progress)
 // checks itself again when such a change came since it last did: a node without an upper layer
 // looks for one, a node with one asks the upper layer where the directory is now.
 //
@@ -82,7 +85,8 @@
 // layer is made safe against another writer already, as it must be for processes that share a host
 // directory as their upper layer: a copy is made under a name of its own and renamed into place
 // without replacing (the second copy-up of a file gives way to the first), a directory copied up
-// that is there already is the one wanted, and a whiteout another call took away is gone as asked.
+// that is there already is the one wanted, and the upper layer's own rmdir decides whether a
+// directory was still empty.
 
 #include "core/fd/files.h"
 

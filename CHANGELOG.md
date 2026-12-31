@@ -459,6 +459,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- With `--upper` and in `vmia shell`, a file that was deleted no longer comes back when vmia is killed, or
+  the disk is full, in the middle of creating, renaming or removing something under its name
+  (`runtime/refactor/63-overlay-objects.md`, section 4).
 - Threads of one program that open, create and list files under the same directories at once no longer
   get `ENOMEM` or `ENOTDIR` now and then, nor a directory that was just made reported missing
   (`runtime/refactor/18-path-resolution.md`, section 3).

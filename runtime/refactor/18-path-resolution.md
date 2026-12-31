@@ -64,9 +64,9 @@ overlay 的策略取各层里最弱的一个（IMMUTABLE 的 lower 永不复核�
 
 测试：`test_dcache` 的 `test_changes_during_lookup`、`test_overlay_cache` 的 `test_copy_up_under_way` 在查找或 mkdir 中间插入另一个线程会做的事，每次都能重现。`attached` 的占位窗口没有单元测试，只在 worker 里插入延时时见过 ENOTDIR；重新读 `head` 那一条和内存不足的路径也没有。
 
-没有做：`change_begin` 只在本进程内有效。另一个进程正在 copy-up、还没报告时，本进程的一个线程在那个目录里建了文件，另一个还没有上层的节点可能暂时看不到它，直到报告到来。
+没有做：`change_begin` 只在本进程内有效。另一个进程正在 copy-up、还没报告时，本进程的一个线程在那个目录里建了文件，另一个还没有上层的节点可能暂时看不到它，直到报告到来。取代它的声明表是 [63-overlay-objects.md](63-overlay-objects.md) 第 5 节，还没有代码。
 
-已知、没有改：overlay 的 mkdir 盖住一个删掉的下层目录时，先建目录再标成不透明。一个还持有旧目录节点的线程（例如 cwd 在那里）恰好在两步之间重新检查，会把新目录当作自己的上层，一直保留。
+overlay 以前先建目录再标成不透明，持有旧目录节点的线程（例如 cwd 在那里）在两步之间重新检查，会把新目录当作自己的上层。现在盖住下层目录的 whiteout 一直留在旁边，节点看到它就不接（`walk_merged`；[63-overlay-objects.md](63-overlay-objects.md) 第 4 节，`test_overlay_steps`）。
 
 ## 4. host 目录：`dir_fs` 的快速路径
 
@@ -87,7 +87,7 @@ macOS 上整条路径的打开只向宿主传 `O_NOFOLLOW_ANY`，它也覆盖末
 
 ## 4a. overlay（`core/fs/overlayfs.c`）
 
-像 Linux 的 `ovl_entry`：overlay 的目录节点（`OverlayNode`）持有它在每一层的节点（有 upper 时先是 upper，然后按顺序是各 lower）、合并到了哪些层、是否 opaque。`lookup(父节点, 名字)` 从上到下问父节点持有的每一层一次，遇到文件、whiteout（`.wh.NAME` 或 0:0 字符设备）或 opaque 目录（`.wh..wh..opq`）就停。缓存未命中时每层至多一次 host 调用；缺这个名字的层只有在下面某层有它时才再问一次 whiteout，所以只在 lower 里有、而 upper 也有这个目录时，upper 要问两次（名字和 `.wh.名字`）。命中时零次。目录的身份是（overlay 的 dev，最底层编号加该层 ino），copy-up 不改变它。
+像 Linux 的 `ovl_entry`：overlay 的目录节点（`OverlayNode`）持有它在每一层的节点（有 upper 时先是 upper，然后按顺序是各 lower）、合并到了哪些层、是否 opaque。`lookup(父节点, 名字)` 从上到下问父节点持有的每一层一次，遇到文件、whiteout（`.wh.NAME` 或 0:0 字符设备）或 opaque 目录（`.wh..wh..opq`）就停。缓存未命中时每层至多一次 host 调用；一层只有在下面某层有这个名字时才再问一次 whiteout，不论它自己有没有这个名字（whiteout 可以和名字并存，63-overlay-objects.md 4.1），所以只在 lower 里有、而 upper 也有这个目录时，upper 要问两次（名字和 `.wh.名字`），两层都有的目录问三次（加上 opaque）。命中时零次。目录的身份是（overlay 的 dev，最底层编号加该层 ino），copy-up 不改变它。
 
 **双层目录的批量查询。** 当 macOS 的根目录和可写层都由同一个代理管理时，
 挂载计划为这个 overlay 安装 `stat_tree` 和 `open_tree`。从根开始的属性查询先用
@@ -220,7 +220,6 @@ macOS 直连目录检查两段相对路径时，可以用限制在起始目录�
 | 文件 copy-up | 这个名字（`kernel_files_entry_changed`） |
 | 目录 copy-up（连同上面每个还没有 upper 的目录） | 每个复制的目录：NODE |
 | 目录改名 | 被移动的目录：NODE（节点里记的路径要重新取） |
-| 新建时去掉一个 whiteout | 这个名字 |
 | unlink、rmdir、mkdir、rename 本身 | 和其他文件系统一样，由 core 按名字报告 |
 
 节点记着上次检查时的代数；之后再用到时代数变了，就重新检查：没有 upper 的去找 upper，有 upper 的问 upper 它现在在哪（`describe`）。同一进程里的 copy-up 直接把 upper 装进节点。没有日志（没有实例共享内存）时，其他进程的 copy-up 对本进程已持有的节点不可见，overlay 这时也不缓存（TRUST 退为 REVALIDATE，revalidate 重新走一步）。
