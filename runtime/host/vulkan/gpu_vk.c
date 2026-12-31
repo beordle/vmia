@@ -1132,6 +1132,7 @@ typedef struct {
     char fname[128];
     uint32_t na, nb;
     VkShaderModule vmod, fmod;
+    VkShaderModule owned_vmod;
     VkShaderModule owned_fmod;
     VkGpuFunction *vfn_ref, *ffn_ref; // keeps shader_module & spec_info alive for lazy topo_pipes[]
     VkVertexInputBindingDescription vbinds[16];
@@ -3198,6 +3199,9 @@ static void vk_object_destroy_now(void *ctx, uint32_t kind, void *backend_obj) {
             if (pso->pipeline) c->destroy_pipeline(c->device, pso->pipeline, NULL);
         }
         free(pso->ds_variants);
+        if (pso->owned_vmod && c && c->device && c->destroy_shader_module) {
+            c->destroy_shader_module(c->device, pso->owned_vmod, NULL);
+        }
         if (pso->owned_fmod && c && c->device && c->destroy_shader_module) {
             c->destroy_shader_module(c->device, pso->owned_fmod, NULL);
         }
@@ -4363,7 +4367,67 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
             if (pso->raw_vlayout_count) memcpy(pso->raw_vlayouts, d->vertex_layouts, pso->raw_vlayout_count * sizeof(VmiaGpuVertexLayoutDesc));
             pso->na = d->vertex_attr_count;
             pso->nb = d->vertex_layout_count;
+            VkShaderModule eff_vmod = vfn->shader_module;
             VkShaderModule eff_fmod = ffn ? ffn->shader_module : 0;
+            if (d->linked_function_count > 0 && air_llvm_available() && c->create_shader_module) {
+                AirLlvmLinkedFn vlfns[16];
+                uint32_t vlcnt = 0;
+                uint64_t vlkey = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-spv-v5-vlinked", 19);
+                if (vfn->lib_ref && vfn->lib_ref->has_mtlb && vfn->fn_name[0]) {
+                    vlkey = vk_fnv1a(vlkey, &vfn->lib_ref->mtlb_hash, sizeof(vfn->lib_ref->mtlb_hash));
+                    vlkey = vk_fnv1a(vlkey, vfn->fn_name, strlen(vfn->fn_name) + 1u);
+                    for (uint32_t fi = 0; fi < vfn->fc_cnt; ++fi) {
+                        vlkey = vk_fnv1a(vlkey, &vfn->fc_ids[fi], sizeof(vfn->fc_ids[fi]));
+                        if (vfn->fc_names && vfn->fc_names[fi])
+                            vlkey = vk_fnv1a(vlkey, vfn->fc_names[fi], strlen(vfn->fc_names[fi]) + 1u);
+                        vlkey = vk_fnv1a(vlkey, &vfn->fc_raw[fi].len, sizeof(vfn->fc_raw[fi].len));
+                        if (vfn->fc_raw[fi].len) vlkey = vk_fnv1a(vlkey, vfn->fc_raw[fi].bytes, vfn->fc_raw[fi].len);
+                    }
+                    uint32_t nl = d->linked_function_count < 16u ? d->linked_function_count : 16u;
+                    for (uint32_t li = 0; li < nl; ++li) {
+                        VkGpuFunction *lf = d->linked_functions[li]
+                                                ? (VkGpuFunction *)kernel_gpu_lookup(gctx, d->linked_functions[li], VMIA_GPU_OBJ_FUNCTION)
+                                                : NULL;
+                        if (!lf || !lf->lib_ref || !lf->lib_ref->has_mtlb || !lf->fn_name[0]) continue;
+                        const AirMtlbFunction *mf = air_mtlb_find(&lf->lib_ref->mtlb, lf->fn_name);
+                        if (!mf || mf->bitcode_offset > lf->lib_ref->mtlb.slice_size ||
+                            mf->bitcode_size > lf->lib_ref->mtlb.slice_size - mf->bitcode_offset) continue;
+                        snprintf(pso->linked_fn_names[vlcnt], sizeof(pso->linked_fn_names[vlcnt]), "%s", mf->name);
+                        vlfns[vlcnt++] = (AirLlvmLinkedFn){
+                            .bc_data = lf->lib_ref->mtlb.slice + mf->bitcode_offset,
+                            .bc_size = (size_t)mf->bitcode_size,
+                            .name = mf->name,
+                        };
+                        pso->linked_fn_count = vlcnt;
+                        vlkey = vk_fnv1a(vlkey, &lf->lib_ref->mtlb_hash, sizeof(lf->lib_ref->mtlb_hash));
+                        vlkey = vk_fnv1a(vlkey, mf->name, strlen(mf->name) + 1u);
+                    }
+                    if (vlcnt > 0) {
+                        AirSpirvModule vspv;
+                        memset(&vspv, 0, sizeof(vspv));
+                        int tr_rc = vk_spv_cache_load(vlkey, &vspv);
+                        int from_cache = (tr_rc == 0);
+                        if (!from_cache) {
+                            tr_rc = air_llvm_mtlb_translate_to_spirv_linked(
+                                &vfn->lib_ref->mtlb, vfn->fn_name,
+                                vfn->fc_ids, (const char *const *)vfn->fc_names, vfn->fc_raw, vfn->fc_cnt,
+                                vlfns, vlcnt, &vspv);
+                        }
+                        if (tr_rc == 0 && air_spirv_validate_basic(vspv.words, vspv.word_count) == 0) {
+                            if (!from_cache) vk_spv_cache_save(vlkey, &vspv);
+                            VkShaderModuleCreateInfo smci = {
+                                .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                .codeSize = vspv.word_count * sizeof(uint32_t),
+                                .pCode = vspv.words,
+                            };
+                            if (c->create_shader_module(c->device, &smci, NULL, &pso->owned_vmod) == VK_SUCCESS && pso->owned_vmod) {
+                                eff_vmod = pso->owned_vmod;
+                            }
+                        }
+                        air_spirv_destroy(&vspv);
+                    }
+                }
+            }
             if (ffn && d->linked_function_count > 0 && ffn->lib_ref && ffn->lib_ref->has_mtlb && ffn->fn_name[0] &&
                 air_llvm_available() && c->create_shader_module) {
                 AirLlvmLinkedFn lfns[16];
@@ -4446,7 +4510,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
             VkPipelineShaderStageCreateInfo stages[2] = {
                 {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                  .stage = VK_SHADER_STAGE_VERTEX_BIT,
-                 .module = vfn->shader_module,
+                 .module = eff_vmod,
                  .pName = vfn->spv.entry_name[0] ? vfn->spv.entry_name : "main",
                  .pSpecializationInfo = vfn->spec_info.mapEntryCount ? &vfn->spec_info : NULL},
                 {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -4638,7 +4702,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 .renderPass = pso_rp ? pso_rp : c->default_rp,
                 .basePipelineIndex = -1,
             };
-            pso->vmod = vfn->shader_module;
+            pso->vmod = eff_vmod;
             pso->fmod = eff_fmod;
             pso->vfn_ref = vfn;
             pso->ffn_ref = ffn;
@@ -4922,6 +4986,67 @@ static void *vk_tile_pipeline_create(void *ctx, const KernelGpuContext *gctx, co
             pso->fs_cube_read_mask = tfn->spv.cube_read_mask;
             pso->fs_dref_smp_mask = tfn->spv.dref_sampler_mask;
             pso->tile_imgblk_mask = tfn->spv.tile_imgblk_mask;
+            if (d->linked_function_count > 0 && tfn->lib_ref && tfn->lib_ref->has_mtlb && tfn->fn_name[0] &&
+                air_llvm_available() && c->create_shader_module) {
+                AirLlvmLinkedFn lfns[16];
+                uint32_t lcnt = 0;
+                uint64_t lkey = vk_fnv1a(UINT64_C(14695981039346656037), "vmia-spv-v5-tlinked", 19);
+                lkey = vk_fnv1a(lkey, &tfn->lib_ref->mtlb_hash, sizeof(tfn->lib_ref->mtlb_hash));
+                lkey = vk_fnv1a(lkey, tfn->fn_name, strlen(tfn->fn_name) + 1u);
+                for (uint32_t fi = 0; fi < tfn->fc_cnt; ++fi) {
+                    lkey = vk_fnv1a(lkey, &tfn->fc_ids[fi], sizeof(tfn->fc_ids[fi]));
+                    if (tfn->fc_names && tfn->fc_names[fi])
+                        lkey = vk_fnv1a(lkey, tfn->fc_names[fi], strlen(tfn->fc_names[fi]) + 1u);
+                    lkey = vk_fnv1a(lkey, &tfn->fc_raw[fi].len, sizeof(tfn->fc_raw[fi].len));
+                    if (tfn->fc_raw[fi].len) lkey = vk_fnv1a(lkey, tfn->fc_raw[fi].bytes, tfn->fc_raw[fi].len);
+                }
+                uint32_t nl = d->linked_function_count < 16u ? d->linked_function_count : 16u;
+                for (uint32_t li = 0; li < nl; ++li) {
+                    VkGpuFunction *lf = d->linked_functions[li]
+                                            ? (VkGpuFunction *)kernel_gpu_lookup(gctx, d->linked_functions[li], VMIA_GPU_OBJ_FUNCTION)
+                                            : NULL;
+                    if (!lf || !lf->lib_ref || !lf->lib_ref->has_mtlb || !lf->fn_name[0]) continue;
+                    const AirMtlbFunction *mf = air_mtlb_find(&lf->lib_ref->mtlb, lf->fn_name);
+                    if (!mf || mf->bitcode_offset > lf->lib_ref->mtlb.slice_size ||
+                        mf->bitcode_size > lf->lib_ref->mtlb.slice_size - mf->bitcode_offset) continue;
+                    snprintf(pso->linked_fn_names[lcnt], sizeof(pso->linked_fn_names[lcnt]), "%s", mf->name);
+                    lfns[lcnt++] = (AirLlvmLinkedFn){
+                        .bc_data = lf->lib_ref->mtlb.slice + mf->bitcode_offset,
+                        .bc_size = (size_t)mf->bitcode_size,
+                        .name = mf->name,
+                    };
+                    pso->linked_fn_count = lcnt;
+                    lkey = vk_fnv1a(lkey, &lf->lib_ref->mtlb_hash, sizeof(lf->lib_ref->mtlb_hash));
+                    lkey = vk_fnv1a(lkey, mf->name, strlen(mf->name) + 1u);
+                }
+                if (lcnt > 0) {
+                    AirSpirvModule lspv;
+                    memset(&lspv, 0, sizeof(lspv));
+                    int tr_rc = vk_spv_cache_load(lkey, &lspv);
+                    int from_cache = (tr_rc == 0);
+                    if (!from_cache) {
+                        tr_rc = air_llvm_mtlb_translate_to_spirv_linked(
+                            &tfn->lib_ref->mtlb, tfn->fn_name,
+                            tfn->fc_ids, (const char *const *)tfn->fc_names, tfn->fc_raw, tfn->fc_cnt,
+                            lfns, lcnt, &lspv);
+                    }
+                    if (tr_rc == 0 && air_spirv_validate_basic(lspv.words, lspv.word_count) == 0) {
+                        if (!from_cache) vk_spv_cache_save(lkey, &lspv);
+                        VkShaderModuleCreateInfo smci = {
+                            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                            .codeSize = lspv.word_count * sizeof(uint32_t),
+                            .pCode = lspv.words,
+                        };
+                        if (c->create_shader_module(c->device, &smci, NULL, &pso->owned_fmod) == VK_SUCCESS && pso->owned_fmod) {
+                            pso->vmod = pso->owned_fmod;
+                            pso->fs_cube_read_mask |= lspv.cube_read_mask;
+                            pso->fs_dref_smp_mask |= lspv.dref_sampler_mask;
+                            pso->tile_imgblk_mask |= lspv.tile_imgblk_mask;
+                        }
+                    }
+                    air_spirv_destroy(&lspv);
+                }
+            }
             if (tfn->has_spv) {
                 pso->fs_inline_smp_mask = tfn->spv.inline_sampler_mask;
                 for (uint32_t k = 0; k < 4u; ++k) {
@@ -7066,7 +7191,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
             } else if (hdr.op == VMIA_GPU_CMD_SET_VISIBLE_FUNC_TABLE && hdr.size >= sizeof(VmiaGpuCmdBindVft) && gctx) {
                 VmiaGpuCmdBindVft bv;
                 memcpy(&bv, p, sizeof(bv));
-                if (bv.index < VMIA_VK_MAX_BUFFERS && bv.stage <= 2u) {
+                if (bv.index < VMIA_VK_MAX_BUFFERS && bv.stage <= 3u) {
                     uint32_t st = (bv.stage == 0u) ? VMIA_VK_SET_VERTEX
                                                    : ((bv.stage == 1u) ? VMIA_VK_SET_FRAGMENT : VMIA_VK_SET_COMPUTE);
                     VkGpuVft *vft = bv.table ? (VkGpuVft *)kernel_gpu_lookup(gctx, bv.table, VMIA_GPU_OBJ_VISIBLE_FUNC_TABLE) : NULL;
@@ -8233,6 +8358,21 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     desc_dirty[VMIA_VK_SET_FRAGMENT] = 1;
                     pc_dirty = 1;
                 }
+            } else if ((hdr.op == VMIA_GPU_CMD_UPDATE_FENCE || hdr.op == VMIA_GPU_CMD_WAIT_FENCE) && cb && c->cmd_barrier) {
+                if (!in_rp) {
+                    VkMemoryBarrier mb = {
+                        .sType = 46u,
+                        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                         0x1u /* INDIRECT_COMMAND_READ_BIT */,
+                    };
+                    c->cmd_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   0, 1, &mb, 0, NULL, 0, NULL);
+                }
+            } else if (hdr.op == VMIA_GPU_CMD_SET_RENDER_THREADGROUP_MEM || hdr.op == VMIA_GPU_CMD_SET_THREADGROUP_MEM) {
+                // Dynamic threadgroup memory size is backed by SPIR-V Workgroup arrays in air_spirv.c.
             } else if (hdr.op == VMIA_GPU_CMD_END_RENDER_PASS && cb && in_rp && c->cmd_end_rp) {
                 if (occ_active && c->occ_query_pool && c->cmd_end_query) {
                     c->cmd_end_query(cb, c->occ_query_pool, occ_cur_qidx);

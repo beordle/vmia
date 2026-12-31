@@ -45903,3 +45903,118 @@ kernel void tile_w125_tg_mosaic(imageblock<W125TilePix> img_blk,
     p.color = float4(saturate(acc), 1.0f);
     img_blk.write(p, tid);
 }
+
+// ---------- Wave 126: Vertex VFT, Tile VFT, Tile Dynamic TG, MTLFence, Tess+Tile ----------
+struct W126VOut {
+    float4 pos [[position]];
+    float3 col;
+};
+
+[[visible]] float2 w126_deform_wave(float2 p) {
+    return float2(p.x * 0.42f - 0.45f, p.y * 0.65f + 0.12f * sin(p.x * 3.14159f));
+}
+
+[[visible]] float2 w126_deform_pinch(float2 p) {
+    return float2(p.x * 0.42f + 0.45f, p.y * (0.55f + 0.18f * abs(p.x)));
+}
+
+vertex W126VOut vs_w126_vft_deform(uint vid [[vertex_id]],
+                                   visible_function_table<float2(float2)> vft [[buffer(0)]],
+                                   constant uint4 &mode [[buffer(1)]]) {
+    const float2 quad[6] = {
+        float2(-1.0f, -1.0f), float2( 1.0f, -1.0f), float2( 1.0f,  1.0f),
+        float2(-1.0f, -1.0f), float2( 1.0f,  1.0f), float2(-1.0f,  1.0f),
+    };
+    float2 q = quad[vid % 6u];
+    float2 dp = vft[mode.x & 1u](q);
+    W126VOut o;
+    o.pos = float4(dp, 0.0f, 1.0f);
+    o.col = (mode.x == 0u) ? float3(0.25f + 0.65f * (q.x * 0.5f + 0.5f), 0.75f, 0.35f)
+                           : float3(0.85f, 0.35f + 0.55f * (q.y * 0.5f + 0.5f), 0.80f);
+    return o;
+}
+
+fragment float4 fs_w126_vcol(W126VOut in [[stage_in]]) {
+    return float4(saturate(in.col), 1.0f);
+}
+
+[[visible]] float3 w126_grade_warm(float3 c) {
+    return saturate(float3(c.r * 1.15f + 0.12f, c.g * 0.92f + 0.04f, c.b * 0.70f));
+}
+
+[[visible]] float3 w126_grade_cool(float3 c) {
+    return saturate(float3(c.r * 0.70f, c.g * 0.95f + 0.05f, c.b * 1.15f + 0.15f));
+}
+
+kernel void tile_w126_vft_grade(imageblock<W125TilePix> img_blk,
+                                visible_function_table<float3(float3)> vft [[buffer(0)]],
+                                ushort2 tid [[thread_position_in_threadgroup]],
+                                uint2 tgid [[threadgroup_position_in_grid]]) {
+    W125TilePix p = img_blk.read(tid);
+    uint slot = (tgid.x ^ tgid.y) & 1u;
+    p.color = float4(vft[slot](p.color.rgb), 1.0f);
+    img_blk.write(p, tid);
+}
+
+kernel void tile_w126_dyn_tg_avg(imageblock<W125TilePix> img_blk,
+                                 threadgroup float4 *tg_row [[threadgroup(0)]],
+                                 ushort2 tid [[thread_position_in_threadgroup]]) {
+    W125TilePix p = img_blk.read(tid);
+    if (tid.x == 0u) {
+        float3 s = float3(0.0f);
+        for (ushort x = 0u; x < 16u; ++x) s += img_blk.read(ushort2(x, tid.y)).color.rgb;
+        tg_row[tid.y] = float4(s, 0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float3 avg = float3(0.0f);
+    for (uint y = 0u; y < 16u; ++y) avg += tg_row[y].rgb;
+    avg *= (1.0f / 256.0f);
+    p.color = float4(saturate(mix(p.color.rgb, avg, 0.65f)), 1.0f);
+    img_blk.write(p, tid);
+}
+
+struct W126BufVert {
+    float4 pos;
+    float4 col;
+};
+
+kernel void cs_w126_gen_tri(device W126BufVert *v [[buffer(0)]],
+                            uint tid [[thread_position_in_threadgroup]]) {
+    const float2 pts[6] = {
+        float2(-0.75f, -0.65f), float2(0.75f, -0.65f), float2(0.75f, 0.65f),
+        float2(-0.75f, -0.65f), float2(0.75f,  0.65f), float2(-0.75f, 0.65f),
+    };
+    const float3 cols[6] = {
+        float3(0.95f, 0.25f, 0.20f), float3(0.25f, 0.90f, 0.35f), float3(0.20f, 0.45f, 0.95f),
+        float3(0.95f, 0.25f, 0.20f), float3(0.20f, 0.45f, 0.95f), float3(0.95f, 0.85f, 0.20f),
+    };
+    if (tid < 6u) {
+        v[tid].pos = float4(pts[tid], 0.0f, 1.0f);
+        v[tid].col = float4(cols[tid], 1.0f);
+    }
+}
+
+vertex W126VOut vs_w126_buf_tri(const device W126BufVert *v [[buffer(0)]],
+                                uint vid [[vertex_id]]) {
+    W126VOut o;
+    o.pos = v[vid].pos;
+    o.col = v[vid].col.rgb;
+    return o;
+}
+
+fragment W125GBuf fs_w126_tess_gbuf(W124VOut in [[stage_in]]) {
+    W125GBuf g;
+    g.albedo = float4(saturate(in.col), 1.0f);
+    g.normal = float4(normalize(in.nrm) * 0.5f + 0.5f, 1.0f);
+    return g;
+}
+
+kernel void cs_w126_step1(device uint *b [[buffer(0)]], uint tid [[thread_position_in_threadgroup]]) {
+    b[tid] = tid * 7u + 3u;
+}
+kernel void cs_w126_step2(device uint *b [[buffer(0)]], uint tid [[thread_position_in_threadgroup]]) {
+    b[tid] = b[tid] * 3u + 11u;
+}
+kernel void cs_w126_step3(device uint *b [[buffer(0)]], uint tid [[thread_position_in_threadgroup]]) {
+    b[tid] = b[tid] ^ (tid << 4u) ^ 0x5Au;
+}
