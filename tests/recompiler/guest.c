@@ -181,6 +181,13 @@ u64 jumps_only(u64 v);
 // the callee that never returns takes nothing from what gives_up keeps.
 u64 clears_vector(u64 v);
 u64 gives_up(u64 v);
+// loops_back: the bytes after its call of a function that never returns restore rbp and jump to
+// its entry. No path takes that jump, so what rbp holds there says nothing of rbp where the
+// function is entered: the function keeps rbp. kept_over holds an address of its frame in rbx,
+// then a number, and reads the number after a call that keeps rbx: no address was lost, and its
+// frame is known whole.
+u64 loops_back(u64 v);
+u64 kept_over(u64 v);
 u64 handed_to(void *f, u64 v, u64 three);
 __asm__(".text\n.globl handed_on\nhanded_on:\n sub $8, %rsp\n mov $3, %edx\n call *%rdi\n add $8, %rsp\n ret\n"
         ".globl handed_to\nhanded_to:\n lea (%rdx,%rsi,2), %rax\n ret\n"
@@ -192,7 +199,11 @@ __asm__(".text\n.globl handed_on\nhanded_on:\n sub $8, %rsp\n mov $3, %edx\n cal
         ".globl clears_vector\nclears_vector:\n pxor %xmm0, %xmm0\n movq %xmm0, %rax\n add %rdi, %rax\n ret\n"
         ".globl gives_up\ngives_up:\n push %rbp\n mov %rsp, %rbp\n mov %rdi, %rax\n test %rdi, %rdi\n je 1f\n pop %rbp\n ret\n"
         "1:\n call never_back\n mov %r12, %rax\n add %r13, %rax\n ret\n"
-        "never_back:\n push %rbx\n2:\n jmp 2b\n");
+        "never_back:\n push %rbx\n2:\n jmp 2b\n"
+        ".globl loops_back\nloops_back:\n push %rbp\n mov %rsp, %rbp\n mov %rdi, %rax\n test %rdi, %rdi\n je 1f\n pop %rbp\n ret\n"
+        "1:\n call never_back\n pop %rbp\n jmp loops_back\n"
+        ".globl kept_over\nkept_over:\n push %rbx\n sub $16, %rsp\n lea 8(%rsp), %rbx\n mov %rdi, (%rbx)\n mov %rbx, %rdi\n"
+        " call handed_read\n mov %rax, %rbx\n mov %rax, %rdi\n call jumped_to\n add %rbx, %rax\n add $16, %rsp\n pop %rbx\n ret\n");
 
 NI u32 relink(u32 s) {
     Link *p = 0;
@@ -217,7 +228,7 @@ NI u32 round_(u8 *p, u64 n, u32 s) {
     used = 0;
     Node *t = 0;
     for (u32 i = 0; i < 300; i++) t = insert(t, (u32)(p[i * 7] << 8 | p[i * 7 + 1]) & 2047);
-    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h) + spread(h, s) + real(h, s) + relink(h ^ s) + (u32)handed_on(handed_to, h) + (u32)handed_in(h, s) + (u32)jumped_to(s) + (u32)jumps_on(h, s) + (u32)jumps_only(h) + (u32)clears_vector(s) + (u32)gives_up(h | 1);
+    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h) + spread(h, s) + real(h, s) + relink(h ^ s) + (u32)handed_on(handed_to, h) + (u32)handed_in(h, s) + (u32)jumped_to(s) + (u32)jumps_on(h, s) + (u32)jumps_only(h) + (u32)clears_vector(s) + (u32)gives_up(h | 1) + (u32)loops_back(s | 1) + (u32)kept_over(h);
 }
 
 NI void print(u32 k, u32 v) {

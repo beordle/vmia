@@ -217,7 +217,9 @@ static int frame(RcFrames *fr, size_t fi) {
         for (size_t i = 0, site = 0; i < f->nblocks; ++i)
             never[i] = rc_stack_leave(s, fi, i, &site, &leave) && leave.call && rc_stack_never_returns(s, leave.callee);
         for (size_t d = 0; d < ssa->ndefs; ++d)
+            // (Nor where the register is kept over it: it holds what it held, an address or not.)
             lost[d] = ssa->defs[d].kind == RC_DEF_AFTER && ever[ssa->defs[d].slot] && st->of[nops + d].kind == RC_SP_NOT &&
+                      !rc_stack_carried(s, fi, &ssa->defs[d]) &&
                       !(ssa->defs[d].after == RC_AFTER_CALL && never[ssa->defs[d].block]);
         free(never);
         for (int more = 1; more;) { // and whichever of several writers may be one
@@ -233,7 +235,9 @@ static int frame(RcFrames *fr, size_t fi) {
         for (size_t i = 0; i < f->nblocks; ++i)
             for (uint32_t k = 0; k < f->blocks[i]->nops; ++k) {
                 RcValue v = ssa->base[i] + k, w = f->blocks[i]->ops[k].op == IR_GET ? ssa->reach[v] : RC_NO_VALUE;
-                if (w != RC_NO_VALUE && w >= nops && lost[w - nops] && ssa->live[v] && rc_stack_reached(s, fi, i)) out->whole = 0, out->lost = 1;
+                // (Read for its high bits: what is only wanted for its low half is no address.)
+                if (w != RC_NO_VALUE && w >= nops && lost[w - nops] && ssa->live[v] && bits[v] >> 32 && rc_stack_reached(s, fi, i))
+                    out->whole = 0, out->lost = 1;
             }
         free(ever);
     }

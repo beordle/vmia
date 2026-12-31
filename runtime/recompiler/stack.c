@@ -149,6 +149,10 @@ static int carried(const RcStack *s, size_t fi, const RcDef *d) {
 }
 
 // One function, from what is known of the others. 1 when what is known of it changed.
+// Whether a path of the function reaches the block: not what only follows a call of a function
+// that never returns (the bytes after such a call are often the next function's).
+static int reached(const RcFuncStack *st, size_t block) { return st->in[block].kind != RC_SP_UNSEEN && st->in[block].kind != RC_SP_WEAK; }
+
 static int function(RcStack *s, size_t fi) {
     const RcProgram *p = s->v->p;
     const RcFuncValues *fv = &s->v->funcs[fi];
@@ -183,9 +187,15 @@ static int function(RcStack *s, size_t fi) {
                 RcSp was = before == RC_NO_VALUE ? not_sp : st->of[before];
                 if (d->kind == RC_DEF_ENTRY) x = (RcSp){RC_SP_PLUS, slot->offset, 0};
                 if (d->kind == RC_DEF_PHI) {
+                    // What comes from a block no path reaches (after a call that never returns)
+                    // says nothing of a register; of the stack pointer it is weak and gives way.
+                    uint32_t npreds = f->in[d->block + 1] - f->in[d->block];
                     x = unseen;
-                    for (uint32_t a = 0; a < d->nargs; ++a)
-                        if (ssa->phi_args[d->args + a] != RC_NO_VALUE) x = meet(x, st->of[ssa->phi_args[d->args + a]]);
+                    for (uint32_t a = 0; a < d->nargs; ++a) {
+                        if (ssa->phi_args[d->args + a] == RC_NO_VALUE) continue;
+                        if (a < npreds && d->slot != st->slot && !reached(st, f->edges[f->by_to[f->in[d->block] + a]].from)) continue;
+                        x = meet(x, st->of[ssa->phi_args[d->args + a]]);
+                    }
                 }
                 if (d->kind == RC_DEF_AFTER && d->after == RC_AFTER_SYSCALL && d->slot == st->slot) x = was;
                 if (d->kind == RC_DEF_AFTER && (d->after != RC_AFTER_CALL || d->slot != st->slot) && carried(s, fi, d)) x = was;
@@ -208,7 +218,7 @@ static int function(RcStack *s, size_t fi) {
             for (uint32_t c = 0; c < CELLS; ++c) start[c] = i == entry ? not_sp : unseen;
             for (size_t e = 0; e < f->nedges; ++e) {
                 const RcEdge *x = &f->edges[e];
-                if (x->to != i) continue;
+                if (x->to != i || !reached(st, x->from)) continue; // nor do the frame's cells come from there
                 for (uint32_t c = 0; c < CELLS; ++c) {
                     // Left in its middle: with what the cells held there, not at the block's end.
                     start[c] = meet(start[c], x->kind == RC_EDGE_EXIT_IF ? fr.left[e * CELLS + c] : fr.out[x->from * CELLS + c]);
@@ -570,9 +580,6 @@ static int read_and_used(const RcStack *s, size_t fi, RcValue phi, const uint64_
 // A use is an operation that wants some bit of such a value (bits.h): not a copy, not the value
 // moved by a constant, not saving it in the frame. The value as entered handed to somebody unknown
 // is not counted (stack.h).
-// Whether a path of the function reaches the block: not what only follows a call of a function
-// that never returns (the bytes after such a call are often the next function's).
-static int reached(const RcFuncStack *st, size_t block) { return st->in[block].kind != RC_SP_UNSEEN && st->in[block].kind != RC_SP_WEAK; }
 int rc_stack_reached(const RcStack *s, size_t fi, size_t block) { return reached(&s->funcs[fi], block); }
 int rc_stack_never_returns(const RcStack *s, uint32_t callee) { return callee != RC_NO_FUNC && s->funcs[callee].returns.kind == RC_SP_UNSEEN; }
 

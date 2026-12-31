@@ -558,20 +558,25 @@ done:
 // The variable of register s that the writer w is: named after its own register, which is not s
 // where the variable is one that s's was only a copy of.
 static void frame_address(const Ctx *c, int64_t at);
-static void var(const Ctx *c, const Slot *s, RcValue w) {
+// The variable the value w of the slot is kept in: to be given a value.
+static void var_target(const Ctx *c, const Slot *s, RcValue w) {
     uint32_t web = c->web && w != RC_NO_VALUE ? c->web[w] : 0;
-    // A register that only points into the frame has no variable (operation()): what it holds is
-    // written as the address it is, also where a copy of it is read at a block's end.
-    if (c->framed && c->alias && c->own && w != RC_NO_VALUE && c->alias[web ? c->web_slot[web] : (size_t)(s - c->slots)] &&
-        rc_sp_frame_or_weak(c->stack, c->own->of[w])) {
-        frame_address(c, c->own->of[w].plus);
-        return;
-    }
     fputs(web ? c->slots[c->web_slot[web]].name : s->name, c->out);
     if (c->named && (!web || c->web_entered[web])) c->named[web ? c->web_slot[web] : (size_t)(s - c->slots)] = 1;
     if (!web || c->web_entered[web]) return;
     if (!c->web_number[web]) c->web_number[web] = ++c->web_count[c->web_slot[web]] + 1;
     fprintf(c->out, "_%" PRIu32, c->web_number[web]);
+}
+// The value w of the slot, to be read.
+static void var(const Ctx *c, const Slot *s, RcValue w) {
+    // Where the frame is known whole, a value that is an address of it is written as that address,
+    // whichever register holds it (one that only points into the frame has no variable at all,
+    // operation(); the stack pointer has none either), also where it is read at a block's end.
+    if (c->framed && c->own && w != RC_NO_VALUE && rc_sp_frame_or_weak(c->stack, c->own->of[w])) {
+        frame_address(c, c->own->of[w].plus);
+        return;
+    }
+    var_target(c, s, w);
 }
 static uint32_t var_layout(const Ctx *c, RcValue w) { return c->web && w != RC_NO_VALUE ? c->web_layout[c->web[w]] : UINT32_MAX; }
 // The same where a number is wanted.
@@ -1452,7 +1457,7 @@ static uint32_t program_result(const Ctx *c) {
 // `gives`: the structure the callee's result is declared an address of, or UINT32_MAX.
 static int call_into(const Ctx *c, const Slot *into, uint32_t gives) {
     RcValue w = after_of(c, into);
-    var(c, into, w);
+    var_target(c, into, w);
     fputs(" = ", c->out);
     if (var_layout(c, w) == gives) return 0;
     if (var_layout(c, w) == UINT32_MAX) fputs("(uint64_t)", c->out);
@@ -1638,7 +1643,7 @@ static void reading_left(const Ctx *c, uint32_t result) {
         if (!read) continue;
         uint32_t layout = var_layout(c, w);
         fputs("\n    ", c->out); // a line of its own: one that nobody reads goes (tidy.h)
-        var(c, s, w);
+        var_target(c, s, w);
         fputs(" = ", c->out);
         if (d->after == RC_AFTER_CALL && reg->offset == sp && before != RC_NO_VALUE && by.kind == RC_SP_PLUS && layout == UINT32_MAX) {
             var_number(c, s, before);
@@ -1964,7 +1969,7 @@ static void operation(const Ctx *c, uint32_t k) {
             if (c->web && c->web_copy[c->values->ssa.base[c->bi] + k] == 1) return; // its variable is the one it reads
             if (c->web && c->web_copy[c->values->ssa.base[c->bi] + k] == 2 && value_writer(c, written_as(c->b, op->a)) != RC_NO_VALUE) return; // written where the value is
             fputs("    ", out);
-            var(c, slot_local(c, op), c->web ? c->values->ssa.base[c->bi] + k : RC_NO_VALUE);
+            var_target(c, slot_local(c, op), c->web ? c->values->ssa.base[c->bi] + k : RC_NO_VALUE);
             fputs(" = ", out);
             uint32_t into = var_layout(c, c->web ? c->values->ssa.base[c->bi] + k : RC_NO_VALUE), from = sty == IR_I64 ? address_layout(c, op->a) : UINT32_MAX;
             if (into != UINT32_MAX && from != UINT32_MAX) { // an address into an address
