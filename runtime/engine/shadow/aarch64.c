@@ -1319,6 +1319,19 @@ retry:
     // walking the VMA tree on every syscall return.
     AArch64ShadowPage *page = published_page(engine, unit);
     if (page) goto found;
+    // Fast path for already-joined immutable shared regions (e.g. dyld_sim_shared_cache):
+    // shadow_share_changed drops records on any munmap/mprotect/write-watch, so a live
+    // record guarantees [unit, unit + FN_CODE_SIZE) is mapped, executable, and immutable —
+    // adopt directly in O(1) without walking the VMA tree (guest_memory_piece_prefix).
+    if (engine->share.count && !engine->share.out && !engine->threaded &&
+        engine->private_unit != unit + 1 &&
+        (window_of(engine) || engine->share.base == engine->share.banks->base)) {
+        const ShadowShareRecord *rec = shadow_share_record_at(&engine->share, unit);
+        if (rec && rec->region && unit + FN_CODE_SIZE <= rec->key.end) {
+            page = share_adopt_locked(engine, unit, rec->region, NULL);
+            if (page) goto found;
+        }
+    }
     // Each time again: the lock may have been let go, and guest memory changed meanwhile.
     while (guest_memory_piece_prefix(engine->host->memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_EXEC) == FN_CODE_SIZE) {
         page = published_page(engine, unit);

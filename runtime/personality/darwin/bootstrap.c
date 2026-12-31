@@ -2148,7 +2148,9 @@ int darwin_memory_entry_rpc(KernelTask *task, const DarwinHost *darwin,
 void darwin_process_remote_maps(KernelTask *task, const DarwinHost *darwin) {
     KernelProcessTable *table = kernel_cred_table(task->process);
     Instance *instance = task->process->instance;
-    if (!table || !instance || !atomic_load(&kernel_ptable_darwin_area(table->records)->remote_map_pending)) return;
+    if (!table || !instance ||
+        !atomic_load_explicit(&kernel_ptable_darwin_area(table->records)->remote_map_pending, memory_order_relaxed))
+        return;
     int32_t my_pid = kernel_getpid(task);
     for (unsigned i = 0; i < KERNEL_DARWIN_REMOTE_MAPS; ++i) {
         KernelDarwinRemoteMap *slot = &kernel_ptable_darwin_area(table->records)->remote_maps[i];

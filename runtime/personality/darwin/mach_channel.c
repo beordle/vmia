@@ -935,7 +935,8 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
     darwin_process_remote_maps(task, darwin);
     if (state->hid_queues[0].queue_addr || state->hid_queues[1].queue_addr || state->hid_queues[2].queue_addr)
         darwin_hid_poll(task, darwin);
-    darwin_windowserver_poll_events(task, darwin);
+    if (state->windowserver.event_port)
+        darwin_windowserver_poll_events(task, darwin);
     if (!state->channels) return;
     if (state->polling_mach) {
         state->poll_mach_again = 1;

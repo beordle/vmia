@@ -885,6 +885,17 @@ typedef struct {
 
 typedef void (*PFN_vkCmdPushConstants)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void *);
 typedef void (*PFN_vkCmdBindVertexBuffers)(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer *, const VkDeviceSize *);
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+} VkFenceCreateInfo;
+
+typedef VkResult (*PFN_vkCreateFence)(VkDevice, const VkFenceCreateInfo *, const void *, VkFence *);
+typedef void (*PFN_vkDestroyFence)(VkDevice, VkFence, const void *);
+typedef VkResult (*PFN_vkWaitForFences)(VkDevice, uint32_t, const VkFence *, uint32_t, uint64_t);
+typedef VkResult (*PFN_vkResetFences)(VkDevice, uint32_t, const VkFence *);
+
 typedef VkResult (*PFN_vkQueueSubmit)(VkQueue, uint32_t, const VkSubmitInfo *, VkFence);
 typedef VkResult (*PFN_vkQueueWaitIdle)(VkQueue);
 
@@ -1072,6 +1083,12 @@ typedef struct {
     PFN_vkCmdPipelineBarrier cmd_barrier;
     PFN_vkQueueSubmit queue_submit;
     PFN_vkQueueWaitIdle queue_wait_idle;
+    PFN_vkCreateFence create_fence;
+    PFN_vkDestroyFence destroy_fence;
+    PFN_vkWaitForFences wait_fences;
+    PFN_vkResetFences reset_fences;
+    VkFence async_render_fence;
+    VkFence async_ahb_fence;
 
     // Fallback soft GPU context for host-visible buffers/textures/submits.
     void *soft_ctx;
@@ -2014,6 +2031,15 @@ static void *vk_context_create(void) {
     c->cmd_barrier = (PFN_vkCmdPipelineBarrier)gipa(inst, "vkCmdPipelineBarrier");
     c->queue_submit = (PFN_vkQueueSubmit)gipa(inst, "vkQueueSubmit");
     c->queue_wait_idle = (PFN_vkQueueWaitIdle)gipa(inst, "vkQueueWaitIdle");
+    c->create_fence = (PFN_vkCreateFence)gipa(inst, "vkCreateFence");
+    c->destroy_fence = (PFN_vkDestroyFence)gipa(inst, "vkDestroyFence");
+    c->wait_fences = (PFN_vkWaitForFences)gipa(inst, "vkWaitForFences");
+    c->reset_fences = (PFN_vkResetFences)gipa(inst, "vkResetFences");
+    if (c->create_fence) {
+        VkFenceCreateInfo fci = {.sType = 8 /* VK_STRUCTURE_TYPE_FENCE_CREATE_INFO */, .flags = 0};
+        (void)c->create_fence(dev, &fci, NULL, &c->async_render_fence);
+        (void)c->create_fence(dev, &fci, NULL, &c->async_ahb_fence);
+    }
 #ifndef _WIN32
     pthread_mutex_init(&c->tex_mu, NULL);
 #ifdef __ANDROID__
@@ -2492,6 +2518,10 @@ static void vk_context_destroy(void *ctx) {
     if (c->dummy_img && c->device && c->destroy_img) c->destroy_img(c->device, c->dummy_img, NULL);
     if (c->dummy_img_mem && c->device && c->free_mem) c->free_mem(c->device, c->dummy_img_mem, NULL);
     if (c->mega_img && c->device && c->destroy_img) c->destroy_img(c->device, c->mega_img, NULL);
+    if (c->async_render_fence && c->device && c->destroy_fence)
+        c->destroy_fence(c->device, c->async_render_fence, NULL);
+    if (c->async_ahb_fence && c->device && c->destroy_fence)
+        c->destroy_fence(c->device, c->async_ahb_fence, NULL);
     if (c->mega_mem && c->device && c->free_mem) c->free_mem(c->device, c->mega_mem, NULL);
     if (c->dummy_buf && c->device && c->destroy_buf) c->destroy_buf(c->device, c->dummy_buf, NULL);
     if (c->dummy_buf_mem && c->device && c->free_mem) c->free_mem(c->device, c->dummy_buf_mem, NULL);
@@ -5422,9 +5452,12 @@ static void *vk_async_worker(void *arg) {
                 .commandBufferCount = 1,
                 .pCommandBuffers = &cb,
             };
-            if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
+            VkFence rf = (c->async_render_fence && c->reset_fences && c->wait_fences) ? c->async_render_fence : 0;
+            if (rf) (void)c->reset_fences(c->device, 1, &rf);
+            if (c->queue_submit(c->queue, 1, &si, rf) == VK_SUCCESS) {
                 if (!defer_wait) {
-                    (void)c->queue_wait_idle(c->queue);
+                    if (rf) (void)c->wait_fences(c->device, 1, &rf, 1u, UINT64_MAX);
+                    else (void)c->queue_wait_idle(c->queue);
                     vk_readback_rts(c, rts, rn);
                 }
             } else {
@@ -5444,8 +5477,11 @@ static void *vk_async_worker(void *arg) {
                 .pCommandBuffers = &ahb_cb,
             };
             int ok = 0;
-            if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
-                (void)c->queue_wait_idle(c->queue);
+            VkFence af = (c->async_ahb_fence && c->reset_fences && c->wait_fences) ? c->async_ahb_fence : 0;
+            if (af) (void)c->reset_fences(c->device, 1, &af);
+            if (c->queue_submit(c->queue, 1, &si, af) == VK_SUCCESS) {
+                if (af) (void)c->wait_fences(c->device, 1, &af, 1u, UINT64_MAX);
+                else (void)c->queue_wait_idle(c->queue);
                 ok = 1;
             }
 #ifdef __ANDROID__
@@ -5501,7 +5537,12 @@ static void vk_async_drain(VkGpuCtx *c) {
     }
     (void)pthread_mutex_unlock(&c->async_mu);
 
-    if (need_wait && c->queue_wait_idle) (void)c->queue_wait_idle(c->queue);
+    if (need_wait) {
+        if (c->async_render_fence && c->wait_fences)
+            (void)c->wait_fences(c->device, 1, &c->async_render_fence, 1u, UINT64_MAX);
+        else if (c->queue_wait_idle)
+            (void)c->queue_wait_idle(c->queue);
+    }
     if (cb && c->free_cmd_bufs) c->free_cmd_bufs(c->device, cb_pool, 1, &cb);
     if (ahb_cb && c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &ahb_cb);
     if (fbs) {
