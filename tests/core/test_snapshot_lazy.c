@@ -621,6 +621,34 @@ static void test_lz4_codec_and_lazy_decompress(void) {
     free(out);
 }
 
+// What is read is remembered in order, over a cache too, and the bytes are the source's.
+static void test_trace_remembers_the_order(void) {
+    unsigned char backing[3 * 4096];
+    for (size_t i = 0; i < sizeof(backing); ++i) backing[i] = (unsigned char)(i * 7 + 3);
+    SnapshotMemorySource memory;
+    SnapshotSource source;
+    snapshot_source_memory_init(&source, &memory, backing, sizeof(backing));
+    SnapshotBlockCache cache;
+    CHECK_EQ(snapshot_block_cache_init(&cache, &source, 4096, 2), 0);
+    SnapshotSourceTrace trace;
+    snapshot_source_trace_init(&trace, &cache.source);
+    CHECK_EQ(trace.source.size, sizeof(backing));
+    unsigned char bytes[600];
+    CHECK_EQ(trace.source.read(trace.source.context, 8000, 600, bytes), 0);
+    CHECK_EQ(memcmp(bytes, backing + 8000, 600), 0);
+    enum { MORE = 1500 }; // more than it has room for at first
+    for (uint64_t i = 0; i < MORE; ++i) CHECK_EQ(trace.source.read(trace.source.context, i * 4, 2, bytes), 0);
+    SnapshotTraceRead reads[MORE + 1];
+    CHECK_EQ(snapshot_source_trace_reads(&trace, 0, reads, 1), 1);
+    CHECK_EQ(reads[0].offset, 8000);
+    CHECK_EQ(reads[0].length, 600);
+    CHECK_EQ(snapshot_source_trace_reads(&trace, 1, reads, MORE + 1), MORE);
+    for (uint64_t i = 0; i < MORE; ++i) CHECK(reads[i].offset == i * 4 && reads[i].length == 2);
+    CHECK_EQ(snapshot_source_trace_reads(&trace, MORE + 1, reads, 1), 0);
+    snapshot_source_trace_destroy(&trace);
+    snapshot_block_cache_destroy(&cache);
+}
+
 static void test_block_cache_hits_and_eviction(void) {
     unsigned char backing[4 * 4096];
     for (size_t i = 0; i < sizeof(backing); ++i) backing[i] = (unsigned char)((i * 13 + 7) & 0xff);
@@ -743,6 +771,7 @@ int main(void) {
     test_http_range_source_lazy_restore();
     test_lz4_mixed_runs();
     test_lz4_codec_and_lazy_decompress();
+    test_trace_remembers_the_order();
     test_block_cache_hits_and_eviction();
     test_lazy_fork_zero_pull_and_unarm_on_drop();
     return check_result();

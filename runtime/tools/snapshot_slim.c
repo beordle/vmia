@@ -1,18 +1,26 @@
 // snapshot_slim: post-process a multi-process VMIA session snapshot to shrink its cold pool.
 //
 // Usage:
-//   snapshot_slim [--rootfs PACK] [--zstd LEVEL] INPUT.snap OUTPUT.snap
+//   snapshot_slim [--rootfs PACK] [--zstd LEVEL] [--order READS] INPUT.snap OUTPUT.snap
 //
 // Generic optimizations applied to SNAPSHOT_LAZY_TOC (v1) + SNAPSHOT_SESSION_COLD_POOL:
 //   1. Content-addressed back-referencing to `PACK` (ELFROOT1/2/3): 4 KiB pages that match a
 //      regular file page (or PE section 4 KiB page) in the mounted rootfs pack are replaced by
 //      0-byte SNAPSHOT_LAZY_CODEC_PACK (3) references into the pack. Contiguous pack hits are
 //      coalesced into single TOC entries.
-//   2. Zstd recompression (`--zstd LEVEL`, default 6; 0 disables): unmatched cold runs are
-//      compressed with Zstd (SNAPSHOT_LAZY_CODEC_ZSTD = 1, falling back to RAW if larger) and
-//      content-deduplicated across all session members into SNAPSHOT_SESSION_COLD_POOL.
+//   2. Zstd recompression (`--zstd LEVEL`, default 6; 0 leaves what is compressed as it is):
+//      unmatched cold runs are compressed with Zstd (SNAPSHOT_LAZY_CODEC_ZSTD = 1, falling back to
+//      RAW if larger) and content-deduplicated across all session members into
+//      SNAPSHOT_SESSION_COLD_POOL.
+//   3. Order of use (`--order READS`; refactor/43-lazy-snapshot-cos.md, section 5.2): what a restore of
+//      INPUT read comes first in the pool, in the order it was read, so that the next restore over a
+//      network reads on through one stretch. READS has a line `offset length` for each read, as the
+//      page's vmiaAotTraining() gives them (`order`). What it did not read follows, as it was;
+//      with --rootfs, only that is taken from the pack.
 //
 // Build: cc -O2 runtime/tools/snapshot_slim.c -lzstd -o snapshot_slim
+//    or, without libzstd (--zstd 0 is the default then, and a pool that has Zstd is refused):
+//        cc -O2 -DSNAPSHOT_SLIM_NO_ZSTD runtime/tools/snapshot_slim.c -o snapshot_slim
 
 #include <errno.h>
 #include <fcntl.h>
@@ -23,7 +31,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifndef SNAPSHOT_SLIM_NO_ZSTD
 #include <zstd.h>
+#endif
 
 enum {
     SEC_END = 0,
@@ -124,6 +134,50 @@ static int lz4_decompress_block(const uint8_t *src, size_t src_len, uint8_t *dst
     }
     return op == oend ? 0 : -1;
 }
+
+// Zstd, when the tool is built with it.
+typedef struct {
+    int level; // 0: compress nothing
+#ifndef SNAPSHOT_SLIM_NO_ZSTD
+    ZSTD_CCtx *pack;
+    ZSTD_DCtx *unpack;
+#endif
+} Zstd;
+
+#ifdef SNAPSHOT_SLIM_NO_ZSTD
+static int zstd_init(Zstd *z, int level) { z->level = 0; return level; }
+static void zstd_destroy(Zstd *z) { (void)z; }
+static size_t zstd_pack(Zstd *z, const uint8_t *src, size_t len, Buf *out) {
+    (void)z, (void)src, (void)len, (void)out;
+    return 0;
+}
+static int zstd_unpack(Zstd *z, const uint8_t *src, size_t len, uint8_t *dst, size_t dst_len) {
+    (void)z, (void)src, (void)len, (void)dst, (void)dst_len;
+    return -1;
+}
+#else
+static int zstd_init(Zstd *z, int level) {
+    *z = (Zstd){.level = level, .pack = ZSTD_createCCtx(), .unpack = ZSTD_createDCtx()};
+    return z->pack && z->unpack ? 0 : -1;
+}
+static void zstd_destroy(Zstd *z) {
+    ZSTD_freeCCtx(z->pack);
+    ZSTD_freeDCtx(z->unpack);
+}
+// Appends `src` compressed to `out`; how long that is, or 0, and nothing appended, when it is not shorter.
+static size_t zstd_pack(Zstd *z, const uint8_t *src, size_t len, Buf *out) {
+    size_t most = ZSTD_compressBound(len);
+    if (z->level <= 0 || buf_reserve(out, most)) return 0;
+    size_t size = ZSTD_compressCCtx(z->pack, out->data + out->size, most, src, len, z->level);
+    if (ZSTD_isError(size) || size >= len) return 0;
+    out->size += size;
+    return size;
+}
+static int zstd_unpack(Zstd *z, const uint8_t *src, size_t len, uint8_t *dst, size_t dst_len) {
+    size_t got = ZSTD_decompressDCtx(z->unpack, dst, dst_len, src, len);
+    return ZSTD_isError(got) || got != dst_len ? -1 : 0;
+}
+#endif
 
 static uint64_t hash_bytes(const uint8_t *p, size_t len) {
     uint64_t h = UINT64_C(0xcbf29ce484222325);
@@ -253,6 +307,7 @@ static int pack_index_build(PackIndex *idx, const uint8_t *base, uint64_t size) 
 typedef struct {
     uint64_t hash;
     uint64_t pool_off;
+    uint64_t rank; // of its first use (Order), UINT64_MAX: not used
     uint32_t len;
 } PoolSlot;
 
@@ -283,7 +338,7 @@ static int pool_grow(ColdPool *p) {
     return 0;
 }
 
-static int pool_intern(ColdPool *p, const uint8_t *data, uint32_t len, uint64_t *out_off) {
+static int pool_intern(ColdPool *p, const uint8_t *data, uint32_t len, uint64_t rank, uint64_t *out_off) {
     if (!p->slots || (p->count + 1) * 2 > p->mask + 1) {
         if (pool_grow(p)) return -1;
     }
@@ -292,6 +347,7 @@ static int pool_intern(ColdPool *p, const uint8_t *data, uint32_t len, uint64_t 
     while (p->slots[j].hash) {
         if (p->slots[j].hash == h && p->slots[j].len == len &&
             memcmp(p->buf.data + p->slots[j].pool_off, data, len) == 0) {
+            if (rank < p->slots[j].rank) p->slots[j].rank = rank;
             *out_off = p->slots[j].pool_off;
             return 0;
         }
@@ -299,9 +355,133 @@ static int pool_intern(ColdPool *p, const uint8_t *data, uint32_t len, uint64_t 
     }
     uint64_t off = p->buf.size;
     if (buf_put(&p->buf, data, len)) return -1;
-    p->slots[j] = (PoolSlot){.hash = h, .pool_off = off, .len = len};
+    p->slots[j] = (PoolSlot){.hash = h, .pool_off = off, .rank = rank, .len = len};
     p->count++;
     *out_off = off;
+    return 0;
+}
+
+// ---- The order of use ---------------------------------------------------------------------------
+
+typedef struct {
+    uint64_t start, end, rank;
+} OrderRead;
+
+typedef struct {
+    OrderRead *reads; // by start
+    size_t count;
+    uint64_t longest;
+} Order;
+
+static int by_start(const void *a, const void *b) {
+    const OrderRead *x = a, *y = b;
+    if (x->start != y->start) return x->start < y->start ? -1 : 1;
+    return x->rank < y->rank ? -1 : x->rank > y->rank;
+}
+
+static int order_load(Order *order, const char *path) {
+    FILE *in = fopen(path, "r");
+    if (!in) return -1;
+    size_t capacity = 0;
+    unsigned long long offset, length;
+    int fields;
+    while ((fields = fscanf(in, "%llu %llu", &offset, &length)) == 2) {
+        if (!length || length > UINT64_MAX - offset) continue;
+        if (order->count == capacity) {
+            capacity = capacity ? capacity * 2 : 4096;
+            OrderRead *reads = realloc(order->reads, capacity * sizeof(*reads));
+            if (!reads) break;
+            order->reads = reads;
+        }
+        order->reads[order->count] = (OrderRead){offset, offset + length, order->count};
+        ++order->count;
+        if (length > order->longest) order->longest = length;
+    }
+    fclose(in);
+    if (fields != EOF || !order->count) return -1;
+    qsort(order->reads, order->count, sizeof(*order->reads), by_start);
+    return 0;
+}
+
+// The first read of any of [start, end) of the input, or UINT64_MAX.
+static uint64_t order_rank(const Order *order, uint64_t start, uint64_t end) {
+    size_t low = 0, high = order->count;
+    uint64_t from = start > order->longest ? start - order->longest : 0, rank = UINT64_MAX;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (order->reads[middle].start < from) low = middle + 1;
+        else high = middle;
+    }
+    for (; low < order->count && order->reads[low].start < end; ++low)
+        if (order->reads[low].end > start && order->reads[low].rank < rank) rank = order->reads[low].rank;
+    return rank;
+}
+
+typedef struct {
+    uint64_t from, to, rank;
+    uint32_t len;
+} Placed;
+
+static int by_rank(const void *a, const void *b) {
+    const Placed *x = a, *y = b;
+    if (x->rank != y->rank) return x->rank < y->rank ? -1 : 1;
+    return x->from < y->from ? -1 : x->from > y->from;
+}
+
+static int by_from(const void *a, const void *b) {
+    const Placed *x = a, *y = b;
+    return x->from < y->from ? -1 : x->from > y->from;
+}
+
+// Lays the pool out by rank and has the TOC entries of `out`, whose top-level sections are all there but
+// the pool, say where their bytes are now. How much of it is used, into `used`.
+static int pool_arrange(ColdPool *p, Buf *out, uint64_t *used) {
+    Placed *placed = malloc((p->count ? p->count : 1) * sizeof(*placed));
+    uint8_t *data = malloc(p->buf.size ? p->buf.size : 1);
+    if (!placed || !data) {
+        free(placed);
+        free(data);
+        return -1;
+    }
+    size_t count = 0;
+    for (size_t j = 0; p->slots && j <= p->mask; ++j)
+        if (p->slots[j].hash)
+            placed[count++] = (Placed){p->slots[j].pool_off, 0, p->slots[j].rank, p->slots[j].len};
+    qsort(placed, count, sizeof(*placed), by_rank);
+    uint64_t at = 0;
+    for (size_t i = 0; i < count; ++i) {
+        memcpy(data + at, p->buf.data + placed[i].from, placed[i].len);
+        placed[i].to = at;
+        at += placed[i].len;
+        if (placed[i].rank != UINT64_MAX) *used = at;
+    }
+    free(p->buf.data);
+    p->buf.data = data;
+    qsort(placed, count, sizeof(*placed), by_from);
+    for (size_t pos = 16; pos + 16 <= out->size;) {
+        uint8_t *section = out->data + pos;
+        uint64_t size = rd64(section + 8);
+        pos += 16 + size;
+        if (rd32(section) != SEC_SESSION_MEMBER || size < 20) continue;
+        for (uint64_t m = 20; m + 16 <= size;) {
+            uint8_t *part = section + 16 + m;
+            uint64_t length = rd64(part + 8);
+            m += 16 + length;
+            if (rd32(part) != SEC_LAZY_TOC || (rd32(part + 4) & 0xffffu) != 1 || length < 4) continue;
+            for (uint32_t i = 0, n = rd32(part + 16); i < n; ++i) {
+                uint8_t *entry = part + 20 + (size_t)i * 26;
+                if (entry[24] == CODEC_PACK) continue;
+                Placed key = {.from = rd64(entry + 16)};
+                const Placed *found = bsearch(&key, placed, count, sizeof(*placed), by_from);
+                if (!found) {
+                    free(placed);
+                    return -1;
+                }
+                wr64(entry + 16, found->to);
+            }
+        }
+    }
+    free(placed);
     return 0;
 }
 
@@ -327,9 +507,18 @@ static int write_all(int fd, const uint8_t *data, size_t size) {
     return 0;
 }
 
+static void usage(void) {
+    fprintf(stderr, "usage: snapshot_slim [--rootfs PACK] [--zstd LEVEL] [--order READS] INPUT.snap OUTPUT.snap\n");
+}
+
 int main(int argc, char **argv) {
     const char *rootfs_path = NULL;
+#ifdef SNAPSHOT_SLIM_NO_ZSTD
+    int zstd_level = 0;
+#else
     int zstd_level = 6;
+#endif
+    const char *order_path = NULL;
     const char *in_path = NULL;
     const char *out_path = NULL;
 
@@ -338,21 +527,29 @@ int main(int argc, char **argv) {
             rootfs_path = argv[++i];
         } else if (strcmp(argv[i], "--zstd") == 0 && i + 1 < argc) {
             zstd_level = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--order") == 0 && i + 1 < argc) {
+            order_path = argv[++i];
         } else if (!in_path) {
             in_path = argv[i];
         } else if (!out_path) {
             out_path = argv[i];
         } else {
-            fprintf(stderr, "usage: snapshot_slim [--rootfs PACK] [--zstd LEVEL] INPUT.snap OUTPUT.snap\n");
+            usage();
             return 2;
         }
     }
     if (!in_path || !out_path) {
-        fprintf(stderr, "usage: snapshot_slim [--rootfs PACK] [--zstd LEVEL] INPUT.snap OUTPUT.snap\n");
+        usage();
         return 2;
+    }
+    Order order = {0};
+    if (order_path && order_load(&order, order_path)) {
+        fprintf(stderr, "snapshot_slim: %s: no list of reads\n", order_path);
+        return 1;
     }
 
     PackIndex pack = {0};
+    const PackIndex no_pack = {0};
     int pfd = -1;
     uint8_t *pmap = NULL;
     uint64_t psize = 0;
@@ -413,12 +610,14 @@ int main(int argc, char **argv) {
     ColdPool out_pool = {0};
     if (buf_put(&out, imap, 16)) return 1;
 
-    ZSTD_CCtx *cctx = zstd_level > 0 ? ZSTD_createCCtx() : NULL;
-    ZSTD_DCtx *dctx = ZSTD_createDCtx();
+    Zstd zstd;
+    if (zstd_init(&zstd, zstd_level)) {
+        fprintf(stderr, "snapshot_slim: no Zstd here (--zstd 0)\n");
+        return 1;
+    }
     uint8_t *raw_buf = NULL;
     size_t raw_cap = 0;
-    uint8_t *zbuf = NULL;
-    size_t zcap = 0;
+    Buf packed = {0};
     uint64_t pack_ref_bytes = 0, unmatched_raw_bytes = 0;
 
     for (uint64_t pos = 16; pos + 16 <= isize;) {
@@ -429,19 +628,13 @@ int main(int argc, char **argv) {
         pos += 16 + ln;
 
         if (t == SEC_SESSION_COLD_POOL || t == SEC_END) continue; // rewritten at the end
-        if (t == 15 /* SNAPSHOT_SESSION_OBJECT */ && cctx && fl == 1u /* SNAPSHOT_REQUIRED */ && ln >= 8192) {
-            size_t bound = ZSTD_compressBound((size_t)ln);
-            uint8_t *obuf = malloc(8 + bound);
-            if (!obuf) return 1;
-            wr64(obuf, ln);
-            size_t csz = ZSTD_compressCCtx(cctx, obuf + 8, bound, pay, (size_t)ln, zstd_level);
-            if (!ZSTD_isError(csz) && 8 + csz < ln) {
-                int werr = buf_put_section(&out, t, fl | 0x100u, obuf, 8 + csz);
-                free(obuf);
-                if (werr) return 1;
+        if (t == 15 /* SNAPSHOT_SESSION_OBJECT */ && fl == 1u /* SNAPSHOT_REQUIRED */ && ln >= 8192) {
+            packed.size = 0;
+            if (buf_put_u64(&packed, ln)) return 1;
+            if (zstd_pack(&zstd, pay, (size_t)ln, &packed) && packed.size < ln) {
+                if (buf_put_section(&out, t, fl | 0x100u, packed.data, packed.size)) return 1;
                 continue;
             }
-            free(obuf);
         }
         if (t != SEC_SESSION_MEMBER || ln < 20) {
             if (buf_put_section(&out, t, fl, pay, ln)) return 1;
@@ -493,6 +686,19 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "snapshot_slim: cold pool entry out of bounds\n");
                     return 1;
                 }
+                const uint64_t at = (uint64_t)(in_pool - imap) + erel;
+                const uint64_t rank = order.count ? order_rank(&order, at, at + ecomp) : UINT64_MAX;
+                // What is used stays in the pool, where it is read in one stretch: the pack is as scattered as
+                // the pool was.
+                const PackIndex *files = rank == UINT64_MAX ? &pack : &no_pack;
+                if (!files->slots && zstd.level <= 0) { // as it is
+                    uint64_t kept = 0;
+                    if (pool_intern(&out_pool, in_pool + erel, ecomp, rank, &kept) ||
+                        emit_toc_entry(&toc, &out_cnt, estart, eraw, ecomp, kept, ecodec, eshared))
+                        return 1;
+                    unmatched_raw_bytes += eraw;
+                    continue;
+                }
                 if (eraw > raw_cap) {
                     uint8_t *g = realloc(raw_buf, eraw);
                     if (!g) return 1;
@@ -508,8 +714,7 @@ int main(int argc, char **argv) {
                         return 1;
                     }
                 } else if (ecodec == CODEC_ZSTD) {
-                    size_t got = ZSTD_decompressDCtx(dctx, raw_buf, eraw, in_pool + erel, ecomp);
-                    if (ZSTD_isError(got) || got != eraw) {
+                    if (zstd_unpack(&zstd, in_pool + erel, ecomp, raw_buf, eraw)) {
                         fprintf(stderr, "snapshot_slim: zstd decode failed\n");
                         return 1;
                     }
@@ -522,12 +727,12 @@ int main(int argc, char **argv) {
                 uint32_t npages = eraw / PAGE_SIZE;
                 uint32_t p = 0;
                 while (p < npages) {
-                    uint64_t poff = pack_index_find(&pack, raw_buf + (size_t)p * PAGE_SIZE);
+                    uint64_t poff = pack_index_find(files, raw_buf + (size_t)p * PAGE_SIZE);
                     if (poff != UINT64_MAX) {
                         uint32_t run = 1;
                         while (p + run < npages &&
-                               poff + (uint64_t)(run + 1) * PAGE_SIZE <= pack.size &&
-                               memcmp(pack.base + poff + (uint64_t)run * PAGE_SIZE,
+                               poff + (uint64_t)(run + 1) * PAGE_SIZE <= files->size &&
+                               memcmp(files->base + poff + (uint64_t)run * PAGE_SIZE,
                                       raw_buf + (size_t)(p + run) * PAGE_SIZE, PAGE_SIZE) == 0) {
                             run++;
                         }
@@ -540,7 +745,7 @@ int main(int argc, char **argv) {
                     } else {
                         uint32_t run = 1;
                         while (p + run < npages &&
-                               pack_index_find(&pack, raw_buf + (size_t)(p + run) * PAGE_SIZE) == UINT64_MAX) {
+                               pack_index_find(files, raw_buf + (size_t)(p + run) * PAGE_SIZE) == UINT64_MAX) {
                             run++;
                         }
                         uint32_t rbytes = run * PAGE_SIZE;
@@ -550,23 +755,14 @@ int main(int argc, char **argv) {
                         const uint8_t *store_ptr = rsrc;
                         uint32_t store_len = rbytes;
                         uint8_t out_codec = CODEC_RAW;
-                        if (cctx) {
-                            size_t bound = ZSTD_compressBound(rbytes);
-                            if (bound > zcap) {
-                                uint8_t *g = realloc(zbuf, bound);
-                                if (!g) return 1;
-                                zbuf = g;
-                                zcap = bound;
-                            }
-                            size_t csz = ZSTD_compressCCtx(cctx, zbuf, zcap, rsrc, rbytes, zstd_level);
-                            if (!ZSTD_isError(csz) && csz < rbytes) {
-                                store_ptr = zbuf;
-                                store_len = (uint32_t)csz;
-                                out_codec = CODEC_ZSTD;
-                            }
+                        packed.size = 0;
+                        if (zstd_pack(&zstd, rsrc, rbytes, &packed)) {
+                            store_ptr = packed.data;
+                            store_len = (uint32_t)packed.size;
+                            out_codec = CODEC_ZSTD;
                         }
                         uint64_t pool_off = 0;
-                        if (pool_intern(&out_pool, store_ptr, store_len, &pool_off)) return 1;
+                        if (pool_intern(&out_pool, store_ptr, store_len, rank, &pool_off)) return 1;
                         if (emit_toc_entry(&toc, &out_cnt, estart + (uint64_t)p * PAGE_SIZE, rbytes, store_len,
                                            pool_off, out_codec, eshared))
                             return 1;
@@ -583,6 +779,11 @@ int main(int argc, char **argv) {
         free(mbuf.data);
     }
 
+    uint64_t used = 0;
+    if (order.count && pool_arrange(&out_pool, &out, &used)) {
+        fprintf(stderr, "snapshot_slim: cannot lay the pool out\n");
+        return 1;
+    }
     if (out_pool.buf.size > 0) {
         if (buf_put_section(&out, SEC_SESSION_COLD_POOL, SEC_FLAG_REQUIRED, out_pool.buf.data, out_pool.buf.size))
             return 1;
@@ -599,10 +800,12 @@ int main(int argc, char **argv) {
            isize / 1048576.0, out.size / 1048576.0, pack_ref_bytes / 1048576.0, out_pool.buf.size / 1048576.0,
            unmatched_raw_bytes / 1048576.0, zstd_level);
 
-    free(zbuf);
+    if (order.count)
+        printf("snapshot_slim: of the pool, %.1f MiB are used, by %zu reads, and come first\n", used / 1048576.0, order.count);
+    free(order.reads);
+    free(packed.data);
     free(raw_buf);
-    if (cctx) ZSTD_freeCCtx(cctx);
-    if (dctx) ZSTD_freeDCtx(dctx);
+    zstd_destroy(&zstd);
     free(out.data);
     free(out_pool.buf.data);
     free(out_pool.slots);

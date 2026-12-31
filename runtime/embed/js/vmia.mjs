@@ -3277,6 +3277,8 @@ export class Vmia {
   // What vmia-aot-build makes an image of what ran here from: aotProfile(), and the bytes of the
   // regions it names, each once, by their SHA-256 (hex) as the profile has it. A region that is a part
   // of a file is not among them: the builder takes it from the file. Takes nothing from aotPending.
+  // And `order`, after traceSnapshot(): the reads of the restored snapshot, `offset length` a line, for
+  // tools/snapshot_slim.c --order.
   async aotTraining() {
     const profile = this.aotProfile();
     const named = new Set(profile.split('\n').filter(line => line.startsWith('region ')).map(line => line.split(' ')[1]));
@@ -3295,7 +3297,25 @@ export class Vmia {
     } finally {
       this.#exports.vmia_free(out);
     }
-    return {profile, regions};
+    return {profile, regions, order: this.#snapshotReads()};
+  }
+
+  // Before a restore: what is read of the snapshot is remembered, for aotTraining()'s `order`.
+  traceSnapshot() { this.#exports.vmia_snapshot_trace?.(); }
+
+  #snapshotReads() {
+    const MOST = 4096, out = this.#alloc(MOST * 16);
+    const lines = [];
+    try {
+      for (let count; (count = this.#exports.vmia_snapshot_reads?.(lines.length, out, MOST) ?? 0);) {
+        const view = this.#view();
+        for (let i = 0; i < count; ++i)
+          lines.push(`${view.getBigUint64(out + i * 16, true)} ${view.getBigUint64(out + i * 16 + 8, true)}`);
+      }
+    } finally {
+      this.#exports.vmia_free(out);
+    }
+    return lines.length ? `${lines.join('\n')}\n` : '';
   }
 
   // Keeps a region's bytes cached in this translator instance's Wasm linear memory (LRU up to

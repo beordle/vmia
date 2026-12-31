@@ -34,7 +34,7 @@ n=0
 for training in "$@"; do
     n=$((n + 1))
     cp "$training/profile" "$work/$n.profile"
-    find "$training" -maxdepth 1 -type f ! -name profile -exec cp {} "$work/regions/" \;
+    find "$training" -maxdepth 1 -type f ! -name profile ! -name order -exec cp {} "$work/regions/" \;
 done
 set --
 for profile in "$work"/*.profile; do set -- "$@" -p "$profile"; done

@@ -80,6 +80,27 @@ int snapshot_block_cache_init(SnapshotBlockCache *cache, const SnapshotSource *b
                               size_t block_size, size_t max_slots);
 void snapshot_block_cache_destroy(SnapshotBlockCache *cache);
 
+// A source that remembers what is read through it, in order: which parts of a snapshot a restore and the
+// program after it need, and when (tools/snapshot_slim.c --order lays the snapshot out so;
+// refactor/43-lazy-snapshot-cos.md, section 5.2). Put it over a cache, not under it. Any thread may read
+// through it. It stops remembering at SNAPSHOT_TRACE_MOST reads, or without memory for more.
+enum { SNAPSHOT_TRACE_MOST = 1 << 20 };
+typedef struct {
+    uint64_t offset, length;
+} SnapshotTraceRead;
+typedef struct SnapshotSourceTrace {
+    KernelMutex lock;
+    const SnapshotSource *backing;
+    SnapshotTraceRead *reads; // under `lock`, as the counts are
+    size_t count, capacity;
+    SnapshotSource source; // pass &trace.source on
+} SnapshotSourceTrace;
+
+void snapshot_source_trace_init(SnapshotSourceTrace *trace, const SnapshotSource *backing);
+// Copies up to `most` reads from the `from`th on; returns how many.
+size_t snapshot_source_trace_reads(SnapshotSourceTrace *trace, size_t from, SnapshotTraceRead *reads, size_t most);
+void snapshot_source_trace_destroy(SnapshotSourceTrace *trace);
+
 // Built-in in-memory SnapshotSource (wraps a byte buffer or mmap'd file).
 typedef struct {
     const unsigned char *data;

@@ -1215,6 +1215,44 @@ void snapshot_block_cache_destroy(SnapshotBlockCache *cache) {
     memset(cache, 0, sizeof(*cache));
 }
 
+// ---- The order a source is read in ----------------------------------------------------------------
+
+static int trace_read(void *context, uint64_t offset, size_t length, void *out) {
+    SnapshotSourceTrace *trace = context;
+    kernel_mutex_lock(&trace->lock);
+    if (trace->count == trace->capacity && trace->capacity < SNAPSHOT_TRACE_MOST) {
+        size_t capacity = trace->capacity ? trace->capacity * 2 : 1024;
+        SnapshotTraceRead *reads = realloc(trace->reads, capacity * sizeof(*reads));
+        if (reads) trace->reads = reads, trace->capacity = capacity;
+    }
+    if (trace->count < trace->capacity) trace->reads[trace->count++] = (SnapshotTraceRead){offset, length};
+    kernel_mutex_unlock(&trace->lock);
+    return trace->backing->read(trace->backing->context, offset, length, out);
+}
+
+void snapshot_source_trace_init(SnapshotSourceTrace *trace, const SnapshotSource *backing) {
+    *trace = (SnapshotSourceTrace){
+        .backing = backing,
+        .source = {.size = backing->size, .read = trace_read, .context = trace},
+    };
+    kernel_mutex_init(&trace->lock);
+}
+
+size_t snapshot_source_trace_reads(SnapshotSourceTrace *trace, size_t from, SnapshotTraceRead *reads, size_t most) {
+    kernel_mutex_lock(&trace->lock);
+    size_t count = from < trace->count ? trace->count - from : 0;
+    if (count > most) count = most;
+    if (count) memcpy(reads, trace->reads + from, count * sizeof(*reads));
+    kernel_mutex_unlock(&trace->lock);
+    return count;
+}
+
+void snapshot_source_trace_destroy(SnapshotSourceTrace *trace) {
+    free(trace->reads);
+    kernel_mutex_destroy(&trace->lock);
+    *trace = (SnapshotSourceTrace){0};
+}
+
 // ---- Built-in zero-dependency LZ4 raw block codec (SNAPSHOT_LAZY_CODEC_LZ4) ---------------------
 
 static uint32_t lz4_read32(const unsigned char *p) {

@@ -22,6 +22,9 @@ The first public development line. Everything below is new to users of this repo
 - A site can ship the compiled code of the program its page restores, made from what ran in the page
   (`?aot=train`, `vmiaAotTraining()`, `runtime/tools/aot_page_image.sh`), so that a first visit does not
   wait for it to be compiled (`runtime/refactor/39-aot.md`, section 10.23).
+- A snapshot can be laid out in the order a restore of it reads it (`runtime/tools/snapshot_slim.c --order`,
+  with the order the page gives after `?aot=train`), so that a page that restores it over the network
+  reads one stretch from its beginning (`runtime/refactor/43-lazy-snapshot-cos.md`, section 5.2.1).
 - 32-bit Windows programs under Wine on WebAssembly (Node; the browser page runs the same module): its
   engine runs 32-bit code in 64-bit processes now, as the native one does (`runtime/refactor/37-ir.md`,
   section 6.1), and makes WebAssembly of it, while it runs or ahead of time, as of 64-bit code: about six

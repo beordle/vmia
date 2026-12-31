@@ -583,6 +583,7 @@ onmessage = async ({data}) => {
         })
       : null;
     trail('vmia.wasm instantiated');
+    if (data.restore && aot.train) vmia.traceSnapshot();
     if (useLazyRoot || data.restore) await vmia.readAhead();
     if (useLazyRoot) {
       const rootReader = await createCosRangeReader(rootfsPath);

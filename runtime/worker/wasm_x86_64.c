@@ -391,6 +391,8 @@ static struct {
     SnapshotSource lazy_source;
     SnapshotBlockCache lazy_cache;
     int lazy_cache_ready;
+    SnapshotSourceTrace lazy_trace; // over the cache, when `lazy_traced` (vmia_snapshot_trace)
+    int lazy_traced;
     SnapshotLazyOps lazy_ops;
     WasmSnapshotLazyHost lazy_host;
     WasmSnapshotImportSource lazy_src;
@@ -5969,6 +5971,14 @@ static int lazy_step(WasmProcess *self, SnapshotLazy *lazy) {
     return filled;
 }
 
+// Before a restore: remember which parts of the snapshot are read, in order.
+WASM_EXPORT("vmia_snapshot_trace") void vmia_snapshot_trace(void) { worker.lazy_traced = 1; }
+
+// Up to `most` of those reads from the `from`th on, two u64 each (where, how much), into `out`; how many.
+WASM_EXPORT("vmia_snapshot_reads") uint32_t vmia_snapshot_reads(uint32_t from, SnapshotTraceRead *out, uint32_t most) {
+    return worker.lazy_trace.backing ? (uint32_t)snapshot_source_trace_reads(&worker.lazy_trace, from, out, most) : 0;
+}
+
 WASM_EXPORT("vmia_lazy_step") int vmia_lazy_step(void) {
     if (!worker.started) return -LINUX_EAGAIN;
     if (worker.finished) return 0;
@@ -6794,6 +6804,10 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
     if (!worker.lazy_head_cap && snapshot_block_cache_init(&worker.lazy_cache, &worker.lazy_source, 0, 0) == 0) {
         worker.lazy_cache_ready = 1;
         snap_source = &worker.lazy_cache.source;
+    }
+    if (worker.lazy_traced) {
+        snapshot_source_trace_init(&worker.lazy_trace, snap_source);
+        snap_source = &worker.lazy_trace.source;
     }
 
     char *remap = NULL;

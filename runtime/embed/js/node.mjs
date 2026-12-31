@@ -185,11 +185,14 @@ try {
       return true;
     };
   }
+  if (aotRegions && snapshotIn) vmia.traceSnapshot();
   const status = await vmia.run(args, options);
   if (raw) process.stdin.setRawMode(false);
   if (aotRegions) {
     mkdirSync(aotRegions, {recursive: true, mode: 0o700});
-    for (const [digest, bytes] of (await vmia.aotTraining()).regions) {
+    const {regions, order} = await vmia.aotTraining();
+    if (order) writeFileSync(join(aotRegions, 'order'), order);
+    for (const [digest, bytes] of regions) {
       const file = join(aotRegions, digest);
       try {
         writeFileSync(file, bytes, {flag: 'wx', mode: 0o600});

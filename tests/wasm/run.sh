@@ -511,6 +511,16 @@ if bounded "$native_limit" 'native snapshot kept-twice' "$out/written/snapshot" 
 else
     printf '%s\n' 'wasm: memory not loaded yet, through a second snapshot: does not run natively here, skipped'
 fi
+# The same guest's snapshot laid out in the order a restore reads it (tools/snapshot_slim.c, without Zstd,
+# which needs a library of the host's).
+if [ -s "$out/want-again" ]; then
+    . "$runtime/tools/sources.sh"
+    # shellcheck disable=SC2046 # one word a unit
+    "$zig" cc -O1 -DSNAPSHOT_SLIM_NO_ZSTD $(runtime_sources "$runtime" snapshot-slim) -o "$out/snapshot-slim"
+    bounded "$script_limit" snapshot_order.mjs "$node" "$repo/tests/wasm/snapshot_order.mjs" "$out/vmia.wasm" \
+        "$out/written.pack" "$out/want-again" "$out/snapshot-slim" "$out/order" /snapshot kept-twice @300 || \
+        failures=$((failures + 1))
+fi
 # Three processes' loopback TCP through a snapshot, restored at once and lazily.
 if bounded "$native_limit" 'native inet_local hold' "$out/written/inet_local" hold 1 >"$out/want-inet" 2>&1; then
     bounded "$script_limit" snapshot_ready.mjs "$node" "$repo/tests/wasm/snapshot_ready.mjs" "$out/vmia.wasm" \

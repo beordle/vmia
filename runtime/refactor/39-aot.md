@@ -1181,6 +1181,7 @@ SwiftShader 里。跳转、调用和 `switch` 仍是最贵的，这一节没有�
 2. 用到想预热的地方以后，在控制台里 `await vmiaAotTraining()`，得到 `{profile, regions}`：画像，和每个区域的内容（键是它的 SHA-256）。
    区域的内容必须一起给出来：恢复的进程里，区域是客户机内存里的一段，不一定是根文件系统里哪个文件的一段。它和翻译线程取活用的是
    两套出口（`vmia_aot_region` 只读，不消费 `aotPending`），训练不影响页面。`node.mjs --aot-regions` 用的是同一个函数。
+   恢复快照的训练还带 `order`：快照被读的先后，`tools/snapshot_slim.c --order` 用它重排快照（43-lazy-snapshot-cos.md 5.2.1 节）。
 3. `sh runtime/tools/aot_page_image.sh [--mt] SITE TRAINING...` 把一份或几份训练合成 `SITE/rootfs[-mt].aot`、它的模块和清单
    （`tools/aot_manifest.py`，`build_web.sh` 也用它）。录到的全部都要：给几份有重叠的画像时，`vmia-aot-build` 本来只留最热的 8 个大模块
    （为一次装下整个桌面），这里用 `--keep-all` 去掉这个上限；没有它时被丢掉多少块，构建器的最后一行会说。
