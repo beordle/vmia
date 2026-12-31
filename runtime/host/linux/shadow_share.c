@@ -184,8 +184,8 @@ static void map_own_chunks(unsigned char *base) {
         for (size_t chunk = 0; chunk * OWN_BYTES < shared.cache_map[bank].size; ++chunk) {
             if (!(shared.own[bank][chunk / 64] >> (chunk % 64) & 1)) continue;
             size_t at, size = chunk_place(bank, chunk, &at);
-            // Without it, the view runs the file's code there, which is right as it is.
-            (void)mmap(base + at, size, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, shared.code_fd, (off_t)at);
+            if (mmap(base + at, size, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, shared.code_fd, (off_t)at) == MAP_FAILED)
+                continue; // the view runs the file's code there, which is right as it is
         }
     shared_unlock();
 }
