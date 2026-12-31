@@ -2560,9 +2560,43 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         }
         break;
     }
+    case 433: case 434: { // pid_suspend / pid_resume
+        int32_t target = (int32_t)args[0];
+        KernelProcessTable *ptable = kernel_cred_table(task->process);
+        if (target <= 0) {
+            result.value = -LINUX_EINVAL;
+        } else {
+            int suspending = (number == 433);
+            uint64_t now_ns = (uint64_t)kernel_clock_monotonic_ns();
+            result.value = kernel_ptable_darwin_set_suspended(ptable, task->process->pid, target, suspending, now_ns);
+#ifdef __ANDROID__
+            // Android 12+ enforces max_phantom_processes=32 on unrooted devices.
+            // Reap oldest RunningBoard-managed suspended processes (XNU jetsam semantics)
+            // when live guest process count exceeds 20 so core daemons & foreground apps
+            // stay well below Android's phantom process killer threshold.
+            if (suspending && result.value == 0 && ptable) {
+                for (int i = 0; i < 8; ++i) {
+                    int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(ptable, task->process->pid, 20u);
+                    if (victim <= 0) break;
+                    (void)kernel_kill(task, victim, 9);
+                }
+            }
+#endif
+        }
+        break;
+    }
     case 440: { // memorystatus_control
         uint32_t cmd = (uint32_t)args[0];
-        if ((cmd == 8 || cmd == 11 || cmd == 15) && args[3] && args[4] && args[4] <= 256) {
+        int32_t target = (int32_t)args[1];
+        KernelProcessTable *ptable = kernel_cred_table(task->process);
+        if (cmd == 16 && target > 0 && ptable) { // MEMORYSTATUS_CMD_SET_PROCESS_IS_MANAGED
+            int managed = args[2] != 0;
+            result.value = kernel_ptable_darwin_memorystatus_managed(ptable, task->process->pid, target, 1, &managed);
+        } else if (cmd == 17 && target > 0 && ptable) { // MEMORYSTATUS_CMD_GET_PROCESS_IS_MANAGED
+            int managed = 0;
+            int err = kernel_ptable_darwin_memorystatus_managed(ptable, task->process->pid, target, 0, &managed);
+            result.value = err ? err : managed;
+        } else if ((cmd == 8 || cmd == 11 || cmd == 15) && args[3] && args[4] && args[4] <= 256) {
             uint8_t zero[256] = {0};
             result.value = guest_copy_out(memory, args[3], zero, (size_t)args[4]) ? -LINUX_EFAULT : 0;
         } else {

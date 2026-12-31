@@ -102,6 +102,9 @@ typedef struct {
     uint8_t executable_uuid[16];
     uint32_t build_platform; // Mach-O deployment target, not a trust decision
     uint16_t dirty_flags; // activity tracking options and current dirty state
+    uint8_t memorystatus_managed; // MEMORYSTATUS_CMD_SET_PROCESS_IS_MANAGED
+    uint8_t pid_suspended; // pid_suspend / pid_resume state
+    uint64_t suspended_at_ns; // monotonic timestamp when suspended (LRU jetsam)
     uint16_t sandbox; // one-based immutable policy slot shared with fork descendants
     uint8_t sandbox_permissive; // --unsandboxed fallback: sandbox_check(pid, NULL, 0) reports 1
     uint8_t platform_binary;
@@ -162,6 +165,12 @@ enum KernelDarwinDirtyOperation {
 };
 int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int32_t target,
                               const KernelCredentials *caller, uint32_t operation, uint32_t flags);
+int kernel_ptable_darwin_memorystatus_managed(KernelProcessTable *table, int32_t observer, int32_t target,
+                                              int set, int *managed);
+int kernel_ptable_darwin_set_suspended(KernelProcessTable *table, int32_t observer, int32_t target,
+                                       int suspended, uint64_t now_ns);
+int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32_t observer,
+                                                uint32_t max_live_procs);
 enum KernelDarwinPriorityScope { DARWIN_PRIORITY_PROCESS, DARWIN_PRIORITY_GROUP, DARWIN_PRIORITY_USER };
 int kernel_ptable_darwin_priority(KernelProcessTable *table, int32_t observer, const KernelCredentials *caller,
                                  enum KernelDarwinPriorityScope scope, uint32_t who, int set, int *nice);

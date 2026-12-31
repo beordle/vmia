@@ -589,6 +589,70 @@ int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int3
     return result;
 }
 
+int kernel_ptable_darwin_memorystatus_managed(KernelProcessTable *table, int32_t observer, int32_t target,
+                                              int set, int *managed) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    lock(table);
+    KernelPidTable *records = table->records;
+    int32_t pid = pidns_resolve(records, pidns_for(records, observer), target);
+    KernelPidRecord *process = live_process(records, pid);
+    int result = -LINUX_ESRCH;
+    if (process) {
+        if (set) slot(records, process)->memorystatus_managed = (uint8_t)(*managed != 0);
+        else if (managed) *managed = (int)kernel_ptable_darwin_peek(records, process)->memorystatus_managed;
+        result = 0;
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_darwin_set_suspended(KernelProcessTable *table, int32_t observer, int32_t target,
+                                       int suspended, uint64_t now_ns) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    lock(table);
+    KernelPidTable *records = table->records;
+    int32_t pid = pidns_resolve(records, pidns_for(records, observer), target);
+    KernelPidRecord *process = live_process(records, pid);
+    int result = -LINUX_ESRCH;
+    if (process) {
+        KernelDarwinRecord *dr = slot(records, process);
+        dr->pid_suspended = (uint8_t)(suspended != 0);
+        dr->suspended_at_ns = suspended ? now_ns : 0;
+        result = 0;
+    }
+    unlock(table);
+    return result;
+}
+
+int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32_t observer,
+                                                uint32_t max_live_procs) {
+    if (!table || !max_live_procs) return 0;
+    lock(table);
+    KernelPidTable *records = table->records;
+    const KernelPidNamespace *ns = pidns_for(records, observer);
+    uint32_t live_count = 0;
+    KernelPidRecord *oldest = NULL;
+    uint64_t oldest_ns = UINT64_MAX;
+    FOR_EACH_PROCESS(records, process) {
+        if (process->state == KERNEL_PID_ZOMBIE || process->exiting || !pidns_visible(records, ns, process->id))
+            continue;
+        live_count++;
+        if (process->id <= 1 || process->id == observer) continue;
+        const KernelDarwinRecord *dr = kernel_ptable_darwin_peek(records, process);
+        if (dr->memorystatus_managed && dr->pid_suspended && dr->suspended_at_ns < oldest_ns) {
+            oldest_ns = dr->suspended_at_ns;
+            oldest = process;
+        }
+    }
+    int32_t victim = 0;
+    if (live_count > max_live_procs && oldest) {
+        slot(records, oldest)->pid_suspended = 0;
+        victim = oldest->id;
+    }
+    unlock(table);
+    return victim;
+}
+
 static int darwin_set_priority(KernelPidTable *records, const KernelPidRecord *actor, KernelPidRecord *target,
                                const KernelCredentials *caller, int nice) {
     int error = sandbox_process_target(records, actor, DARWIN_SANDBOX_SYSTEM_SCHED, process_relation(records, actor, target));
