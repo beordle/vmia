@@ -347,7 +347,9 @@ static int frame(RcFrames *fr, size_t fi) {
         if (c->at >= 8) c->kind = RC_CELL_ARGUMENT;
         else if (c->at == 0 && c->bytes == 8) c->kind = RC_CELL_RETURN;
         else if (c->at > -8 && c->at < 8) c->kind = RC_CELL_ARGUMENT, out->whole = 0; // across the return address
-        else if (c->saved < UINT32_MAX - 1 && bit(st->keeps, c->saved)) c->kind = RC_CELL_SAVED;
+        // Not where a function with a variable number of arguments stores those after its named
+        // ones (stack.h): whoever walks them reads that cell, and nothing restores the register from it.
+        else if (c->saved < UINT32_MAX - 1 && bit(st->keeps, c->saved) && !(st->rest && bit(st->rest, c->saved))) c->kind = RC_CELL_SAVED;
         else c->kind = RC_CELL_LOCAL;
         if (c->kind != RC_CELL_SAVED) c->saved = UINT32_MAX;
     }

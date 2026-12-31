@@ -1350,7 +1350,10 @@ static const char *param_name(const RcSlots *sl, uint32_t o) {
     return NULL;
 }
 
-static void signature(FILE *out, const RcStack *st, const RcTypes *types, const RcRecords *records, size_t fi) {
+// The function's head. The arguments after the named ones of a function with a variable number of
+// them (stack.h) are C's `...`; `last` (or NULL), of 64 bytes, gets the name of the parameter
+// before them, empty when there is none.
+static void signature(FILE *out, const RcStack *st, const RcTypes *types, const RcRecords *records, size_t fi, char *last) {
     const RcProgram *p = st->v->p;
     const RcFuncStack *fs = &st->funcs[fi];
     const RcSlots *sl = &st->v->funcs[fi].slots;
@@ -1362,19 +1365,30 @@ static void signature(FILE *out, const RcStack *st, const RcTypes *types, const 
     else
         fprintf(out, "%s f_%" PRIx64 "(", r == UINT32_MAX ? "void" : vector_at(st, r) ? "IrV128" : types && r == types->result ? rc_type_name(rc_types_gives(types, fi)) : "uint64_t", p->funcs[fi]->entry);
     int n = 0;
+    char before[64] = "";
+    // C wants the parameter before `...` to be of a type that is passed as it is declared: the
+    // last register parameter of such a function is written whole, when no word of the stack follows.
+    uint32_t whole = UINT32_MAX;
+    for (size_t at = 0; fs->rest && !fs->stack_takes && at < st->norder; ++at)
+        if (rc_stack_bit(fs->takes, st->order[at]) && !rc_stack_rest(st, fi, st->order[at]) && !vector_at(st, st->order[at])) whole = st->order[at];
     for (size_t at = 0; at < st->norder; ++at) {
         uint32_t o = st->order[at];
-        if (!rc_stack_bit(fs->takes, o)) continue;
+        if (!rc_stack_bit(fs->takes, o) || rc_stack_rest(st, fi, o)) continue;
         const char *name = param_name(sl, o);
         const char *reg = p->guest->slot_name ? p->guest->slot_name(o) : NULL;
-        const char *ty = vector_at(st, o) ? "IrV128" : types ? rc_type_name(rc_types_takes(types, fi, o)) : "uint64_t";
+        const char *ty = vector_at(st, o) ? "IrV128" : types && o != whole ? rc_type_name(rc_types_takes(types, fi, o)) : "uint64_t";
         uint32_t layout = name ? param_layout(st, types, records, fi, o) : UINT32_MAX;
-        if (layout != UINT32_MAX) fprintf(out, "%sstruct s%" PRIu32 " *%s", n++ ? ", " : "", layout, name);
-        else if (name && param_narrowed(st, types, fi, o)) fprintf(out, "%s%s a_%s", n++ ? ", " : "", ty, reg ? reg : name);
-        else fprintf(out, "%s%s %s%s", n++ ? ", " : "", ty, name ? "" : "p_", name ? name : reg ? reg : "state");
+        if (layout != UINT32_MAX) fprintf(out, "%sstruct s%" PRIu32 " *%s", n++ ? ", " : "", layout, name), snprintf(before, sizeof before, "%s", name);
+        else if (name && param_narrowed(st, types, fi, o))
+            fprintf(out, "%s%s a_%s", n++ ? ", " : "", ty, reg ? reg : name), snprintf(before, sizeof before, "a_%s", reg ? reg : name);
+        else
+            fprintf(out, "%s%s %s%s", n++ ? ", " : "", ty, name ? "" : "p_", name ? name : reg ? reg : "state"),
+                snprintf(before, sizeof before, "%s%s", name ? "" : "p_", name ? name : reg ? reg : "state");
     }
     for (unsigned k = 0; k < 64; ++k)
-        if (fs->stack_takes >> k & 1) fprintf(out, "%suint64_t stack_%u", n++ ? ", " : "", 8 * k);
+        if (fs->stack_takes >> k & 1) fprintf(out, "%suint64_t stack_%u", n++ ? ", " : "", 8 * k), snprintf(before, sizeof before, "stack_%u", 8 * k);
+    if (fs->rest) fputs(", ...", out); // it has a named parameter (stack.h)
+    if (last) snprintf(last, 64, "%s", before);
     fputs(n ? ")" : "void)", out);
 }
 
@@ -1406,7 +1420,7 @@ void rc_emit_c_reading_run(FILE *out, const RcStack *st, const RcTypes *types, c
         int n = 0;
         for (size_t at = 0; at < st->norder; ++at) {
             uint32_t o = st->order[at];
-            if (!rc_stack_bit(fs->takes, o)) continue;
+            if (!rc_stack_bit(fs->takes, o) || rc_stack_rest(st, fi, o)) continue;
             uint32_t layout = param_name(sl, o) ? param_layout(st, types, records, fi, o) : UINT32_MAX;
             fputs(n++ ? ", " : "", out);
             if (vector_at(st, o)) fprintf(out, "rc_run_v128(s, %" PRIu32 ")", o);
@@ -1416,6 +1430,8 @@ void rc_emit_c_reading_run(FILE *out, const RcStack *st, const RcTypes *types, c
         for (unsigned k = 0; k < 64; ++k) // the words above where it returns to
             if (fs->stack_takes >> k & 1)
                 fprintf(out, "%smem64(rc_run_u64(s, %" PRIu32 ") + %" PRId64 ")", n++ ? ", " : "", sp, fs->returns.plus + 8 * (int64_t)k);
+        for (size_t at = 0; fs->rest && at < st->passing; ++at) // every register an argument after the named ones may be in
+            if (rc_stack_bit(fs->rest, st->order[at])) fprintf(out, "%src_run_u64(s, %" PRIu32 ")", n++ ? ", " : "", st->order[at]);
         fputs(");\n", out);
         if (r != UINT32_MAX) fputs("    __builtin_memcpy(r, &v, sizeof v);\n", out);
         fputs("}\n", out);
@@ -1553,7 +1569,7 @@ void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *ty
     else if (records) rc_records_declare(records, NULL, e->out);
     if (globals) rc_globals_declare(globals, e->out);
     for (size_t i = 0; i < stack->v->p->nfuncs; ++i) {
-        signature(e->out, stack, e->types, e->records, i);
+        signature(e->out, stack, e->types, e->records, i, NULL);
         fputs(";\n", e->out);
     }
     fputs("\n", e->out);
@@ -1622,6 +1638,25 @@ static int fresh(const Ctx *c, RcValue w, int depth) {
     for (uint32_t i = 0; i < d->nargs; ++i)
         if (ssa->phi_args[d->args + i] != w && !fresh(c, ssa->phi_args[d->args + i], depth + 1)) return 0;
     return 1;
+}
+
+// How many of the registers that hold a callee's arguments after its named ones (stack.h: `rest`)
+// a call or jump at the end of block bi passes: in the order arguments are passed in, for as long
+// as each holds something this function put there for the call (fresh(), as for a call by
+// address: the callee keeps them all and nothing says how many it reads). Those on the stack are
+// not counted.
+static size_t rest_passed(const Ctx *c, uint32_t bi, const RcFuncStack *callee) {
+    const RcSlots *vs = &c->values->slots;
+    size_t n = 0;
+    for (size_t at = 0; callee->rest && at < c->stack->passing; ++at) {
+        uint32_t o = c->stack->order[at];
+        if (!rc_stack_bit(callee->rest, o)) continue;
+        size_t vq = 0;
+        while (vq < vs->n && vs->slots[vq].offset != o) vq++;
+        if (!slot_at(c, o) || vq == vs->n || !fresh(c, c->own->pre[(size_t)bi * vs->n + vq], 0)) break;
+        n++;
+    }
+    return n;
 }
 
 static uint32_t program_result(const Ctx *c) {
@@ -1747,7 +1782,7 @@ static void reading_call(const Ctx *c, uint64_t target, int tail, int never) {
     int n = 0;
     for (size_t at = 0; at < c->stack->norder; ++at) {
         uint32_t o = c->stack->order[at];
-        if (!rc_stack_bit(fs->takes, o)) continue;
+        if (!rc_stack_bit(fs->takes, o) || rc_stack_rest(c->stack, fi, o)) continue;
         const Slot *s = slot_at(c, o);
         uint32_t layout = param_layout(c->stack, c->types, c->records, fi, o); // as the callee declares it
         fputs(n++ ? ", " : "", out);
@@ -1768,6 +1803,16 @@ static void reading_call(const Ctx *c, uint64_t target, int tail, int never) {
         fputs(n++ ? ", " : "", out);
         if (callee_starts(c, &starts)) frame_word(c, starts + fs->returns.plus + 8 * (int64_t)k);
         else fprintf(out, "rc_stack(%u)", k);
+    }
+    // The arguments after the callee's named ones (rest_passed).
+    size_t passed = rest_passed(c, c->bi, fs);
+    for (size_t at = 0; passed && at < c->stack->passing; ++at) {
+        uint32_t o = c->stack->order[at];
+        if (!rc_stack_bit(fs->rest, o)) continue;
+        const Slot *s = slot_at(c, o);
+        fputs(n++ ? ", " : "", out);
+        var_number(c, s, end_of(c, s));
+        passed--;
     }
     fputs(typed ? "));" : ");", out);
     if (tail && !returns) {
@@ -2766,7 +2811,15 @@ static void used_by(uint8_t *used, IrValue v, uint32_t k) {
     if (v != IR_NONE && v < k) used[v] = 1;
 }
 
-static void reading_handed(const Ctx *c, const RcLeave *leave, uint8_t *live) {
+// `bi`: the block that ends so, or UINT32_MAX for a leave that is no call of a function known.
+static void reading_handed(const Ctx *c, const RcLeave *leave, uint32_t bi, uint8_t *live) {
+    const RcFuncStack *to = leave->callee != RC_NO_FUNC ? &c->stack->funcs[leave->callee] : NULL;
+    size_t passed = to && bi != UINT32_MAX ? rest_passed(c, bi, to) : 0;
+    for (size_t at = 0; passed && at < c->stack->passing; ++at) { // the callee's arguments after its named ones
+        if (!rc_stack_bit(to->rest, c->stack->order[at])) continue;
+        live[slot_at(c, c->stack->order[at]) - c->slots] = 1;
+        passed--;
+    }
     for (size_t q = 0; q < c->nslots; ++q) {
         const Slot *s = &c->slots[q];
         if (!s->local || s->flag) continue;
@@ -2847,7 +2900,7 @@ static void reading_block(Ctx *c, size_t i, uint8_t *live, uint8_t *used, uint8_
                     inside = 1;
                     for (size_t x = 0; x < c->nslots + 64; ++x) live[x] |= c->reading_in[f->edges[e].to * (c->nslots + 64) + x];
                 }
-            if (!inside) reading_handed(c, &(RcLeave){.callee = RC_NO_FUNC, .unknown = 1}, live);
+            if (!inside) reading_handed(c, &(RcLeave){.callee = RC_NO_FUNC, .unknown = 1}, UINT32_MAX, live);
             used_by(used, op->a, k), used_by(used, op->b, k), used_by(used, op->c, k);
             break;
         }
@@ -2876,7 +2929,7 @@ static int reading_live(const Ctx *c0, unsigned nheld, uint8_t *unread, uint8_t 
     for (size_t i = 0; i < f->nblocks; ++i) { // what each block's end hands over
         RcLeave leave;
         if (!rc_stack_leave(c.stack, c.fi, i, &site, &leave)) continue;
-        reading_handed(&c, &leave, handed + i * n);
+        reading_handed(&c, &leave, (uint32_t)i, handed + i * n);
         const RcFuncStack *callee = leave.callee != RC_NO_FUNC ? &c.stack->funcs[leave.callee] : NULL;
         int64_t starts;
         c.bi = (uint32_t)i;
@@ -2913,13 +2966,15 @@ static int reading_live(const Ctx *c0, unsigned nheld, uint8_t *unread, uint8_t 
 // as the function was entered with it says so), and the saved registers kept off the stack.
 static void reading_head(const Ctx *c, unsigned nheld) {
     FILE *out = c->out;
-    signature(out, c->stack, c->types, c->records, c->fi);
+    char last[64];
+    signature(out, c->stack, c->types, c->records, c->fi, last);
     fputs(" {\n", out);
     if (c->plan) fputs("    unsigned fl = 0;\n    uint64_t fl0 = 0, fl1 = 0;\n", out);
     // A variable read before the C assigns it starts as the register was at entry (reading_live).
     for (size_t i = 0; i < c->nslots; ++i) {
         const Slot *s = &c->slots[i];
         if (!s->local || hidden(c, s)) continue;
+        if (rc_stack_rest(c->stack, c->fi, s->offset)) continue; // one of the arguments after the named ones: below
         if ((s->bytes == 8 || s->v128) && rc_stack_bit(c->own->takes, s->offset)) { // a parameter
             if (param_narrowed(c->stack, c->types, c->fi, s->offset)) fprintf(out, "    uint64_t %s = a_%s;\n", s->name, register_name(c, s->offset));
             continue;
@@ -2931,6 +2986,31 @@ static void reading_head(const Ctx *c, unsigned nheld) {
             else fprintf(out, " = rc_load(st + %" PRIu32 ", %" PRIu32 ")", s->offset, s->bytes);
         }
         fputs(";\n", out);
+    }
+    // The arguments after the named ones, in the order they are passed: the function keeps them
+    // all, however many the call wrote.
+    if (c->own->rest) {
+        size_t n = 0, read = 0;
+        for (size_t at = 0; at < c->stack->passing; ++at) {
+            const Slot *s = rc_stack_bit(c->own->rest, c->stack->order[at]) ? slot_at(c, c->stack->order[at]) : NULL;
+            if (s && s->local && (!c->named || c->named[s - c->slots]) && (!c->entry_read || c->entry_read[s - c->slots])) read = n + 1;
+            n += rc_stack_bit(c->own->rest, c->stack->order[at]);
+        }
+        if (read) fprintf(out, "    va_list rest;\n    va_start(rest, %s);\n", last);
+        n = 0;
+        for (size_t at = 0; at < c->stack->passing; ++at) {
+            uint32_t o = c->stack->order[at];
+            if (!rc_stack_bit(c->own->rest, o)) continue;
+            const Slot *s = slot_at(c, o);
+            int named = s && s->local && (!c->named || c->named[s - c->slots]);
+            if (named && n < read && (!c->entry_read || c->entry_read[s - c->slots])) fprintf(out, "    uint64_t %s = va_arg(rest, uint64_t);\n", s->name);
+            else {
+                if (n < read) fputs("    (void)va_arg(rest, uint64_t);\n", out);
+                if (named) fprintf(out, "    uint64_t %s;\n", s->name);
+            }
+            n++;
+        }
+        if (read) fputs("    va_end(rest);\n", out);
     }
     uint32_t unnamed = unnamed_result(c);
     if (unnamed != UINT32_MAX) {

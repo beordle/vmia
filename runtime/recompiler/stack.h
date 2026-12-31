@@ -70,6 +70,14 @@ typedef struct RcFuncStack {
     // All of these are in `takes`. `by_run` are those the code alone had not put there when the
     // run's word did.
     uint64_t *seen, *by_run;
+    // A function with a variable number of arguments, as its code shows it: it stores registers
+    // as it was entered with them (`saved`) in cells of its frame it never loads itself, and it
+    // stores the address of where its caller's words on the stack are (`above`): the two halves of
+    // what such a function keeps to walk its arguments by. `rest` (NULL: it is none) are those of
+    // the registers arguments are passed in, when the function has a parameter that is none of
+    // them: the arguments after its named ones, as many of them as a call wrote. They stay in `maybe`; one a run saw used is in `takes` as well.
+    uint64_t *saved, *rest;
+    uint8_t above;
     // By block, for a function that makes system calls (else NULL): 1 + how many arguments the
     // system call that ends the block reads (RcSource.syscall_arguments), 0 where that is not said.
     uint8_t *syscalls;
@@ -141,6 +149,9 @@ void rc_stack_wants_by(const RcStack *s, size_t fi, uint64_t *bits, RcHandBits *
 // Whether what the slot held before definition d (RC_DEF_AFTER) is what it holds after: the
 // helper writes no state, the callee keeps the register.
 int rc_stack_carried(const RcStack *s, size_t fi, const RcDef *d);
+// Whether function fi has a variable number of arguments and the register at `offset` is one of
+// those that hold the ones after its named parameters (RcFuncStack.rest).
+static inline int rc_stack_rest(const RcStack *s, size_t fi, uint32_t offset) { return s->funcs[fi].rest && rc_stack_bit(s->funcs[fi].rest, offset); }
 
 // As text, a function a line: what it returns with, keeps, takes and gives.
 void rc_stack_print(const RcStack *s, FILE *out);

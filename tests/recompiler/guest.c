@@ -250,6 +250,17 @@ NI void print(u32 k, u32 v) {
     sys3(1, 1, (long)b, n);
 }
 
+// A function with a variable number of arguments: called with one, three and six after the
+// named one, the last of them on the stack.
+NI u32 several(u32 n, ...) {
+    __builtin_va_list rest;
+    u32 h = n;
+    __builtin_va_start(rest, n);
+    for (u32 i = 0; i < n; i++) h = h * 31 + __builtin_va_arg(rest, u32);
+    __builtin_va_end(rest);
+    return h;
+}
+
 // A system call that writes where the function's own frame is: the system's name (uname).
 NI u32 named(u32 k) {
     char name[390];
@@ -263,6 +274,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
     for (u32 k = 0; k < ROUNDS; k++) {
         s = k < ROUNDS / 2 ? round_(buf, 65536, s) : round_(small, 2100 + k % 8 * 9, s);
         if (named(k) != k + 'L' * 3u + 'x') s++;
+        s += several(1, k) + several(3, s, k, s >> 3) + several(6, k, s, k + 1, s + 1, k + 2, s + 2);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);

@@ -4,6 +4,8 @@
 // What the reading form of the recompiler's C (emit_c.h, RcEmitC.reading) is written against: the
 // guest's memory at its own addresses, and by name what the function does not hold in C yet.
 
+#include <stdarg.h>
+
 #include "recompiler/emitted.h"
 
 // A register the program uses as an address (types.h): the guest's own address, 64 bits.

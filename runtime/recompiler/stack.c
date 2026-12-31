@@ -21,6 +21,8 @@ void rc_stack_destroy(RcStack *s) {
         free(s->funcs[i].maybe);
         free(s->funcs[i].seen);
         free(s->funcs[i].by_run);
+        free(s->funcs[i].saved);
+        free(s->funcs[i].rest);
         free(s->funcs[i].syscalls);
     }
     free(s->funcs);
@@ -631,6 +633,8 @@ static int uses(RcStack *s, size_t fi) {
     // Where the function loads from its frame (each access taken as 8 bytes wide at most).
     size_t nloaded = 0, loaded_cap = 0;
     int64_t *loaded_at = NULL;
+    st->above = 0; // found anew each time: what the stack pointer is known to be only grows
+    memset(st->saved, 0, s->words * sizeof *st->saved);
     for (size_t i = 0; i < f->nblocks; ++i)
         for (uint32_t k = 0; k < f->blocks[i]->nops; ++k) {
             const IrOp *op = &f->blocks[i]->ops[k];
@@ -660,6 +664,9 @@ static int uses(RcStack *s, size_t fi) {
             for (int n = 0; n < 3; ++n) {
                 if (operands[n] == IR_NONE) continue;
                 RcSp x = st->of[ssa->base[i] + operands[n]];
+                // The address of the caller's words on the stack, stored: half of what a function
+                // with a variable number of arguments keeps (stack.h).
+                if (op->op == IR_STORE && n == 1 && x.kind == RC_SP_PLUS && x.base == sp && x.plus >= 0) st->above = 1;
                 if (x.kind != RC_SP_PLUS || x.base == sp || bit(s->ambient, x.base)) continue;
                 if (!rc_bits_wants(&fv->slots, b, op, n, bits[v])) continue;                      // nobody wants those bits
                 if (op->op == IR_PUT && rc_slots_of(&fv->slots, op)) continue;                    // a copy
@@ -674,6 +681,7 @@ static int uses(RcStack *s, size_t fi) {
                     int loaded = 0;
                     for (size_t q = 0; q < nloaded && !loaded; ++q) loaded = loaded_at[q] < at.plus + 8 && loaded_at[q] + 8 > at.plus;
                     if (!loaded || !whole || !bit(st->keeps, x.base)) changed |= add(st->maybe, x.base);
+                    if (!loaded && x.plus == 0) add(st->saved, x.base);
                     continue;
                 }
                 changed |= add(st->takes, x.base);
@@ -929,6 +937,10 @@ void rc_stack_print(const RcStack *s, FILE *out) {
             fputs("; may use", out);
             names(p->guest, st->maybe, s->words, out);
         }
+        if (st->rest) {
+            fputs("; a variable number of arguments, in", out);
+            names(p->guest, st->rest, s->words, out);
+        }
         fputs("; keeps", out);
         uint64_t kept[8] = {0}; // of the registers some function of the program does not keep
         for (size_t w = 0; w < s->words && w < 8; ++w) {
@@ -1001,6 +1013,7 @@ int rc_stack_build(RcStack *s, const RcValues *v, const RcSource *run) {
         st->maybe = calloc(s->words, sizeof *st->maybe);
         st->seen = calloc(s->words, sizeof *st->seen);
         st->by_run = calloc(s->words, sizeof *st->by_run);
+        st->saved = calloc(s->words, sizeof *st->saved);
         st->probed = s->run ? (uint32_t)s->run->depends(s->run->ctx, f->entry, 0, RC_ON_CALLS) : 0;
         for (size_t b = 0; s->syscall_wants && b < nblocks; ++b) {
             int n = f->blocks[b]->term.kind == IR_TERM_SYSCALL ? run->syscall_arguments(run->ctx, f->blocks[b]->pc) : -1;
@@ -1008,7 +1021,7 @@ int rc_stack_build(RcStack *s, const RcValues *v, const RcSource *run) {
             if (!st->syscalls && !(st->syscalls = calloc(nblocks, 1))) return rc_stack_destroy(s), -1;
             st->syscalls[b] = (uint8_t)(1 + (n < g->syscall_argument_count ? n : g->syscall_argument_count));
         }
-        if (!st->of || !st->in || !st->end || !st->pre || !st->keeps || !st->takes || !st->gives || !st->through || !st->maybe || !st->seen || !st->by_run) return rc_stack_destroy(s), -1;
+        if (!st->of || !st->in || !st->end || !st->pre || !st->keeps || !st->takes || !st->gives || !st->through || !st->maybe || !st->seen || !st->by_run || !st->saved) return rc_stack_destroy(s), -1;
         // Each slot's writer where a block ends, before what its terminator does.
         for (size_t b = 0; b < nblocks; ++b) {
             RcValue *cur = st->pre + b * nslots;
@@ -1087,5 +1100,18 @@ int rc_stack_build(RcStack *s, const RcValues *v, const RcSource *run) {
     for (size_t k = 0, n = s->passing; k < s->norder; ++k)
         if (!taken[k]) s->order[n++] = (uint32_t)(8 * k);
     free(taken);
+    // The functions with a variable number of arguments (stack.h).
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        RcFuncStack *st = &s->funcs[i];
+        size_t n = 0, named = 0;
+        for (size_t at = 0; at < s->passing; ++at) {
+            if (bit(st->saved, s->order[at])) n++;
+            else named += bit(st->takes, s->order[at]);
+        }
+        if (!st->above || !n || !named) continue;
+        if (!(st->rest = calloc(s->words, sizeof *st->rest))) return rc_stack_destroy(s), -1;
+        for (size_t at = 0; at < s->passing; ++at)
+            if (bit(st->saved, s->order[at])) add(st->rest, s->order[at]);
+    }
     return 0;
 }
