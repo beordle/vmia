@@ -390,6 +390,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             cmd.add(mtlDir.getAbsolutePath() + ":/System/Library/PrivateFrameworks/MTLSimDriver.framework:immutable");
         }
         if (!useRestore) {
+            ensureSimulatorCapabilities(rootfs);
             String[] envs = new String[] {
                 "DYLD_ROOT_PATH=/",
                 "DYLD_SHARED_CACHE_DIR=/ios-cache/",
@@ -399,6 +400,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 "SIMULATOR_SHARED_RESOURCES_DIRECTORY=/var/mobile",
                 "IPHONE_SHARED_RESOURCES_DIRECTORY=/var/mobile",
                 "SIMULATOR_LOG_ROOT=/var/mobile/Library/Logs",
+                "SIMULATOR_CAPABILITIES=/VMIA/capabilities.plist",
                 "SIMULATOR_MODEL_IDENTIFIER=iPhone17,1",
                 "SIMULATOR_UDID=00000000-0000-4000-8000-000000000001",
                 "XPC_SIMULATOR_LAUNCHD_NAME=com.apple.CoreSimulator.SimDevice.00000000-0000-4000-8000-000000000001",
@@ -1004,6 +1006,101 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
+    }
+
+    private static void ensureSimulatorCapabilities(File rootfs) {
+        try {
+            File vmiaDir = new File(rootfs, "VMIA");
+            if (!vmiaDir.exists()) vmiaDir.mkdirs();
+            File caps = new File(vmiaDir, "capabilities.plist");
+            if (!caps.exists()) {
+                String xml =
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+                    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" +
+                    "<plist version=\"1.0\">\n" +
+                    "<dict>\n" +
+                    "\t<key>capabilities</key>\n" +
+                    "\t<dict>\n" +
+                    "\t\t<key>ASTC</key><true/>\n" +
+                    "\t\t<key>ArtworkTraits</key>\n" +
+                    "\t\t<dict>\n" +
+                    "\t\t\t<key>ArtworkDeviceIdiom</key><string>phone</string>\n" +
+                    "\t\t\t<key>ArtworkDeviceProductDescription</key><string>iPhone 16</string>\n" +
+                    "\t\t\t<key>ArtworkDeviceScaleFactor</key><integer>3</integer>\n" +
+                    "\t\t\t<key>ArtworkDeviceSubType</key><integer>2556</integer>\n" +
+                    "\t\t\t<key>ArtworkDisplayGamut</key><string>P3</string>\n" +
+                    "\t\t\t<key>ArtworkDynamicDisplayMode</key><string>0</string>\n" +
+                    "\t\t\t<key>CompatibleDeviceFallback</key><string>iPhone16,1</string>\n" +
+                    "\t\t\t<key>DevicePerformanceMemoryClass</key><integer>8</integer>\n" +
+                    "\t\t\t<key>GraphicsFeatureSetClass</key><string>APPLE9</string>\n" +
+                    "\t\t\t<key>GraphicsFeatureSetFallbacks</key><string>APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0</string>\n" +
+                    "\t\t</dict>\n" +
+                    "\t\t<key>DeviceCornerRadius</key><integer>55</integer>\n" +
+                    "\t\t<key>DeviceSupportsDynamicIsland</key><true/>\n" +
+                    "\t\t<key>GPSCapability</key><true/>\n" +
+                    "\t\t<key>HasThinBezel</key><true/>\n" +
+                    "\t\t<key>HomeButtonType</key><integer>2</integer>\n" +
+                    "\t\t<key>IsLargeFormatPhone</key><true/>\n" +
+                    "\t\t<key>MainScreenClass</key><integer>18</integer>\n" +
+                    "\t\t<key>ScreenDimensionsCapability</key>\n" +
+                    "\t\t<dict>\n" +
+                    "\t\t\t<key>main-screen-class</key><integer>30</integer>\n" +
+                    "\t\t\t<key>main-screen-height</key><integer>2556</integer>\n" +
+                    "\t\t\t<key>main-screen-orientation</key><integer>0</integer>\n" +
+                    "\t\t\t<key>main-screen-pitch</key><integer>460</integer>\n" +
+                    "\t\t\t<key>main-screen-scale</key><integer>3</integer>\n" +
+                    "\t\t\t<key>main-screen-width</key><integer>1179</integer>\n" +
+                    "\t\t</dict>\n" +
+                    "\t\t<key>arm64</key><true/>\n" +
+                    "\t\t<key>cellular-data</key><true/>\n" +
+                    "\t\t<key>contains-cellular-radio</key><true/>\n" +
+                    "\t\t<key>device-name</key><string>iPhone Simulator</string>\n" +
+                    "\t\t<key>displayGamut</key><string>P3</string>\n" +
+                    "\t\t<key>gas-gauge-battery</key><true/>\n" +
+                    "\t\t<key>graphicsFeatureSetClass</key><string>APPLE9</string>\n" +
+                    "\t\t<key>graphicsFeatureSetFallbacks</key><string>APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0</string>\n" +
+                    "\t\t<key>hardware-keyboard</key><true/>\n" +
+                    "\t\t<key>hidpi</key><true/>\n" +
+                    "\t\t<key>homescreen-wallpaper</key><true/>\n" +
+                    "\t\t<key>idiom</key><string>phone</string>\n" +
+                    "\t\t<key>ipad</key><false/>\n" +
+                    "\t\t<key>location-services</key><true/>\n" +
+                    "\t\t<key>marketing-name</key><string>iPhone 16</string>\n" +
+                    "\t\t<key>memoryClass</key><integer>8</integer>\n" +
+                    "\t\t<key>metal</key><true/>\n" +
+                    "\t\t<key>modelIdentifier</key><string>iPhone17,1</string>\n" +
+                    "\t\t<key>multitasking</key><true/>\n" +
+                    "\t\t<key>opengles-1</key><true/>\n" +
+                    "\t\t<key>opengles-2</key><true/>\n" +
+                    "\t\t<key>pearl-id</key><true/>\n" +
+                    "\t\t<key>subtype</key><integer>2556</integer>\n" +
+                    "\t\t<key>touch-id</key><false/>\n" +
+                    "\t\t<key>wifi</key><true/>\n" +
+                    "\t</dict>\n" +
+                    "</dict>\n" +
+                    "</plist>\n";
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(caps)) {
+                    fos.write(xml.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+            }
+            File bootstrap = new File(rootfs, "bootstrap-ui.plist");
+            if (bootstrap.exists()) {
+                byte[] data = new byte[(int) bootstrap.length()];
+                try (java.io.FileInputStream fis = new java.io.FileInputStream(bootstrap)) {
+                    int off = 0, r;
+                    while (off < data.length && (r = fis.read(data, off, data.length - off)) > 0) off += r;
+                }
+                String content = new String(data, java.nio.charset.StandardCharsets.UTF_8);
+                if (!content.contains("SIMULATOR_CAPABILITIES") && content.contains("<key>SIMULATOR_DEVICE_NAME</key>")) {
+                    String updated = content.replace(
+                        "<key>SIMULATOR_DEVICE_NAME</key>",
+                        "<key>SIMULATOR_CAPABILITIES</key>\n\t\t\t<string>/VMIA/capabilities.plist</string>\n\t\t\t<key>SIMULATOR_DEVICE_NAME</key>");
+                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(bootstrap)) {
+                        fos.write(updated.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
     }
 
     @Override
