@@ -304,6 +304,7 @@ static int fill(const CloudfsRemote *remote, int root, const char **names, Cloud
 }
 
 static int restore_attributes(int root, const char *path, const CloudfsFile *file) {
+    if (!file->attribute_bytes) return 0; // and there is no array
     char name[PATH_MAX + 48];
     snprintf(name, sizeof(name), "/proc/self/fd/%d/%s", root, path);
     const unsigned char *at = file->attributes, *end = at + file->attribute_bytes;
