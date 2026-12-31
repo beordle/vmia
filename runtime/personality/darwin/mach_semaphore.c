@@ -83,10 +83,10 @@ shared_retry:
             kernel_darwin_wait_unlock(kernel_current, darwin);
             int status = kernel_blocker_wait_interruptible(&wait.blocker, slice);
             kernel_darwin_wait_lock(kernel_current, darwin);
-            if (wait.result < 0) {
+            if (wait.result == -1) {
                 DarwinSemaphoreWait **entry = &port->waiters;
-                while (*entry != &wait) entry = &(*entry)->next;
-                *entry = wait.next;
+                while (*entry && *entry != &wait) entry = &(*entry)->next;
+                if (*entry) *entry = wait.next;
                 kernel_blocker_destroy(&wait.blocker);
                 if (status != -LINUX_ETIMEDOUT) {
                     return (kernel_current && atomic_load_explicit(&kernel_current->process->freezing, memory_order_acquire))
@@ -113,10 +113,10 @@ shared_retry:
     kernel_darwin_wait_unlock(kernel_current, darwin);
     int status = kernel_blocker_wait_interruptible(&wait.blocker, deadline);
     kernel_darwin_wait_lock(kernel_current, darwin);
-    if (wait.result < 0) {
+    if (wait.result == -1) {
         DarwinSemaphoreWait **entry = &port->waiters;
-        while (*entry != &wait) entry = &(*entry)->next;
-        *entry = wait.next;
+        while (*entry && *entry != &wait) entry = &(*entry)->next;
+        if (*entry) *entry = wait.next;
         wait.result = status == -LINUX_ETIMEDOUT ? DARWIN_KERN_OPERATION_TIMED_OUT
                     : (kernel_current && atomic_load_explicit(&kernel_current->process->freezing, memory_order_acquire))
                           ? -LINUX_ERESTARTNOINTR
