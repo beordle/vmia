@@ -116,6 +116,7 @@
 #include "../host/linux/process_table.h"
 #include "../host/linux/program.h"
 #include "../host/linux/signals.h"
+#include "../host/linux/spawn_limit.h"
 #include "../host/linux/zygote.h"
 #include "../abi/guest_abi.h"
 #include "personality/darwin/cfprefsd.h"
@@ -1637,7 +1638,11 @@ static int64_t start_thread(WorkerThread *child) {
     else {
         pthread_attr_setstacksize(&attributes, HOST_THREAD_STACK_BYTES);
         pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-        if (pthread_create(&host, &attributes, thread_main, &start)) error = -LINUX_EAGAIN;
+        int refused = pthread_create(&host, &attributes, thread_main, &start);
+        if (refused) {
+            linux_spawn_limit_report(refused);
+            error = -LINUX_EAGAIN;
+        }
         pthread_attr_destroy(&attributes);
     }
     if (error) {
