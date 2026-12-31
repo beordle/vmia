@@ -155,7 +155,9 @@ int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
         uint64_t addr = 0, sz = 0;
         memcpy(&addr, req + 32, 8);
         memcpy(&sz, req + 40, 8);
-        uint32_t rc = darwin_mach_unmap(task, addr, sz) < 0 ? DARWIN_KERN_INVALID_ARGUMENT : 0;
+        uint64_t prefix = addr & (memory->page_size - 1);
+        uint32_t rc = (sz > UINT64_MAX - prefix || darwin_mach_unmap(task, addr - prefix, sz + prefix) < 0)
+                          ? DARWIN_KERN_INVALID_ARGUMENT : 0;
         if (capacity < sizeof(DarwinMachStatusReply)) return MACH_RECEIVE_TOO_LARGE;
         DarwinMachStatusReply r = {.header = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
                                               .local_port = local, .id = 4901}, .ndr = {[4] = 1}, .result = rc, .trailer_size = 8};

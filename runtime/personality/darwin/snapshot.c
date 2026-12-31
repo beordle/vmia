@@ -948,11 +948,15 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, SnapshotReade
         if (in->error || !size ||
             (kind != KERNEL_OBJECT_BACKED_MEMORY && kind != KERNEL_OBJECT_BACKED_SURFACE))
             return FAIL(restore, -LINUX_EINVAL, "damaged Darwin shared backing record");
+        uint64_t alloc_size = (kind == KERNEL_OBJECT_BACKED_MEMORY)
+                                  ? (size & ((UINT64_C(1) << 48) - UINT64_C(2)))
+                                  : size;
+        if (!alloc_size) return FAIL(restore, -LINUX_EINVAL, "damaged Darwin shared backing size");
         int64_t handle = -1;
-        if (host_memory_create(size, &handle))
+        if (host_memory_create(alloc_size, &handle))
             return FAIL(restore, -LINUX_ENOMEM, "cannot allocate Darwin shared backing");
-        unsigned char *view = host_memory_map(handle, size);
-        int error = view ? host_memory_grow(handle, view, 0, size) : -LINUX_ENOMEM;
+        unsigned char *view = host_memory_map(handle, alloc_size);
+        int error = view ? host_memory_grow(handle, view, 0, alloc_size) : -LINUX_ENOMEM;
         while (!error) {
             uint64_t offset = snapshot_get_u64(in);
             uint32_t raw_len = snapshot_get_u32(in);
@@ -960,7 +964,7 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, SnapshotReade
             if (!raw_len) break;
             uint32_t stored_len = snapshot_get_u32(in);
             uint8_t codec = snapshot_get_u8(in);
-            if (in->error || offset > size || raw_len > size - offset || !stored_len) {
+            if (in->error || offset > alloc_size || raw_len > alloc_size - offset || !stored_len) {
                 error = -LINUX_EINVAL;
                 break;
             }
@@ -982,7 +986,7 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, SnapshotReade
                 error = -LINUX_ENOTSUP;
             }
         }
-        if (view) host_memory_unmap(view, size);
+        if (view) host_memory_unmap(view, alloc_size);
         KernelObjectKey source_obj = {0};
         KernelObjectId new_id = {0};
         if (!error) error = kernel_instance_register_backing(inst, kind, handle, size, &source_obj, &new_id);
