@@ -1030,7 +1030,8 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.kind = AIR_BIND_BUFFER; desc.addr_space = 1u; has_kind = 1;
         } else if (slen == 11 && memcmp(s, "air.sampler", 11) == 0) {
             desc.kind = AIR_BIND_SAMPLER; has_kind = 1;
-        } else if (slen == 16 && memcmp(s, "air.vertex_input", 16) == 0) {
+        } else if ((slen == 16 && memcmp(s, "air.vertex_input", 16) == 0) ||
+                   (slen == 12 && memcmp(s, "air.stage_in", 12) == 0)) {
             desc.kind = AIR_BIND_VERTEX_INPUT; has_kind = 1;
         } else if (slen == 17 && memcmp(s, "air.vertex_output", 17) == 0) {
             desc.kind = AIR_BIND_VERTEX_OUTPUT; has_kind = 1;
@@ -1040,6 +1041,8 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.is_flat = 1;
         } else if (slen == 18 && memcmp(s, "air.no_perspective", 18) == 0) {
             desc.is_noperspective = 1;
+        } else if (slen == 21 && memcmp(s, "air.barycentric_coord", 21) == 0) {
+            desc.kind = AIR_BIND_BARYCENTRIC_COORD; has_kind = 1;
         } else if (slen == 17 && memcmp(s, "air.arg_type_name", 17) == 0 && i + 1 < n) {
             unsigned tlen = 0;
             const char *tn = ops[i + 1] ? g_llvm.md_string(ops[i + 1], &tlen) : NULL;

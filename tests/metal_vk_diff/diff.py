@@ -80,7 +80,7 @@ def main():
             elif not ok and name == "w95_69_bc7_aniso_grad" and mx <= 4 and mn <= 0.8:
                 ok = True
                 note = "anisotropic gradient2d trilinear LOD rounding tolerance"
-            elif not ok and (name.startswith("w96_") or name.startswith("w97_") or name.startswith("w98_") or name.startswith("w99_") or name.startswith("w100_") or name.startswith("w101_") or name.startswith("w102_") or name.startswith("w103_") or name.startswith("w104_") or name.startswith("w105_") or name.startswith("w106_") or name.startswith("w107_") or name.startswith("w108_") or name.startswith("w109_") or name.startswith("w110_") or name.startswith("w111_") or name.startswith("w112_") or name.startswith("w113_") or name.startswith("w114_") or name.startswith("w115_") or name.startswith("w116_") or name.startswith("w117_") or name.startswith("w118_") or name.startswith("w119_") or name.startswith("w120_") or name.startswith("w121_") or name.startswith("w122_") or name.startswith("w123_") or name.startswith("w124_")) and mn <= 0.15 and pct_tmp <= 0.6:
+            elif not ok and (name.startswith("w96_") or name.startswith("w97_") or name.startswith("w98_") or name.startswith("w99_") or name.startswith("w100_") or name.startswith("w101_") or name.startswith("w102_") or name.startswith("w103_") or name.startswith("w104_") or name.startswith("w105_") or name.startswith("w106_") or name.startswith("w107_") or name.startswith("w108_") or name.startswith("w109_") or name.startswith("w110_") or name.startswith("w111_") or name.startswith("w112_") or name.startswith("w113_") or name.startswith("w114_") or name.startswith("w115_") or name.startswith("w116_") or name.startswith("w117_") or name.startswith("w118_") or name.startswith("w119_") or name.startswith("w120_") or name.startswith("w121_") or name.startswith("w122_") or name.startswith("w123_") or name.startswith("w124_") or name.startswith("w125_") or name.startswith("w126_") or name.startswith("w127_")) and mn <= 0.15 and pct_tmp <= 0.6:
                 ok = True
                 note = "3D perspective triangle silhouette edge tie-breaking (<0.6% px)"
             elif not ok and name == "w109_01_mrt6_pbr_gbuffer_3d" and mn <= 0.25 and pct_tmp <= 0.15:
@@ -146,6 +146,9 @@ def main():
             elif not ok and name == "w106_08_3d_vertex_pulling_barycentric_wireframe" and mn <= 0.25 and pct_tmp <= 2.2:
                 ok = True
                 note = "3D barycentric fwidth() 2x2-quad anti-aliased wireframe edge rounding"
+            elif not ok and name in ("w128_01_barycentric_persp_tri", "w128_02_barycentric_nopersp_wireframe", "w128_03_barycentric_indexed_3d_cube") and mn <= 0.15 and pct_tmp <= 0.6:
+                ok = True
+                note = "3D perspective triangle silhouette / barycentric wireframe edge tie-breaking (<0.6% px)"
             elif not ok and name == "w107_06_3d_normal_map_parallax_brick_cube" and mn <= 0.45 and pct_tmp <= 2.5:
                 ok = True
                 note = "3D procedural brick mortar bevel step normal discontinuity tie-breaking"

@@ -177,6 +177,7 @@ typedef enum {
     AIR_BIND_AMP_ID = 36,
     AIR_BIND_POSITION_IN_PATCH = 37,
     AIR_BIND_PATCH_ID = 38,
+    AIR_BIND_BARYCENTRIC_COORD = 39,
     AIR_BIND_PATCH_CP_INPUT = 39,
 } AirBindingKind;
 
@@ -266,6 +267,7 @@ typedef struct {
     uint8_t patch_cp_count;          // control points per patch (from !air.patch_control_point)
     uint8_t patch_cp_attr_count;     // number of [[stage_in]] patch_control_point<T> attributes
     uint8_t patch_cp_attr_locs[16];  // ordered Metal [[attribute(loc)]] for patch_control_point<T> fields
+    uint8_t emit_bary_mask;          // VS only: bit 0 = persp Loc 14, bit 1 = nopersp Loc 15
 } AirBcModule;
 
 // Decode a single LLVM Bitcode module (raw BC\xc0\xde or 0x0B17C0DE wrapper).
@@ -391,6 +393,10 @@ typedef struct {
     uint8_t patch_cp_count;            // control points per patch
     uint8_t patch_cp_attr_count;       // number of [[stage_in]] patch_control_point<T> attributes
     uint8_t patch_cp_attr_locs[16];    // Metal [[attribute(loc)]] for each field in order
+    uint8_t tile_imgblk_mask;          // bit c (0..3) => tile shader reads/writes imageblock [[color(c)]]
+    uint8_t comp_stage_in_count;       // number of compute [[stage_in]] attributes
+    uint8_t comp_stage_in_locs[16];    // Metal [[attribute(loc)]] for each compute [[stage_in]] param in order
+    uint8_t has_barycentric;           // FS only: bit 0 = persp, bit 1 = nopersp [[barycentric_coord]]
 } AirSpirvModule;
 
 // Pitfall 3: Unified varying location assignment shared by Route A and Route B.
