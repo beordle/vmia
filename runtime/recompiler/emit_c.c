@@ -95,6 +95,7 @@ typedef struct Ctx {
     // The reading form: by value, what is not written because nobody reads it; by slot, whether the
     // variable is read before the function assigns it.
     const uint8_t *unread, *entry_read;
+    uint8_t *named; // the reading form: by slot, then by held cell: the text names the variable the function starts with (a register as entered, a saved copy)
     // The reading form: a register's variables (webs_build). web[] of a writer: 0 the one the register is
     // entered with, else the variable; of each variable its structure or UINT32_MAX, its number in the
     // text (0: not named yet) and its slot; of each slot how many are numbered.
@@ -102,6 +103,7 @@ typedef struct Ctx {
     uint8_t *web_entered; // of each variable: it is the one the function is entered with
     uint8_t *web_copy;    // of each writer: 1 it only gives its variable another's one value, and is not written; 2 see value_put
     RcValue *names_before; // with names: rc_ssa_before
+    const uint32_t *last_user; // with names: of each operation of the block, the last statement one of its users is written in (fold)
     const uint32_t *names; // RC_LEVEL_NAMES, the code that runs: of each writer, the variable the reading form has for it (as `web` there)
     uint32_t *value_put;  // of each operation: 1 + the writer whose variable its value is declared as, where it is declared
     const uint8_t *reading_in; // while that is worked out: [block][slot] read from the block's start on
@@ -511,7 +513,7 @@ static int webs_build(Ctx *c) {
                 if (from->op != IR_GET && from->op != IR_CONST && is_int((IrType)from->ty)) { // a value computed here: declared a number of 64 bits, as the variable is
                     uint32_t *put = &c->value_put[ssa->base[i] + a];
                     if (!*put) *put = ssa->base[i] + k + 1, c->web_copy[ssa->base[i] + k] = 2;
-                    else if (c->web[*put - 1] != x && c->web_layout[c->web[*put - 1]] == c->web_layout[x]) alias[x] = c->web[*put - 1], c->web_copy[ssa->base[i] + k] = 1;
+                    else if (c->web_copy[*put - 1] == 2 && c->web[*put - 1] != x && c->web_layout[c->web[*put - 1]] == c->web_layout[x]) alias[x] = c->web[*put - 1], c->web_copy[ssa->base[i] + k] = 1;
                     continue;
                 }
                 const Slot *s = from->op == IR_GET ? slot_local(c, from) : NULL;
@@ -526,6 +528,23 @@ static int webs_build(Ctx *c) {
             if (alias[w]) w = c->web[x]; // never: a variable is not a copy of itself
             c->web[x] = w;
         }
+        // A value computed here and put into a variable with other writers is given to the
+        // variable where it is computed, when nothing reads the variable's earlier value from there
+        // to the PUT and the value's readers come before the variable is written again: fold()
+        // says, which knows where each is written (3: it has not yet; 4: no).
+        for (uint32_t i = 0; i < c->f->nblocks; ++i)
+            for (uint32_t k = 0; k < c->f->blocks[i]->nops; ++k) {
+                const IrBlock *b = c->f->blocks[i];
+                IrValue a = b->ops[k].op == IR_PUT ? written_as(b, b->ops[k].a) : IR_NONE;
+                const IrOp *from = a != IR_NONE ? &b->ops[a] : NULL;
+                uint32_t x = c->web[ssa->base[i] + k];
+                if (!from || !x || (count[x] == 1 && !c->web_entered[x]) || !ssa->live[ssa->base[i] + k] || c->web_copy[ssa->base[i] + k]) continue;
+                if (from->op == IR_GET || from->op == IR_CONST || !is_int((IrType)from->ty) || c->value_put[ssa->base[i] + a]) continue;
+                // Not the variable of a register the function is entered with and does not take: one
+                // only written would then be read, as the value's name, and so be declared as entered.
+                if (c->web_entered[x] && !rc_stack_bit(c->own->takes, c->slots[c->web_slot[x]].offset)) continue;
+                c->value_put[ssa->base[i] + a] = ssa->base[i] + k + 1, c->web_copy[ssa->base[i] + k] = 3;
+            }
         free(count), free(alias);
     }
     c->nwebs = nwebs;
@@ -541,6 +560,7 @@ done:
 static void var(const Ctx *c, const Slot *s, RcValue w) {
     uint32_t web = c->web && w != RC_NO_VALUE ? c->web[w] : 0;
     fputs(web ? c->slots[c->web_slot[web]].name : s->name, c->out);
+    if (c->named && (!web || c->web_entered[web])) c->named[web ? c->web_slot[web] : (size_t)(s - c->slots)] = 1;
     if (!web || c->web_entered[web]) return;
     if (!c->web_number[web]) c->web_number[web] = ++c->web_count[c->web_slot[web]] + 1;
     fprintf(c->out, "_%" PRIu32, c->web_number[web]);
@@ -612,7 +632,7 @@ static IrValue written_as(const IrBlock *b, IrValue v) {
 // used, and not one declared an address of another structure than the variable.)
 static RcValue value_writer(const Ctx *c, IrValue v) {
     uint32_t put = c->web && c->value_put && v != IR_NONE ? c->value_put[c->values->ssa.base[c->bi] + v] : 0;
-    if (!put || (c->folded && c->folded[v]) || pointer(c, v) != c->web_layout[c->web[put - 1]]) return RC_NO_VALUE;
+    if (!put || c->web_copy[put - 1] != 2 || (c->folded && c->folded[v]) || pointer(c, v) != c->web_layout[c->web[put - 1]]) return RC_NO_VALUE;
     return put - 1;
 }
 // The name of the value of operation v, which is written as a statement.
@@ -1004,6 +1024,34 @@ static void fold(const Ctx *c, uint8_t *folded, uint32_t *uses, uint32_t *user, 
         }
         folded[k] = 1;
         root[k] = r;
+    }
+    // The values to be given to a variable with other writers where they are computed (webs_build).
+    // Operation a's value into the variable of the PUT k: the text then writes the variable at a
+    // and reads it wherever the value is read, which is the same when no read of the variable's
+    // earlier value is written after a, nothing between a and k may read or write the register
+    // otherwise (a helper), and the variable is not written again before the last statement that
+    // reads the value.
+    const uint32_t *web = c->web ? c->web : c->names;
+    for (uint32_t k = 0; web && c->web_copy && k < n; ++k) {
+        uint8_t *state = &c->web_copy[c->values->ssa.base[c->bi] + k];
+        if (*state != 3) continue;
+        const IrOp *put = &b->ops[k];
+        IrValue a = written_as(b, put->a);
+        const Slot *slot = slot_local(c, put);
+        uint32_t x = web[c->values->ssa.base[c->bi] + k];
+        int ok = slot && a != IR_NONE && a < k && live[a] && !(c->unread && c->unread[c->values->ssa.base[c->bi] + k]);
+        for (uint32_t j = 0; ok && j < n; ++j) {
+            const IrOp *o = &b->ops[j];
+            if (!live[j] || j == k) continue;
+            int state_op = o->op == IR_CALL || o->op == IR_CALL_IF || o->op == IR_LOAD_STATE || o->op == IR_STORE_STATE;
+            if (o->op == IR_GET && slot_local(c, o) == slot && j < k) { // a read of the earlier value: written at or before a
+                RcValue w = c->values->ssa.reach[c->values->ssa.base[c->bi] + j];
+                if (w != RC_NO_VALUE && web[w] == x && (folded[j] ? root[j] : j) > a) ok = 0;
+            }
+            if (j > a && j < k && (state_op || (o->op == IR_PUT && slot_local(c, o) == slot))) ok = 0;
+            if (j > k && j <= user[a] && (state_op || (o->op == IR_PUT && slot_local(c, o) == slot))) ok = 0;
+        }
+        *state = ok ? 2 : 4;
     }
 }
 
@@ -1727,6 +1775,7 @@ static void load_reading(const Ctx *c, uint32_t k) {
         fprintf(out, "local_%u", bit);
     } else if (held(c, op, &bit)) {
         fprintf(out, "saved_%u", bit);
+        if (c->named) c->named[c->nslots + bit] = 1;
     } else {
         // Where it is read as a number, or by a value declared another structure's address.
         if (field_points(c, k) != UINT32_MAX && pointer(c, k) != field_points(c, k)) fputs("(uint64_t)", out);
@@ -2041,6 +2090,17 @@ static void names_read(const Ctx *c, uint32_t k) {
     uint32_t n = name_of(c, s, s ? c->values->ssa.reach[c->values->ssa.base[c->bi] + k] : RC_NO_VALUE);
     if (n) fprintf(c->out, "    if (wv_%" PRIu32 ") rc_check(env, w_%" PRIu32 " == %s, UINT64_C(0x%" PRIx64 "));\n", n, n, s->name, c->b->pc);
 }
+// Before statement k (the block's nops: its end): a read that is written where it is used is
+// read there by the text, so the variable holds the register up to the last of those statements.
+static void names_read_late(const Ctx *c, uint32_t k) {
+    for (uint32_t j = 0; c->last_user && c->folded && j < k && j < c->b->nops; ++j) {
+        const IrOp *op = &c->b->ops[j];
+        if (op->op != IR_GET || !c->folded[j] || c->last_user[j] != k || !c->values->ssa.live[c->values->ssa.base[c->bi] + j]) continue;
+        const Slot *s = slot_local(c, op);
+        uint32_t n = name_of(c, s, s ? c->values->ssa.reach[c->values->ssa.base[c->bi] + j] : RC_NO_VALUE);
+        if (n) fprintf(c->out, "    if (wv_%" PRIu32 ") rc_check(env, w_%" PRIu32 " == %s, UINT64_C(0x%" PRIx64 "));\n", n, n, s->name, c->b->pc);
+    }
+}
 // What operation k (or, k the block's nops, what the block ends with) leaves in the registers it
 // does not keep: the reading form writes a call's result into its variable and nothing else, so
 // the result's variable (`result`: its register's offset, or UINT32_MAX for none) is given the
@@ -2064,14 +2124,44 @@ static void names_after(const Ctx *c, uint32_t k, uint32_t result) {
         fprintf(c->out, "    wv_%" PRIu32 " = 0;\n", n);
     }
 }
+// The value of operation a is one the reading form gives its variable where it is computed, and
+// this code has it a statement: the variable's number, or 0.
+static uint32_t name_at_value(const Ctx *c, uint32_t a) {
+    RcValue base = c->values->ssa.base[c->bi];
+    uint32_t put = c->value_put[base + a];
+    if (!put || c->web_copy[put - 1] != 2 || (c->folded && c->folded[a]) || c->b->ops[put - 1 - base].op != IR_PUT) return 0;
+    return name_of(c, slot_local(c, &c->b->ops[put - 1 - base]), put - 1);
+}
+// After statement k (the block's nops: its end): the reading form reads such a value as its
+// variable up to the last statement that uses it, so there the variable still holds it.
+static void names_used(const Ctx *c, uint32_t k) {
+    for (uint32_t a = 0; c->last_user && a < k && a < c->b->nops; ++a) {
+        uint32_t n = c->last_user[a] == k ? name_at_value(c, a) : 0;
+        if (!n) continue;
+        fprintf(c->out, "    if (wv_%" PRIu32 ") rc_check(env, w_%" PRIu32 " == (uint64_t)(", n, n);
+        lo(c, a);
+        fprintf(c->out, "), UINT64_C(0x%" PRIx64 "));\n", c->b->pc);
+    }
+}
 // After operation k: a PUT the reading form writes, or what a helper leaves.
 static void names_written(const Ctx *c, uint32_t k) {
     const IrOp *op = &c->b->ops[k];
+    names_used(c, k);
     if (op->op == IR_CALL || op->op == IR_CALL_IF || op->op == IR_LOAD_STATE || op->op == IR_STORE_STATE) names_after(c, k, UINT32_MAX);
     const Slot *s = op->op == IR_PUT ? slot_local(c, op) : NULL;
     RcValue w = c->values->ssa.base[c->bi] + k;
     uint32_t n = name_of(c, s, w);
-    if (n && c->web_copy[w] != 1) fprintf(c->out, "    w_%" PRIu32 " = %s; wv_%" PRIu32 " = 1;\n", n, s->name, n);
+    // A value the reading form gives its variable where it is computed: there, not at the PUT
+    // (when this code has the value a statement of its own).
+    IrValue a = op->op == IR_PUT ? written_as(c->b, op->a) : IR_NONE;
+    int at_value = n && a != IR_NONE && c->value_put[c->values->ssa.base[c->bi] + a] == w + 1 && name_at_value(c, a);
+    if (n && c->web_copy[w] != 1 && !at_value) fprintf(c->out, "    w_%" PRIu32 " = %s; wv_%" PRIu32 " = 1;\n", n, s->name, n);
+    uint32_t m = name_at_value(c, k);
+    if (m) {
+        fprintf(c->out, "    w_%" PRIu32 " = (uint64_t)(", m);
+        lo(c, k);
+        fprintf(c->out, "); wv_%" PRIu32 " = 1;\n", m);
+    }
 }
 // The variables, declared: one the function is entered with holds its register when the function
 // is entered at its entry.
@@ -2092,11 +2182,12 @@ static void names_declare(const Ctx *c) {
 static void statements(Ctx *c, uint8_t *folded, uint32_t *room) {
     FILE *out = c->out;
     uint32_t insn = UINT32_MAX;
-    if (folded) fold(c, folded, room, room + c->most + 1, room + 2 * (c->most + 1)), c->folded = folded;
+    if (folded) fold(c, folded, room, room + c->most + 1, room + 2 * (c->most + 1)), c->folded = folded, c->last_user = room + c->most + 1;
     for (uint32_t k = 0; k < c->b->nops; ++k) {
         c->at = k;
         if (c->values && !c->values->ssa.live[c->values->ssa.base[c->bi] + k]) continue; // nothing needs it
         if (c->names) names_read(c, k);
+        if (c->names && !(folded && folded[k])) names_read_late(c, k);
         if (folded && folded[k]) continue;                                               // written where it is used
         if (c->unread && c->unread[c->values->ssa.base[c->bi] + k]) continue;            // nobody reads it
         if (!c->reading && c->b->ops[k].insn != insn && c->b->ops[k].op != IR_NOP) {
@@ -2106,7 +2197,7 @@ static void statements(Ctx *c, uint8_t *folded, uint32_t *room) {
         if (!flags_deferred(c, k)) operation(c, k);
         if (c->names) names_written(c, k);
     }
-    if (c->names) names_after(c, c->b->nops, UINT32_MAX);
+    if (c->names) names_read_late(c, c->b->nops), names_used(c, c->b->nops), names_after(c, c->b->nops, UINT32_MAX);
     c->at = c->b->nops;
 }
 
@@ -2261,7 +2352,7 @@ static void cells_declare(const Ctx *c, unsigned nheld) {
     for (unsigned n = 0; n < nheld; ++n) {
         const RcCell *cell = variable(c, n);
         if (cell->kind == RC_CELL_LOCAL) fprintf(c->out, "    uint64_t local_%u = 0; // %u bytes at %" PRId64 "\n", n, (unsigned)cell->bytes, cell->at);
-        else fprintf(c->out, "    const uint64_t saved_%u = %s;\n", n, saved_name(c, cell->saved));
+        else if (!c->reading || !c->named || c->named[c->nslots + n]) fprintf(c->out, "    const uint64_t saved_%u = %s;\n", n, saved_name(c, cell->saved));
     }
 }
 
@@ -2438,6 +2529,7 @@ static void reading_head(const Ctx *c, unsigned nheld) {
             if (param_narrowed(c->stack, c->types, c->fi, s->offset)) fprintf(out, "    uint64_t %s = a_%s;\n", s->name, register_name(c, s->offset));
             continue;
         }
+        if (c->named && !c->named[i]) continue; // the text does not name it
         fprintf(out, "    %s %s", s->v128 ? "IrV128" : "uint64_t", s->name);
         if (!c->entry_read || c->entry_read[i]) {
             if (s->bytes == 8 || s->v128) fprintf(out, " = rc_entry%s(%s, %" PRIu32 ")", s->v128 ? "_vector" : "", register_name(c, s->offset), s->offset);
@@ -2643,8 +2735,8 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
         }
         if (c.reading) { // the head, then (in `body`) the text, which says which variables there are
             if (c.records && c.stack) webs_build(&c);
-            reading_head(&c, nheld);
-            if ((body_out = open_memstream(&text, &text_size)) != NULL) head_out = out, out = c.out = body_out;
+            if ((body_out = open_memstream(&text, &text_size)) != NULL) head_out = out, out = c.out = body_out, c.named = calloc(c.nslots + 64, 1);
+            else reading_head(&c, nheld);
         }
         else
         fprintf(out, "static void rc_%s_%" PRIx64 "(RcEnv *env, uint64_t pc) {\n", c.whole ? "whole" : "fn", f->entry);
@@ -2723,6 +2815,13 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
             if (head_out) {
                 if (fclose(body_out) || !text) e->failed = 1;
                 out = c.out = head_out;
+                // A saved copy the text reads is of the register as entered: so is that named.
+                for (unsigned n = 0; c.named && n < nheld; ++n)
+                    if (c.named[c.nslots + n] && variable(&c, n)->kind != RC_CELL_LOCAL)
+                        for (size_t i = 0; i < c.nslots; ++i)
+                            if (c.slots[i].name == saved_name(&c, variable(&c, n)->saved)) c.named[i] = 1;
+                reading_head(&c, nheld);
+                free(c.named), c.named = NULL;
                 webs_declare(&c);
                 if (text) fputs(text, out);
                 free(text);

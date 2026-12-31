@@ -131,6 +131,25 @@ static size_t gives(const Line *l, const char **name) {
     return n;
 }
 
+// A variable declared as the register the function was entered with, `    uint64_t r_a = rc_entry(a, 0);`
+// (or a vector's, or a narrower slot of the state): the name, and its length. Nobody reading the
+// variable, the line can go as a statement that gives a value can.
+static size_t enters(const Line *l, const char **name) {
+    const char *p = l->at, *end = l->at + l->n;
+    if (l->n > 13 && !memcmp(p, "    uint64_t ", 13)) p += 13;
+    else if (l->n > 11 && !memcmp(p, "    IrV128 ", 11)) p += 11;
+    else return 0;
+    size_t n = tracked(p, end);
+    if (!n || p[0] != 'r' || end[-1] != ';') return 0;
+    const char *q = p + n;
+    if ((end - q > 11 && !memcmp(q, " = rc_entry", 11)) || (end - q > 16 && !memcmp(q, " = rc_load(st + ", 16))) return *name = p, n;
+    return 0;
+}
+static size_t gives_or_enters(const Line *l, const char **name) {
+    size_t n = gives(l, name);
+    return n ? n : enters(l, name);
+}
+
 // A declaration of registers' variables: `    uint64_t r_a, r_b;` or `    struct sN *r_a;`. The
 // first name's place, or NULL.
 static const char *declares(const Line *l) {
@@ -155,6 +174,7 @@ static int unread(Line *lines, size_t n) {
             const char *p = declares(&lines[i]), *end = lines[i].at + lines[i].n, *given;
             size_t len = p ? 0 : gives(&lines[i], &given);
             if (!p && len && given[0] == 'v') p = given, end = given + len;
+            if (!p && !len && (len = enters(&lines[i], &given)) != 0) p = given, end = given + len;
             for (; p && p < end; ++p) {
                 size_t w = (p == lines[i].at || !word(p[-1])) ? tracked(p, end) : 0;
                 if (!w) continue;
@@ -175,7 +195,7 @@ static int unread(Line *lines, size_t n) {
     // Appearances outside the declarations.
     for (size_t i = 0; i < n; ++i) {
         const char *given = NULL, *end = lines[i].at + lines[i].n;
-        size_t len = lines[i].gone || declares(&lines[i]) ? 0 : gives(&lines[i], &given);
+        size_t len = lines[i].gone || declares(&lines[i]) ? 0 : gives_or_enters(&lines[i], &given);
         if (lines[i].gone || declares(&lines[i])) continue;
         for (const char *p = lines[i].at; p < end; ++p) {
             size_t w = (p == lines[i].at || !word(p[-1])) ? tracked(p, end) : 0;
@@ -189,7 +209,7 @@ static int unread(Line *lines, size_t n) {
         for (size_t i = 0; i < n; ++i) {
             const char *given = NULL, *end = lines[i].at + lines[i].n;
             if (lines[i].gone || declares(&lines[i])) continue;
-            size_t len = gives(&lines[i], &given);
+            size_t len = gives_or_enters(&lines[i], &given);
             Name *x = len ? find(names, count, given, len) : NULL;
             if (!x || x->all != x->given) continue;
             lines[i].gone = 1, more = 1;

@@ -1,6 +1,6 @@
 // The guest of tests/recompiler/run.sh: a freestanding x86-64 Linux program whose functions have
 // loops, a jump table (vm), recursion (insert, walk), structures and byte, word and 64-bit memory
-// accesses. The second half of its rounds calls the same functions with other arguments.
+// accesses, a list relinked (relink). The second half of its rounds calls the same functions with other arguments.
 typedef unsigned char u8;
 typedef unsigned u32;
 typedef unsigned long u64;
@@ -147,6 +147,36 @@ NI u32 real(u32 h, u32 s) {
     return (u32)r ^ (u32)(r >> 32) ^ at;
 }
 
+// A list's nodes moved to four others: the next node is read first, the one at hand is used and
+// linked in, and only then is the next one the one at hand. (A value computed before its register's
+// earlier value is last read: the two cannot be one variable from where it is computed.)
+typedef struct Link {
+    struct Link *next;
+    u32 key, seq;
+} Link;
+static Link links[64];
+static Link *bucket[4];
+// In assembly, so that the order is this one: while (p) { next = p->next; b = p->key & 3;
+// p->next = bucket[b]; bucket[b] = p; p = next; }
+void relink_move(Link *p, Link **to);
+__asm__(".text\n.globl relink_move\nrelink_move:\n mov %rsi, %r8\n1: test %rdi, %rdi\n je 2f\n mov (%rdi), %rax\n mov 8(%rdi), %ecx\n and $3, %ecx\n"
+        " mov (%r8,%rcx,8), %rdx\n mov %rdx, (%rdi)\n mov %rdi, (%r8,%rcx,8)\n mov %rax, %rdi\n jmp 1b\n2: xor %eax, %eax\n ret\n");
+NI u32 relink(u32 s) {
+    Link *p = 0;
+    for (u32 i = 0; i < 64; i++) {
+        links[i].key = s * (i + 3) >> 2;
+        links[i].seq = i;
+        links[i].next = p;
+        p = &links[i];
+    }
+    bucket[0] = bucket[1] = bucket[2] = bucket[3] = 0;
+    relink_move(p, bucket);
+    u32 h = 0;
+    for (u32 b = 0; b < 4; b++)
+        for (Link *q = bucket[b]; q; q = q->next) h = h * 33 + q->key + q->seq + b;
+    return h;
+}
+
 NI u32 round_(u8 *p, u64 n, u32 s) {
     fill(p, n, s);
     count(p, n);
@@ -154,7 +184,7 @@ NI u32 round_(u8 *p, u64 n, u32 s) {
     used = 0;
     Node *t = 0;
     for (u32 i = 0; i < 300; i++) t = insert(t, (u32)(p[i * 7] << 8 | p[i * 7 + 1]) & 2047);
-    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h) + spread(h, s) + real(h, s);
+    return h + walk(t) + tab[h & 255] + mix(h, s) + guard(p, h) + spread(h, s) + real(h, s) + relink(h ^ s);
 }
 
 NI void print(u32 k, u32 v) {

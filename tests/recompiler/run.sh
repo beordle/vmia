@@ -102,6 +102,10 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
     if [ "$level" -ge 10 ]; then # the reading form's variables are held to the run: at each read of a register
         grep -q 'if (wv_[0-9]*) rc_check(env, w_[0-9]* == r_' "$dir"/f_*.c || { echo "recompiler: level 10: no variable of the reading form is tested"; exit 1; }
         grep -q ' w_[0-9]* = r_[a-z0-9]*; wv_[0-9]* = 1;' "$dir"/f_*.c || { echo "recompiler: level 10: no variable of the reading form is written"; exit 1; }
+        # A value the reading form gives its variable where it is computed is written there, and
+        # tested where it is last read.
+        grep -q ' w_[0-9]* = (uint64_t)(v[0-9]*); wv_[0-9]* = 1;' "$dir"/f_*.c || { echo "recompiler: level 10: no variable of the reading form is written where its value is computed"; exit 1; }
+        grep -q 'rc_check(env, w_[0-9]* == (uint64_t)(v[0-9]*), ' "$dir"/f_*.c || { echo "recompiler: level 10: no such variable is tested where its value is last read"; exit 1; }
     fi
     if [ "$level" -ge 9 ]; then # local cells nobody else can see are variables, in the code that runs and in the one to read
         grep -q 'saved registers are private, [1-9][0-9]* of them and [1-9][0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables;' \
@@ -120,7 +124,7 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
     if [ "$level" -ge 7 ]; then
         # The reading form of the same analyses (recompiler/reading.h): every function, C a compiler
         # takes, and what it still holds that nobody would have written. It is not run.
-        grep -q '^rc_guest: reading form: 21 of 21 functions, 19 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+        grep -q '^rc_guest: reading form: 23 of 23 functions, 21 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
         # A conversion between an address and a number, or between two structures' addresses, that is the
         # whole of what is assigned, handed or returned is not written: those two warnings are off.
         "$cc" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-unused -Wno-type-limits -Wno-maybe-uninitialized -Wno-uninitialized \
@@ -180,6 +184,14 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
             # variables: one that only copies another is that one; a value put into one is declared as it).
             python3 "$here/reading_stats.py" "$dir/reading.c" | grep -q '^reading: 0 values given a second name$' ||
                 { echo "recompiler: the reading form gives a value a second name" >&2; exit 1; }
+            # A value put into a variable with other writers is given to it where it is computed
+            # (a counter is `r = r + 1`), but not where the variable's earlier value is still read
+            # after that: relink_move's next node is a value of its own until the node at hand is done with.
+            grep -Eq '^ *(r_[a-z0-9_]+) = \1 [-+] [0-9a-fx]+ull;$' "$dir/reading.c" ||
+                { echo "recompiler: the reading form has no variable counted in place" >&2; exit 1; }
+            if grep -q '^ *r_rdi = r_rdi->f_0;$' "$dir/reading.c" || ! grep -q '^ *struct s[0-9]* \*const v[0-9]* = r_rdi->f_0;$' "$dir/reading.c"; then
+                echo "recompiler: the reading form gives relink_move's next node to the variable still read" >&2; exit 1
+            fi
             grep -q '\b\([rv][a-z0-9_]*\) = \1;' "$dir/reading.c" &&
                 { echo "recompiler: the reading form gives a name its own value" >&2; exit 1; }
             # A variable given its one value is declared there.
@@ -269,7 +281,7 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
         { echo "recompiler: level $level: no function takes the tree's node in rdi"; exit 1; }
     grep -A4 '^record [0-9]*: 4 fields, accessed in 0 functions; s[0-9]*$' "$dir/records.txt" | grep -c "a callee's" | grep -q '^[1-9]' ||
         { echo "recompiler: level $level: no caller's value has the node's fields from its callee"; exit 1; }
-    grep -q ' stack: 19 of 21 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
+    grep -q ' stack: 21 of 23 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     grep -q ' stack: an unknown callee is taken to keep rbx rbp ' "$out/emit.$level.log" ||
         { echo "recompiler: level $level: the registers an unknown callee keeps were not found" >&2; exit 1; }
@@ -279,7 +291,7 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
     # one object, and a callee reaches only an object whose address left (or what it was passed).
     grep -q ' objects: [1-9][0-9]* accesses of known frames in the run ([1-9][0-9]* by callees) against [1-9][0-9]* objects: 0 reach across the end of their object, 0 by a callee where no address led, 0 at no known place; callees reached [1-9][0-9]* of the [1-9][0-9]* objects' \
         "$out/emit.$level.log" || { grep ' objects: ' "$out/emit.$level.log" >&2; echo "recompiler: level $level: the run does not agree with the frames' objects" >&2; exit 1; }
-    grep -q ' frame: 19 of 21 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
+    grep -q ' frame: 21 of 23 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     # lost() reads its frame pointer after a callee that is not known to keep it: its frame is not known whole.
     grep -q '^function [0-9a-f]*: frame not known whole; a register that held an address of it is read after something not known to keep it$' "$dir/frame.txt" ||
