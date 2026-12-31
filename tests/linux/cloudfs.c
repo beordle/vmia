@@ -321,6 +321,29 @@ static void starved(void) {
     puts("read");
 }
 
+static void big(void) { CHECK(!fsync(make_large("large", BLOCKS))); }
+
+// All of the file, the last of it first.
+static void backwards(void) {
+    int fd = open("large", O_RDONLY);
+    CHECK(fd >= 0);
+    for (unsigned i = BLOCKS; i-- > 0;) CHECK(!block_write(fd, i));
+}
+
+// A block of each of six pieces, and then nothing until it is killed.
+static void six(const char *order) {
+    static const unsigned here_and_there[] = {3, 30, 11, 20, 37, 7};
+    int fd = open("large", O_RDONLY);
+    CHECK(fd >= 0);
+    for (unsigned i = 0; i < 6; ++i) {
+        const unsigned piece = !strcmp(order, "up") ? i + 1 : !strcmp(order, "down") ? BLOCKS / 256 - 2 - i : here_and_there[i];
+        CHECK(!block_write(fd, piece * 256 + 5));
+    }
+    puts("read");
+    fflush(stdout);
+    pause();
+}
+
 static void larger(void) {
     int fd = open("large", O_RDWR), cut = open("cut", O_RDONLY), mapped = open("mapped-large", O_RDONLY);
     CHECK(fd >= 0 && cut >= 0 && mapped >= 0 && access("gone", F_OK));
@@ -530,6 +553,9 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "check")) check_records();
     else if (!strcmp(argv[1], "large")) large();
     else if (!strcmp(argv[1], "larger")) larger();
+    else if (!strcmp(argv[1], "big")) big();
+    else if (!strcmp(argv[1], "backwards")) backwards();
+    else if (!strcmp(argv[1], "up") || !strcmp(argv[1], "down") || !strcmp(argv[1], "here-and-there")) six(argv[1]);
     else if (!strcmp(argv[1], "starved")) starved();
     else if (!strcmp(argv[1], "churn")) churn(1);
     else if (!strcmp(argv[1], "churned")) churn(0);

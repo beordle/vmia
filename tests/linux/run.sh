@@ -1153,7 +1153,7 @@ expect shadow-cache-stopped 0 env VMIA_HOME="$cache_home" $cached --debug shadow
 # An instance whose processes all sleep wakes no thread of vmia (tests/linux/idle_quiet.sh).
 expect shadow-idle-quiet 0 sh "$here/idle_quiet.sh" "$vmia" "$out"
 # A volume that cloudfs keeps outlives its instance, however that ends (tests/linux/cloudfs.sh).
-for case in restore kill large takeover outage servers moved apart resize template snapshot; do
+for case in restore kill large takeover outage servers moved apart ahead resize template snapshot; do
     expect shadow-cloudfs-$case 0 timeout 120 sh "$here/cloudfs.sh" "$vmia" "$out/cloudfs" "$out" $case
 done
 if unshare -rm true 2>/dev/null; then

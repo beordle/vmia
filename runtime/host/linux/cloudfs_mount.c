@@ -161,6 +161,18 @@ static uint64_t cut_shorter(LinuxCloudfs *volume, uint64_t inode, uint64_t size,
     return charge(size) - charge(to) - (absent - cloudfs_absent_bytes(volume->absent, inode, to));
 }
 
+// Pieces [first, last] of a file are read: whether what follows them is to be brought now.
+static void reach_marks(CloudfsShared *shared, uint64_t inode, uint64_t first, uint64_t last) {
+    for (unsigned i = 0; i < CLOUDFS_STREAMS; ++i) {
+        CloudfsMark *mark = &shared->marks[i];
+        if (atomic_load_explicit(&mark->inode, memory_order_acquire) != inode || first > atomic_load(&mark->last) ||
+            last < atomic_load(&mark->first) || !atomic_compare_exchange_strong(&mark->inode, &(uint64_t){inode}, 0))
+            continue;
+        atomic_store(&mark->reached, 1);
+        cloudfs_ring(&shared->fetch_bell);
+    }
+}
+
 static int guard_begin_read(void *context, HostFileRead *read) {
     LinuxCloudfs *volume = context;
     const uint64_t first = cloudfs_piece((uint64_t)read->offset);
@@ -176,7 +188,10 @@ static int guard_begin_read(void *context, HostFileRead *read) {
         if (status.st_size <= read->offset) return 0;
         uint64_t end = cloudfs_piece((uint64_t)status.st_size - 1);
         if (end > last) end = last;
-        if (cloudfs_absent_next(volume->absent, read->inode, first, end, NULL) == CLOUDFS_NO_PIECE) return 0;
+        if (cloudfs_absent_next(volume->absent, read->inode, first, end, NULL) == CLOUDFS_NO_PIECE) {
+            reach_marks(volume->shared, read->inode, first, end);
+            return 0;
+        }
         if (!read->wait) return -LINUX_EAGAIN;
         int error = bring(volume, read->inode, first, end);
         if (error) return error;
