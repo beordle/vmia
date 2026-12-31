@@ -140,6 +140,7 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rw_whole.c" -o "$out/rw_whole"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/mount_race.c" -o "$out/mount_race"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/file_mount.c" -o "$out/file_mount"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/cloudfs.c" -o "$out/cloudfs"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/sparse.c" -o "$out/sparse"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
@@ -1135,6 +1136,10 @@ expect shadow-cache-stopped 0 env VMIA_HOME="$cache_home" $cached --debug shadow
         '[ "$(cache_taken shadow-cache-stopped)" -ge 100 ]'
 # An instance whose processes all sleep wakes no thread of vmia (tests/linux/idle_quiet.sh).
 expect shadow-idle-quiet 0 sh "$here/idle_quiet.sh" "$vmia" "$out"
+# A volume that cloudfs keeps outlives its instance, however that ends (tests/linux/cloudfs.sh).
+for case in restore kill takeover outage; do
+    expect shadow-cloudfs-$case 0 timeout 120 sh "$here/cloudfs.sh" "$vmia" "$out/cloudfs" "$out" $case
+done
 # Instances at once keep theirs each: the file is one of them, whole. Which of the three find a file
 # depends on how they interleave (one that starts after another has kept its own takes that one,
 # design section 4.2), so each writes its own log; none of them may find a file that is not whole,

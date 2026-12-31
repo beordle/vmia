@@ -258,7 +258,7 @@ downloads” 写明了项目自己的域名 `wisp.me`、R2 桶名和部署步骤
 
 | 内容 | 路径 | 建议 |
 | --- | --- | --- |
-| 云端工作区 / R2 CAS / D1 / 登录的产品规划 | `runtime/refactor/46-workspace-cloudfs.md`；实现的一部分在 `core/fs/cloudfs.*`、`runtime/embed/web/workspace_store.mjs` | 设计文档读起来是一个托管服务的商业规划（租户、登录、邮件验证码供应商），与首发无关。**移到私有仓库**（文档），代码保留需与维护者确认 |
+| 云端工作区 / R2 CAS / D1 / 登录的产品规划 | `runtime/refactor/46-workspace-cloudfs.md`；实现的一部分在 `runtime/embed/web/workspace_store.mjs` | 设计文档读起来是一个托管服务的商业规划（租户、登录、邮件验证码供应商），与首发无关。**移到私有仓库**（文档），代码保留需与维护者确认 |
 | 下载站部署 | `runtime/embed/web/cloudflare/downloads/`、`RELEASE_SUPPORT.md` “Optional wisp.me downloads” | 见 3.4 |
 
 ### 5.3 对外文档需要改写（**发布前修改**）
