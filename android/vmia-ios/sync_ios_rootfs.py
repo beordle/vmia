@@ -54,6 +54,26 @@ REQUIRED_SUBTREES: Tuple[str, ...] = (
     "System/Cryptexes/OS/System/Library/PrivateFrameworks",
     "System/Library/ExtensionKit",
     "System/Library/Security/Certificates.bundle",
+    "System/Library/OnBoardingBundles",
+    "System/Library/CoreImage",
+    "System/Library/ColorSync",
+    "System/Library/TextInput",
+    "System/Library/KeyboardLayouts",
+    "System/Library/Fitness",
+    "System/Library/Health/AvailableRegions",
+    "System/Library/Health/Plugins",
+    "System/Library/Health/FeedItemPlugins",
+    "System/Library/AppIntents",
+    "System/Library/Previews",
+    "System/Library/Settings",
+    "System/Library/SystemConfiguration",
+    "System/Library/SystemStatus",
+    "System/Library/DefaultsConfigurations",
+    "System/Library/PreferenceManifests",
+    "System/Library/Preferences",
+    "System/Library/SpringBoardPlugins",
+    "System/Library/Snippets",
+    "System/Library/Accounts",
 )
 
 # Optional heavy simulator-only directories that can be skipped with --slim
@@ -101,6 +121,14 @@ VERIFY_PROBES: Tuple[Tuple[str, str], ...] = (
     (
         "Applications/Maps.app/en.lproj/Localizable.strings",
         "Hardlinked localization resource (Maps.app en.lproj)",
+    ),
+    (
+        "System/Library/OnBoardingBundles/com.apple.onboarding.news.bundle/Info.plist",
+        "OnBoardingBundles (News privacy bundle — prevents NewsUI2 fatalError)",
+    ),
+    (
+        "System/Library/OnBoardingBundles/com.apple.onboarding.healthapp.bundle/Info.plist",
+        "OnBoardingBundles (Health privacy bundle — prevents blank Health screen)",
     ),
 )
 

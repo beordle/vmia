@@ -6329,8 +6329,7 @@ static void vk_convert_planar_ycbcr_to_bgra8(const VkGpuTexture *tex, uint8_t *d
 }
 
 static int vk_upload_single_iosurface_tex(VkGpuCtx *c, VkCommandBuffer cb, VkGpuTexture *tex,
-                                          uint32_t target_layout,
-                                          uint32_t *inline_page_idx, uint32_t *inline_cursor) {
+                                          uint32_t target_layout) {
     if (!c || !cb || !tex || !tex->img || tex->is_view || tex->sample_count > 1u || !tex->host_pixels ||
         !tex->width || !tex->height || !c->cmd_barrier || !c->cmd_copy_buf_to_img) {
         return 0;
@@ -6343,30 +6342,15 @@ static int vk_upload_single_iosurface_tex(VkGpuCtx *c, VkCommandBuffer cb, VkGpu
     uint64_t up_bytes = (uint64_t)bx * (uint64_t)by * (uint64_t)bbytes;
     if (up_bytes == 0u || up_bytes > 64ull * 1024ull * 1024ull) return 0;
 
-    // Prefer per-frame persistently-mapped inline staging pages (zero vkCreateBuffer /
-    // vkBindBufferMemory / vkDestroyBuffer RPCs per IOSurface texture).
-    VkBuffer stage_buf = 0;
-    uint64_t stage_off = 0;
-    void *mapped = NULL;
-    if (inline_page_idx && inline_cursor && up_bytes <= 16ull * 1024ull * 1024ull) {
-        uint32_t aligned = (uint32_t)((up_bytes + 255ull) & ~255ull);
-        uint32_t off32 = 0u;
-        VkInlinePage *pg = vk_inline_alloc(c, inline_page_idx, inline_cursor, aligned, &off32);
-        if (pg && pg->buf && pg->mapped) {
-            stage_buf = pg->buf;
-            stage_off = off32;
-            mapped = (uint8_t *)pg->mapped + off32;
-        }
-    }
-    if (!mapped) {
-        if (!vk_ensure_readback_buf(c, tex)) return 0;
-        if (c->async_inflight_seq && tex->last_upload_seq == c->async_inflight_seq) vk_async_drain(c);
-        tex->last_upload_seq = c->submit_seq;
-        mapped = vk_tex_readback_ptr(c, tex);
-        if (!mapped) return 0;
-        stage_buf = tex->readback_buf;
-        stage_off = 0;
-    }
+    // Stage through the texture's slab-backed readback_buf (bufferOffset=0) rather than
+    // sharing VkInlinePage with uniform/vertex bytes at non-zero offsets, which causes
+    // icon aliasing and wrong-stride corruption on gfxstream/MoltenVK.
+    if (!vk_ensure_readback_buf(c, tex)) return 0;
+    if (c->async_inflight_seq && tex->last_upload_seq == c->async_inflight_seq) vk_async_drain(c);
+    tex->last_upload_seq = c->submit_seq;
+    void *mapped = vk_tex_readback_ptr(c, tex);
+    if (!mapped) return 0;
+    VkBuffer stage_buf = tex->readback_buf;
     if (vk_is_planar_mtl_format(tex->pixel_format) && tex->plane_count >= 2u) {
         vk_convert_planar_ycbcr_to_bgra8(tex, (uint8_t *)mapped);
     } else {
@@ -6386,7 +6370,6 @@ static int vk_upload_single_iosurface_tex(VkGpuCtx *c, VkCommandBuffer cb, VkGpu
     }
     vk_transition_image(c, cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy bic = {
-        .bufferOffset = stage_off,
         .imageSubresource = {tex->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
         .imageExtent = {tex->width, tex->height, 1},
     };
@@ -6397,8 +6380,7 @@ static int vk_upload_single_iosurface_tex(VkGpuCtx *c, VkCommandBuffer cb, VkGpu
 }
 
 static uint32_t vk_upload_iosurface_textures(VkGpuCtx *c, const KernelGpuContext *gctx, VkCommandBuffer cb,
-                                             const void *cmd, size_t len, const VkGpuTexture *skip_rt,
-                                             uint32_t *inline_page_idx, uint32_t *inline_cursor) {
+                                             const void *cmd, size_t len, const VkGpuTexture *skip_rt) {
     if (!c || !gctx || !cb || !cmd || !c->map_mem || !c->unmap_mem || !c->cmd_barrier || !c->cmd_copy_buf_to_img)
         return 0;
     // Pass 1: identify any textures written as fragment STORAGE_IMAGE (e.g. inplace_copy_lph)
@@ -6484,7 +6466,7 @@ static uint32_t vk_upload_iosurface_textures(VkGpuCtx *c, const KernelGpuContext
                             if (vk_tex_layout(tex) != target_layout)
                                 vk_transition_image(c, cb, tex, target_layout);
                             synced_handles[synced_n++] = bs.handle;
-                        } else if (vk_upload_single_iosurface_tex(c, cb, tex, target_layout, inline_page_idx, inline_cursor)) {
+                        } else if (vk_upload_single_iosurface_tex(c, cb, tex, target_layout)) {
                             if (want_general) tex->rt_initialized = 1;
                             if (!is_planar) {
                                 tex->uploaded_hash = cur_hash;
@@ -6508,22 +6490,7 @@ static uint32_t vk_upload_iosurface_textures(VkGpuCtx *c, const KernelGpuContext
                         }
                     } else {
                         if (want_general) tex->rt_initialized = 1;
-                        uint32_t cur_lay = vk_tex_layout(tex);
-                        if (cur_lay == VK_IMAGE_LAYOUT_UNDEFINED && !tex->rt_initialized &&
-                            !tex->is_depth && tex->block_w <= 1u && tex->sample_count <= 1u &&
-                            c->cmd_clear_color_image) {
-                            VkGpuTexture *ow = (tex->is_view && tex->parent_tex) ? (VkGpuTexture *)tex->parent_tex : tex;
-                            vk_transition_image(c, cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                            VkClearValue zero_clr = {.uint32 = {0u, 0u, 0u, 0u}};
-                            VkImageSubresourceRange clr_rng = {
-                                VK_IMAGE_ASPECT_COLOR_BIT, 0u, ow->mip_levels ? ow->mip_levels : 1u,
-                                0u, ow->array_layers ? ow->array_layers : 1u,
-                            };
-                            c->cmd_clear_color_image(cb, tex->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                                     &zero_clr, 1u, &clr_rng);
-                            vk_transition_image(c, cb, tex, target_layout);
-                            synced_handles[synced_n++] = bs.handle;
-                        } else if (cur_lay != target_layout) {
+                        if (vk_tex_layout(tex) != target_layout) {
                             // Pitfall 6: Offscreen RT or storage image -> transition to required layout.
                             vk_transition_image(c, cb, tex, target_layout);
                             synced_handles[synced_n++] = bs.handle;
@@ -6911,12 +6878,12 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             iosurface_uploaded = 1;
                             ios_uploaded = 1;
                             int64_t ti0 = g_vk_trace >= 1 ? vk_now_ns() : 0;
-                            stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, rt, &inline_page_idx, &inline_cursor);
+                            stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, rt);
                             if (g_vk_trace >= 1) g_vk_perf_ios_ns += vk_now_ns() - ti0;
                         }
                         if (cb) {
                             if (!ios_uploaded) {
-                                stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, rt, &inline_page_idx, &inline_cursor);
+                                stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, rt);
                                 ios_uploaded = 1;
                             }
                             if (c->is_adreno && c->cmd_clear_color_image) {
@@ -6972,7 +6939,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 if (rp.colors[ci].load_action == 1u && !rts[ci]->rt_initialized &&
                                     rts[ci]->host_pixels &&
                                     !vk_is_planar_mtl_format(rts[ci]->pixel_format)) {
-                                    if (vk_upload_single_iosurface_tex(c, cb, rts[ci], VK_IMAGE_LAYOUT_GENERAL, &inline_page_idx, &inline_cursor)) {
+                                    if (vk_upload_single_iosurface_tex(c, cb, rts[ci], VK_IMAGE_LAYOUT_GENERAL)) {
                                         rts[ci]->rt_initialized = 1;
                                         rp_lops[ci] = 0u;
                                     }
@@ -8764,11 +8731,11 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 if (cb && !iosurface_uploaded) {
                     iosurface_uploaded = 1;
                     ios_uploaded = 1;
-                    stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, NULL, &inline_page_idx, &inline_cursor);
+                    stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, NULL);
                 }
                 if (cb) {
                     if (!ios_uploaded) {
-                        stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, NULL, &inline_page_idx, &inline_cursor);
+                        stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, NULL);
                         ios_uploaded = 1;
                     }
                     if (c->cmd_barrier) {
@@ -8776,7 +8743,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             VkGpuTexture *ct = cur_comp_texs[si];
                             if (ct && ct->img && ct->has_storage_usage) {
                                 if (!ct->rt_initialized && ct->host_pixels) {
-                                    if (vk_upload_single_iosurface_tex(c, cb, ct, VK_IMAGE_LAYOUT_GENERAL, &inline_page_idx, &inline_cursor))
+                                    if (vk_upload_single_iosurface_tex(c, cb, ct, VK_IMAGE_LAYOUT_GENERAL))
                                         ct->rt_initialized = 1;
                                 } else if (vk_tex_layout(ct) != VK_IMAGE_LAYOUT_GENERAL) {
                                     vk_transition_image(c, cb, ct, VK_IMAGE_LAYOUT_GENERAL);

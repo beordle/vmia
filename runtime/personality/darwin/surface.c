@@ -775,6 +775,21 @@ int kernel_darwin_surfaces_snapshot_restore(SnapshotReader *in, KernelProcess *p
         if (!s) return -LINUX_ENOMEM;
         s->object = new_id;
         s->guest_id = saved_id;
+        if (saved_id && kernel_object_valid(new_id) && inst && inst->objects && inst->fetch_handle) {
+            KernelObjectKey key;
+            int64_t bh = -1;
+            if (!kernel_object_key(inst->objects, new_id, &key) &&
+                key.kind == KERNEL_OBJECT_BACKED_SURFACE &&
+                !inst->fetch_handle(inst, (int64_t)key.key[0], 0, &bh) && bh >= 0) {
+                uint64_t page = process->memory ? process->memory->page_size : 4096;
+                DarwinSurfaceMeta *meta = host_memory_map(bh, page);
+                if (meta) {
+                    meta->guest_id = saved_id;
+                    host_memory_unmap(meta, page);
+                }
+                host_memory_close(bh);
+            }
+        }
         KernelDarwinShared *dshared = kernel_darwin_shared(inst);
         if (dshared && saved_id) {
             uint32_t cur = atomic_load(&dshared->next_surface_id);
