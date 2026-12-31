@@ -117,8 +117,13 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
         # The reading form of the same analyses (recompiler/reading.h): every function, C a compiler
         # takes, and what it still holds that nobody would have written. It is not run.
         grep -q '^rc_guest: reading form: 21 of 21 functions, 19 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+        # A conversion between an address and a number, or between two structures' addresses, that is the
+        # whole of what is assigned, handed or returned is not written: those two warnings are off.
         "$cc" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-unused -Wno-type-limits -Wno-maybe-uninitialized -Wno-uninitialized \
-            -I "$runtime" -fsyntax-only "$dir/reading.c"
+            -Wno-int-conversion -Wno-incompatible-pointer-types -I "$runtime" -fsyntax-only "$dir/reading.c"
+        if grep -q '^ *[^=]* = (uint64_t)&\?[a-z_][a-z0-9_]*\(->f_[0-9a-f]*\)*;$\|^ *[^=]* = S[0-9]*([a-z0-9_]*);$\|\bf_[0-9a-f]*((uint64_t)[a-z_][a-z0-9_]*[,)]' "$dir/reading.c"; then
+            echo "recompiler: the reading form writes a conversion that is all of what is assigned or handed" >&2; exit 1
+        fi
         # Parameters in the order the program's own functions take them (the most taken first), those on
         # the stack after them, at the call too; a call by address is read for its result and arguments.
         # With what they are (types.h): hash(p, n) takes an address and gives 32 bits.
@@ -212,7 +217,7 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             grep -q '); rc_never();$' "$dir/reading.c" ||
                 { echo "recompiler: the reading form goes on after a call that does not return" >&2; exit 1; }
             # A structure's address is compared as it is, and one plus a field's place is that field's address.
-            grep -q '[( ][vr][a-z0-9_]* [=!]= 0[) ]' "$dir/reading.c" && grep -q '(uint64_t)&[vr][a-z0-9_]*->f_' "$dir/reading.c" ||
+            grep -q '[( ][vr][a-z0-9_]* [=!]= 0[) ]' "$dir/reading.c" && grep -q '[( ]&[vr][a-z0-9_]*->f_' "$dir/reading.c" ||
                 { echo "recompiler: the reading form compares no address as one, or writes no field's address" >&2; exit 1; }
 # A value that is a structure's address is declared as one, and its fields are read through it.
             grep -q '^ *struct s[0-9]* \*const v[0-9]* = .*;$' "$dir/reading.c" && grep -q '[ (]v[0-9]*->f_[0-9a-f]*' "$dir/reading.c" ||

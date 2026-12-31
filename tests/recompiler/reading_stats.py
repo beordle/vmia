@@ -4,6 +4,8 @@ have written: one line of numbers, to follow from change to change."""
 import re
 import sys
 
+import signal
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # whoever reads the first lines may stop there
 text = open(sys.argv[1]).read()
 bodies = re.split(r"(?m)^(?:void |IrV128 |ptr_t |u?int(?:8|16|32|64)_t |struct s[0-9]+ \*)f_[0-9a-f]+\([^;{]*\) \{\n", text)[1:]
 lines = sorted(b.count("\n") for b in bodies)
@@ -33,3 +35,8 @@ for b in bodies:
             given[name] = given.get(name, 0) + 1
     unread += sum(1 for n in declared if n in given and words.get(n, 0) - 1 == given[n])
 print("reading: %d variables given a value nobody reads" % unread)
+
+# Conversions between addresses and numbers that are still written: inside expressions, where they
+# say which arithmetic is meant or let a field be reached.
+print("reading: %d conversions of an address to a number, %d of something to a structure's address"
+      % (len(re.findall(r"\(uint64_t\)&?[vr][a-z0-9_]*", text)), len(re.findall(r"\bS\d+\(", "\n".join(bodies)))))

@@ -1,6 +1,7 @@
 #include "recompiler/tidy.h"
 
 #include <ctype.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -361,6 +362,110 @@ static int late(Line *lines, size_t n) {
     return 0;
 }
 
+// ---- A conversion that says nothing -----------------------------------------------------------
+//
+// Where the whole of what is assigned, handed to a function or returned is a conversion between an
+// address and a number (`SN(x)`, `(uint64_t)p`, `(uint64_t)&p->f_8`), the conversion is not
+// written: what the two sides are is in their declarations. (The text is then C that a compiler
+// takes with its warning of such conversions off.) A conversion inside an expression stays: there
+// it says which arithmetic is meant, or lets a field be reached.
+
+// Whether [p, end) is nothing but a conversion: where what it converts starts and ends.
+static int conversion(const char *p, const char *end, const char **from, const char **to) {
+    if (end - p > 3 && p[0] == 'S' && p[1] >= '0' && p[1] <= '9' && end[-1] == ')') {
+        const char *q = p + 1;
+        while (q < end && *q >= '0' && *q <= '9') q++;
+        if (q >= end || *q != '(') return 0;
+        int depth = 0;
+        for (const char *c = q; c < end; ++c) {
+            depth += *c == '(', depth -= *c == ')';
+            if (!depth && c != end - 1) return 0;
+        }
+        return *from = q + 1, *to = end - 1, 1;
+    }
+    if (end - p > 10 && !memcmp(p, "(uint64_t)", 10)) {
+        const char *q = p + 10;
+        if (q < end && *q == '&') q++;
+        if (q >= end || !(word(*q) && !(*q >= '0' && *q <= '9'))) return 0;
+        while (q < end && word(*q)) q++;
+        while (end - q > 4 && !memcmp(q, "->f_", 4)) {
+            q += 4;
+            while (q < end && word(*q)) q++;
+        }
+        return q == end ? (*from = p + 10, *to = end, 1) : 0;
+    }
+    return 0;
+}
+
+// Takes the conversions off [at, end) of the text, which gets shorter: the new end.
+static char *unconvert(char *at, char *end, char *text_end) {
+    const char *from, *to;
+    while (conversion(at, end, &from, &to)) {
+        size_t n = (size_t)(to - from);
+        memmove(at, from, n);
+        memmove(at + n, end, (size_t)(text_end - end) + 1);
+        text_end -= (end - at) - (ptrdiff_t)n;
+        end = at + n;
+    }
+    return end;
+}
+
+// The end of the expression that starts at p: the `,` or `;` at its own depth, or the `)` that closes what it is in.
+static char *expression_end(char *p) {
+    int depth = 0;
+    for (; *p; ++p) {
+        if (*p == '"') { // a name handed to rc_helper
+            for (++p; *p && *p != '"'; ++p) {}
+            if (!*p) break;
+        } else if (*p == '(' || *p == '{') depth++;
+        else if (*p == ')' || *p == '}') { if (!depth--) return p; }
+        else if (!depth && (*p == ',' || *p == ';')) return p;
+    }
+    return p;
+}
+
+static int plain(Line *lines, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        Line *l = &lines[i];
+        if (l->gone || l->n < 8) continue;
+        const char *is = l->own ? l->own : l->at;
+        if (is[0] != ' ') continue; // not a function's statement
+        char *text = malloc(l->n + 1);
+        if (!text) return -1;
+        memcpy(text, is, l->n);
+        text[l->n] = 0;
+        size_t was = l->n;
+        for (char *p = text; *p; ++p) {
+            char *start = NULL;
+            if (p[0] == ' ' && p[1] == '=' && p[2] == ' ') start = p + 3;
+            else if (!strncmp(p, "return ", 7) && (p == text || !word(p[-1]))) start = p + 7;
+            else if ((p == text || !word(p[-1])) && ((p[0] == 'f' && p[1] == '_') || !strncmp(p, "rc_call(", 8))) {
+                char *q = p;
+                while (word(*q)) q++;
+                if (*q != '(' || q[1] == ')') continue;
+                // Each of what it is handed; a declaration's parameters have no conversion to take off.
+                for (start = q + 1;;) {
+                    char *end = expression_end(start);
+                    if (!*end) break;
+                    end = unconvert(start, end, text + strlen(text));
+                    if (*end != ',') break;
+                    start = end + 1;
+                    while (*start == ' ') start++;
+                }
+                continue;
+            }
+            if (!start) continue;
+            char *end = expression_end(start);
+            if (*end == ';') unconvert(start, end, text + strlen(text));
+        }
+        size_t now = strlen(text);
+        if (now == was) { free(text); continue; }
+        free(l->own);
+        l->own = text, l->n = now;
+    }
+    return 0;
+}
+
 int rc_tidy(const char *text, FILE *out) {
     size_t n = 0, cap = 0;
     Line *lines = NULL;
@@ -400,7 +505,7 @@ int rc_tidy(const char *text, FILE *out) {
             if (!used) l->gone = 1, more = 1;
         }
     }
-    if (unread(lines, n) || late(lines, n)) {
+    if (unread(lines, n) || late(lines, n) || plain(lines, n)) {
         for (size_t i = 0; i < n; ++i) free(lines[i].own);
         return free(lines), -1;
     }
