@@ -46340,3 +46340,62 @@ fragment float4 fs_w130_sgm_bary_wire(W126VOut in [[stage_in]],
     float wire = smoothstep(0.04f, 0.10f, d);
     return float4(saturate(mix(float3(0.98f, 0.95f, 0.25f), in.col, wire)), 1.0f);
 }
+
+// ---------- Wave 131: Quality & Edge-Case Hardening ----------
+kernel void cs_w131_sgm_inplace_tg(const device float *A [[buffer(0)]],
+                                   const device float *B [[buffer(1)]],
+                                   device uint *out_u32 [[buffer(2)]],
+                                   threadgroup float *tg [[threadgroup(0)]],
+                                   uint lidx [[thread_index_in_threadgroup]]) {
+    for (uint i = lidx; i < 64u; i += 32u) {
+        tg[i] = A[i];
+        tg[64u + i] = B[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 mA, mB;
+    simdgroup_float8x8 mC = make_filled_simdgroup_matrix<float, 8, 8>(5.0f);
+    simdgroup_load(mA, tg, 8);
+    simdgroup_load(mB, tg + 64u, 8);
+    simdgroup_multiply_accumulate(mC, mA, mB, mC);
+    // In-place overwrite of tg[0..63] without an explicit user barrier between load and store!
+    simdgroup_store(mC, tg, 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lidx; i < 64u; i += 32u) {
+        out_u32[i] = uint(tg[i] + 0.5f);
+    }
+}
+
+kernel void cs_w131_sgm_non8_stride(const device float *A [[buffer(0)]],
+                                    const device float *B [[buffer(1)]],
+                                    device uint *out_u32 [[buffer(2)]],
+                                    device float *C [[buffer(3)]],
+                                    uint lidx [[thread_index_in_threadgroup]]) {
+    simdgroup_float8x8 mA, mB;
+    simdgroup_float8x8 mC = make_filled_simdgroup_matrix<float, 8, 8>(1.0f);
+    simdgroup_load(mA, A, 12, ulong2(3, 2), false);
+    simdgroup_load(mB, B, 12, ulong2(2, 3), false);
+    simdgroup_multiply_accumulate(mC, mA, mB, mC);
+    simdgroup_store(mC, C, 12, ulong2(1, 1), false);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = lidx; i < 64u; i += 32u) {
+        uint r = 1u + (i >> 3u);
+        uint c = 1u + (i & 7u);
+        out_u32[i] = uint(C[r * 12u + c] + 0.5f);
+    }
+}
+
+kernel void cs_w131_atomic_f32(device atomic<float> *acc [[buffer(0)]],
+                               device uint *out_u32 [[buffer(1)]],
+                               uint tid [[thread_position_in_grid]]) {
+    // Each of 64 threads adds 0.5f -> exact sum 32.0f in acc[0]; slot 1 accumulates (tid + 1) * 0.25f -> exact 520.0f
+    atomic_fetch_add_explicit(&acc[0], 0.5f, memory_order_relaxed);
+    atomic_fetch_add_explicit(&acc[1], float(tid + 1u) * 0.25f, memory_order_relaxed);
+    if (tid == 0u) {
+        atomic_exchange_explicit(&acc[2], 42.5f, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid < 3u) {
+        float v = atomic_load_explicit(&acc[tid], memory_order_relaxed);
+        out_u32[tid] = uint(v * 2.0f + 0.5f);
+    }
+}

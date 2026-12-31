@@ -10307,6 +10307,11 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             }
                         }
                     } else if (pv && pv->kind == SPV_VAL_PTR && pv->res_slot == -5 && pv->const_u32 < tg_arr_cnt && tg_arr_var[pv->const_u32]) {
+                        // Synchronize workgroup before in-place simdgroup_store to threadgroup memory so all lanes
+                        // complete prior simdgroup_load reads even when host SubgroupSize < 32 (e.g. SwiftShader).
+                        uint32_t c_sem_wg = spv_emit_u32_const(&ctx, 264u);
+                        spv_op(&body, SPV_OP_CONTROL_BARRIER, 4);
+                        spv_push(&body, id_c_scope_wg); spv_push(&body, id_c_scope_wg); spv_push(&body, c_sem_wg);
                         uint32_t tk = pv->const_u32;
                         SpvValKind tek = tg_arr_ekind[tk];
                         uint32_t base_e = pv->ptr_word_id ? pv->ptr_word_id : id_c_u32_zero;

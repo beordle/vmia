@@ -8740,6 +8740,21 @@
       "stage": "comp",
       "words": 771
     },
+    "cs_w131_atomic_f32": {
+      "sha256": "93e95556dc6a76b47eed6bfaf7a9c8be5dbc7f31d6e16e1c060a24fd64eb09a5",
+      "stage": "comp",
+      "words": 983
+    },
+    "cs_w131_sgm_inplace_tg": {
+      "sha256": "2e428336005c098c52e6d339442938731f6b7887424e85e5b3337076fad440c5",
+      "stage": "comp",
+      "words": 4155
+    },
+    "cs_w131_sgm_non8_stride": {
+      "sha256": "270b05a8232e8956cd2f09b687faafa2ca2af17c6f980a05f3e638ecdf447658",
+      "stage": "comp",
+      "words": 1746
+    },
     "cs_w96_frustum_cull": {
       "sha256": "e8f8b31e8099293d8a3d232c475bf3f7c24df6efab899d6ad721283e09d7a981",
       "stage": "comp",

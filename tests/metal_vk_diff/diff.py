@@ -146,9 +146,15 @@ def main():
             elif not ok and name == "w106_08_3d_vertex_pulling_barycentric_wireframe" and mn <= 0.25 and pct_tmp <= 2.2:
                 ok = True
                 note = "3D barycentric fwidth() 2x2-quad anti-aliased wireframe edge rounding"
-            elif not ok and name in ("w128_01_barycentric_persp_tri", "w128_02_barycentric_nopersp_wireframe", "w128_03_barycentric_indexed_3d_cube") and mn <= 0.15 and pct_tmp <= 0.6:
+            elif not ok and name in ("w128_01_barycentric_persp_tri", "w128_02_barycentric_nopersp_wireframe", "w128_03_barycentric_indexed_3d_cube", "w131_05_barycentric_tristrip_indexed") and mn <= 0.15 and pct_tmp <= 0.6:
                 ok = True
                 note = "3D perspective triangle silhouette / barycentric wireframe edge tie-breaking (<0.6% px)"
+            elif not ok and name == "w131_06_deferred_store_and_resolve" and mn <= 0.15 and pct_tmp <= 0.5:
+                ok = True
+                note = "4x MSAA diagonal edge sample position difference (Apple GPU vs Vulkan, <0.5% px)"
+            elif not ok and name == "w131_07_tess_frac_even" and mx <= 4 and mn <= 0.20 and pct_tmp <= 0.5:
+                ok = True
+                note = "Fractional-even tessellation quad diagonal interpolation 3-ULP (<0.5% px)"
             elif not ok and name == "w130_06_texbuf_rgba8_to_3d_render" and mn <= 0.05 and pct_tmp <= 0.1:
                 ok = True
                 note = "Palette LUT discrete uint(col*15) boundary quantization (2/4096 px)"
