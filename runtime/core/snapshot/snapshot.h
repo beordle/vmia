@@ -436,9 +436,9 @@ typedef struct KernelSnapshotSave {
     int (*untouched)(void *host, uint64_t start, uint64_t size, unsigned char *map);
     // A host may read file-backed pages through an API that reports a mapping fault as an error.
     int (*read_file_page)(void *host, const void *address, void *page, size_t size);
-    // Reports the guest path and current identity of a shared regular file mapping, after
-    // flushing its pages. Optional on hosts that do not save these mappings.
-    int (*mapped_file)(void *host, const GuestRegion *region, char *path, size_t cap, KernelStat *status);
+    // Reports the guest path a regular file was mapped shared by, after flushing the mapping's pages.
+    // It does not open the file (mapped_file_verify). Optional on hosts that do not save these mappings.
+    int (*mapped_file)(void *host, const GuestRegion *region, char *path, size_t cap);
     void *host;
     // For kernel_snapshot_take, which lists the threads itself: what the host keeps of `task`, a
     // thread of the process, out of its KernelTask: `thread`'s tls, gs_base and clear_child_tid.
