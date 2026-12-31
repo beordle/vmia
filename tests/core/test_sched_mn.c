@@ -46,6 +46,7 @@ typedef struct {
     _Atomic int wake_poller_calls;
     _Atomic int kick_calls;
     _Atomic uint32_t kick_flag[NWORKERS];
+    _Atomic int spinning; // the spinning thread has a worker
     _Atomic uint32_t watch_word;
     _Atomic int watch_fired;
     int wake_pipe[2];
@@ -269,6 +270,7 @@ static KernelSliceEnd run_slice(void *ctx, KernelSchedThread *st) {
     }
     if (mt->kind == 3) {
         // Spin briefly until kicked by another worker/controller.
+        atomic_store(&env->spinning, 1);
         for (int i = 0; i < 1000000; ++i) {
             if (atomic_load(&env->kick_flag[wid])) {
                 atomic_store(&env->kick_flag[wid], 0);
@@ -300,6 +302,9 @@ static void on_watch_fire(KernelSchedWatch *w) {
 static void *kicker_main(void *arg) {
     TestEnv *env = arg;
     usleep(15000);
+    // A kick reaches the workers that run a thread now: on a busy machine the spinning one may have
+    // had none yet, and would wait for a kick that was already over.
+    while (!atomic_load(&env->spinning)) usleep(100);
     // Wake the word-waiter and kick the spinning thread.
     atomic_store(&env->watch_word, 1);
     kernel_sched_kick(env->sched, NULL);
