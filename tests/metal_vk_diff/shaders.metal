@@ -46809,3 +46809,143 @@ fragment float4 fs_w135_bary_nopersp(W128VOut in [[stage_in]],
                                      float3 bary [[barycentric_coord, center_no_perspective]]) {
     return float4(bary.x, bary.y, bary.z, 1.0f);
 }
+
+
+// ==================== Wave 136 (P5 #14): Goal Audit — TG Atomics, CubeMap RT, 3D Blit, Quad/SIMD ====================
+kernel void cs_w136_tg_dyn_atomic_u32(threadgroup atomic_uint *tg [[threadgroup(0)]],
+                                      device uint *out_u32 [[buffer(0)]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    if (tid < 5u) {
+        uint init_v = (tid == 1u) ? 9999u : 0u;
+        atomic_store_explicit(&tg[tid], init_v, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    atomic_fetch_add_explicit(&tg[0], tid + 1u, memory_order_relaxed);       // sum 1..64 = 2080
+    atomic_fetch_min_explicit(&tg[1], (tid ^ 23u) + 10u, memory_order_relaxed); // min = 10
+    atomic_fetch_max_explicit(&tg[2], tid * 3u + 5u, memory_order_relaxed);  // max = 194
+    atomic_fetch_or_explicit(&tg[3], 1u << (tid & 15u), memory_order_relaxed); // 0xFFFF
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint prev = atomic_exchange_explicit(&tg[4], 0x12345u, memory_order_relaxed);
+        out_u32[0] = atomic_load_explicit(&tg[0], memory_order_relaxed);
+        out_u32[1] = atomic_load_explicit(&tg[1], memory_order_relaxed);
+        out_u32[2] = atomic_load_explicit(&tg[2], memory_order_relaxed);
+        out_u32[3] = atomic_load_explicit(&tg[3], memory_order_relaxed);
+        out_u32[4] = atomic_load_explicit(&tg[4], memory_order_relaxed) + prev;
+    }
+}
+
+kernel void cs_w136_tg_static_atomic_i32(device uint *out_u32 [[buffer(0)]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_int tg[4];
+    if (tid == 0u) {
+        atomic_store_explicit(&tg[0], 100, memory_order_relaxed);
+        atomic_store_explicit(&tg[1], 500, memory_order_relaxed);
+        atomic_store_explicit(&tg[2], -500, memory_order_relaxed);
+        atomic_store_explicit(&tg[3], 0, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int sv = int(tid) - 32; // -32 .. +31
+    atomic_fetch_add_explicit(&tg[0], sv, memory_order_relaxed);     // 100 + (-32) = 68
+    atomic_fetch_min_explicit(&tg[1], sv * 3, memory_order_relaxed); // -96
+    atomic_fetch_max_explicit(&tg[2], sv * 2, memory_order_relaxed); // +62
+    atomic_fetch_sub_explicit(&tg[3], 2, memory_order_relaxed);      // -128
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 4u) {
+        out_u32[tid] = as_type<uint>(atomic_load_explicit(&tg[tid], memory_order_relaxed));
+    }
+}
+
+kernel void cs_w136_sgm_tg_store_transpose(device const float *A [[buffer(0)]],
+                                           device const float *B [[buffer(1)]],
+                                           device uint *out_u32 [[buffer(2)]],
+                                           threadgroup float *tg [[threadgroup(0)]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+    for (uint i = tid; i < 64u; i += 32u) {
+        tg[i] = A[i];
+        tg[64u + i] = B[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 mA, mB, mC;
+    simdgroup_load(mA, tg, 8);
+    simdgroup_load(mB, tg + 64u, 8);
+    simdgroup_multiply(mC, mA, mB);
+    simdgroup_store(mC, tg, 8, ulong2(0, 0), true);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 64u; i += 32u) {
+        out_u32[i] = as_type<uint>(tg[i]);
+    }
+}
+
+vertex W135LayerOut vs_w136_layered_cube(W128VIn in [[stage_in]], uint iid [[instance_id]]) {
+    W135LayerOut o;
+    o.pos = float4(in.pos.x, in.pos.y, 0.0f, 1.0f);
+    float3 fcols[6] = {
+        float3(0.95f, 0.20f, 0.20f), float3(0.20f, 0.90f, 0.25f),
+        float3(0.20f, 0.35f, 0.95f), float3(0.95f, 0.85f, 0.15f),
+        float3(0.85f, 0.25f, 0.90f), float3(0.15f, 0.85f, 0.90f),
+    };
+    o.col = mix(in.col, fcols[iid % 6u], 0.70f);
+    o.layer = iid;
+    return o;
+}
+
+fragment float4 fs_w136_sample_cube(W128VOut in [[stage_in]],
+                                    texturecube<float> cube [[texture(0)]]) {
+    constexpr sampler s(filter::nearest, address::clamp_to_edge);
+    float2 uv = clamp(in.col.xy, 0.0f, 1.0f);
+    // Map 3x2 grid of 6 cube faces cleanly into the 64x64 output
+    uint fx = min(uint(uv.x * 3.0f), 2u);
+    uint fy = min(uint(uv.y * 2.0f), 1u);
+    uint face = fy * 3u + fx;
+    float2 luv = float2(fract(uv.x * 3.0f), fract(uv.y * 2.0f)) * 2.0f - 1.0f;
+    float3 dir;
+    if (face == 0u)      dir = float3( 1.0f, -luv.y, -luv.x);
+    else if (face == 1u) dir = float3(-1.0f, -luv.y,  luv.x);
+    else if (face == 2u) dir = float3( luv.x,  1.0f,  luv.y);
+    else if (face == 3u) dir = float3( luv.x, -1.0f, -luv.y);
+    else if (face == 4u) dir = float3( luv.x, -luv.y,  1.0f);
+    else                 dir = float3(-luv.x, -luv.y, -1.0f);
+    return cube.sample(s, dir);
+}
+
+kernel void cs_w136_read_3d_tex(texture3d<float> t3d [[texture(0)]],
+                                device uint *out_u32 [[buffer(0)]],
+                                uint3 gid [[thread_position_in_grid]]) {
+    if (gid.x < 4u && gid.y < 4u && gid.z < 4u) {
+        float4 c = t3d.read(gid);
+        uint r = uint(rint(c.r * 255.0f));
+        uint g = uint(rint(c.g * 255.0f));
+        uint b = uint(rint(c.b * 255.0f));
+        uint a = uint(rint(c.a * 255.0f));
+        out_u32[(gid.z * 4u + gid.y) * 4u + gid.x] = r | (g << 8) | (b << 16) | (a << 24);
+    }
+}
+
+struct W136StageInU16 {
+    float4 us4 [[attribute(0)]]; // UShort4Normalized
+};
+
+kernel void cs_w136_stage_in_ind_u16(W136StageInU16 in [[stage_in]],
+                                     device uint *out_u32 [[buffer(1)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    if (gid < 16u) {
+        float v = in.us4.x * 100.0f + in.us4.y * 50.0f + in.us4.z * 20.0f + in.us4.w * 10.0f;
+        out_u32[gid] = uint(rint(v * 8.0f));
+    }
+}
+
+kernel void cs_w136_quad_and_simd_prefix(device uint *out_u32 [[buffer(0)]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+    if (tid < 32u) {
+        uint v = (tid & 7u) + 1u;
+        uint qx = quad_shuffle_xor(v, 1u);
+        uint qb = quad_broadcast(v, 0u);
+        uint qd = quad_shuffle_down(v, 1u);
+        uint qu = quad_shuffle_up(v, 1u);
+        uint lane_q = tid & 3u;
+        uint safe_qd = (lane_q < 3u) ? qd : 0u;
+        uint safe_qu = (lane_q > 0u) ? qu : 0u;
+        out_u32[tid] = (qx << 24) | (qb << 16) | ((safe_qd & 0xFFu) << 8) | (safe_qu & 0xFFu);
+    }
+}
