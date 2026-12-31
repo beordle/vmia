@@ -770,15 +770,15 @@ again:
     }
     // From before the file may be made until it is reported.
     KernelChange change = {0};
-    if (!error && (create_only || (open_flags & KOPEN_CREAT))) kernel_path_changing(&path, &change);
+    int creates = !error && (create_only || (open_flags & KOPEN_CREAT));
+    if (creates) kernel_path_changing(&path, &change);
     if (!error && create_only) {
         error = open_new_file(&path, open_flags, made & 07777, &owner, &opened);
     } else if (!error) {
         error = open_resolved_link(&path, open_flags, made & 07777, open_flags & KOPEN_CREAT ? &owner : NULL,
                                    &opened, &link);
     }
-    if (!error && (kflags & KOPEN_CREAT)) kernel_path_changed(&path);
-    kernel_change_end(&change);
+    if (creates) kernel_path_change_end(&path, &change);
     if (!create_only) {
         // open_tree reports an inconclusive probe as KERNEL_FS_WALK.
         // A denied final open must not resolve and open a second time.
@@ -1100,7 +1100,7 @@ int kernel_files_mkdir(const KernelPath *path, uint32_t mode, uint32_t umask) {
         kernel_path_changing(path, &change);
         error = mount->ops->mkdir ? mount->ops->mkdir(mount->fs, path->node, path->rest, mode & 07777, &owner)
                                   : -LINUX_EPERM;
-        kernel_path_change_end(path, &change, error);
+        kernel_path_change_end(path, &change);
     }
     return error;
 }
@@ -1134,7 +1134,7 @@ int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device, u
         kernel_path_changing(path, &change);
         error = mount->ops->mknod ? mount->ops->mknod(mount->fs, path->node, path->rest, mode, device, &owner)
                                   : -LINUX_EPERM;
-        kernel_path_change_end(path, &change, error);
+        kernel_path_change_end(path, &change);
     }
     return error;
 }
@@ -1193,7 +1193,7 @@ int64_t kernel_files_unlinkat(KernelFiles *files, const GuestMemory *memory, con
         kernel_path_changing(&path, &change);
         error = mount->ops->unlink ? mount->ops->unlink(mount->fs, path.node, path.rest, remove_directory)
                                    : -LINUX_EPERM;
-        kernel_path_change_end(&path, &change, error);
+        kernel_path_change_end(&path, &change);
     }
     kernel_path_release(&path);
     return error;
@@ -1303,8 +1303,8 @@ static int64_t sys_renameat(KernelFiles *files, const GuestMemory *memory, const
         kernel_path_changing(&to, &arriving);
         error = mount->ops->rename ? mount->ops->rename(mount->fs, from.node, from.rest, to.node, to.rest, flags)
                                    : -LINUX_EPERM;
-        kernel_path_change_end(&from, &leaving, error);
-        kernel_path_change_end(&to, &arriving, error);
+        kernel_path_change_end(&from, &leaving);
+        kernel_path_change_end(&to, &arriving);
     }
     if (exclusive > 0 && error == -LINUX_EEXIST) error = -LINUX_EPERM;
     kernel_path_release(&to);
@@ -1334,7 +1334,7 @@ static int link_open_file(KernelFiles *files, const GuestMemory *memory, const u
         KernelChange change;
         kernel_path_changing(&to, &change);
         error = mount->ops->link_file ? mount->ops->link_file(mount->fs, file, to.node, to.rest) : -LINUX_EPERM;
-        kernel_path_change_end(&to, &change, error);
+        kernel_path_change_end(&to, &change);
     }
     kernel_path_release(&to);
     return error;
@@ -1406,7 +1406,7 @@ static int64_t sys_linkat(KernelFiles *files, const GuestMemory *memory, const u
         kernel_path_changing(&to, &change);
         error = mount->ops->link ? mount->ops->link(mount->fs, from.node, from.rest, to.node, to.rest, follow)
                                  : -LINUX_EPERM;
-        kernel_path_change_end(&to, &change, error);
+        kernel_path_change_end(&to, &change);
     }
     kernel_path_release(&to);
     kernel_path_release(&from);
@@ -1434,7 +1434,7 @@ static int64_t sys_symlinkat(KernelFiles *files, const GuestMemory *memory, cons
         kernel_path_changing(&path, &change);
         error = mount->ops->symlink ? mount->ops->symlink(mount->fs, target, path.node, path.rest, &owner)
                                     : -LINUX_EPERM;
-        kernel_path_change_end(&path, &change, error);
+        kernel_path_change_end(&path, &change);
     }
     kernel_path_release(&path);
     return error;
@@ -1597,7 +1597,7 @@ static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const
             KernelChange change;
             kernel_path_changing(&path, &change);
             error = mount->ops->chmod ? mount->ops->chmod(mount->fs, path.node, path.rest, mode, nofollow) : -LINUX_EPERM;
-            kernel_path_change_end(&path, &change, error);
+            kernel_path_change_end(&path, &change);
         }
     }
     kernel_path_release(&path);
@@ -1670,7 +1670,7 @@ static int64_t sys_fchownat(KernelFiles *files, const GuestMemory *memory, const
         kernel_path_changing(&path, &change);
         error = mount->ops->chown ? mount->ops->chown(mount->fs, path.node, path.rest, uid, gid, mode, nofollow)
                                   : -LINUX_EPERM;
-        kernel_path_change_end(&path, &change, error);
+        kernel_path_change_end(&path, &change);
     }
     kernel_path_release(&path);
     return error;
@@ -1758,7 +1758,7 @@ int64_t kernel_files_set_times(KernelFiles *files, const GuestMemory *memory, in
             kernel_path_changing(&path, &change);
             error = mount->ops->utimens ? mount->ops->utimens(mount->fs, path.node, path.rest, times, nofollow)
                                         : -LINUX_EPERM;
-            kernel_path_change_end(&path, &change, error);
+            kernel_path_change_end(&path, &change);
         }
     }
     kernel_path_release(&path);
@@ -2787,7 +2787,15 @@ static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFil
         if (file->ops && file->ops->xattr) {
             KernelXattrOperation operation = op == KFILE_SETXATTR ? KXATTR_SET : op == KFILE_GETXATTR ? KXATTR_GET
                                            : op == KFILE_LISTXATTR ? KXATTR_LIST : KXATTR_REMOVE;
-            return file->ops->xattr(file->metadata, operation, name, buffer, size, (unsigned)args[4]);
+            // An ACL is the file's mode too, which the path cache keeps; other attributes it does not.
+            KernelStat status;
+            KernelChange change = {0};
+            int cached = acl && !stat_resource(file, &status);
+            if (cached) kernel_files_file_changing(&status, &change);
+            result = file->ops->xattr(file->metadata, operation, name, buffer, size, (unsigned)args[4]);
+            if (cached) kernel_files_file_changed(&status);
+            kernel_change_end(&change);
+            return result;
         }
     }
     KernelPath path;
@@ -2813,6 +2821,8 @@ static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFil
         }
     }
     result = -LINUX_EOPNOTSUPP;
+    KernelChange change = {0};
+    if (acl) kernel_path_changing(&path, &change);
     switch (op) {
     case KFILE_SETXATTR:
         if (read_only(&path)) result = -LINUX_EROFS;
@@ -2829,6 +2839,7 @@ static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFil
         else if (ops->removexattr) result = ops->removexattr(fs, path.node, path.rest, nofollow, name);
         break;
     }
+    if (acl) kernel_path_change_end(&path, &change);
     kernel_path_release(&path);
     return result;
 }
@@ -3988,8 +3999,7 @@ int64_t kernel_files_clonefileat(KernelFiles *files, const GuestMemory *memory,
                 }
             }
         }
-        // Reported when it failed too: what was made and taken away again may have been seen.
-        kernel_path_change_end(&dst_resolved, &change, 0);
+        kernel_path_change_end(&dst_resolved, &change);
     }
 
     kernel_path_release(&dst_resolved);

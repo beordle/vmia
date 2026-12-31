@@ -380,6 +380,9 @@ static int holds(const KernelDentry *entry) {
         KernelNodeId file = {entry->status.dev, entry->status.ino};
         if (!entry->negative && under_way(changes, kind, file, 0)) return 0;
     }
+    // The keys above were read before the journal is: a place may have passed from the change this was
+    // about to another one, and only the journal says so then.
+    atomic_thread_fence(memory_order_acquire);
     kernel_dcache_sync(journal);
     return __atomic_load_n(&entry->hashed, __ATOMIC_ACQUIRE);
 }

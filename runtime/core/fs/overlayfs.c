@@ -314,16 +314,18 @@ static int walk_merged(const KernelOverlayFs *fs, const char *path, KernelFsNode
 static int find_upper(KernelOverlayFs *fs, OverlayNode *node) {
     KernelFsNode found;
     const char *path = atomic_load_explicit(&node->path, memory_order_acquire)->text;
-    return walk_merged(fs, path, &found) ? 0 : install_upper(fs, node, found);
+    int error = walk_merged(fs, path, &found);
+    if (!error) return install_upper(fs, node, found);
+    return marker_answer(error) ? error : 0; // a layer that could not say is asked again next time
 }
 
-// Checks a node again once a directory changed what it is (see above). While another thread copies
-// a directory up and has not reported it, a node without an upper layer is checked whatever the
-// generation says: a third thread may have seen that directory and made a file in it already.
+// Checks a node again once a directory changed what it is (see above). While another thread, of any
+// process, copies a directory up or moves one and has not reported it, a node is checked whatever the
+// generation says: a third thread may have seen the change and gone by it already.
 static int refresh(KernelOverlayFs *fs, OverlayNode *node) {
     const KernelFsNode *above = upper_of(node);
     uint64_t now;
-    int unsettled = kernel_dcache_unsettled(&now) && !above;
+    int unsettled = kernel_dcache_unsettled(&now);
     if (!unsettled && atomic_load_explicit(&node->generation, memory_order_acquire) == now) return 0;
     if (above) {
         // An upper directory may have moved: the upper layer knows where it is.
@@ -999,6 +1001,23 @@ typedef struct {
     Listing cleared;
 } Emptied;
 
+// While its name is covered, a directory that is still there is one of the upper layer's alone, by
+// another identity: what is made in it by its path then is reported under that one, and nodes from
+// before know it by the merged one. Announced under both, from before it is covered until
+// put_back's report or the end of the directory. `at` is its status in the upper layer.
+typedef struct {
+    KernelChange merged, alone;
+} Emptying;
+
+static KernelNodeId alone_id(const KernelOverlayFs *fs, const KernelStat *at) {
+    return (KernelNodeId){fs->device, merged_ino(0, at->ino)};
+}
+
+static void emptying_end(Emptying *emptying) {
+    kernel_change_end(&emptying->merged);
+    kernel_change_end(&emptying->alone);
+}
+
 // Puts back what make_empty took from upper directory `child`, the entry `found` of `at`, which
 // stays after all. The name is uncovered last, when the whiteouts inside hide again what the layers
 // below have, and only while it is still this directory's: one that another call removed or moved
@@ -1026,7 +1045,7 @@ static void put_back(const KernelOverlayFs *fs, const Where *at, const Found *fo
     // identity. What was learned of either is asked again.
     kernel_files_entry_changed(view_id(fs, &at->dir), at->name);
     kernel_files_node_changed(found_id(fs, found));
-    kernel_files_node_changed((KernelNodeId){fs->device, merged_ino(0, taken->was.ino)});
+    kernel_files_node_changed(alone_id(fs, &taken->was));
 }
 
 // Makes upper directory `child`, the entry `found` of `at`, which the overlay shows empty, empty in
@@ -1393,17 +1412,14 @@ static int hide_below(const KernelOverlayFs *fs, const Where *at, const Found *f
 
 // Removes the directory `found`, which the overlay shows empty. Covering the name is all it takes
 // for a directory of a lower layer; the upper layer's rmdir decides about one it has, also one that
-// another call copied up meanwhile to make something in it.
-static int remove_empty(KernelOverlayFs *fs, Where *at, const Found *found) {
-    int error = copy_up_directory(fs, at->dir.node);
-    if (!error) error = view_load(fs, at->dir.node, &at->dir);
-    if (error) return error;
+// another call copied up meanwhile to make something in it. `emptying` announces it (remove_empty).
+static int remove_covered(KernelOverlayFs *fs, const Where *at, const Found *found, Emptying *emptying) {
     KernelFsNode dir = at->dir.layers[0], child;
     KernelStat status;
     int covered = lies_over(found) ? cover(fs, dir, at->name) : 0;
     if (covered < 0) return covered;
     if (!covered && found->layer > 0) return -LINUX_ENOENT; // another call removed it first
-    error = ask(fs, 0, dir, at->name, &status, &child);
+    int error = ask(fs, 0, dir, at->name, &status, &child);
     if (error) return error == -LINUX_ENOENT && found->layer > 0 ? 0 : error;
     if (!is_directory(&status)) return found->layer > 0 ? 0 : -LINUX_ENOTDIR; // `child` is nothing to release
     // An opaque one was made after this call took the name away.
@@ -1411,6 +1427,7 @@ static int remove_empty(KernelOverlayFs *fs, Where *at, const Found *found) {
         layer_release(fs, 0, child);
         return 0;
     }
+    if (!emptying->alone.table) kernel_files_node_changing(alone_id(fs, &status), &emptying->alone);
     Emptied taken;
     error = make_empty(fs, at, found, child, covered, &taken);
     if (!error) {
@@ -1420,6 +1437,18 @@ static int remove_empty(KernelOverlayFs *fs, Where *at, const Found *found) {
         else listing_free(&taken.cleared);
     }
     layer_release(fs, 0, child);
+    return error;
+}
+
+static int remove_empty(KernelOverlayFs *fs, Where *at, const Found *found) {
+    int error = copy_up_directory(fs, at->dir.node);
+    if (!error) error = view_load(fs, at->dir.node, &at->dir);
+    if (error) return error;
+    Emptying emptying = {0};
+    kernel_files_node_changing(found_id(fs, found), &emptying.merged);
+    if (!found->layer) kernel_files_node_changing(alone_id(fs, &found->status), &emptying.alone);
+    error = remove_covered(fs, at, found, &emptying);
+    emptying_end(&emptying);
     return error;
 }
 
@@ -2161,7 +2190,9 @@ static int rename_entries(KernelOverlayFs *fs, Where *source, Found *moved, Wher
     int exists = replaced->layer >= 0;
     if ((flags & KERNEL_RENAME_EXCHANGE) && !exists) return -LINUX_ENOENT;
     if ((flags & KERNEL_RENAME_NOREPLACE) && exists) return -LINUX_EEXIST;
-    if (!strcmp(source->full, target->full)) return 0;
+    // By what the directories are: their paths may be a moment old.
+    KernelNodeId leaves = view_id(fs, &source->dir), enters = view_id(fs, &target->dir);
+    if (leaves.dev == enters.dev && leaves.ino == enters.ino && !strcmp(source->name, target->name)) return 0;
     if ((moved->status.file_flags | (exists ? replaced->status.file_flags : 0)) & KERNEL_FILE_NOUNLINK)
         return -LINUX_EPERM;
     size_t length = strlen(source->full);
@@ -2213,15 +2244,21 @@ static int rename_entries(KernelOverlayFs *fs, Where *source, Found *moved, Wher
         (error = make_marker(fs, moved->child[0], OPAQUE_NAME)))
         return error;
     Emptied taken = {0};
+    Emptying emptying = {0};
     int empties = replaces_directory && !replaced->layer;
     if (empties) {
+        kernel_files_node_changing(found_id(fs, replaced), &emptying.merged);
+        kernel_files_node_changing(alone_id(fs, &replaced->status), &emptying.alone);
         KernelFsNode dir = target->dir.layers[0];
         int hides = lies_over(replaced) ? cover(fs, dir, target->name) : 0;
         // The new directory takes the name, so one too long for a whiteout can do without: the old one
         // is opaque until the last of its markers goes.
         if (hides == -LINUX_ENAMETOOLONG) hides = make_marker(fs, replaced->child[0], OPAQUE_NAME);
-        if (hides < 0) return hides;
-        if ((error = make_empty(fs, target, replaced, replaced->child[0], hides, &taken))) return error;
+        error = hides < 0 ? hides : make_empty(fs, target, replaced, replaced->child[0], hides, &taken);
+        if (error) {
+            emptying_end(&emptying);
+            return error;
+        }
     }
     KernelChange moving = {0};
     if (moves_directory) kernel_files_node_changing(found_id(fs, moved), &moving);
@@ -2232,6 +2269,7 @@ static int rename_entries(KernelOverlayFs *fs, Where *source, Found *moved, Wher
     kernel_change_end(&moving);
     if (error && empties) put_back(fs, target, replaced, replaced->child[0], &taken);
     else listing_free(&taken.cleared);
+    emptying_end(&emptying);
     return error;
 }
 

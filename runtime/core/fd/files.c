@@ -1400,8 +1400,8 @@ void kernel_path_changing(const KernelPath *path, KernelChange *change) {
     else kernel_dcache_changing(journal, KERNEL_CHANGE_NAME, path->id, path->rest, change);
 }
 
-void kernel_path_change_end(const KernelPath *path, KernelChange *change, int error) {
-    if (!error) kernel_path_changed(path);
+void kernel_path_change_end(const KernelPath *path, KernelChange *change) {
+    kernel_path_changed(path);
     kernel_change_end(change);
 }
 

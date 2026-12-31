@@ -384,8 +384,9 @@ void kernel_path_stamp(const KernelPath *path, GuestFdResource *file);
 void kernel_path_changed(const KernelPath *path);
 // Around a call to the file system that may change what `path` names, so that no process of the
 // instance goes by what it knew of it meanwhile (core/fs/dcache.h, "Changes under way"):
-// kernel_path_change_end reports the change when `error` is 0.
+// kernel_path_change_end reports it, when the call failed too: a file system may have made something
+// and taken it away again, and another process may have seen it in between.
 void kernel_path_changing(const KernelPath *path, KernelChange *change);
-void kernel_path_change_end(const KernelPath *path, KernelChange *change, int error);
+void kernel_path_change_end(const KernelPath *path, KernelChange *change);
 
 #endif

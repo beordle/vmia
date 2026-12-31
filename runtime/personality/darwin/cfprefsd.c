@@ -676,7 +676,8 @@ static void vfs_ensure_dir(KernelFiles *files, const char *path, const KernelNew
         kp.mount->ops && kp.mount->ops->mkdir && kp.rest[0]) {
         KernelChange change;
         kernel_path_changing(&kp, &change);
-        kernel_path_change_end(&kp, &change, kp.mount->ops->mkdir(kp.mount->fs, kp.node, kp.rest, 0755u, owner));
+        (void)kp.mount->ops->mkdir(kp.mount->fs, kp.node, kp.rest, 0755u, owner);
+        kernel_path_change_end(&kp, &change);
     }
     kernel_path_release(&kp);
 }
@@ -691,8 +692,7 @@ static void vfs_write_file(KernelFiles *files, const char *path, const KernelNew
         KernelOpened opened = {0};
         KernelChange change;
         kernel_path_changing(&kp, &change);
-        int error = kp.mount->ops->open(kp.mount->fs, kp.node, kp.rest, open_flags, 0644u, owner, &opened);
-        if (!error) {
+        if (!kp.mount->ops->open(kp.mount->fs, kp.node, kp.rest, open_flags, 0644u, owner, &opened)) {
             size_t written = 0;
             while (written < len && opened.resource.ops && opened.resource.ops->pwrite) {
                 int64_t n = opened.resource.ops->pwrite(opened.resource.metadata,
@@ -702,7 +702,7 @@ static void vfs_write_file(KernelFiles *files, const char *path, const KernelNew
             }
             kernel_opened_release(&opened);
         }
-        kernel_path_change_end(&kp, &change, error);
+        kernel_path_change_end(&kp, &change);
     }
     kernel_path_release(&kp);
 }

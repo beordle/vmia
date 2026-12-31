@@ -52,6 +52,10 @@ static const ImageRecord image_records[] = {
     {"/lib/d/old", 0100644, "old"},
     {"/lib/e", 040755, NULL},
     {"/lib/e/old", 0100644, "old"},
+    {"/lib/g", 040755, NULL},
+    {"/lib/g/old", 0100644, "old"},
+    {"/lib/h", 040755, NULL},
+    {"/lib/h/old", 0100644, "old"},
     {"/opt", 040755, NULL},
     {"/opt/a", 040755, NULL},
     {"/opt/a/x", 0100644, "x"},
@@ -103,6 +107,7 @@ static size_t build_image(void) {
 // does once the directory is there and before the copy-up says so.
 static KernelFsOps upper_ops;
 static void (*meanwhile)(void);
+static int undone_mkdir; // its next mkdir makes the directory, looks at it, takes it away and fails
 
 static int hooked_mkdir(void *fs, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner) {
     int error = kernel_tmpfs_ops.mkdir(fs, dir, path, mode, owner);
@@ -111,7 +116,56 @@ static int hooked_mkdir(void *fs, KernelFsNode dir, const char *path, uint32_t m
         meanwhile = NULL;
         run();
     }
+    if (undone_mkdir && !error) {
+        // Seen by another thread, and taken away again: the call failed after all.
+        undone_mkdir = 0;
+        LinuxStatX86_64 status;
+        (void)stat_path("/undone/.", &status);
+        (void)kernel_tmpfs_ops.unlink(fs, dir, path, 1);
+        error = -LINUX_ENOSPC;
+    }
     return error;
+}
+
+static void run_meanwhile(void) {
+    void (*run)(void) = meanwhile;
+    meanwhile = NULL;
+    if (run) run();
+}
+
+// The same after its next rename, and after it next opened (made) a whiteout.
+static void (*at_rename)(void), (*at_marker)(void);
+static int lookup_error; // the upper layer's next answer about a name "g"
+
+static int hooked_rename(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
+                         unsigned flags) {
+    int error = kernel_tmpfs_ops.rename(fs, from, from_path, to, to_path, flags);
+    if (at_rename) {
+        meanwhile = at_rename;
+        at_rename = NULL;
+        run_meanwhile();
+    }
+    return error;
+}
+
+static int hooked_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                       const KernelNewOwner *owner, KernelOpened *out) {
+    int error = kernel_tmpfs_ops.open(fs, dir, path, kflags, mode, owner, out);
+    if (at_marker && !strncmp(path, ".wh.", 4)) {
+        meanwhile = at_marker;
+        at_marker = NULL;
+        run_meanwhile();
+    }
+    return error;
+}
+
+static int hooked_lookup(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    if (lookup_error && !strcmp(name, "g")) {
+        int error = lookup_error;
+        lookup_error = 0;
+        return error;
+    }
+    return kernel_tmpfs_ops.lookup(fs, dir, name, out, child);
 }
 
 static void setup(void) {
@@ -127,6 +181,9 @@ static void setup(void) {
     CHECK_EQ(kernel_tmpfs_attach(&tmp_fs, &local.instance, "/tmp"), 0);
     upper_ops = kernel_tmpfs_ops;
     upper_ops.mkdir = hooked_mkdir;
+    upper_ops.rename = hooked_rename;
+    upper_ops.open = hooked_open;
+    upper_ops.lookup = hooked_lookup;
     KernelFsLayer upper = {&upper_ops, &upper_fs, {0, 0}};
     KernelFsLayer lower = {&kernel_indexfs_ops, &image_fs.index, kernel_imagefs_root(&image_fs)};
     CHECK_EQ(kernel_overlayfs_init(&overlay, upper, &lower, 1), 0);
@@ -386,6 +443,13 @@ static void test_copy_up_in_another_process(void) {
     for (int i = 0; i < 4; ++i) close(steps[i / 2][i % 2]);
 }
 
+static const KernelMount *root_mount(void) {
+    for (unsigned i = 0; i < files.fs->mount_count; ++i)
+        if (files.fs->mounts[i].fs == &overlay) return &files.fs->mounts[i];
+    CHECK(!"the overlay is mounted");
+    return NULL;
+}
+
 static int add_files(void) { return make_file("/lib/e/new", "new") || make_file("/lib/e/late", "late"); }
 
 // What a call that resolves no path goes by is checked as well: an open directory lists what another
@@ -398,10 +462,7 @@ static void test_without_a_walk(void) {
     CHECK_EQ(stat_path("/lib/e/late/x", &status), -LINUX_ENOENT);
     CHECK_EQ(stat_path("/lib/e", &status), 0);
     KernelNodeId id = {status.st_dev, status.st_ino};
-    const KernelMount *root = NULL;
-    for (unsigned i = 0; i < files.fs->mount_count; ++i)
-        if (files.fs->mounts[i].fs == &overlay) root = &files.fs->mounts[i];
-    CHECK(root != NULL);
+    const KernelMount *root = root_mount();
     KernelDentry *entry = kernel_dcache_find(root, KERNEL_FS_CACHE_TRUST, id, (KernelFsNode){0}, "late");
     CHECK(entry && kernel_dentry_negative(entry));
     kernel_dcache_put(entry);
@@ -491,6 +552,113 @@ static void test_killed_while_changing(void) {
     CHECK_EQ(asked("/lib/d/late/x"), 0);
 }
 
+// A directory renamed and not yet reported: a working directory in it is where it is now.
+static int64_t moved_file;
+static int parent_found, wrong_place;
+static void look_from_moved_directory(void) {
+    LinuxStatX86_64 up, there;
+    parent_found = !stat_path("..", &up) && !stat_path("/q2", &there) && up.st_ino == there.st_ino;
+    CHECK_EQ(make_dir("/q", 0755), 0);
+    CHECK_EQ(make_dir("/q/n", 0755), 0);
+    moved_file = rename_at("f", "/q/n/f", 0);
+    wrong_place = !exists("/q/n/f") || exists("/q2/n/f");
+}
+
+static void test_rename_under_way(void) {
+    CHECK_EQ(make_dir("/q", 0755), 0);
+    CHECK_EQ(make_dir("/q/n", 0755), 0);
+    CHECK_EQ(make_file("/q/n/f", "f"), 0);
+    CHECK_EQ(change_dir("/q/n"), 0);
+    at_rename = look_from_moved_directory;
+    CHECK_EQ(rename_at("/q", "/q2", 0), 0);
+    CHECK(!at_rename && parent_found);
+    CHECK_EQ(moved_file, 0);
+    CHECK(!wrong_place);
+    CHECK_EQ(change_dir("/"), 0);
+}
+
+// An rmdir under way, which fails because of what is made in the directory meanwhile: that shows to
+// a working directory from before, which knew the name as missing.
+static int made_shows;
+static void make_in_emptied_directory(void) {
+    CHECK_EQ(make_dir("/lib/h/h", 0755), 0);
+    CHECK_EQ(make_file("/lib/h/h/x", "x"), 0);
+    made_shows = exists("h/x");
+}
+
+static void test_rmdir_under_way(void) {
+    LinuxStatX86_64 status;
+    CHECK_EQ(unlink_at("/lib/h/old", 0), 0);
+    CHECK_EQ(change_dir("/lib/h"), 0);
+    CHECK_EQ(stat_path("h/x", &status), -LINUX_ENOENT);
+    at_marker = make_in_emptied_directory;
+    CHECK_EQ(remove_dir("/lib/h"), -LINUX_ENOTEMPTY);
+    CHECK(!at_marker && made_shows);
+    CHECK(exists("h/x") && exists("/lib/h/h/x"));
+    CHECK_EQ(change_dir("/"), 0);
+}
+
+// An upper layer that cannot say once whether it has the directory is asked again.
+static int add_to_g(void) { return make_file("/lib/g/new", "new") != 0; }
+
+static void test_unknown_once(void) {
+    CHECK_EQ(change_dir("/lib/g"), 0);
+    CHECK(exists("old"));
+    CHECK_EQ(in_child(add_to_g), 0);
+    lookup_error = -LINUX_EMFILE;
+    LinuxStatX86_64 status;
+    int64_t answer = stat_path("new", &status);
+    CHECK(!answer || answer == -LINUX_EMFILE); // not that it is missing
+    CHECK(!lookup_error && exists("new"));
+    CHECK_EQ(change_dir("/"), 0);
+}
+
+// A name that was made and taken away again by a call that failed, and seen in between.
+static void test_undone(void) {
+    LinuxStatX86_64 status;
+    undone_mkdir = 1;
+    CHECK_EQ(make_dir("/undone", 0755), -LINUX_ENOSPC);
+    CHECK_EQ(stat_path("/", &status), 0);
+    CHECK(!kernel_dcache_find(root_mount(), KERNEL_FS_CACHE_TRUST, (KernelNodeId){status.st_dev, status.st_ino},
+                              (KernelFsNode){0}, "undone"));
+    CHECK_EQ(stat_path("/undone/.", &status), -LINUX_ENOENT);
+}
+
+// Stats `path` as user 1000, without capabilities.
+static int64_t stat_as_user(const char *path) {
+    LinuxStatX86_64 status;
+    task.cred = kernel_cred_make(1000, 1000);
+    task.has_cred = 1;
+    int64_t result = stat_path(path, &status);
+    task.has_cred = 0;
+    return result;
+}
+
+// An ACL is the directory's mode, which a walk goes by.
+static void test_acl(void) {
+    CHECK_EQ(make_dir("/tmp/acl", 0755), 0);
+    CHECK_EQ(make_file("/tmp/acl/f", "f"), 0);
+    int64_t dir = open_path("/tmp/acl", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    CHECK_EQ(stat_as_user("/tmp/acl/f"), 0); // the cache knows the directory
+    for (int step = 0; step < 4; ++step) { // shut and open, by path and then by descriptor
+        int shut = step % 2 == 0;
+        struct {
+            uint32_t version;
+            struct {
+                uint16_t tag, permissions;
+                uint32_t id;
+            } entries[5];
+        } acl = {2, {{1, 7, ~0u}, {2, 7, 2000}, {4, 0, ~0u}, {16, 7, ~0u}, {32, shut ? 0 : 5, ~0u}}};
+        uint64_t value = guest_alloc(sizeof(acl)), name = guest_string("system.posix_acl_access");
+        memcpy(host(value), &acl, sizeof(acl));
+        const uint64_t args[6] = {step < 2 ? guest_string("/tmp/acl") : (uint64_t)dir, name, value, sizeof(acl), 0,
+                                  step < 2 ? 0 : KFILE_XATTR_FD};
+        CHECK_EQ(kernel_files_operation(&files, &memory, KFILE_SETXATTR, args), 0);
+        CHECK_EQ(stat_as_user("/tmp/acl/f"), shut ? -LINUX_EACCES : 0);
+    }
+    close_fd(dir);
+}
+
 int main(void) {
     setup();
     test_hits();
@@ -501,6 +669,11 @@ int main(void) {
     test_copy_up_in_another_process();
     test_without_a_walk();
     test_listing_alone();
+    test_rename_under_way();
+    test_rmdir_under_way();
+    test_unknown_once();
+    test_undone();
+    test_acl();
     test_announced();
     test_killed_while_changing();
     guest_fd_table_close_all(&table);

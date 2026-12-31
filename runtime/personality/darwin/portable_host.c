@@ -542,7 +542,7 @@ static int dsc_publish_and_remap_template(KernelTask *task, const GuestMemory *m
                                     ? -LINUX_EXDEV
                                     : tmp_kp.mount->ops->rename(tmp_kp.mount->fs, tmp_kp.node, tmp_kp.rest,
                                                                 dst_kp.node, dst_kp.rest, 0);
-                    kernel_path_change_end(&dst_kp, &arriving, error);
+                    kernel_path_change_end(&dst_kp, &arriving);
                     if (error) wrote = 0;
                     kernel_path_release(&dst_kp);
                 } else {
@@ -554,7 +554,7 @@ static int dsc_publish_and_remap_template(KernelTask *task, const GuestMemory *m
             }
         }
         // The temporary file came and went, one way or another.
-        kernel_path_change_end(&tmp_kp, &leaving, 0);
+        kernel_path_change_end(&tmp_kp, &leaving);
     }
     kernel_path_release(&tmp_kp);
     if (!wrote) return 0;
