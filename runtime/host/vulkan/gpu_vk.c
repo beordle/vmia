@@ -8424,7 +8424,6 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         occ_active = 0;
                     }
                     c->cmd_end_rp(cb);
-                    in_rp = 0;
                     if (c->cmd_barrier) {
                         VkMemoryBarrier mb = {
                             .sType = 46u,
