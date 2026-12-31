@@ -324,7 +324,7 @@ def push_and_extract(adb: str, serial: Optional[str], local_tar: Path, dry_run: 
 def ensure_pkd_and_clear_lsd(
     adb: str, serial: Optional[str], clear_lsd: bool, dry_run: bool
 ) -> None:
-    print("  Ensuring com.apple.pluginkit.pkd.plist is enabled in /vmia-ui-daemons/...")
+    print("  Ensuring com.apple.pluginkit.pkd.plist and com.apple.chronod.plist are enabled in /vmia-ui-daemons/...")
     if not dry_run:
         run_adb(
             adb,
@@ -332,10 +332,11 @@ def ensure_pkd_and_clear_lsd(
             "shell",
             (
                 f"run-as {PACKAGE_NAME} sh -c '"
-                f"if [ -d {REMOTE_ROOTFS_REL}/vmia-ui-daemons ] && "
-                f"[ -f {REMOTE_ROOTFS_REL}/System/Library/LaunchDaemons/com.apple.pluginkit.pkd.plist ]; then "
-                f"cp {REMOTE_ROOTFS_REL}/System/Library/LaunchDaemons/com.apple.pluginkit.pkd.plist "
-                f"{REMOTE_ROOTFS_REL}/vmia-ui-daemons/; fi; "
+                f"if [ -d {REMOTE_ROOTFS_REL}/vmia-ui-daemons ]; then "
+                f"for p in com.apple.pluginkit.pkd.plist com.apple.chronod.plist; do "
+                f"if [ -f {REMOTE_ROOTFS_REL}/System/Library/LaunchDaemons/$p ]; then "
+                f"cp {REMOTE_ROOTFS_REL}/System/Library/LaunchDaemons/$p {REMOTE_ROOTFS_REL}/vmia-ui-daemons/; fi; "
+                f"done; fi; "
                 f"if [ ! -s {REMOTE_ROOTFS_REL}/private/etc/resolv.conf ]; then "
                 f"mkdir -p {REMOTE_ROOTFS_REL}/private/etc && "
                 f"printf \"nameserver 8.8.8.8\\nnameserver 1.1.1.1\\n\" > {REMOTE_ROOTFS_REL}/private/etc/resolv.conf; fi'"
@@ -427,28 +428,30 @@ def verify_device(adb: str, serial: Optional[str]) -> int:
             print(f"         missing: {rel}")
             failures += 1
 
-    # Check pkd in /vmia-ui-daemons if that directory exists.
-    res_pkd = run_adb(
-        adb,
-        serial,
-        "shell",
-        (
-            f"run-as {PACKAGE_NAME} sh -c '"
-            f"if [ ! -d {REMOTE_ROOTFS_REL}/vmia-ui-daemons ]; then echo SKIP; "
-            f"elif [ -f {REMOTE_ROOTFS_REL}/vmia-ui-daemons/com.apple.pluginkit.pkd.plist ]; then echo OK; "
-            f"else echo MISSING; fi'"
-        ),
-        check=False,
-        capture=True,
-    )
-    pkd_state = res_pkd.stdout.strip().splitlines()[-1] if res_pkd.stdout.strip() else "MISSING"
-    if pkd_state == "OK":
-        print("  [PASS] /vmia-ui-daemons/com.apple.pluginkit.pkd.plist enabled")
-    elif pkd_state == "SKIP":
-        print("  [SKIP] /vmia-ui-daemons directory not present")
-    else:
-        print("  [FAIL] /vmia-ui-daemons/com.apple.pluginkit.pkd.plist missing")
-        failures += 1
+    # Check pkd and chronod in /vmia-ui-daemons if that directory exists.
+    for daemon_plist in ("com.apple.pluginkit.pkd.plist", "com.apple.chronod.plist"):
+        res_d = run_adb(
+            adb,
+            serial,
+            "shell",
+            (
+                f"run-as {PACKAGE_NAME} sh -c '"
+                f"if [ ! -d {REMOTE_ROOTFS_REL}/vmia-ui-daemons ]; then echo SKIP; "
+                f"elif [ -f {REMOTE_ROOTFS_REL}/vmia-ui-daemons/{daemon_plist} ]; then echo OK; "
+                f"else echo MISSING; fi'"
+            ),
+            check=False,
+            capture=True,
+        )
+        d_state = res_d.stdout.strip().splitlines()[-1] if res_d.stdout.strip() else "MISSING"
+        if d_state == "OK":
+            print(f"  [PASS] /vmia-ui-daemons/{daemon_plist} enabled")
+        elif d_state == "SKIP":
+            print("  [SKIP] /vmia-ui-daemons directory not present")
+            break
+        else:
+            print(f"  [FAIL] /vmia-ui-daemons/{daemon_plist} missing")
+            failures += 1
 
     # Check whether lsd csstore has indexed WebContentExtension.
     res_lsd = run_adb(

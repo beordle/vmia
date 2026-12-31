@@ -427,8 +427,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 while ((line = br.readLine()) != null) {
                     line = line.trim();
                     if (!line.isEmpty() && !line.startsWith("#")) {
-                        cmd.add("--debug");
-                        cmd.add(line);
+                        if (line.startsWith("-")) {
+                            cmd.add(line);
+                        } else {
+                            cmd.add("--debug");
+                            cmd.add(line);
+                        }
                     }
                 }
             } catch (Exception ignored) {}
