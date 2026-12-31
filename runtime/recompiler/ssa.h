@@ -21,13 +21,14 @@
 
 #include "slots.h"
 
-// An operation whose value is 0 whatever its operand holds: x ^ x and x - x, the way a register is
-// cleared, a vector register too (x ^ x). It does not read its operand: nothing is needed for it,
-// and it is no use of a value.
-static inline int rc_is_zero(const IrOp *op) {
-    if (op->a == IR_NONE || op->a != op->b) return 0;
-    if (op->ty == IR_V128) return op->op == IR_XOR;
-    return (op->op == IR_XOR || op->op == IR_SUB) && op->ty >= IR_I8 && op->ty <= IR_I64;
+// An operation whose value is the same whatever its operand holds: 0 for x ^ x and x - x, every bit
+// set for the lanes of x compared equal with x; the way a register is cleared or filled, a vector
+// register too. It does not read its operand: nothing is needed for it, and it is no use of a value.
+typedef enum { RC_FIXED_NOT, RC_FIXED_ZERO, RC_FIXED_ONES } RcFixed;
+static inline RcFixed rc_fixed(const IrOp *op) {
+    if (op->a == IR_NONE || op->a != op->b) return RC_FIXED_NOT;
+    if (op->ty == IR_V128) return op->op == IR_XOR || op->op == IR_VSUB || op->op == IR_VCMPGT ? RC_FIXED_ZERO : op->op == IR_VCMPEQ ? RC_FIXED_ONES : RC_FIXED_NOT;
+    return (op->op == IR_XOR || op->op == IR_SUB) && op->ty >= IR_I8 && op->ty <= IR_I64 ? RC_FIXED_ZERO : RC_FIXED_NOT;
 }
 
 typedef uint32_t RcValue;

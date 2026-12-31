@@ -478,7 +478,7 @@ static int webs_build(Ctx *c) {
             if (c->web_entered[w]) continue;
             // A null address is an address of any structure.
             const IrOp *from = op->a != IR_NONE ? &c->f->blocks[i]->ops[op->a] : NULL;
-            if (from && ((ir_is_plain_const(from) && !from->imm) || rc_is_zero(from))) continue;
+            if (from && ((ir_is_plain_const(from) && !from->imm) || rc_fixed(from) == RC_FIXED_ZERO)) continue;
             // A writer of which nothing is known (an address stepped along an array, one only handed on) says
             // nothing; two that are addresses of different structures leave the variable a number.
             if (!c->records || !rc_records_value(c->records, c->fi, ssa->base[i] + k, &layout)) continue;
@@ -750,13 +750,18 @@ static void call(const Ctx *c, const IrOp *op, const char *name, const char *spe
     fputs(")", c->out);
 }
 
+// What an operation is whatever its operand holds (rc_fixed).
+static const char *fixed_text(const IrOp *op) {
+    if (op->ty != IR_V128) return "0ull";
+    return rc_fixed(op) == RC_FIXED_ONES ? "(IrV128){~0ull, ~0ull}" : "(IrV128){0, 0}";
+}
+
 // The expression of a pure operation, as the interpreter's pure_value computes it. 1 when it is a
 // vector whatever the result's type says, 0 an integer still to be masked to the result's type.
 static int pure(const Ctx *c, const IrOp *op) {
     int v128 = op->ty == IR_V128, sv128 = op->sty == IR_V128;
-    if (c->values && rc_is_zero(op)) { // its operand is not there
-        if (v128) return fputs("(IrV128){0, 0}", c->out), 1;
-        return fputs("UINT64_C(0)", c->out), 0;
+    if (c->values && rc_fixed(op)) { // its operand is not there
+        return fputs(fixed_text(op), c->out), v128;
     }
     switch ((IrOpcode)op->op) {
     case IR_CONST: fprintf(c->out, "UINT64_C(0x%" PRIx64 ")", op->imm); return 0;
@@ -927,7 +932,7 @@ static int text_bits(const Ctx *c, IrValue v) {
     const IrOp *op = &c->b->ops[v];
     IrType ty = (IrType)op->ty;
     if (op->op == IR_LOAD) return is_int(ty) ? ir_bits(ty) : 64;
-    if (ty != IR_I64 || !native(c->b, op) || rc_is_zero(op)) return 64; // u8, u16, u32 and (uint64_t) say so
+    if (ty != IR_I64 || !native(c->b, op) || rc_fixed(op)) return 64; // u8, u16, u32 and (uint64_t) say so
     int idle = idle_operand(c, v);
     if (idle >= 0) return text_bits(c, idle ? op->a : op->b);
     if (op->op == IR_SHR) return text_bits(c, op->a);
@@ -990,8 +995,8 @@ static void expression(const Ctx *c, IrValue v, int top) {
         fputs(top ? "" : ")", out);
         return;
     }
-    if (rc_is_zero(op)) {
-        fputs(op->ty == IR_V128 ? "(IrV128){0, 0}" : "0ull", out);
+    if (rc_fixed(op)) {
+        fputs(fixed_text(op), out);
         return;
     }
     if (!native(c->b, op)) {

@@ -388,6 +388,12 @@ u64 both_at_once(u64 v);
 __asm__(".text\n.globl both_at_once\nboth_at_once:\n sub $24, %rsp\n movq %rdi, %xmm0\n punpcklqdq %xmm0, %xmm0\n movups %xmm0, (%rsp)\n"
         " call weighs\n add $24, %rsp\n ret\n");
 
+// A register filled with ones the way compilers do, x compared equal with x: what the function called
+// before left in it is not read, and is none of its results.
+u64 ones_after(u64 v);
+__asm__(".text\n.globl ones_after\nones_after:\n call leaves_vector\n pcmpeqd %xmm7, %xmm7\n movq %xmm7, %rdx\n shr $40, %rdx\n add %rdx, %rax\n ret\n"
+        ".globl leaves_vector\nleaves_vector:\n movq %rdi, %xmm7\n paddq %xmm7, %xmm7\n movq %xmm7, %rax\n ret\n");
+
 // A table of the program's, and what counts from where it is: from 0, which is no address.
 static const u8 folded[16] = "0123456789abcdef";
 NI u32 same_letters(const u8 *p, u32 n) {
@@ -425,6 +431,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         s += (u32)deepens(s >> 5, k + 3) + (u32)long_twice(s >> 7);
         s += has_filled(s, k) + (u32)both_at_once(s >> 9);
         s += same_letters(k & 1 ? folded : (const u8 *)"01234x", 6) + (u32)both_results(s & 0xffff);
+        s += (u32)ones_after(s >> 3);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);

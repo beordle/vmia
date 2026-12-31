@@ -878,7 +878,7 @@ static void passes(RcStack *s) {
             const IrBlock *b = f->blocks[i];
             for (uint32_t k = 0; k < b->nops; ++k) {
                 const IrOp *op = &b->ops[k];
-                if (!ssa->live[ssa->base[i] + k] || rc_is_zero(op)) continue;
+                if (!ssa->live[ssa->base[i] + k] || rc_fixed(op)) continue;
                 const IrValue operands[3] = {op->a, op->b, op->c};
                 RcSp at = op->a != IR_NONE ? st->of[ssa->base[i] + op->a] : not_sp;
                 for (size_t t = 0; t < fv->slots.n && rc_slots_said(op); ++t) // a helper's call reads it where it is

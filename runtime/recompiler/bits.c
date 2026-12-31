@@ -24,7 +24,7 @@ static uint64_t below(uint64_t d) {
 }
 
 uint64_t rc_bits_wants(const RcSlots *slots, const IrBlock *b, const IrOp *op, int n, uint64_t wanted) {
-    if (rc_is_zero(op)) return 0;
+    if (rc_fixed(op)) return 0;
     if (has_effect(slots, op)) {
         if (op->op == IR_STORE && n == 1 && is_int((IrType)op->sty)) return ir_mask((IrType)op->sty);
         return ALL;
