@@ -127,6 +127,12 @@ struct RcRecords;
 struct RcGlobals;
 void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *types, const struct RcRecords *records,
                              const struct RcGlobals *globals);
+// Beside the reading form in the file named `reading` (as an #include names it): each of its
+// functions (`written`: by the program's index, those rc_emit_c_function wrote) called from a
+// state, and the table of them (reading.h, RcReadingRun rc_reading_run[], rc_reading_run_count),
+// so that a function of the reading form can be run by itself and held against the interpreter.
+void rc_emit_c_reading_run(FILE *out, const RcStack *stack, const RcTypes *types, const struct RcRecords *records, const uint8_t *written,
+                           const char *reading);
 // `frames` from RC_LEVEL_FRAME on.
 int rc_emit_c_function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, const RcStack *stack, const RcFrames *frames,
                        char *why, size_t why_size);

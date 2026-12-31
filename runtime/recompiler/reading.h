@@ -59,6 +59,18 @@ void rc_syscall(void);
 // A helper of the guest's front end, by its name, and its three operands (what it reads and
 // writes of the state besides is the helper's own).
 uint64_t rc_helper(const char *name, uint64_t a, uint64_t b, uint64_t c);
-void rc_trap(unsigned trap, uint64_t pc);
+_Noreturn void rc_trap(unsigned trap, uint64_t pc); // the guest stops there
+
+// What the calls of the reading form's functions from a state (RcReadingRun, emitted.h) read it with.
+static inline uint64_t rc_run_u64(const unsigned char *state, uint32_t offset) {
+    uint64_t x;
+    __builtin_memcpy(&x, state + offset, sizeof x);
+    return x;
+}
+static inline IrV128 rc_run_v128(const unsigned char *state, uint32_t offset) {
+    IrV128 x;
+    __builtin_memcpy(&x, state + offset, sizeof x);
+    return x;
+}
 
 #endif

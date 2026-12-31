@@ -193,4 +193,16 @@ static inline uint64_t rc_cmpxchg(unsigned char *p, uint64_t expected, uint64_t 
 #undef RC_CAS
 }
 
+// Running a function of the reading form by itself (emit_c.h, rc_emit_c_reading_run): called
+// with what the state holds where it takes its parameters, its result written to `result`
+// (`bytes` of it are the function's to give; none when it has no result). `alone`: the program's
+// model has it leave only by returning, with no call, jump to another function or system call.
+typedef struct RcReadingRun {
+    uint64_t entry;
+    void (*run)(const unsigned char *state, unsigned char *result);
+    uint32_t result; // the state's offset of the register the result comes in, or UINT32_MAX
+    uint32_t bytes;
+    uint32_t alone;
+} RcReadingRun;
+
 #endif

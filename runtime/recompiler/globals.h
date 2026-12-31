@@ -45,5 +45,8 @@ const RcGlobal *rc_globals_at(const RcGlobals *g, uint64_t at, uint32_t bytes);
 
 // As C: `extern uint64_t g_105d2a0;`, `extern uint32_t g_105e000[];`.
 void rc_globals_declare(const RcGlobals *g, FILE *out);
+// Where they are, for a linker: a line `g_ADDRESS = 0xADDRESS;` each, so that the reading form
+// linked with it finds each variable in the guest's memory at its own address.
+void rc_globals_place(const RcGlobals *g, FILE *out);
 
 #endif

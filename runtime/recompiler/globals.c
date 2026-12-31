@@ -106,3 +106,8 @@ void rc_globals_declare(const RcGlobals *g, FILE *out) {
     }
     if (g->declared) fputs("\n", out);
 }
+
+void rc_globals_place(const RcGlobals *g, FILE *out) {
+    for (size_t k = 0; k < g->n; ++k)
+        if (g->all[k].declared) fprintf(out, "g_%" PRIx64 " = 0x%" PRIx64 ";\n", g->all[k].at, g->all[k].at);
+}

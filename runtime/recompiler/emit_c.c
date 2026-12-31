@@ -1332,6 +1332,13 @@ static int param_narrowed(const RcStack *st, const RcTypes *types, size_t fi, ui
     return types && !vector_at(st, offset) && rc_types_takes(types, fi, offset).bits != 64 && !rc_types_takes(types, fi, offset).address && assigned(st, fi, offset);
 }
 
+// The slot a parameter at state offset o is a variable in: its name, or NULL.
+static const char *param_name(const RcSlots *sl, uint32_t o) {
+    for (size_t k = 0; k < sl->n; ++k)
+        if (sl->slots[k].local && sl->slots[k].offset == o && (sl->slots[k].bytes == 8 || sl->slots[k].v128)) return sl->slots[k].name;
+    return NULL;
+}
+
 static void signature(FILE *out, const RcStack *st, const RcTypes *types, const RcRecords *records, size_t fi) {
     const RcProgram *p = st->v->p;
     const RcFuncStack *fs = &st->funcs[fi];
@@ -1347,9 +1354,7 @@ static void signature(FILE *out, const RcStack *st, const RcTypes *types, const 
     for (size_t at = 0; at < st->norder; ++at) {
         uint32_t o = st->order[at];
         if (!rc_stack_bit(fs->takes, o)) continue;
-        const char *name = NULL;
-        for (size_t k = 0; k < sl->n; ++k)
-            if (sl->slots[k].local && sl->slots[k].offset == o && (sl->slots[k].bytes == 8 || sl->slots[k].v128)) name = sl->slots[k].name;
+        const char *name = param_name(sl, o);
         const char *reg = p->guest->slot_name ? p->guest->slot_name(o) : NULL;
         const char *ty = vector_at(st, o) ? "IrV128" : types ? rc_type_name(rc_types_takes(types, fi, o)) : "uint64_t";
         uint32_t layout = name ? param_layout(st, types, records, fi, o) : UINT32_MAX;
@@ -1360,6 +1365,59 @@ static void signature(FILE *out, const RcStack *st, const RcTypes *types, const 
     for (unsigned k = 0; k < 64; ++k)
         if (fs->stack_takes >> k & 1) fprintf(out, "%suint64_t stack_%u", n++ ? ", " : "", 8 * k);
     fputs(n ? ")" : "void)", out);
+}
+
+void rc_emit_c_reading_run(FILE *out, const RcStack *st, const RcTypes *types, const RcRecords *records, const uint8_t *written,
+                           const char *reading) {
+    const RcProgram *p = st->v->p;
+    uint32_t sp = p->guest->stack_offsets[0];
+    fprintf(out, "// Written by the recompiler (runtime/recompiler/emit_c.c): each function of the reading form\n"
+                 "// called from a state, to run it by itself.\n#include \"%s\"\n\n", reading);
+    for (size_t fi = 0; fi < p->nfuncs; ++fi) {
+        const RcFuncStack *fs = &st->funcs[fi];
+        const RcSlots *sl = &st->v->funcs[fi].slots;
+        if (!written[fi]) continue;
+        uint32_t r = UINT32_MAX;
+        for (uint32_t o = 0; o / 8 < st->words * 64 && r == UINT32_MAX; o += 8)
+            if (rc_stack_bit(fs->gives, o)) r = o;
+        fprintf(out, "static void rc_run_%" PRIx64 "(const unsigned char *s, unsigned char *r) {\n    (void)s, (void)r;\n    ", p->funcs[fi]->entry);
+        if (r != UINT32_MAX) fputs(vector_at(st, r) ? "IrV128 v = " : "uint64_t v = (uint64_t)(uintptr_t)", out);
+        fprintf(out, "f_%" PRIx64 "(", p->funcs[fi]->entry);
+        int n = 0;
+        for (size_t at = 0; at < st->norder; ++at) {
+            uint32_t o = st->order[at];
+            if (!rc_stack_bit(fs->takes, o)) continue;
+            uint32_t layout = param_name(sl, o) ? param_layout(st, types, records, fi, o) : UINT32_MAX;
+            fputs(n++ ? ", " : "", out);
+            if (vector_at(st, o)) fprintf(out, "rc_run_v128(s, %" PRIu32 ")", o);
+            else if (layout != UINT32_MAX) fprintf(out, "(struct s%" PRIu32 " *)(uintptr_t)rc_run_u64(s, %" PRIu32 ")", layout, o);
+            else fprintf(out, "(%s)rc_run_u64(s, %" PRIu32 ")", types ? rc_type_name(rc_types_takes(types, fi, o)) : "uint64_t", o);
+        }
+        for (unsigned k = 0; k < 64; ++k) // the words above where it returns to
+            if (fs->stack_takes >> k & 1)
+                fprintf(out, "%smem64(rc_run_u64(s, %" PRIu32 ") + %" PRId64 ")", n++ ? ", " : "", sp, fs->returns.plus + 8 * (int64_t)k);
+        fputs(");\n", out);
+        if (r != UINT32_MAX) fputs("    __builtin_memcpy(r, &v, sizeof v);\n", out);
+        fputs("}\n", out);
+    }
+    fputs("\nconst RcReadingRun rc_reading_run[] = {\n", out);
+    size_t count = 0;
+    for (size_t fi = 0; fi < p->nfuncs; ++fi) {
+        const RcFunc *f = p->funcs[fi];
+        const RcFuncStack *fs = &st->funcs[fi];
+        if (!written[fi]) continue;
+        uint32_t r = UINT32_MAX;
+        for (uint32_t o = 0; o / 8 < st->words * 64 && r == UINT32_MAX; o += 8)
+            if (rc_stack_bit(fs->gives, o)) r = o;
+        RcType ty = types && r != UINT32_MAX && r == types->result ? rc_types_gives(types, fi) : (RcType){64, 0, 0};
+        unsigned bytes = r == UINT32_MAX ? 0 : vector_at(st, r) ? 16 : result_layout(st, types, records, fi) != UINT32_MAX || ty.address || !ty.bits ? 8 : ty.bits / 8u;
+        int alone = !f->ncalls && !f->open && !f->truncated && p->jumps_of[fi] == p->jumps_of[fi + 1] && fs->returns.kind == RC_SP_PLUS;
+        for (size_t i = 0; i < f->nblocks; ++i) alone &= f->blocks[i]->term.kind != IR_TERM_SYSCALL && f->blocks[i]->term.kind != IR_TERM_TRAP;
+        fprintf(out, "    {UINT64_C(0x%" PRIx64 "), rc_run_%" PRIx64 ", %" PRIu32 "u, %u, %d},\n", f->entry, f->entry, r, bytes, alone);
+        count++;
+    }
+    if (!count) fputs("    {0, 0, 0, 0, 0},\n", out);
+    fprintf(out, "};\nconst size_t rc_reading_run_count = %zu;\n", count);
 }
 
 void rc_emit_c_reading_begin(RcEmitC *e, const RcStack *stack, const RcTypes *types, const RcRecords *records, const RcGlobals *globals) {
@@ -1505,7 +1563,7 @@ static int unnamed_from_entry(const Ctx *c, uint32_t r) {
 }
 
 static void reading_left(const Ctx *c, uint32_t result);
-static void reading_call_by_address(const Ctx *c, IrValue target) {
+static void reading_call_by_address(const Ctx *c, IrValue target, int never) {
     const RcStack *st = c->stack;
     FILE *out = c->out;
     uint32_t r = program_result(c);
@@ -1529,12 +1587,14 @@ static void reading_call_by_address(const Ctx *c, IrValue target) {
         else if (rc_stack_bit(c->own->takes, st->order[i])) fprintf(out, "p_%s", register_name(c, st->order[i]));
         else fprintf(out, "rc_entry(%s, %" PRIu32 ")", register_name(c, st->order[i]), st->order[i]);
     }
-    fputs(typed ? "));" : ");", out);    reading_left(c, (into && c->call_result && c->call_result[c->bi]) || (!into && r != UINT32_MAX && r == unnamed_result(c)) ? r : UINT32_MAX);
+    fputs(typed ? "));" : ");", out);
+    if (!never) reading_left(c, (into && c->call_result && c->call_result[c->bi]) || (!into && r != UINT32_MAX && r == unnamed_result(c)) ? r : UINT32_MAX);
 }
 
 // A call of the program's function at `target`, or of code that is none: `x = f_...(a, b)`.
 static void reading_return(const Ctx *c);
-static void reading_call(const Ctx *c, uint64_t target, int tail) {
+// `never`: the call does not return, so nothing is read of what it left.
+static void reading_call(const Ctx *c, uint64_t target, int tail, int never) {
     FILE *out = c->out;
     uint32_t fi = rc_program_func(c->stack->v->p, target);
     if (fi == RC_NO_FUNC) {
@@ -1591,7 +1651,7 @@ static void reading_call(const Ctx *c, uint64_t target, int tail) {
     }
     for (uint32_t o = r == UINT32_MAX ? r : next_register(c, fs->gives, r + 8); o != UINT32_MAX; o = next_register(c, fs->gives, o + 8))
         fprintf(out, " /* and gives %s */", register_name(c, o));
-    if (!tail) reading_left(c, into || r == unnamed_result(c) ? r : UINT32_MAX);
+    if (!tail && !never) reading_left(c, into || r == unnamed_result(c) ? r : UINT32_MAX);
 }
 
 // After the call or the system call the block ends with: what it leaves in each register that is
@@ -1690,7 +1750,7 @@ static void go(const Ctx *c, uint64_t pc, unsigned hint) {
     }
     if (c->reading) { // a jump to another function is a call of it that returns its result
         fputs("{ ", c->out);
-        reading_call(c, pc, 1);
+        reading_call(c, pc, 1, 0);
         fputs(" }", c->out);
         return;
     }
@@ -1715,16 +1775,24 @@ static const RcCell *variable(const Ctx *c, unsigned n) {
 }
 
 static void names_after(const Ctx *c, uint32_t k, uint32_t result);
+// The reading form, after a call written: whether the code it would return to (`ret`) is never got
+// to, and the way on to it.
+static int reading_never(const Ctx *c, uint64_t ret) {
+    return c->structure && rc_func_block(c->f, ret) && rc_structure_go(c->structure, c->bi, rc_func_block_index(c->f, ret), 1) == RC_GO_NEVER;
+}
+static void reading_on(const Ctx *c, uint64_t ret, int never) {
+    fputs(never ? " " : "\n    ", c->out); // `f(); rc_never();` stays one statement's line
+    if (!rc_func_block(c->f, ret)) reading_return(c);
+    else if (never) jump(c, ret, 1);
+    else if (c->structure) fputs("{ ", c->out), jump(c, ret, 1), fputs("}", c->out);
+    else fprintf(c->out, "goto L_%" PRIx64 ";", ret);
+}
+
 static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
     if (c->reading) {
-        reading_call(c, target, 0); // and, each a line, what it left that is read (reading_left)
-        int never = c->structure && rc_func_block(c->f, ret) &&
-                    rc_structure_go(c->structure, c->bi, rc_func_block_index(c->f, ret), 1) == RC_GO_NEVER;
-        fputs(never ? " " : "\n    ", c->out); // `f(); rc_never();` stays one statement's line
-        if (!rc_func_block(c->f, ret)) reading_return(c);
-        else if (never) jump(c, ret, 1);
-        else if (c->structure) fputs("{ ", c->out), jump(c, ret, 1), fputs("}", c->out);
-        else fprintf(c->out, "goto L_%" PRIx64 ";", ret);
+        int never = reading_never(c, ret);
+        reading_call(c, target, 0, never); // and, each a line, what it left that is read (reading_left)
+        reading_on(c, ret, never);
         return;
     }
     // The callee runs with the cells this copy holds still in its variables: they are written only
@@ -2407,7 +2475,10 @@ static void terminator(const Ctx *c) {
                 reading_return(c);
             } else {
                 if (t->hint == IR_HINT_CALL && c->own) {
-                    reading_call_by_address(c, t->target);
+                    // Then on to where it returns, which need not be what the text has next.
+                    int never = reading_never(c, rc_block_end(c->b));
+                    reading_call_by_address(c, t->target, never);
+                    reading_on(c, rc_block_end(c->b), never);
                     break;
                 }
                 // Where a run saw it go and the function's own code is: the cases of a switch
@@ -2447,7 +2518,7 @@ static void terminator(const Ctx *c) {
             fputs("rc_syscall();", out);
             reading_left(c, UINT32_MAX);
             fputs("\n    ", out);
-            if (!rc_func_block(c->f, t->pc)) reading_call(c, t->pc, 1);
+            if (!rc_func_block(c->f, t->pc)) reading_call(c, t->pc, 1, 0);
             else if (c->structure) fputs("{ ", out), jump(c, t->pc, 1), fputs("}", out);
             else fprintf(out, "goto L_%" PRIx64 ";", t->pc);
             break;
@@ -2954,6 +3025,14 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
                 if (x->kind == RC_SCOPE_IF && x->else_first > x->last && structure.copied[rc_func_block_index(f, other)] == 2) {
                     fputs("} else {\n", out); // skipping the body is the other side, which is not empty
                     through(&c, other);
+                }
+                // The other side is a block that ends the function and is written where it is jumped
+                // to: the reading form has it nowhere else, so skipping the body is that block, here.
+                // (The running form has it at its place after all others, which the text goes on to.)
+                if (c.reading && x->kind == RC_SCOPE_IF && x->else_first > x->last && structure.copied[rc_func_block_index(f, other)] == 1) {
+                    fputs("} else {", out);
+                    jump(&c, other, 0);
+                    fputs("\n", out);
                 }
                 if (x->kind == RC_SCOPE_SWITCH) {
                     if (c.reading) fputs("}\n", out);

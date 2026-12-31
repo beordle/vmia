@@ -20,6 +20,12 @@
 //                                            each block
 //   rc_guest run-nocalls DIR COMPARE ELF…    the same, every call of the guest's through this runner
 //   rc_guest interp ELF [ARG...]             run interpreted
+//   rc_guest read DIR COMPARE ELF [ARG...]   run interpreted, and with the reading form compiled
+//                                            (DIR/reading.so, of DIR/reading_run.c and
+//                                            DIR/reading.ld): the first COMPARE calls of each
+//                                            function that leaves only by returning are also
+//                                            made of its reading form, by itself, and what it
+//                                            gives and stores is held against the interpreter's
 //
 // The guest's memory is the host's at the same addresses and its system calls are the host's, but
 // for memory, which it gets from regions set aside here. A test's tool: one thread, no signals.
@@ -39,6 +45,7 @@
 #include "recompiler/stack.h"
 #include "recompiler/types.h"
 #include "recompiler/values.h"
+#include "rc_reading.h"
 
 #include <dlfcn.h>
 #include <elf.h>
@@ -121,6 +128,13 @@ static size_t emitted_count;
 static uint8_t *disabled;
 static uint64_t n_compiled, n_interpreted, n_compared, n_faulted, n_differ;
 static uint64_t n_unflagged; // compared runs that left saying the flags are not kept (RcEnv.flags_unspecified)
+
+// The reading form's functions run by themselves (the `read` mode; below).
+static const RcReadingRun *reading; // DIR/reading.so's table
+static size_t reading_count;
+static uint32_t *reading_of;        // by address: 1 + the function of the table entered there
+static uint32_t *read_times;        // by function: calls compared
+static uint64_t n_read, n_read_differ, n_read_needs, n_read_left, n_read_functions;
 
 static void die(const char *what, uint64_t x) {
     fprintf(stderr, "rc_guest: %s (%#" PRIx64 ")\n", what, x);
@@ -338,6 +352,13 @@ static void guest_exit(int status) {
         if (n_helper_wrong) fprintf(stderr, " (the first of %s)", helper_wrong);
         fputs("\n", stderr);
     }
+    if (reading) {
+        size_t alone = 0;
+        for (size_t i = 0; i < reading_count; ++i) alone += reading[i].alone != 0;
+        fprintf(stderr, "rc_guest: reading form by itself: %zu of %zu functions leave only by returning, %" PRIu64 " of them were called; %"
+                        PRIu64 " calls compared, %" PRIu64 " differ; %" PRIu64 " need what is not there; %" PRIu64 " left another way\n",
+                alone, reading_count, n_read_functions, n_read, n_read_differ, n_read_needs, n_read_left);
+    }
     for (int top = 0; emitted && top < 5; ++top) { // what was interpreted most: code no function holds
         uint64_t best = 0;
         for (uint64_t pc = text0; pc < text1; ++pc)
@@ -347,7 +368,7 @@ static void guest_exit(int status) {
         fprintf(stderr, "rc_guest:   interpreted %" PRIu32 " times: %#" PRIx64 "\n", interpreted[best - text0], best);
         interpreted[best - text0] = 0;
     }
-    _exit(n_differ || n_helper_wrong || emit_failed ? 70 : status);
+    _exit(n_differ || n_helper_wrong || emit_failed || n_read_differ || n_read_left ? 70 : status);
 }
 
 static uint64_t system_call(void) {
@@ -706,6 +727,95 @@ static int compare(const RcEmitted *f, IrExit *exit) {
     return differs;
 }
 
+// ---- the reading form, a function by itself ----------------------------------------------------
+
+// The reading form is not the machine: its frame is the host's, it has no stack pointer and no
+// flags. What it can be held to is what somebody else sees of a call: the result, and memory
+// outside the frame (everything but the stack below where the caller's begins).
+static const char *volatile read_needs;
+#define READ_BLOCKS 100000 // of the interpreter, for one call
+
+static void read_needed(const char *what) {
+    read_needs = what;
+    siglongjmp(trial_out, 2);
+}
+
+// The state is at the entry of the function `r` says runs alone, just called. Runs the call
+// interpreted, which is what the guest goes on from, and where it returned also the reading form's
+// function from the same memory. `exit` is how the interpreter's last block left.
+static void read_trial(const RcReadingRun *r, IrExit *exit) {
+    Region rg[4];
+    size_t n = regions(rg), total = 0;
+    for (size_t i = 0; i < n; ++i) total += rg[i].size;
+    const X86CpuState cpu0 = cpu;
+    uint64_t sp = cpu.gpr[X86_RSP], ret, dead = sp + 8;
+    memcpy(&ret, (const void *)(uintptr_t)sp, 8);
+    unsigned char *before = malloc(total), *after = malloc(total);
+    if (!before || !after) die("out of memory", total);
+    copy_out(before, rg, n);
+    int returned = 0;
+    for (uint32_t blocks_left = READ_BLOCKS; blocks_left--;) {
+        uint64_t pc = cpu.rip;
+        if (pc < text0 || pc >= text1) die("the guest runs what is not its text", pc);
+        if (ir_interp_exec(&interp, &block_at(pc)->code, &cpu, &memory, exit)) die("the interpreter failed", pc);
+        n_interpreted++;
+        if (exit->kind != IR_EXIT_JUMP || exit->hint == IR_HINT_CALL) break; // not alone after all
+        if (cpu.gpr[X86_RSP] > sp) {
+            returned = exit->pc == ret;
+            break;
+        }
+    }
+    if (!returned) {
+        n_read_left++;
+        fprintf(stderr, "rc_guest: function %#" PRIx64 " is said to leave only by returning and left at %#" PRIx64 "\n", r->entry, exit->pc);
+        free(before), free(after);
+        return;
+    }
+    const X86CpuState cpu1 = cpu;
+    copy_out(after, rg, n);
+    copy_in(before, rg, n);
+    unsigned char result[16] = {0};
+    volatile int broke = 0;
+    struct itimerval watch = {.it_value = {.tv_sec = TRIAL_SECONDS}}, off = {0};
+    trial_armed = 1;
+    if ((broke = sigsetjmp(trial_out, 1)) == 0) {
+        setitimer(ITIMER_REAL, &watch, NULL);
+        rc_reading_enter((const unsigned char *)&cpu0, sizeof cpu0, sp, read_needed);
+        r->run((const unsigned char *)&cpu0, result);
+    }
+    trial_armed = 0;
+    setitimer(ITIMER_REAL, &off, NULL);
+    const char *what = NULL;
+    uint64_t where = 0;
+    if (broke == 2) {
+        n_read_needs++;
+        fprintf(stderr, "rc_guest: the reading form of %#" PRIx64 " does not run by itself: it needs %s\n", r->entry, read_needs);
+    } else if (broke) {
+        what = "ending at all: it failed in the host or ran too long";
+    } else if (r->bytes && memcmp(result, (const unsigned char *)&cpu1 + r->result, r->bytes)) {
+        what = "its result";
+        memcpy(&where, result, 8);
+    } else {
+        const unsigned char *p = after;
+        for (size_t i = 0; i < n && !what; p += rg[i].size, ++i)
+            for (uint64_t o = 0; o < rg[i].size; ++o) {
+                uint64_t at = rg[i].at + o;
+                if (at >= STACK && at < dead) continue; // the frame, and what is below it
+                if (p[o] == *(const unsigned char *)(uintptr_t)at) continue;
+                what = "memory", where = at;
+                break;
+            }
+    }
+    if (broke != 2) n_read++;
+    if (what) {
+        n_read_differ++;
+        fprintf(stderr, "rc_guest: the reading form of %#" PRIx64 " called from %#" PRIx64 " differs in %s (%#" PRIx64 ")\n", r->entry, ret, what, where);
+    }
+    copy_in(after, rg, n);
+    cpu = cpu1;
+    free(before), free(after);
+}
+
 // ---- running -----------------------------------------------------------------------------------
 
 static void entered_with(uint64_t target, uint64_t ret);
@@ -719,7 +829,11 @@ static void run(uint32_t compare_runs) {
         if (pc < text0 || pc >= text1) die("the guest runs what is not its text", pc);
         if (after_call) called[pc - text0] = 1, times[pc - text0]++;
         uint32_t fi = owner ? owner[pc - text0] : 0;
-        if (fi && !disabled[fi - 1]) {
+        uint32_t ri = after_call && reading_of ? reading_of[pc - text0] : 0;
+        if (ri && reading[ri - 1].alone && read_times[ri - 1] < compare_runs) {
+            n_read_functions += !read_times[ri - 1]++;
+            read_trial(&reading[ri - 1], &exit);
+        } else if (fi && !disabled[fi - 1]) {
             const RcEmitted *f = emitted[fi - 1];
             if (compared[pc - text0] < compare_runs) {
                 compared[pc - text0]++;
@@ -1290,18 +1404,31 @@ static void emit_functions(const char *dir) {
         RcEmitC e;
         char why[128];
         size_t read = 0;
+        uint8_t *written = calloc(p.nfuncs ? p.nfuncs : 1, 1);
+        if (!written) die("out of memory", 0);
         snprintf(name, sizeof name, "%s/reading.c", dir);
         FILE *out = fopen(name, "w");
         if (!out) die("cannot write the reading form", 0);
         rc_emit_c_begin(&e, out, emit_level);
         rc_emit_c_reading_begin(&e, &stack, &types, &records, &globals);
         for (size_t i = 0; i < p.nfuncs; ++i) {
-            if (!rc_emit_c_function(&e, p.funcs[i], &values.funcs[i], &stack, &frames, why, sizeof why)) read++;
+            if (!rc_emit_c_function(&e, p.funcs[i], &values.funcs[i], &stack, &frames, why, sizeof why)) read++, written[i] = 1;
             else fprintf(out, "// %" PRIx64 " is not written: %s\n\n", p.funcs[i]->entry, why);
         }
         size_t framed = e.framed;
         if (rc_emit_c_end(&e) || fclose(out)) die("writing the reading form failed", 0);
         fprintf(stderr, "rc_guest: reading form: %zu of %zu functions, %zu of them without a stack pointer\n", read, p.nfuncs, framed);
+        // To run its functions by themselves (the `read` mode): each called from a state, and
+        // where the variables at constant addresses are.
+        snprintf(name, sizeof name, "%s/reading_run.c", dir);
+        if (!(out = fopen(name, "w"))) die("cannot write the reading form's calls", 0);
+        rc_emit_c_reading_run(out, &stack, &types, &records, written, "reading.c");
+        if (ferror(out) | fclose(out)) die("writing the reading form's calls failed", 0);
+        snprintf(name, sizeof name, "%s/reading.ld", dir);
+        if (!(out = fopen(name, "w"))) die("cannot write the reading form's addresses", 0);
+        rc_globals_place(&globals, out);
+        if (ferror(out) | fclose(out)) die("writing the reading form's addresses failed", 0);
+        free(written);
     }
     if (fclose(list)) die("cannot write the list of functions", 0);
     fprintf(stderr,
@@ -1570,10 +1697,13 @@ int main(int argc, char **argv) {
         compare_runs = (uint32_t)strtoul(argv[3], NULL, 10);
         direct_calls = !argv[1][3];
         first = 4;
+    } else if (argc >= 5 && !strcmp(argv[1], "read")) {
+        compare_runs = (uint32_t)strtoul(argv[3], NULL, 10);
+        first = 4;
     } else if (argc >= 3 && !strcmp(argv[1], "interp")) {
         first = 2;
     } else {
-        fprintf(stderr, "usage: rc_guest emit 0|1|2|3|4|5|6|7|8|9 DIR ELF [ARG...] | run[-nocalls] DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
+        fprintf(stderr, "usage: rc_guest emit LEVEL DIR ELF [ARG...] | run[-nocalls] DIR COMPARE ELF [ARG...] | read DIR COMPARE ELF [ARG...] | interp ELF [ARG...]\n");
         return 2;
     }
     load(argv[first], argc - first, argv + first);
@@ -1614,6 +1744,23 @@ int main(int argc, char **argv) {
                 if (pc == emitted[i]->entry || !owner[pc - text0]) owner[pc - text0] = (uint32_t)i + 1;
             }
         }
+    }
+    if (!strcmp(argv[1], "read")) {
+        char path[4096];
+        snprintf(path, sizeof path, "%s/reading.so", argv[2]);
+        void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        const size_t *count = lib ? dlsym(lib, "rc_reading_run_count") : NULL;
+        reading = lib ? dlsym(lib, "rc_reading_run") : NULL;
+        if (!reading || !count) {
+            fprintf(stderr, "rc_guest: %s does not load or has no table: %s\n", path, lib ? "no table" : dlerror());
+            _exit(125);
+        }
+        reading_count = *count;
+        reading_of = calloc((size_t)(text1 - text0), sizeof *reading_of);
+        read_times = calloc(reading_count + 1, sizeof *read_times);
+        if (!reading_of || !read_times) die("out of memory", 0);
+        for (size_t i = 0; i < reading_count; ++i)
+            if (reading[i].entry >= text0 && reading[i].entry < text1) reading_of[reading[i].entry - text0] = (uint32_t)i + 1;
     }
     run_compare = compare_runs;
     if (compare_runs) trial_watch();
