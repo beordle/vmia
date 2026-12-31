@@ -392,6 +392,8 @@ typedef struct {
     uint8_t patch_cp_attr_count;       // number of [[stage_in]] patch_control_point<T> attributes
     uint8_t patch_cp_attr_locs[16];    // Metal [[attribute(loc)]] for each field in order
     uint8_t tile_imgblk_mask;          // bit c (0..3) => tile shader reads/writes imageblock [[color(c)]]
+    uint8_t comp_stage_in_count;       // number of compute [[stage_in]] attributes
+    uint8_t comp_stage_in_locs[16];    // Metal [[attribute(loc)]] for each compute [[stage_in]] param in order
 } AirSpirvModule;
 
 // Pitfall 3: Unified varying location assignment shared by Route A and Route B.

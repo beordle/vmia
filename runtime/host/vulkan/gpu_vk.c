@@ -1153,6 +1153,10 @@ typedef struct {
     uint8_t vs_has_vp_idx;
     uint8_t is_tile;
     uint8_t tile_imgblk_mask;
+    uint8_t comp_stage_in_count;
+    uint8_t comp_stage_in_locs[16];
+    uint32_t stage_index_type;
+    uint32_t stage_index_buffer_index;
     uint8_t patch_type;                // 0 = none, 1 = triangle, 2 = quad
     uint8_t patch_cp_count;
     uint8_t patch_cp_attr_count;
@@ -2652,6 +2656,8 @@ typedef struct {
     uint32_t patch_cp_attr_count;
     uint8_t patch_cp_attr_locs[16];
     uint32_t tile_imgblk_mask;
+    uint32_t comp_stage_in_count;
+    uint8_t comp_stage_in_locs[16];
     char entry_name[128];
 } VkSpvCacheHdr;
 
@@ -2664,7 +2670,7 @@ static int vk_spv_cache_load(uint64_t key, AirSpirvModule *out) {
     if (!f) return -1;
     VkSpvCacheHdr hdr;
     int rc = -1;
-    if (fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == 0x56505356u && hdr.version == 11u &&
+    if (fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == 0x56505356u && hdr.version == 12u &&
         hdr.word_count >= 5u && hdr.word_count <= (4u * 1024u * 1024u) && hdr.binding_count <= 32u &&
         hdr.argbuf_entry_count <= 32u) {
         AirSpirvBinding bindings[32];
@@ -2700,6 +2706,8 @@ static int vk_spv_cache_load(uint64_t key, AirSpirvModule *out) {
                 out->patch_cp_attr_count = (uint8_t)hdr.patch_cp_attr_count;
                 memcpy(out->patch_cp_attr_locs, hdr.patch_cp_attr_locs, sizeof(out->patch_cp_attr_locs));
                 out->tile_imgblk_mask = (uint8_t)hdr.tile_imgblk_mask;
+                out->comp_stage_in_count = (uint8_t)hdr.comp_stage_in_count;
+                memcpy(out->comp_stage_in_locs, hdr.comp_stage_in_locs, sizeof(out->comp_stage_in_locs));
                 rc = 0;
             } else {
                 free(words);
@@ -2785,7 +2793,7 @@ static void vk_spv_cache_save(uint64_t key, const AirSpirvModule *spv) {
     VkSpvCacheHdr hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = 0x56505356u;
-    hdr.version = 11u;
+    hdr.version = 12u;
     hdr.word_count = (uint32_t)spv->word_count;
     hdr.stage = (uint32_t)spv->stage;
     hdr.binding_count = spv->binding_count;
@@ -2805,6 +2813,8 @@ static void vk_spv_cache_save(uint64_t key, const AirSpirvModule *spv) {
     hdr.patch_cp_attr_count = spv->patch_cp_attr_count;
     memcpy(hdr.patch_cp_attr_locs, spv->patch_cp_attr_locs, sizeof(hdr.patch_cp_attr_locs));
     hdr.tile_imgblk_mask = spv->tile_imgblk_mask;
+    hdr.comp_stage_in_count = spv->comp_stage_in_count;
+    memcpy(hdr.comp_stage_in_locs, spv->comp_stage_in_locs, sizeof(hdr.comp_stage_in_locs));
     memcpy(hdr.entry_name, spv->entry_name, sizeof(hdr.entry_name));
     int ok = fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
              (spv->binding_count == 0 || fwrite(spv->bindings, sizeof(AirSpirvBinding), spv->binding_count, f) == spv->binding_count) &&
@@ -5074,6 +5084,16 @@ static void *vk_compute_pipeline_create(void *ctx, const KernelGpuContext *gctx,
             pso->vspec_info = cfn->spec_info;
             pso->fs_cube_read_mask = cfn->spv.cube_read_mask;
             pso->fs_dref_smp_mask = cfn->spv.dref_sampler_mask;
+            if (cfn->has_spv && cfn->spv.comp_stage_in_count > 0u) {
+                pso->comp_stage_in_count = cfn->spv.comp_stage_in_count;
+                memcpy(pso->comp_stage_in_locs, cfn->spv.comp_stage_in_locs, sizeof(pso->comp_stage_in_locs));
+            }
+            pso->stage_index_type = d->stage_index_type;
+            pso->stage_index_buffer_index = d->stage_index_buffer_index;
+            pso->raw_vattr_count = d->stage_attr_count < 16u ? d->stage_attr_count : 16u;
+            pso->raw_vlayout_count = d->stage_layout_count < 16u ? d->stage_layout_count : 16u;
+            if (pso->raw_vattr_count) memcpy(pso->raw_vattrs, d->stage_attrs, pso->raw_vattr_count * sizeof(VmiaGpuVertexAttrDesc));
+            if (pso->raw_vlayout_count) memcpy(pso->raw_vlayouts, d->stage_layouts, pso->raw_vlayout_count * sizeof(VmiaGpuVertexLayoutDesc));
             if (d->linked_function_count > 0 && cfn->lib_ref && cfn->lib_ref->has_mtlb && cfn->fn_name[0] &&
                 air_llvm_available() && c->create_shader_module) {
                 AirLlvmLinkedFn lfns[16];
@@ -6477,7 +6497,7 @@ static void vk_tess_decode_attr(const uint8_t *src, uint32_t fmt, uint32_t dst[4
         for (int k = 0; k < 4; ++k) f[k] = vk_f16_to_f32(h[k]);
         memcpy(dst, f, 16); return;
     }
-    case 3u:
+    case 3u: case 9u: // MTLVertexFormatUChar4Normalized (3) / MTLAttributeFormatUChar4Normalized (9)
         for (int k = 0; k < 4; ++k) f[k] = (float)src[k] / 255.0f;
         memcpy(dst, f, 16); return;
     case 32u: case 36u: memcpy(&dst[0], src, 4); return;
@@ -6620,6 +6640,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         uint64_t cur_tess_off = 0ull;
         uint32_t cur_tess_inst_stride = 0u;
         float cur_tess_scale = 1.0f;
+        uint32_t cur_sin_orig[3] = {0u, 0u, 0u};
+        uint32_t cur_sin_size[3] = {0u, 0u, 0u};
+        int cur_sin_set = 0;
         int cur_comp_ran = 0;
         int cmd_has_patches = 0;
         for (const uint8_t *sp = p; sp + sizeof(VmiaGpuCmdHeader) <= end; ) {
@@ -9073,7 +9096,27 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                    0, 1, &mb, 0, NULL, 0, NULL);
                 }
             } else if (hdr.op == VMIA_GPU_CMD_BEGIN_COMPUTE || hdr.op == VMIA_GPU_CMD_END_COMPUTE) {
-                // Compute encoder lifecycle markers (command buffer allocated lazily on dispatch)
+                cur_sin_set = 0;
+                cur_sin_orig[0] = cur_sin_orig[1] = cur_sin_orig[2] = 0u;
+                cur_sin_size[0] = cur_sin_size[1] = cur_sin_size[2] = 0u;
+            } else if (hdr.op == VMIA_GPU_CMD_SET_STAGE_IN_REGION && hdr.size >= sizeof(VmiaGpuCmdRegion)) {
+                VmiaGpuCmdRegion rg;
+                memcpy(&rg, p, sizeof(rg));
+                cur_sin_orig[0] = rg.x; cur_sin_orig[1] = rg.y; cur_sin_orig[2] = rg.z;
+                cur_sin_size[0] = rg.w; cur_sin_size[1] = rg.h; cur_sin_size[2] = rg.d;
+                cur_sin_set = 1;
+            } else if (hdr.op == VMIA_GPU_CMD_SET_STAGE_IN_REGION_INDIRECT && hdr.size >= sizeof(VmiaGpuCmdStageInIndirect) && gctx) {
+                VmiaGpuCmdStageInIndirect si;
+                memcpy(&si, p, sizeof(si));
+                VkGpuBuffer *sb = (VkGpuBuffer *)kernel_gpu_lookup(gctx, si.indirect_buffer, VMIA_GPU_OBJ_BUFFER);
+                if (sb) vk_sync_buffer_host_to_dev(c, sb);
+                if (sb && sb->mapped && si.indirect_offset + 24ull <= sb->length) {
+                    uint32_t vals[6];
+                    memcpy(vals, (const uint8_t *)sb->mapped + si.indirect_offset, 24);
+                    cur_sin_orig[0] = vals[0]; cur_sin_orig[1] = vals[1]; cur_sin_orig[2] = vals[2];
+                    cur_sin_size[0] = vals[3]; cur_sin_size[1] = vals[4]; cur_sin_size[2] = vals[5];
+                    cur_sin_set = 1;
+                }
             } else if (hdr.op == VMIA_GPU_CMD_SET_COMPUTE_PIPELINE && hdr.size >= sizeof(VmiaGpuCmdHandle) && gctx) {
                 VmiaGpuCmdHandle h;
                 memcpy(&h, p, sizeof(h));
@@ -9189,6 +9232,96 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         }
                     }
                     vk_sync_stage_img_layouts(cur_stage_texs[VMIA_VK_SET_COMPUTE], stage_imgs[VMIA_VK_SET_COMPUTE], &desc_dirty[VMIA_VK_SET_COMPUTE]);
+                    int csi_bound = 0;
+                    VkDescriptorBufferInfo saved_cb15 = stage_bufs[VMIA_VK_SET_COMPUTE][15];
+                    if (cur_comp_pso && cur_comp_pso->comp_stage_in_count > 0u && !is_ind) {
+                        uint32_t cnf = cur_comp_pso->comp_stage_in_count;
+                        uint32_t gx_tot = pc.c_grid_size[0] ? pc.c_grid_size[0] : (dgx * dtx);
+                        uint32_t gy_tot = pc.c_grid_size[1] ? pc.c_grid_size[1] : (dgy * dty);
+                        uint32_t gz_tot = pc.c_grid_size[2] ? pc.c_grid_size[2] : (dgz * dtz);
+                        uint64_t total_t = (uint64_t)gx_tot * (uint64_t)gy_tot * (uint64_t)gz_tot;
+                        if (total_t > 0ull && total_t <= 262144ull) {
+                            uint32_t nwords = (uint32_t)(total_t * cnf * 4ull);
+                            uint32_t nbytes = nwords * 4u;
+                            uint32_t naligned = (nbytes + 255u) & ~255u;
+                            uint32_t coff = 0u;
+                            VkInlinePage *cpg = vk_inline_alloc(c, &inline_page_idx, &inline_cursor, naligned, &coff);
+                            if (cpg && cpg->mapped) {
+                                uint32_t *dst = (uint32_t *)((uint8_t *)cpg->mapped + coff);
+                                memset(dst, 0, nbytes);
+                                VkGpuBuffer *ibuf = (cur_comp_pso->stage_index_buffer_index < VMIA_VK_MAX_BUFFERS)
+                                                        ? cur_cbs[cur_comp_pso->stage_index_buffer_index] : NULL;
+                                if (ibuf) vk_sync_buffer_host_to_dev(c, ibuf);
+                                for (uint32_t ai = 0u; ai < cur_comp_pso->raw_vattr_count; ++ai) {
+                                    uint32_t bs = cur_comp_pso->raw_vattrs[ai].buffer_index & 15u;
+                                    if (cur_cbs[bs]) vk_sync_buffer_host_to_dev(c, cur_cbs[bs]);
+                                }
+                                uint32_t ox = cur_sin_set ? cur_sin_orig[0] : 0u;
+                                uint32_t oy = cur_sin_set ? cur_sin_orig[1] : 0u;
+                                uint32_t oz = cur_sin_set ? cur_sin_orig[2] : 0u;
+                                for (uint32_t zz = 0u; zz < gz_tot; ++zz) {
+                                    for (uint32_t yy = 0u; yy < gy_tot; ++yy) {
+                                        for (uint32_t xx = 0u; xx < gx_tot; ++xx) {
+                                            uint32_t lin = ((zz * gy_tot) + yy) * gx_tot + xx;
+                                            uint32_t sx = ox + xx, sy = oy + yy, sz = oz + zz;
+                                            for (uint32_t fi = 0u; fi < cnf; ++fi) {
+                                                uint32_t loc = cur_comp_pso->comp_stage_in_locs[fi];
+                                                uint32_t *out4 = &dst[(lin * cnf + fi) * 4u];
+                                                for (uint32_t ai = 0u; ai < cur_comp_pso->raw_vattr_count; ++ai) {
+                                                    if (cur_comp_pso->raw_vattrs[ai].index != loc) continue;
+                                                    uint32_t bslot = cur_comp_pso->raw_vattrs[ai].buffer_index & 15u;
+                                                    uint32_t stride = 0u, sf = 5u, sr = 1u;
+                                                    for (uint32_t li = 0u; li < cur_comp_pso->raw_vlayout_count; ++li) {
+                                                        if ((cur_comp_pso->raw_vlayouts[li].index & 15u) == bslot) {
+                                                            stride = cur_comp_pso->raw_vlayouts[li].stride;
+                                                            sf = cur_comp_pso->raw_vlayouts[li].step_function;
+                                                            sr = cur_comp_pso->raw_vlayouts[li].step_rate ? cur_comp_pso->raw_vlayouts[li].step_rate : 1u;
+                                                            break;
+                                                        }
+                                                    }
+                                                    uint32_t eidx = sx;
+                                                    if (sf == 0u) eidx = 0u;
+                                                    else if (sf == 6u || sf == 8u) eidx = sy;
+                                                    else if (sf == 5u || sf == 7u) eidx = sx;
+                                                    else eidx = ((sz * gy_tot) + sy) * gx_tot + sx;
+                                                    eidx /= sr;
+                                                    if ((sf == 7u || sf == 8u) && ibuf && ibuf->mapped) {
+                                                        uint32_t isz = (cur_comp_pso->stage_index_type == 0u) ? 2u : 4u;
+                                                        uint64_t ioff = cur_stage_boffs[VMIA_VK_SET_COMPUTE][cur_comp_pso->stage_index_buffer_index] +
+                                                                        (uint64_t)eidx * isz;
+                                                        if (ioff + isz <= ibuf->length) {
+                                                            if (isz == 2u) {
+                                                                uint16_t u16 = 0;
+                                                                memcpy(&u16, (const uint8_t *)ibuf->mapped + ioff, 2);
+                                                                eidx = u16;
+                                                            } else {
+                                                                memcpy(&eidx, (const uint8_t *)ibuf->mapped + ioff, 4);
+                                                            }
+                                                        }
+                                                    }
+                                                    VkGpuBuffer *sb = cur_cbs[bslot];
+                                                    if (sb && sb->mapped) {
+                                                        uint64_t boff = cur_stage_boffs[VMIA_VK_SET_COMPUTE][bslot] +
+                                                                        (uint64_t)eidx * stride + cur_comp_pso->raw_vattrs[ai].offset;
+                                                        if (boff + 4ull <= sb->length) {
+                                                            vk_tess_decode_attr((const uint8_t *)sb->mapped + boff,
+                                                                                cur_comp_pso->raw_vattrs[ai].format, out4);
+                                                        }
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                stage_bufs[VMIA_VK_SET_COMPUTE][15] = (VkDescriptorBufferInfo){cpg->buf, coff, naligned};
+                                vk_pc_set_sub_words(&pc, VMIA_VK_SET_COMPUTE, 15u, 0u);
+                                desc_dirty[VMIA_VK_SET_COMPUTE] = 1;
+                                pc_dirty = 1;
+                                csi_bound = 1;
+                            }
+                        }
+                    }
                     c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cur_comp);
                     if (shadow_cache) {
                         shadow_cache->checked_dispatches++;
@@ -9222,6 +9355,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         c->cmd_dispatch(cb, dgx, dgy, dgz);
                     }
                     cur_comp_ran = 1;
+                    if (csi_bound) {
+                        stage_bufs[VMIA_VK_SET_COMPUTE][15] = saved_cb15;
+                        desc_dirty[VMIA_VK_SET_COMPUTE] = 1;
+                    }
                     if (c->cmd_barrier) {
                         VkMemoryBarrier mb = {
                             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,

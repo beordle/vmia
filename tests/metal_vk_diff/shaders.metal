@@ -46018,3 +46018,46 @@ kernel void cs_w126_step2(device uint *b [[buffer(0)]], uint tid [[thread_positi
 kernel void cs_w126_step3(device uint *b [[buffer(0)]], uint tid [[thread_position_in_threadgroup]]) {
     b[tid] = b[tid] ^ (tid << 4u) ^ 0x5Au;
 }
+
+// ---------- Wave 127: Compute [[stage_in]] ----------
+struct W127StageIn1D {
+    float3 pos [[attribute(0)]];
+    float2 uv  [[attribute(1)]];
+};
+
+kernel void cs_w127_stage_in_1d(W127StageIn1D in [[stage_in]],
+                                device uint *out_buf [[buffer(1)]],
+                                uint gid [[thread_position_in_grid]]) {
+    uint v = uint(in.pos.x + 0.5f) + uint(in.pos.y + 0.5f) * 10u + uint(in.pos.z + 0.5f) * 100u
+           + uint(in.uv.x + 0.5f) * 1000u + uint(in.uv.y + 0.5f) * 10000u;
+    out_buf[gid] = v;
+}
+
+struct W127Outer2D {
+    float a [[attribute(0)]];
+    float b [[attribute(1)]];
+    float c [[attribute(2)]];
+};
+
+kernel void cs_w127_outer_2d(W127Outer2D in [[stage_in]],
+                             device uint *out_buf [[buffer(1)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    uint idx = gid.y * 8u + gid.x;
+    out_buf[idx] = uint(in.a * in.b + in.c + 0.5f);
+}
+
+struct W127PackedIn {
+    float3 pos [[attribute(0)]];
+    float4 col [[attribute(1)]];
+};
+
+kernel void cs_w127_unpack_vtx(W127PackedIn in [[stage_in]],
+                               device W126BufVert *out_v [[buffer(1)]],
+                               uint gid [[thread_position_in_grid]]) {
+    // Rotate slightly in XY so Compute stage_in transform is visibly verified
+    float c = 0.9659258f, s = 0.2588190f;
+    float x = in.pos.x * c - in.pos.y * s;
+    float y = in.pos.x * s + in.pos.y * c;
+    out_v[gid].pos = float4(x, y, in.pos.z, 1.0f);
+    out_v[gid].col = in.col;
+}

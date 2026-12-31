@@ -814,7 +814,7 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
         } else if (strcmp(s, "air.sampler") == 0) {
             b.kind = AIR_BIND_SAMPLER;
             matched = 1;
-        } else if (strcmp(s, "air.vertex_input") == 0) {
+        } else if (strcmp(s, "air.vertex_input") == 0 || strcmp(s, "air.stage_in") == 0) {
             b.kind = AIR_BIND_VERTEX_INPUT;
             matched = 1;
         } else if (strcmp(s, "air.vertex_output") == 0) {

@@ -8670,6 +8670,21 @@
       "stage": "comp",
       "words": 355
     },
+    "cs_w127_outer_2d": {
+      "sha256": "baedf56e9ce9122e6bb8db12bc92ce2926459a229b1c013e7afdea8f8405bae3",
+      "stage": "comp",
+      "words": 661
+    },
+    "cs_w127_stage_in_1d": {
+      "sha256": "c29fcecf4cea75beb6805ef4001f78cdb7abb12d402b85edb077e825eddc8721",
+      "stage": "comp",
+      "words": 831
+    },
+    "cs_w127_unpack_vtx": {
+      "sha256": "42345bd477fa1057140e8c6840e59dab50f689ceef93ad4a1f1a78b80fd41fe1",
+      "stage": "comp",
+      "words": 914
+    },
     "cs_w96_frustum_cull": {
       "sha256": "e8f8b31e8099293d8a3d232c475bf3f7c24df6efab899d6ad721283e09d7a981",
       "stage": "comp",
