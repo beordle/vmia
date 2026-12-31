@@ -47231,3 +47231,69 @@ vertex W139MultiVPOut vs_w139_multi_vp(W128VIn in [[stage_in]], uint iid [[insta
     else                o.col = float3(0.95f, 0.85f, 0.20f);
     return o;
 }
+
+
+// ==================== Wave 140 (P5 #18): Per-encoder Sampler LOD Clamp, MRT Blend, 2DArray Mips, RevZ Shadow ====================
+fragment float4 fs_w140_sample_mip(W128VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.sample(s, in.col.xy).rgb, 1.0f);
+}
+
+vertex W128VOut vs_w140_sample_mip(W128VIn in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    W128VOut o;
+    o.pos = float4(in.pos.x, in.pos.y, 0.0f, 1.0f);
+    o.col = t.sample(s, in.col.xy, level(0.0f)).rgb;
+    return o;
+}
+
+kernel void cs_w140_sample_mip(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]],
+                               device uint *out_u32 [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    if (gid == 0u) {
+        float4 c = t.sample(s, float2(0.5f, 0.5f), level(0.0f));
+        uint r = uint(rint(c.r * 255.0f));
+        uint g = uint(rint(c.g * 255.0f));
+        uint b = uint(rint(c.b * 255.0f));
+        out_u32[0] = r | (g << 8) | (b << 16) | (255u << 24);
+    }
+}
+
+struct W140MrtOut {
+    float4 c0 [[color(0)]];
+    float4 c1 [[color(1)]];
+    float4 c2 [[color(2)]];
+};
+
+fragment W140MrtOut fs_w140_mrt3(W128VOut in [[stage_in]]) {
+    W140MrtOut o;
+    o.c0 = float4(0.4f, 0.2f, 0.1f, 1.0f);
+    o.c1 = float4(0.7f, 0.1f, 0.9f, 1.0f);
+    o.c2 = float4(0.8f, 0.8f, 0.7f, 1.0f);
+    return o;
+}
+
+fragment float4 fs_w140_mrt3_combine(W128VOut in [[stage_in]],
+                                     texture2d<float> t0 [[texture(0)]],
+                                     texture2d<float> t1 [[texture(1)]],
+                                     texture2d<float> t2 [[texture(2)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float2 uv = in.col.xy;
+    if (uv.x < 0.333f) return t0.sample(s, uv);
+    if (uv.x < 0.666f) return t1.sample(s, uv);
+    return t2.sample(s, uv);
+}
+
+fragment float4 fs_w140_2da_mip(W128VOut in [[stage_in]], texture2d_array<float> ta [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest, mip_filter::nearest);
+    float2 uv = in.col.xy;
+    uint slice = min(uint(uv.x * 3.0f), 2u);
+    float lod = (uv.y < 0.5f) ? 1.0f : 3.0f;
+    return float4(ta.sample(s, uv, slice, level(lod)).rgb, 1.0f);
+}
+
+fragment float4 fs_w140_revz_shadow_greater(W128VOut in [[stage_in]], depth2d<float> shadow [[texture(0)]]) {
+    constexpr sampler s(filter::nearest, address::clamp_to_border, border_color::opaque_black, compare_func::greater);
+    // Reverse-Z: border is 0.0 (far), clear is 0.0 (far), occluder is 0.75 (near).
+    // Receiver at dref=0.50: 0.50 > 0.0 -> lit (1.0), 0.50 > 0.75 -> shadowed (0.0).
+    float2 uv = in.col.xy * 2.0f - 0.5f;
+    float vis = shadow.sample_compare(s, uv, 0.50f);
+    return float4(vis * 0.85f + 0.10f, 0.20f + vis * 0.65f, 0.75f - vis * 0.50f, 1.0f);
+}

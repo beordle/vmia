@@ -1249,9 +1249,21 @@ typedef struct {
 static VkGpuCtx *g_last_vk_ctx = NULL;
 
 typedef struct {
+    float lod_min;
+    float lod_max;
+    VkSampler sampler;
+    VkSampler cmp_sampler;
+} VkGpuSamplerLodVariant;
+
+typedef struct {
     VkSampler sampler;
     VkSampler cmp_sampler;
     int normalized_coords;
+    int has_mip;
+    VkSamplerCreateInfo base_sci;
+    VkGpuSamplerLodVariant *lod_vars;
+    uint32_t lod_var_count;
+    uint32_t lod_var_cap;
 } VkGpuSampler;
 
 typedef struct {
@@ -3183,6 +3195,15 @@ static void vk_object_destroy_now(void *ctx, uint32_t kind, void *backend_obj) {
         VkGpuSampler *s = (VkGpuSampler *)backend_obj;
         if (s->sampler && c && c->device && c->destroy_sampler) c->destroy_sampler(c->device, s->sampler, NULL);
         if (s->cmp_sampler && c && c->device && c->destroy_sampler) c->destroy_sampler(c->device, s->cmp_sampler, NULL);
+        if (s->lod_vars) {
+            for (uint32_t vi = 0; vi < s->lod_var_count; ++vi) {
+                if (s->lod_vars[vi].sampler && c && c->device && c->destroy_sampler)
+                    c->destroy_sampler(c->device, s->lod_vars[vi].sampler, NULL);
+                if (s->lod_vars[vi].cmp_sampler && c && c->device && c->destroy_sampler)
+                    c->destroy_sampler(c->device, s->lod_vars[vi].cmp_sampler, NULL);
+            }
+            free(s->lod_vars);
+        }
         free(s);
         return;
     }
@@ -5355,6 +5376,8 @@ static void *vk_sampler_create(void *ctx, const VmiaGpuSamplerDesc *d) {
             .borderColor = vk_bc,
         };
         s->normalized_coords = (int)d->normalized_coords;
+        s->has_mip = (d->mip_filter != 0u) ? 1 : 0;
+        s->base_sci = sci;
         (void)c->create_sampler(c->device, &sci, NULL, &s->sampler);
         if (d->compare_function == 0u && d->normalized_coords) {
             sci.compareEnable = 1u;
@@ -5363,6 +5386,50 @@ static void *vk_sampler_create(void *ctx, const VmiaGpuSamplerDesc *d) {
         }
     }
     return s;
+}
+
+static void vk_sampler_resolve_lod(VkGpuCtx *c, VkGpuSampler *smp, float lod_min, float lod_max,
+                                   VkSampler *out_smp, VkSampler *out_cmp) {
+    *out_smp = smp->sampler;
+    *out_cmp = smp->cmp_sampler;
+    if (!c || !c->device || !c->create_sampler || !smp->has_mip) return;
+    if (lod_min < 0.0f) lod_min = 0.0f;
+    if (lod_max > 1000.0f) lod_max = 1000.0f;
+    if (lod_max < lod_min) lod_max = lod_min;
+    if (lod_min == smp->base_sci.minLod && lod_max == smp->base_sci.maxLod) return;
+    for (uint32_t i = 0; i < smp->lod_var_count; ++i) {
+        if (smp->lod_vars[i].lod_min == lod_min && smp->lod_vars[i].lod_max == lod_max) {
+            *out_smp = smp->lod_vars[i].sampler;
+            *out_cmp = smp->lod_vars[i].cmp_sampler;
+            return;
+        }
+    }
+    VkSamplerCreateInfo sci = smp->base_sci;
+    sci.minLod = lod_min;
+    sci.maxLod = lod_max;
+    VkSampler vs = 0, vcs = 0;
+    if (c->create_sampler(c->device, &sci, NULL, &vs) != VK_SUCCESS || !vs) return;
+    if (smp->cmp_sampler) {
+        sci.compareEnable = 1u;
+        sci.compareOp = 0u;
+        (void)c->create_sampler(c->device, &sci, NULL, &vcs);
+    }
+    if (smp->lod_var_count == smp->lod_var_cap) {
+        uint32_t ncap = smp->lod_var_cap ? smp->lod_var_cap * 2u : 8u;
+        VkGpuSamplerLodVariant *nv = realloc(smp->lod_vars, (size_t)ncap * sizeof(*nv));
+        if (!nv) {
+            if (c->destroy_sampler) {
+                c->destroy_sampler(c->device, vs, NULL);
+                if (vcs) c->destroy_sampler(c->device, vcs, NULL);
+            }
+            return;
+        }
+        smp->lod_vars = nv;
+        smp->lod_var_cap = ncap;
+    }
+    smp->lod_vars[smp->lod_var_count++] = (VkGpuSamplerLodVariant){lod_min, lod_max, vs, vcs};
+    *out_smp = vs;
+    *out_cmp = vcs;
 }
 
 static void *vk_depth_stencil_create(void *ctx, const VmiaGpuDepthStencilDesc *d) {
@@ -7716,8 +7783,17 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                           ? VMIA_VK_SET_COMPUTE
                                           : VMIA_VK_SET_FRAGMENT);
                 if (smp && smp->sampler && bs.index < VMIA_VK_MAX_SAMPLERS) {
-                    stage_smps[set][bs.index] = (VkDescriptorImageInfo){smp->sampler, 0, 0};
-                    stage_cmp_smps[set][bs.index] = smp->cmp_sampler;
+                    VkSampler use_smp = smp->sampler;
+                    VkSampler use_cmp = smp->cmp_sampler;
+                    if (hdr.size >= sizeof(VmiaGpuCmdSamplerLod)) {
+                        VmiaGpuCmdSamplerLod sl;
+                        memcpy(&sl, p, sizeof(sl));
+                        if (sl.has_lod) {
+                            vk_sampler_resolve_lod(c, smp, sl.lod_min, sl.lod_max, &use_smp, &use_cmp);
+                        }
+                    }
+                    stage_smps[set][bs.index] = (VkDescriptorImageInfo){use_smp, 0, 0};
+                    stage_cmp_smps[set][bs.index] = use_cmp;
                     vk_pc_set_sampler_unnorm(&pc, set, bs.index, !smp->normalized_coords);
                     desc_dirty[set] = 1;
                     pc_dirty = 1;
