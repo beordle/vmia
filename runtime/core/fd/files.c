@@ -628,20 +628,29 @@ static int lookup_entry(Resolve *at, const char *name, KernelStat *out, ResolveL
                 kernel_dcache_changed(NULL, mount, at->here.id, name);
                 return error == -LINUX_ESTALE ? lookup_entry(at, name, out, child) : error;
             }
-            if (kernel_dcache_set_node(entry, node)) release_node(mount, node);
-            if (!kernel_dentry_node(entry, &node)) {
-                kernel_dcache_put(entry);
-                return -LINUX_ENOMEM;
+            if (kernel_dcache_set_node(entry, node)) {
+                // Another walk gave it one, which serves this walk too; or the entry left the cache
+                // meanwhile (a change, or another walk's newer answer): the node is this walk's then.
+                KernelFsNode theirs;
+                if (kernel_dentry_node(entry, &theirs)) {
+                    release_node(mount, node);
+                    node = theirs;
+                } else {
+                    kernel_dcache_put(entry);
+                    entry = NULL;
+                }
             }
         }
-        *child = (ResolveLevel){.node = node, .dentry = entry, .id = {out->dev, out->ino}, .has_id = 1,
+        *child = (ResolveLevel){.node = node, .owned = !entry, .dentry = entry, .id = {out->dev, out->ino}, .has_id = 1,
                                 .has_status = 1, .status = *out};
         return 0;
     }
     KernelFsNode node = {0};
+    uint64_t changes = cached ? kernel_dcache_changes(at->here.id, name) : 0;
     int error = mount->ops->lookup(mount->fs, at->here.node, name, out, child ? &node : NULL);
     int has_node = child && !error && is_dir(out);
-    entry = cached ? kernel_dcache_add(mount, at->policy, at->here.id, name, error, out, node, has_node) : NULL;
+    entry = cached ? kernel_dcache_add(mount, at->policy, at->here.id, name, changes, error, out, node, has_node)
+                   : NULL;
     if (error || !has_node) {
         kernel_dcache_put(entry);
         // A directory found with a child asked for always fills *child (has_node).

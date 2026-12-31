@@ -61,6 +61,7 @@ enum { STRIPES = 64 }; // a power of two, at most BUCKETS
 typedef struct {
     atomic_flag lock;
     uint64_t hits, misses; // under the stripe's lock
+    _Atomic uint64_t changes; // to names of its buckets (kernel_dcache_changes); written under `lock`
 } __attribute__((aligned(64))) Stripe;
 
 static struct {
@@ -77,6 +78,10 @@ static Stripe stripes[STRIPES];
 
 // Changes to what directories are, applied so far (kernel_dcache_generation).
 static _Atomic uint64_t generation;
+// Those under way: made or being made, and not yet reported (kernel_dcache_change_begin).
+static _Atomic uint32_t changing;
+// Changes that are not to one name, applied so far (kernel_dcache_changes); written under `lock`.
+static _Atomic uint64_t wide_changes;
 
 static void spin(atomic_flag *flag) {
     while (atomic_flag_test_and_set_explicit(flag, memory_order_acquire)) {
@@ -321,9 +326,19 @@ KernelDentry *kernel_dcache_find(const KernelMount *mount, KernelFsCachePolicy p
     return NULL;
 }
 
+// Both counts only grow, so their sum is the same only when neither moved.
+static uint64_t changes_of(uint64_t hash) {
+    return atomic_load_explicit(&stripe_of(hash)->changes, memory_order_acquire) +
+           atomic_load_explicit(&wide_changes, memory_order_acquire);
+}
+
+uint64_t kernel_dcache_changes(KernelNodeId dir, const char *name) {
+    return changes_of(kernel_dcache_name_hash(dir, name, strlen(name)));
+}
+
 KernelDentry *kernel_dcache_add(const KernelMount *mount, KernelFsCachePolicy policy, KernelNodeId dir,
-                                const char *name, int error, const KernelStat *status, KernelFsNode child,
-                                int has_child) {
+                                const char *name, uint64_t changes, int error, const KernelStat *status,
+                                KernelFsNode child, int has_child) {
     if (policy == KERNEL_FS_CACHE_NONE) return NULL;
     if (error && (error != -LINUX_ENOENT || policy == KERNEL_FS_CACHE_REVALIDATE)) return NULL;
     size_t length = strlen(name);
@@ -346,6 +361,13 @@ KernelDentry *kernel_dcache_add(const KernelMount *mount, KernelFsCachePolicy po
     Graveyard graves = {0};
     LooseNode loose[8];
     lock();
+    // A change applied since the file system was asked found no entry to forget, and is not
+    // reported again: an answer from before it would stay for good.
+    if (changes_of(entry->hash) != changes) {
+        unlock();
+        free(entry);
+        return NULL;
+    }
     // A walk of another thread may have added it meanwhile: the newer answer replaces it.
     KernelDentry *old = find_locked(mount->fs, dir, name, entry->hash);
     if (old) {
@@ -429,6 +451,7 @@ void kernel_dentry_set_link(KernelDentry *entry, const char *target, size_t leng
 // Under the lock: forgets what an event says changed.
 static void apply(Graveyard *graves, uint64_t kind, KernelNodeId id, uint64_t hash) {
     if (kind == EVENT_NAME) {
+        atomic_fetch_add_explicit(&stripe_of(hash)->changes, 1, memory_order_acq_rel);
         for (KernelDentry *entry = *bucket(hash), *next; entry; entry = next) {
             next = entry->chain;
             if (entry->hash == hash && same_id(entry->dir, id)) {
@@ -438,6 +461,7 @@ static void apply(Graveyard *graves, uint64_t kind, KernelNodeId id, uint64_t ha
         }
         return;
     }
+    atomic_fetch_add_explicit(&wide_changes, 1, memory_order_acq_rel);
     for (KernelDentry *entry = cache.oldest, *newer; entry; entry = newer) {
         newer = entry->newer;
         int match = kind == EVENT_FLUSH || same_id(entry->dir, id) ||
@@ -471,10 +495,14 @@ static void publish(KernelDcacheJournal *journal, uint64_t kind, KernelNodeId id
 void kernel_dcache_sync(KernelDcacheJournal *journal) {
     if (!journal) return;
     uint64_t head = atomic_load_explicit(&journal->head, memory_order_acquire);
-    // The common case: nothing new, no lock (`seen` is written under it, read outside it too).
-    if (head == __atomic_load_n(&cache.seen, __ATOMIC_RELAXED)) return;
+    // The common case: nothing new, no lock (`seen` is written under it, read outside it too: what
+    // was applied before it, the generation with it, shows to who reads it).
+    if (head == __atomic_load_n(&cache.seen, __ATOMIC_ACQUIRE)) return;
     Graveyard graves = {0};
     lock();
+    // Again under the lock: another thread may have read further meanwhile. Behind `seen` is only
+    // another journal.
+    head = atomic_load_explicit(&journal->head, memory_order_acquire);
     uint64_t seen = cache.seen;
     int forget = head - seen > KERNEL_DCACHE_JOURNAL;
     for (uint64_t number = seen; !forget && number < head; ++number) {
@@ -495,7 +523,7 @@ void kernel_dcache_sync(KernelDcacheJournal *journal) {
         apply(&graves, kind, id, hash);
     }
     if (forget) apply(&graves, EVENT_FLUSH, (KernelNodeId){0}, 0);
-    if (head > cache.seen) __atomic_store_n(&cache.seen, head, __ATOMIC_RELAXED);
+    __atomic_store_n(&cache.seen, head, __ATOMIC_RELEASE);
     unlock();
     bury_all(&graves);
 }
@@ -535,6 +563,10 @@ void kernel_dcache_changed_node(KernelDcacheJournal *journal, KernelNodeId dir) 
     publish(journal, EVENT_NODE, dir, 0);
 }
 
+void kernel_dcache_change_begin(void) { atomic_fetch_add(&changing, 1); }
+void kernel_dcache_change_end(void) { atomic_fetch_sub(&changing, 1); }
+int kernel_dcache_changing(void) { return atomic_load(&changing) != 0; }
+
 uint64_t kernel_dcache_generation(void) { return atomic_load_explicit(&generation, memory_order_acquire); }
 
 void kernel_dcache_flush(KernelDcacheJournal *journal) {
@@ -549,6 +581,7 @@ void kernel_dcache_flush(KernelDcacheJournal *journal) {
 void kernel_dcache_forget_fs(const void *fs) {
     Graveyard graves = {0};
     lock();
+    atomic_fetch_add_explicit(&wide_changes, 1, memory_order_acq_rel);
     for (KernelDentry *entry = cache.oldest, *newer; entry; entry = newer) {
         newer = entry->newer;
         if (entry->fs == fs) {
@@ -564,6 +597,7 @@ void kernel_dcache_forked(void) {
     // Another parent thread may have been mid-mutation of buckets/recency lists at fork(),
     // so drop all inherited entries rather than merely clearing the spinlocks.
     memset(&cache, 0, sizeof(cache));
+    atomic_store(&changing, 0); // the threads that were changing something are the parent's
     atomic_flag_clear_explicit(&cache.lock, memory_order_release);
     for (unsigned index = 0; index < STRIPES; ++index) {
         stripes[index].hits = 0;

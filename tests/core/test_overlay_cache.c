@@ -50,6 +50,9 @@ static const ImageRecord image_records[] = {
     {"/opt", 040755, NULL},
     {"/opt/a", 040755, NULL},
     {"/opt/a/x", 0100644, "x"},
+    {"/srv", 040755, NULL},
+    {"/srv/d", 040755, NULL},
+    {"/srv/d/old", 0100644, "old"},
     {"/usr", 040755, NULL},
     {"/usr/lib", 040755, NULL},
     {"/usr/lib/a", 0100644, "a"},
@@ -89,6 +92,21 @@ static size_t build_image(void) {
     return cursor;
 }
 
+// The upper layer's operations, with `meanwhile` run once after its next mkdir: what another thread
+// does once the directory is there and before the copy-up says so.
+static KernelFsOps upper_ops;
+static void (*meanwhile)(void);
+
+static int hooked_mkdir(void *fs, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner) {
+    int error = kernel_tmpfs_ops.mkdir(fs, dir, path, mode, owner);
+    if (meanwhile) {
+        void (*run)(void) = meanwhile;
+        meanwhile = NULL;
+        run();
+    }
+    return error;
+}
+
 static void setup(void) {
     guest_calls_init();
     shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -100,7 +118,9 @@ static void setup(void) {
     CHECK_EQ(kernel_imagefs_init(&image_fs, image, build_image()), 0);
     CHECK_EQ(kernel_tmpfs_attach(&upper_fs, &local.instance, "/"), 0);
     CHECK_EQ(kernel_tmpfs_attach(&tmp_fs, &local.instance, "/tmp"), 0);
-    KernelFsLayer upper = {&kernel_tmpfs_ops, &upper_fs, {0, 0}};
+    upper_ops = kernel_tmpfs_ops;
+    upper_ops.mkdir = hooked_mkdir;
+    KernelFsLayer upper = {&upper_ops, &upper_fs, {0, 0}};
     KernelFsLayer lower = {&kernel_indexfs_ops, &image_fs.index, kernel_imagefs_root(&image_fs)};
     CHECK_EQ(kernel_overlayfs_init(&overlay, upper, &lower, 1), 0);
     const KernelMount *root =
@@ -297,12 +317,38 @@ static void test_same_process(void) {
     CHECK_EQ(change_dir("/"), 0);
 }
 
+static int new_file_shows;
+static void make_file_in_copied_directory(void) {
+    CHECK_EQ(make_file("/srv/d/new", "new"), 0);
+    new_file_shows = exists("new");
+}
+
+// A directory being copied up, made and not yet reported: a thread that makes a file in it sees that
+// file through every node of the directory, the working directory's too.
+static void test_copy_up_under_way(void) {
+    CHECK_EQ(make_file("/srv/first", "f"), 0); // /srv is in the upper layer, /srv/d is not
+    CHECK_EQ(change_dir("/srv/d"), 0);
+    // The cache's entry goes, and the next walk's node is another than the working directory's.
+    LinuxStatX86_64 status;
+    CHECK_EQ(stat_path("/srv", &status), 0);
+    kernel_dcache_changed(&shared->dcache, NULL, (KernelNodeId){status.st_dev, status.st_ino}, "d");
+    CHECK(exists("/srv/d/old"));
+    CHECK(exists("old"));
+    meanwhile = make_file_in_copied_directory;
+    CHECK_EQ(make_file("/srv/d/old", "newer"), 0);
+    CHECK(!meanwhile);
+    CHECK(new_file_shows);
+    CHECK(exists("new") && exists("/srv/d/new"));
+    CHECK_EQ(change_dir("/"), 0);
+}
+
 int main(void) {
     setup();
     test_hits();
     test_whiteouts();
     test_other_process();
     test_same_process();
+    test_copy_up_under_way();
     guest_fd_table_close_all(&table);
     kernel_local_instance_destroy(&local);
     return check_result();

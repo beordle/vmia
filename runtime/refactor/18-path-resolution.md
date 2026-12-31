@@ -54,6 +54,20 @@ overlay 的策略取各层里最弱的一个（IMMUTABLE 的 lower 永不复核�
 
 第四种事件 NODE（`kernel_dcache_changed_node`）：目录本身在它的文件系统里变了，不只是名字（overlay 目录 copy-up 之后有了 upper 层，或者被改名）。它像 INODE 一样失效条目，另外让每个进程的 `kernel_dcache_generation` 加一；缓存之外持有的节点（cwd、打开的目录、进行中的解析）发现计数变了就重新检查自己。
 
+**查找和修改同时进行。** 路径调用并行运行，从问文件系统到存入缓存之间，别的线程可能改了同一处。规则：
+
+- 查找之前记下 `kernel_dcache_changes`（这个名字所在条带的修改次数加上不限于一个名字的修改次数），`kernel_dcache_add` 时变了就不存。否则修改之前的回答在修改已经处理过之后才存入，不会再有事件让它失效：TRUST 挂载上一个"不存在"会一直留着。
+- 条目没有节点时，解析器自己再问一次目录并把节点交给条目。条目这时可能已经离开缓存（被清空，或被另一个线程较新的回答替换），`kernel_dcache_set_node` 不收，节点就归这次解析持有。以前这里把节点丢掉并返回 ENOMEM：四个线程同时创建和列目录时，`openat`、`stat` 偶尔无故失败（`overlay-threads` 在 CI 失败过一次，2026-12-31）。
+- 日志的 `head` 在拿到锁之后重新读。以前用锁外读的值，另一个线程先读到更后面时相减回绕，当作落后太多而清空整个缓存：不会答错，但白白丢掉缓存，也让上一条更容易发生。
+- overlay 目录 copy-up 从 mkdir 到报告 NODE 事件之间（`kernel_dcache_change_begin`/`end`），第三个线程可能已经看到上层目录并在里面建了文件。这期间没有上层的节点不凭计数相信自己，每次都重新找上层。
+- overlay 节点后来得到的上层目录是一个指针（`OverlayNode.attached`），一次发布。以前先占位、再写节点、再置位，占位失败的线程会拿着空节点（host 描述符 0）去打开文件，得到 ENOTDIR；在这期间 fork 的子进程则永远得不到上层。
+
+测试：`test_dcache` 的 `test_changes_during_lookup`、`test_overlay_cache` 的 `test_copy_up_under_way` 在查找或 mkdir 中间插入另一个线程会做的事，每次都能重现。`attached` 的占位窗口没有单元测试，只在 worker 里插入延时时见过 ENOTDIR；重新读 `head` 那一条和内存不足的路径也没有。
+
+没有做：`change_begin` 只在本进程内有效。另一个进程正在 copy-up、还没报告时，本进程的一个线程在那个目录里建了文件，另一个还没有上层的节点可能暂时看不到它，直到报告到来。
+
+已知、没有改：overlay 的 mkdir 盖住一个删掉的下层目录时，先建目录再标成不透明。一个还持有旧目录节点的线程（例如 cwd 在那里）恰好在两步之间重新检查，会把新目录当作自己的上层，一直保留。
+
 ## 4. host 目录：`dir_fs` 的快速路径
 
 `host/posix/dir_fs.c` 在一个调用里走自己的路径时（按路径的操作，以及没有缓存的挂载），用 `openat2` 一次打开前缀：从文件系统根开始用 `RESOLVE_IN_ROOT`，从别的目录开始用 `RESOLVE_BENEATH`，都加 `RESOLVE_NO_MAGICLINKS`。内核不支持时（`ENOSYS`）记住并退回逐个分量走。

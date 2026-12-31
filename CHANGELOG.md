@@ -459,6 +459,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- Threads of one program that open, create and list files under the same directories at once no longer
+  get `ENOMEM` or `ENOTDIR` now and then, nor a directory that was just made reported missing
+  (`runtime/refactor/18-path-resolution.md`, section 3).
 - On x86-64 Linux hosts a program whose threads signal one another no longer hangs now and then at
   100 % of a CPU: an interruption that came late could make every later wait of a thread start again
   for ever (`runtime/refactor/05-engine.md`).
