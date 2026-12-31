@@ -277,6 +277,8 @@ static int function(RcStack *s, size_t fi) {
     }
     for (size_t site = 0; site < f->ncalls; ++site) {
         const uint64_t *callee = keeps_of(s, callee_of(s, fi, site));
+        // A callee that never returns changes nothing of what the function returns with.
+        if (callee_of(s, fi, site) != RC_NO_FUNC && s->funcs[callee_of(s, fi, site)].returns.kind == RC_SP_UNSEEN) continue;
         for (size_t w = 0; w < s->words; ++w) {
             uint64_t followed = 0;
             for (size_t t = 0; t < nslots; ++t) {
@@ -568,6 +570,12 @@ static int read_and_used(const RcStack *s, size_t fi, RcValue phi, const uint64_
 // A use is an operation that wants some bit of such a value (bits.h): not a copy, not the value
 // moved by a constant, not saving it in the frame. The value as entered handed to somebody unknown
 // is not counted (stack.h).
+// Whether a path of the function reaches the block: not what only follows a call of a function
+// that never returns (the bytes after such a call are often the next function's).
+static int reached(const RcFuncStack *st, size_t block) { return st->in[block].kind != RC_SP_UNSEEN && st->in[block].kind != RC_SP_WEAK; }
+int rc_stack_reached(const RcStack *s, size_t fi, size_t block) { return reached(&s->funcs[fi], block); }
+int rc_stack_never_returns(const RcStack *s, uint32_t callee) { return callee != RC_NO_FUNC && s->funcs[callee].returns.kind == RC_SP_UNSEEN; }
+
 static int uses(RcStack *s, size_t fi) {
     const RcProgram *p = s->v->p;
     const RcFuncValues *fv = &s->v->funcs[fi];
@@ -582,7 +590,7 @@ static int uses(RcStack *s, size_t fi) {
     int changed = 0;
     RcLeave leave;
     for (size_t i = 0; i < f->nblocks; ++i) {
-        if (!rc_stack_leave(s, fi, i, &site, &leave)) continue;
+        if (!rc_stack_leave(s, fi, i, &site, &leave) || !reached(st, i)) continue;
         if (leave.callee != RC_NO_FUNC) changed |= hands_on(s, fi, i, leave.wants, st->takes);
         // A function a run saw the call go to takes what it takes, whoever else the call may reach.
         if (leave.call && leave.callee == RC_NO_FUNC) {
@@ -625,6 +633,7 @@ static int uses(RcStack *s, size_t fi) {
     rc_stack_wants(s, fi, bits);
     for (size_t i = 0; i < f->nblocks; ++i) {
         const IrBlock *b = f->blocks[i];
+        if (!reached(st, i)) continue;
         for (uint32_t k = 0; k < b->nops; ++k) {
             const IrOp *op = &b->ops[k];
             RcValue v = ssa->base[i] + k;
@@ -667,7 +676,7 @@ static int uses(RcStack *s, size_t fi) {
     for (size_t d = 0; d < ssa->ndefs; ++d) {
         const RcDef *def = &ssa->defs[d];
         RcValue v = ssa->base[f->nblocks] + (RcValue)d;
-        if (def->kind != RC_DEF_PHI || !bits[v] || st->of[v].kind == RC_SP_PLUS) continue;
+        if (def->kind != RC_DEF_PHI || !bits[v] || st->of[v].kind == RC_SP_PLUS || !reached(st, def->block)) continue;
         for (uint32_t n = 0; n < def->nargs; ++n) {
             RcValue arg = ssa->phi_args[def->args + n];
             if (arg == RC_NO_VALUE) continue;
@@ -775,6 +784,7 @@ static void passes(RcStack *s) {
             uint32_t callee = callee_of(s, fi, site), e, end = seen_callees(s, fi, site, &e);
             for (; callee != RC_NO_FUNC || e < end; callee = RC_NO_FUNC) {
                 uint32_t to = callee != RC_NO_FUNC ? callee : p->calls[e++].callee;
+                if (s->funcs[to].returns.kind == RC_SP_UNSEEN) continue; // it never returns: nobody reads after it
                 for (size_t t = 0; t < fv->slots.n; ++t) {
                     const RcSlot *slot = &fv->slots.slots[t];
                     if (!(fv->after_reads[site * words + t / 64] >> (t % 64) & 1) || slot->flag || slot->offset == sp) continue;

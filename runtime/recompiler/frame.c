@@ -210,8 +210,16 @@ static int frame(RcFrames *fr, size_t fi) {
                 if (slot && slot->bytes == 8 && !slot->v128 && slot->offset != sp && rc_sp_frame(s, st->of[ssa->base[i] + op->a]))
                     ever[slot - fv->slots.slots] = 1;
             }
+        // (Not by a callee that never returns: nothing is read after it. Nor read by code no path reaches.)
+        uint8_t *never = calloc(f->nblocks ? f->nblocks : 1, 1);
+        if (!never) return free(ever), free(given), free(bits), -1;
+        RcLeave leave;
+        for (size_t i = 0, site = 0; i < f->nblocks; ++i)
+            never[i] = rc_stack_leave(s, fi, i, &site, &leave) && leave.call && rc_stack_never_returns(s, leave.callee);
         for (size_t d = 0; d < ssa->ndefs; ++d)
-            lost[d] = ssa->defs[d].kind == RC_DEF_AFTER && ever[ssa->defs[d].slot] && st->of[nops + d].kind == RC_SP_NOT;
+            lost[d] = ssa->defs[d].kind == RC_DEF_AFTER && ever[ssa->defs[d].slot] && st->of[nops + d].kind == RC_SP_NOT &&
+                      !(ssa->defs[d].after == RC_AFTER_CALL && never[ssa->defs[d].block]);
+        free(never);
         for (int more = 1; more;) { // and whichever of several writers may be one
             more = 0;
             for (size_t d = 0; d < ssa->ndefs; ++d) {
@@ -225,7 +233,7 @@ static int frame(RcFrames *fr, size_t fi) {
         for (size_t i = 0; i < f->nblocks; ++i)
             for (uint32_t k = 0; k < f->blocks[i]->nops; ++k) {
                 RcValue v = ssa->base[i] + k, w = f->blocks[i]->ops[k].op == IR_GET ? ssa->reach[v] : RC_NO_VALUE;
-                if (w != RC_NO_VALUE && w >= nops && lost[w - nops] && ssa->live[v]) out->whole = 0, out->lost = 1;
+                if (w != RC_NO_VALUE && w >= nops && lost[w - nops] && ssa->live[v] && rc_stack_reached(s, fi, i)) out->whole = 0, out->lost = 1;
             }
         free(ever);
     }

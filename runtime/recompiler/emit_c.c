@@ -714,7 +714,10 @@ static void call(const Ctx *c, const IrOp *op, const char *name, const char *spe
 // vector whatever the result's type says, 0 an integer still to be masked to the result's type.
 static int pure(const Ctx *c, const IrOp *op) {
     int v128 = op->ty == IR_V128, sv128 = op->sty == IR_V128;
-    if (c->values && rc_is_zero(op)) return fputs("UINT64_C(0)", c->out), 0; // its operand is not there
+    if (c->values && rc_is_zero(op)) { // its operand is not there
+        if (v128) return fputs("(IrV128){0, 0}", c->out), 1;
+        return fputs("UINT64_C(0)", c->out), 0;
+    }
     switch ((IrOpcode)op->op) {
     case IR_CONST: fprintf(c->out, "UINT64_C(0x%" PRIx64 ")", op->imm); return 0;
     case IR_ADD: call(c, op, "ir_op_add", "tab"); return 0;
@@ -875,7 +878,7 @@ static void expression(const Ctx *c, IrValue v, int top) {
         return;
     }
     if (rc_is_zero(op)) {
-        fputs("0ull", out);
+        fputs(op->ty == IR_V128 ? "(IrV128){0, 0}" : "0ull", out);
         return;
     }
     if (!native(c->b, op)) {

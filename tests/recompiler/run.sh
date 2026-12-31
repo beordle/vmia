@@ -124,7 +124,7 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
     if [ "$level" -ge 7 ]; then
         # The reading form of the same analyses (recompiler/reading.h): every function, C a compiler
         # takes, and what it still holds that nobody would have written. It is not run.
-        grep -q '^rc_guest: reading form: 30 of 30 functions, 28 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+        grep -q '^rc_guest: reading form: 33 of 33 functions, 31 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
         # A conversion between an address and a number, or between two structures' addresses, that is the
         # whole of what is assigned, handed or returned is not written: those two warnings are off.
         "$cc" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-unused -Wno-type-limits -Wno-maybe-uninitialized -Wno-uninitialized \
@@ -313,7 +313,7 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
         { echo "recompiler: level $level: no function takes the tree's node in rdi"; exit 1; }
     grep -A4 '^record [0-9]*: 4 fields, accessed in 0 functions; s[0-9]*$' "$dir/records.txt" | grep -c "a callee's" | grep -q '^[1-9]' ||
         { echo "recompiler: level $level: no caller's value has the node's fields from its callee"; exit 1; }
-    grep -q ' stack: 28 of 30 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
+    grep -q ' stack: 30 of 33 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     grep -q ' stack: an unknown callee is taken to keep rbx rbp ' "$out/emit.$level.log" ||
         { echo "recompiler: level $level: the registers an unknown callee keeps were not found" >&2; exit 1; }
@@ -327,6 +327,12 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
     [ "$(grep -c '^function [0-9a-f]*: returns with the stack pointer +8; takes rdi; gives rax; ' "$dir/stack.txt")" -ge 2 ] &&
         grep -q '^function [0-9a-f]*: returns with the stack pointer +8; takes rsi rdi; gives rax; keeps rcx rdx rbp rsi r8 ' "$dir/stack.txt" ||
         { echo "recompiler: level $level: a function left by a jump does not take, give and keep as the one it jumps to" >&2; exit 1; }
+    # What a function takes is read by code a path reaches, and not by x ^ x: clears_vector clears
+    # xmm0 before it reads it, and the bytes after gives_up's call of a function that never returns
+    # read r12 and r13. Nothing else in the guest takes one of the three.
+    if grep -q 'takes[^;]*\b\(r12\|r13\|xmm0\)\b' "$dir/stack.txt"; then
+        echo "recompiler: level $level: a function takes a register only x ^ x or code no path reaches reads" >&2; exit 1
+    fi
     # A call by address and the functions a run saw it go to (stack.c): handed_to is only ever called
     # so, and takes and gives what it does; handed_on, which never touches its second argument,
     # takes it because handed_to does, and its result is the one handed_to left.
@@ -339,7 +345,7 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
     # there it returned another, so it takes it, on the run's word alone.
     grep -q '^function [0-9a-f]*: .*; takes rsi; gives rax; .*; [1-9][0-9]* calls asked: seen to use rsi, on that alone rsi$' "$dir/stack.txt" ||
         { echo "recompiler: level $level: the run did not say that handed_in takes its second argument" >&2; exit 1; }
-    grep -q " signatures: [1-9][0-9]* of 30 functions were asked what they depend on .* 1 more are taken on the run's word alone; " \
+    grep -q " signatures: [1-9][0-9]* of 33 functions were asked what they depend on .* 1 more are taken on the run's word alone; " \
         "$out/emit.$level.log" || { grep ' signatures: ' "$out/emit.$level.log" >&2; exit 1; }
     # The frames (recompiler/frame.h): cells nobody else can see are found, saved registers among
     # them, and no call of the run changed one.
@@ -347,16 +353,16 @@ for level in 0 1 2 3 4 5 6 7 8 9 10; do
     # one object, and a callee reaches only an object whose address left (or what it was passed).
     grep -q ' objects: [1-9][0-9]* accesses of known frames in the run ([1-9][0-9]* by callees) against [1-9][0-9]* objects: 0 reach across the end of their object, 0 by a callee where no address led, 0 at no known place; callees reached [1-9][0-9]* of the [1-9][0-9]* objects' \
         "$out/emit.$level.log" || { grep ' objects: ' "$out/emit.$level.log" >&2; echo "recompiler: level $level: the run does not agree with the frames' objects" >&2; exit 1; }
-    grep -q ' frame: 28 of 30 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
+    grep -q ' frame: 31 of 33 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     # lost() reads its frame pointer after a callee that is not known to keep it: its frame is not known whole.
     grep -q '^function [0-9a-f]*: frame not known whole; a register that held an address of it is read after something not known to keep it$' "$dir/frame.txt" ||
         { echo "recompiler: level $level: frame.txt has no frame whose address was lost" >&2; exit 1; }
     grep -q '^  -8 8 bytes: saved rbp; .*; private, a variable$' "$dir/frame.txt" && grep -q '; reachable$' "$dir/frame.txt" ||
         { echo "recompiler: level $level: frame.txt lacks a private saved register or a reachable cell" >&2; exit 1; }
-    # What passes between functions: hash(p, n) takes its two arguments and gives its result,
-    # insert() a third in a vector register.
-    grep -q '; takes rsi rdi; gives rax; ' "$dir/stack.txt" && grep -q '; takes rsi rdi xmm0; gives rax; ' "$dir/stack.txt" ||
+    # What passes between functions: hash(p, n) and insert(n, k) take their two arguments and give
+    # their result (insert() clears a vector register, x ^ x, and stores it: it does not take it).
+    [ "$(grep -c '; takes rsi rdi; gives rax; ' "$dir/stack.txt")" -ge 2 ] ||
         { echo "recompiler: level $level: stack.txt lacks the arguments and result of hash() or insert()" >&2; cat "$dir/stack.txt" >&2; exit 1; }
     # The program's values (recompiler/values.h): writes nothing needs are found, most of them
     # once a call and a return show the flags only where the other side reads them.

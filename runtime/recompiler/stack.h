@@ -111,6 +111,10 @@ typedef struct RcLeave {
 } RcLeave;
 // 0 when block `block` of function fi ends inside the function or in a trap; else 1 and *leave.
 // *site runs over the function's calls: 0 before its first block, and the blocks in order.
+// Whether a path of the function reaches the block: not what only follows a call of a function
+// that never returns. And whether a function of the program is one that never returns.
+int rc_stack_reached(const RcStack *s, size_t fi, size_t block);
+int rc_stack_never_returns(const RcStack *s, uint32_t callee);
 int rc_stack_leave(const RcStack *s, size_t fi, size_t block, size_t *site, RcLeave *leave);
 // Whether what the slot holds there is handed over (to a callee: in what it takes or hands on to
 // somebody unknown).
