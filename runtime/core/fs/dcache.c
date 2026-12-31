@@ -6,6 +6,7 @@
 #include "core/fd/owner.h"
 #include "core/instance/instance.h"
 #include "core/task/task.h"
+#include "core/host_sync.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -382,7 +383,7 @@ static int holds(const KernelDentry *entry) {
     }
     // The keys above were read before the journal is: a place may have passed from the change this was
     // about to another one, and only the journal says so then.
-    atomic_thread_fence(memory_order_acquire);
+    kernel_fence(memory_order_acquire);
     kernel_dcache_sync(journal);
     return __atomic_load_n(&entry->hashed, __ATOMIC_ACQUIRE);
 }
@@ -588,7 +589,7 @@ static void publish(KernelDcacheJournal *journal, uint64_t kind, KernelNodeId id
     uint64_t number = atomic_fetch_add_explicit(&journal->head, 1, memory_order_acq_rel);
     KernelDcacheEvent *event = &journal->events[number % KERNEL_DCACHE_JOURNAL];
     atomic_store_explicit(&event->sequence, 0, memory_order_relaxed);
-    atomic_thread_fence(memory_order_release);
+    kernel_fence(memory_order_release);
     atomic_store_explicit(&event->kind, kind, memory_order_relaxed);
     atomic_store_explicit(&event->dev, id.dev, memory_order_relaxed);
     atomic_store_explicit(&event->ino, id.ino, memory_order_relaxed);
@@ -635,7 +636,7 @@ void kernel_dcache_sync(KernelDcacheJournal *journal) {
         KernelNodeId id = {atomic_load_explicit(&event->dev, memory_order_relaxed),
                            atomic_load_explicit(&event->ino, memory_order_relaxed)};
         uint64_t hash = atomic_load_explicit(&event->hash, memory_order_relaxed);
-        atomic_thread_fence(memory_order_acquire);
+        kernel_fence(memory_order_acquire);
         if (atomic_load_explicit(&event->sequence, memory_order_relaxed) != number + 1) {
             forget = 1;
             break;

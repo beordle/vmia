@@ -98,7 +98,7 @@ static uint64_t settled_count(const KernelDirLocks *table, unsigned word, const 
 }
 
 static int same_count(const _Atomic uint32_t *count, uint64_t value) {
-    atomic_thread_fence(memory_order_acquire); // after what was read since
+    kernel_fence(memory_order_acquire); // after what was read since
     return value && count_of(count) == value;
 }
 
