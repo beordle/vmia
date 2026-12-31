@@ -8835,6 +8835,36 @@
       "stage": "comp",
       "words": 804
     },
+    "cs_w136_quad_and_simd_prefix": {
+      "sha256": "9fc7290df632382ab9ff3e546139b1aaac8f065094d71febe47f443566c324be",
+      "stage": "comp",
+      "words": 655
+    },
+    "cs_w136_read_3d_tex": {
+      "sha256": "f8d5afd051d8bacfe13a1472dbd85dd2e8e3b8e3fcca5ca61dddc689f59341d2",
+      "stage": "comp",
+      "words": 858
+    },
+    "cs_w136_sgm_tg_store_transpose": {
+      "sha256": "3044dceb1351e981b2cf836c1d91a8f0dbfeb4dcf107f210a171afcda690b701",
+      "stage": "comp",
+      "words": 4042
+    },
+    "cs_w136_stage_in_ind_u16": {
+      "sha256": "c51f17d1e204ae2b52d18fdc934bb540a7ed48a30b81e81494b311dfaeeb5687",
+      "stage": "comp",
+      "words": 832
+    },
+    "cs_w136_tg_dyn_atomic_u32": {
+      "sha256": "aabb5e04473d6cdb4652f3a63142b3fc45bac6018d86d45212a192548d9a751f",
+      "stage": "comp",
+      "words": 915
+    },
+    "cs_w136_tg_static_atomic_i32": {
+      "sha256": "db912282d0206b9d565c48e89075205a6f8a317e266c2b6b7cee0b54db23b46c",
+      "stage": "comp",
+      "words": 762
+    },
     "cs_w96_frustum_cull": {
       "sha256": "e8f8b31e8099293d8a3d232c475bf3f7c24df6efab899d6ad721283e09d7a981",
       "stage": "comp",
@@ -19725,6 +19755,11 @@
       "stage": "frag",
       "words": 701
     },
+    "fs_w136_sample_cube": {
+      "sha256": "e3b1123993d5d644b4019b430e29c98ede619c6d13af06f2cd852d99ed59c364",
+      "stage": "frag",
+      "words": 1283
+    },
     "fs_w95_sample2d": {
       "sha256": "38cd53c1d7fd4a7f34df16c417ec4c2009a3062b9ce7c8e227cf594b1cd1d0ed",
       "stage": "frag",
@@ -21934,6 +21969,11 @@
       "sha256": "de81a7b3ea130c56f42ec956145a70e41c540b1d0ead220e4d373fa0a83a5775",
       "stage": "vert",
       "words": 674
+    },
+    "vs_w136_layered_cube": {
+      "sha256": "992ed933708ab819e3e5fb709a64cde74add4a6dddc9d3c313b8093e7d6b47b4",
+      "stage": "vert",
+      "words": 726
     },
     "vs_w96_clip_plane": {
       "sha256": "8e1aa9674c562dea842e885bc2f9ac70eccef7234a652c2dc23f386def9474b2",

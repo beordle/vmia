@@ -3749,20 +3749,21 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     uint32_t tg_arr_ptr_elem[8] = {0};
     SpvValKind tg_arr_ekind[8] = {0};
     uint8_t tg_arr_is_subword[8] = {0};
-    uint32_t tg_arr_cnt = (stage == AIR_FUNC_KERNEL && mod->tg_global_count <= 8u) ? mod->tg_global_count : 0u;
-    if (tg_arr_cnt > 0u) {
-        int has_local_f32_atomic = 0;
-        if (has_atomic) {
-            for (size_t i = 0; i < mod->inst_count; ++i) {
-                if (mod->insts[i].op == AIR_OP_CALL && mod->insts[i].callee_func_idx < mod->func_count) {
-                    const char *cn = mod->funcs[mod->insts[i].callee_func_idx].name;
-                    if (cn && strncmp(cn, "air.atomic.local.", 17) == 0 && strstr(cn, ".f32") != NULL) {
-                        has_local_f32_atomic = 1;
-                        break;
-                    }
+    int has_local_atomic = 0;
+    int has_local_f32_atomic = 0;
+    if (stage == AIR_FUNC_KERNEL && has_atomic) {
+        for (size_t i = 0; i < mod->inst_count; ++i) {
+            if (mod->insts[i].op == AIR_OP_CALL && mod->insts[i].callee_func_idx < mod->func_count) {
+                const char *cn = mod->funcs[mod->insts[i].callee_func_idx].name;
+                if (cn && strncmp(cn, "air.atomic.local.", 17) == 0) {
+                    has_local_atomic = 1;
+                    if (strstr(cn, ".f32") != NULL) has_local_f32_atomic = 1;
                 }
             }
         }
+    }
+    uint32_t tg_arr_cnt = (stage == AIR_FUNC_KERNEL && mod->tg_global_count <= 8u) ? mod->tg_global_count : 0u;
+    if (tg_arr_cnt > 0u) {
         for (uint32_t k = 0; k < tg_arr_cnt; ++k) {
             SpvValKind ek = spv_air_type_to_kind(mod, mod->tg_global_elem_tys[k]);
             uint32_t tg_len = mod->tg_global_lens[k];
@@ -3777,14 +3778,19 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 uint32_t swords = (sbytes + 3u) >> 2;
                 if (swords > 1u) {
                     tg_len *= swords;
-                    ek = has_local_f32_atomic ? SPV_VAL_U32 : SPV_VAL_F32;
-                } else if (has_local_f32_atomic) {
+                    ek = (has_local_f32_atomic || has_local_atomic) ? SPV_VAL_U32 : SPV_VAL_F32;
+                } else if (has_local_f32_atomic || has_local_atomic) {
                     ek = SPV_VAL_U32;
                 }
             } else if (has_local_f32_atomic && ek == SPV_VAL_F32) {
                 ek = SPV_VAL_U32;
+            } else if (has_local_atomic && ek == SPV_VAL_I32) {
+                ek = SPV_VAL_U32;
             }
             if (ek < SPV_VAL_F32 || ek > SPV_VAL_VEC4) ek = SPV_VAL_F32;
+            if (has_local_atomic && ek == SPV_VAL_F32) {
+                ek = SPV_VAL_U32;
+            }
             tg_arr_ekind[k] = ek;
             if (mod->tg_global_elem_tys[k] < mod->type_count) {
                 const AirType *at = &mod->types[mod->tg_global_elem_tys[k]];
@@ -3866,6 +3872,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         }
                     }
                 }
+            }
+            if (has_local_atomic && ek == SPV_VAL_F32) {
+                ek = SPV_VAL_U32;
             }
             tg_arr_ekind[k] = ek;
             uint32_t ety = (ek == SPV_VAL_U32) ? id_u32
