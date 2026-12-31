@@ -47148,3 +47148,86 @@ kernel void cs_w138_tex_queries(texture2d<float> t2d [[texture(0)]],
         out_u32[7] = t3d.get_depth();
     }
 }
+
+
+// ==================== Wave 139 (P5 #17): Inline constexpr sampler border/VS/CS/coord::pixel, Multi-VP ====================
+fragment float4 fs_w139_border_colors(W128VOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler sWhite(address::clamp_to_border, border_color::opaque_white, filter::nearest);
+    constexpr sampler sBlack(address::clamp_to_border, border_color::opaque_black, filter::nearest);
+    constexpr sampler sTrans(address::clamp_to_border, border_color::transparent_black, filter::nearest);
+    float2 uv = in.col.xy;
+    if (uv.x < 0.333f) {
+        float2 su = float2(uv.x * 3.0f, uv.y) * 2.0f - 0.5f;
+        float4 c = t.sample(sWhite, su);
+        return float4(c.rgb, c.a);
+    } else if (uv.x < 0.666f) {
+        float2 su = float2((uv.x - 0.333f) * 3.0f, uv.y) * 2.0f - 0.5f;
+        float4 c = t.sample(sBlack, su);
+        return float4(c.rgb * 0.5f + float3(0.0f, 0.0f, c.a * 0.5f), 1.0f);
+    } else {
+        float2 su = float2((uv.x - 0.666f) * 3.0f, uv.y) * 2.0f - 0.5f;
+        float4 c = t.sample(sTrans, su);
+        return float4(c.rgb * 0.5f + float3(0.0f, c.a * 0.5f, 0.0f), 1.0f);
+    }
+}
+
+fragment float4 fs_w139_shadow_border_white(W128VOut in [[stage_in]], depth2d<float> shadow [[texture(0)]]) {
+    constexpr sampler s(filter::nearest, address::clamp_to_border, border_color::opaque_white, compare_func::less);
+    // Map [0,1]^2 to [-0.5, 1.5]^2 so border outside [0,1] samples opaque_white (= 1.0 > 0.5 -> lit = 1.0)
+    // while inside [0,1] samples 0.25 (< 0.5 -> shadowed = 0.0)
+    float2 uv = in.col.xy * 2.0f - 0.5f;
+    float vis = shadow.sample_compare(s, uv, 0.50f);
+    return float4(vis * 0.9f + 0.1f, vis * 0.6f + 0.2f, 0.8f - vis * 0.5f, 1.0f);
+}
+
+vertex W128VOut vs_w139_vtx_inline_smp(W128VIn in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_border, border_color::opaque_white, filter::nearest);
+    W128VOut o;
+    float4 c = t.sample(s, in.col.xy, level(0.0f));
+    o.pos = float4(in.pos.x, in.pos.y, 0.0f, 1.0f);
+    o.col = c.rgb;
+    return o;
+}
+
+kernel void cs_w139_comp_inline_smp(texture2d<float> t [[texture(0)]],
+                                    depth2d<float> dt [[texture(1)]],
+                                    device uint *out_u32 [[buffer(0)]],
+                                    uint gid [[thread_position_in_grid]]) {
+    constexpr sampler sWhite(address::clamp_to_border, border_color::opaque_white, filter::nearest);
+    constexpr sampler sBlack(address::clamp_to_border, border_color::opaque_black, filter::nearest);
+    constexpr sampler sShadow(address::clamp_to_border, border_color::opaque_white, filter::nearest, compare_func::less);
+    if (gid < 4u) {
+        float2 uv = (gid < 2u) ? float2(0.25f + 0.5f * float(gid), 0.5f) : float2(1.5f, -0.5f);
+        float4 cw = t.sample(sWhite, uv, level(0.0f));
+        float4 cb = t.sample(sBlack, uv, level(0.0f));
+        float vis = dt.sample_compare(sShadow, uv, 0.50f);
+        out_u32[gid * 4u + 0u] = uint(rint(cw.r * 255.0f)) | (uint(rint(cw.a * 255.0f)) << 8);
+        out_u32[gid * 4u + 1u] = uint(rint(cb.r * 255.0f)) | (uint(rint(cb.a * 255.0f)) << 8);
+        out_u32[gid * 4u + 2u] = uint(rint(vis * 255.0f));
+        out_u32[gid * 4u + 3u] = uint(rint(cw.g * 255.0f));
+    }
+}
+
+fragment float4 fs_w139_coord_pixel(W128VOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::nearest);
+    float2 px = in.col.xy * 16.0f;
+    float4 c = t.sample(s, px);
+    return float4(c.rgb, 1.0f);
+}
+
+struct W139MultiVPOut {
+    float4 pos [[position]];
+    float3 col;
+    uint vp [[viewport_array_index]];
+};
+
+vertex W139MultiVPOut vs_w139_multi_vp(W128VIn in [[stage_in]], uint iid [[instance_id]]) {
+    W139MultiVPOut o;
+    o.pos = float4(in.pos.x, in.pos.y, 0.0f, 1.0f);
+    o.vp = iid;
+    if (iid == 0u)      o.col = float3(0.95f, 0.25f, 0.20f);
+    else if (iid == 1u) o.col = float3(0.20f, 0.90f, 0.30f);
+    else if (iid == 2u) o.col = float3(0.25f, 0.45f, 0.95f);
+    else                o.col = float3(0.95f, 0.85f, 0.20f);
+    return o;
+}
