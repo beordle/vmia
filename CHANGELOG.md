@@ -573,6 +573,8 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- The Node Wisp relay ended with an error when a client it had refused, or was about to, reset the
+  connection; and it kept a refused connection's socket for as long as it ran.
 - The browser page could stop for half a minute, or for good, while it restored a snapshot lazily: the
   translated code it was downloading had filled the connection that the snapshot comes through.
 - WebAssembly: which code is translated while a program runs no longer depends on how soon the shipped

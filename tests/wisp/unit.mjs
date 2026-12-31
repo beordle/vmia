@@ -7,7 +7,7 @@
 // Prints one line a check; exits 1 when one fails.
 //
 //   node tests/wisp/unit.mjs
-import {createServer} from 'node:net';
+import {connect, createServer} from 'node:net';
 import {createSocket} from 'node:dgram';
 import {CLOSE, CONTINUE, DATA, REASON, TCP, UDP, decode, encodeClose, encodeConnect, encodeContinue, encodeData}
   from '../../runtime/embed/wisp/protocol.mjs';
@@ -332,6 +332,25 @@ network.wake = () => ++woken;
         plain.error(1, false) === ERRNO.ENETUNREACH);
   plain.shutdown();
   site.close();
+}
+{
+  // A client it refuses, that then closes, resets or holds the connection: the relay runs on, and it can close.
+  const ends = {closes: socket => socket.end(), resets: socket => socket.resetAndDestroy(), holds: () => {}};
+  for (const [name, end] of Object.entries(ends)) {
+    const strict = await startServer({port: 0, token: 'secret'});
+    const socket = connect({port: strict.port, host: '127.0.0.1', allowHalfOpen: true});
+    socket.on('error', () => {});
+    socket.write('GET / HTTP/1.1\r\nHost: relay\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n' +
+                 'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n');
+    const answer = await new Promise(resolve => socket.once('data', data => resolve(String(data))));
+    end(socket);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    let closed = false;
+    strict.close().then(() => { closed = true; });
+    await until(() => closed);
+    check(`node relay: a refused client that ${name}`, /^HTTP\/1.1 401 /.test(answer) && closed);
+    socket.destroy();
+  }
 }
 {
   // --ports: a port allowlist on the Node relay too.

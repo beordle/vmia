@@ -287,8 +287,10 @@ export function startServer({host = '127.0.0.1', port = 8090, path = '/', token 
     response.writeHead(426, {'Content-Type': 'text/plain', Upgrade: 'websocket'});
     response.end('a Wisp relay: connect with a WebSocket\n');
   });
+  // Closed from here once it is said: nobody reads this socket, so that nobody would see the other end go.
   const refuse = (socket, status, text) => {
     socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    socket.destroySoon();
   };
   // Why the upgrade's credential does not admit it, or '' (the token, else a ticket, else none needed).
   const credentialProblem = async (url, address) => {
@@ -298,7 +300,11 @@ export function startServer({host = '127.0.0.1', port = 8090, path = '/', token 
       return ticketProblem(ticketSecret, url.searchParams.get('ticket'), clientKey(address?.replace(/^::ffff:/, '')));
     return 'a ticket or a token is needed';
   };
+  const upgraded = new Set(); // sockets that the HTTP server no longer closes
   server.on('upgrade', async (request, socket, head) => {
+    upgraded.add(socket);
+    socket.on('close', () => upgraded.delete(socket));
+    socket.on('error', () => {}); // a reset is the end of this socket and not of the relay
     const url = new URL(request.url, 'http://relay');
     const key = request.headers['sec-websocket-key'];
     if (request.method !== 'GET' || !/websocket/i.test(request.headers.upgrade ?? '') || !key ||
@@ -344,6 +350,7 @@ export function startServer({host = '127.0.0.1', port = 8090, path = '/', token 
         url: `ws://${shown}:${bound}${prefix}`,
         close: () => new Promise(done => {
           server.closeAllConnections?.();
+          for (const socket of upgraded) socket.destroy();
           server.close(() => done());
         }),
       });
