@@ -2905,6 +2905,7 @@ static void learn_site_in(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_
         int32_t orig_rel, new_rel;
         int64_t compare = -(int64_t)(b ? b->guest_rip : 0);
         int choice = learn_choice(engine, region, b);
+        assert(choice != LEARN_LINK || b); // only a block is linked to
         ++engine->stats.inline_sites;
         // A link in shared code is never undone (share_leave_locked): it has no DirectPatch.
         if (choice == LEARN_LINK && (c.wide || (compare >= INT32_MIN && compare <= INT32_MAX)) &&
