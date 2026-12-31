@@ -8,6 +8,10 @@
 #             alone gives back is one moment, with every synced write
 #   takeover  an instance that opens the session ends the one that has it
 #   outage    a store that fails holds fsync up, and loses nothing once it is back
+# and with the session at servers (cloudfs_servers.py), where $store and $store.b are two machines' own:
+#   servers   the instance is killed and goes on at the other machine, while the servers lose answers and
+#             connections: every synced write is there
+#   moved     as takeover, from the other machine; and as outage, with servers that refuse everything
 set -eu
 vmia=$1 guest=$2 store=$3/cloudfs-$4 case=$4
 rm -rf "$store" "$store".*
@@ -33,6 +37,31 @@ wait_for() { # file text
         [ $i -lt 600 ] || fail "no \"$2\" in $1"
         sleep 0.05
     done
+}
+servers() { # starts them, with the stores that name them
+    servers=$store.servers
+    mkdir -p "$servers" "$store" "$store.b"
+    python3 "$(dirname "$0")/cloudfs_servers.py" "$servers" 2>"$servers/err" &
+    server=$!
+    trap 'kill $server' EXIT
+    i=0
+    until [ -e "$servers/port" ]; do
+        i=$((i + 1))
+        [ $i -lt 200 ] || fail "no servers: $(cat "$servers/err")"
+        sleep 0.05
+    done
+    url=http://127.0.0.1:$(cat "$servers/port")
+    printf '%s\n' '# two machines' 'session s-1' "metadata $url/meta" "objects $url/bucket" 'prefix brains' \
+        'region test-1' >"$store/remote"
+    printf '%s\n' 'access-key AKTEST' 'secret-key secret/of+tests' 'session-token session-token' \
+        'metadata-token metadata-token' >"$store/credentials"
+    cp "$store/remote" "$store/credentials" "$store.b"
+}
+elsewhere() { # command...: on the other machine
+    here=$store
+    store=$store.b
+    "$@"
+    store=$here
 }
 last() { grep -E '^[0-9]+$' "$1" | tail -1; }
 
@@ -88,6 +117,53 @@ outage)
     synced=$(last "$store.out")
     rm -rf "$store/work"
     have=$(run check)
+    [ "$have" -ge "$synced" ] || fail "$synced were synced, $have are there"
+    ;;
+servers)
+    servers
+    : >"$servers/lossy"
+    for round in 1 2 3 4 5 6; do
+        start write
+        wait_for "$store.out" 00
+        sleep 0.$round
+        kill_all
+        synced=$(last "$store.out")
+        have=$(elsewhere run check)
+        [ "$have" -ge "$synced" ] || fail "round $round: $synced were synced, $have are there"
+        # The next round is the other machine's.
+        mv "$store" "$store.c" && mv "$store.b" "$store" && mv "$store.c" "$store.b"
+    done
+    grep -q 'lost$' "$servers/requests" || fail "no answer was lost"
+    [ ! -s "$servers/err" ] || fail "$(cat "$servers/err")"
+    ;;
+moved)
+    servers
+    limit=16M
+    start own
+    wait_for "$store.out" synced
+    elsewhere run files
+    status=0
+    wait $instance || status=$?
+    grep -q 'another instance has opened the session' "$store.err" || fail "the first instance: $(cat "$store.err")"
+    [ $status = 125 ] || fail "the first instance ended with $status"
+    limit=256M
+    start write
+    wait_for "$store.out" 00
+    : >"$servers/down"
+    wait_for "$store.err" 'answered 503.*'
+    before=$(last "$store.out")
+    sleep 1
+    [ "$(last "$store.out")" = "$before" ] || fail "fsync answered without the servers"
+    rm "$servers/down"
+    i=0
+    until [ "$(last "$store.out")" -gt "$before" ]; do
+        i=$((i + 1))
+        [ $i -lt 600 ] || fail "nothing was synced after the servers came back"
+        sleep 0.05
+    done
+    kill_all
+    synced=$(last "$store.out")
+    have=$(elsewhere run check)
     [ "$have" -ge "$synced" ] || fail "$synced were synced, $have are there"
     ;;
 *) fail "no such case" ;;

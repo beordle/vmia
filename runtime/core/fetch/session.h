@@ -23,6 +23,8 @@ typedef struct FetchClient FetchClient;
 
 FetchClient *fetch_client_new(const FetchSettings *settings); // NULL: out of memory
 void fetch_client_free(FetchClient *client);                  // after its sessions
+// Forgets the roots and the random generator until the next https connection, once its sessions rest.
+void fetch_client_rest(FetchClient *client);
 
 typedef struct FetchSession FetchSession;
 

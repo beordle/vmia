@@ -48,8 +48,13 @@ FetchClient *fetch_client_new(const FetchSettings *settings) {
     return client;
 }
 
+void fetch_client_rest(FetchClient *client) {
+    tls_client_free(client->tls);
+    client->tls = NULL;
+}
+
 void fetch_client_free(FetchClient *client) {
-    if (client) tls_client_free(client->tls);
+    if (client) fetch_client_rest(client);
     free(client);
 }
 

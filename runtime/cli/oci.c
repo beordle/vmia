@@ -8,6 +8,7 @@
 #include "core/instance/launch.h"
 #include "core/util/archive.h"
 #include "core/util/byte_stream.h"
+#include "core/util/json.h"
 #include "core/util/sha256.h"
 #include "core/util/tar.h"
 
@@ -179,84 +180,6 @@ static void url_encode(const char *src, char *dst, size_t cap) {
         }
     }
     dst[o] = 0;
-}
-
-// ---- Minimal JSON helpers for OCI manifests & Bearer token responses ----------------------------
-
-static const char *json_skip_ws(const char *p) {
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-    return p;
-}
-
-static const char *json_read_string(const char *p, char *out, size_t cap) {
-    p = json_skip_ws(p);
-    if (*p != '"') return NULL;
-    ++p;
-    size_t o = 0;
-    while (*p && *p != '"') {
-        char c = *p++;
-        if (c == '\\' && *p) {
-            c = *p++;
-            if (c == 'n') c = '\n';
-            else if (c == 'r') c = '\r';
-            else if (c == 't') c = '\t';
-        }
-        if (out && o + 1 < cap) out[o++] = c;
-    }
-    if (*p != '"') return NULL;
-    if (out && cap) out[o] = 0;
-    return p + 1;
-}
-
-static const char *json_skip_value(const char *p) {
-    p = json_skip_ws(p);
-    if (*p == '"') return json_read_string(p, NULL, 0);
-    if (*p == '{' || *p == '[') {
-        char open = *p++, close = open == '{' ? '}' : ']';
-        int depth = 1;
-        while (*p && depth > 0) {
-            if (*p == '"') {
-                p = json_read_string(p, NULL, 0);
-                if (!p) return NULL;
-                continue;
-            }
-            if (*p == open) ++depth;
-            else if (*p == close) --depth;
-            ++p;
-        }
-        return depth == 0 ? p : NULL;
-    }
-    while (*p && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p)) ++p;
-    return p;
-}
-
-// Finds key `want` at the top level of JSON object starting at `obj` ('{').
-// Returns pointer to the value, or NULL.
-static const char *json_obj_find(const char *obj, const char *want) {
-    const char *p = json_skip_ws(obj);
-    if (*p != '{') return NULL;
-    ++p;
-    char key[128];
-    while (*p) {
-        p = json_skip_ws(p);
-        if (*p == '}') return NULL;
-        p = json_read_string(p, key, sizeof(key));
-        if (!p) return NULL;
-        p = json_skip_ws(p);
-        if (*p != ':') return NULL;
-        p = json_skip_ws(p + 1);
-        if (!strcmp(key, want)) return p;
-        p = json_skip_value(p);
-        if (!p) return NULL;
-        p = json_skip_ws(p);
-        if (*p == ',') ++p;
-    }
-    return NULL;
-}
-
-static int json_obj_string(const char *obj, const char *want, char *out, size_t cap) {
-    const char *v = json_obj_find(obj, want);
-    return v && json_read_string(v, out, cap) ? 0 : -1;
 }
 
 // ---- OCI HTTP client with Bearer challenge ------------------------------------------------------

@@ -1116,15 +1116,18 @@ third_party/virglrenderer/vmia/wasi/os_wasi.c
 # zstd's decoder is upstream's, vendored unchanged (third_party/zstd/UPSTREAM.txt).
 # cloudfs (refactor/63-cloudfs.md): directories whose state is kept outside the instance, on Linux hosts.
 [cloudfs]
+core/fs/cloudfs/http_store.c
 core/fs/cloudfs/image.c
 core/fs/cloudfs/local_log.c
 core/fs/cloudfs/pack.c
 core/fs/cloudfs/remote.c
+core/util/json.c
 core/util/zstd_compress.c
 third_party/zstd/zstd_encoder.c
 host/linux/cloudfs_commit.c
 host/linux/cloudfs_mount.c
 host/linux/cloudfs_tree.c
+host/posix/cloudfs_servers.c
 host/posix/cloudfs_store.c
 
 [archive]
@@ -1227,6 +1230,7 @@ cli/trace.c
 cli/preflight.c
 cli/install.c
 cli/oci.c
+core/util/json.c
 cli/restore_root.c
 
 # The command line of an embedded `vmia` (vmia.wasm): entry points an embedder calls, not main.

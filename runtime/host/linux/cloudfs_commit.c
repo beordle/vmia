@@ -9,7 +9,8 @@
 //                  state.new for one that may or may not have been made
 //   lock           held by every process of the instance
 //   pack           the blocks of the commit under way
-// It is no more than a copy: an opening takes the last one over when it can tell that it goes on from the
+// The version is kept by the servers that STORE/remote names, or, without one, in STORE itself. What is in
+// STORE/work is no more than a copy: an opening takes the last one over when it can tell that it goes on from the
 // session's version, and else makes the files anew from the store.
 
 #include "core/fs/cloudfs/local_log.h"
@@ -17,6 +18,7 @@
 #include "core/linux_errno.h"
 #include "host/linux/cloudfs_tree.h"
 #include "host/linux/cloudfs_volume.h"
+#include "host/posix/cloudfs_servers.h"
 #include "host/posix/cloudfs_store.h"
 #include "host/posix/errno_map.h"
 
@@ -82,7 +84,10 @@ typedef struct {
 
 struct CloudfsCommitter {
     LinuxCloudfs *volume;
+    char directory[PATH_MAX]; // STORE
+    CloudfsServers *servers;  // where the session is, or NULL: in `store`
     CloudfsDirectoryStore store;
+    unsigned char identity[CLOUDFS_DIGEST_BYTES]; // the session's, of all that STORE/work may be of
     CloudfsMetadata metadata;
     CloudfsObjects objects;
     CloudfsRemote remote;
@@ -125,10 +130,11 @@ typedef struct {
     uint64_t pack; // the last of the version this goes with; 0: a session without one
     uint64_t log_position;
     uint64_t count;
+    unsigned char session[CLOUDFS_DIGEST_BYTES];
     char boot[40]; // the page cache holds what was not written to the disk, until the machine starts again
 } StateHeader;
 
-#define STATE_MAGIC UINT64_C(0x3154415453434d56) // "VMCSTAT1"
+#define STATE_MAGIC UINT64_C(0x3254415453434d56) // "VMCSTAT2"
 
 static void boot_id(char out[40]) {
     memset(out, 0, 40);
@@ -145,6 +151,7 @@ static int save_state(const struct CloudfsCommitter *own, const char *name, uint
     if (fd < 0) return failure();
     StateHeader header = {.magic = STATE_MAGIC, .pack = pack, .log_position = log_position, .count = own->known_count};
     boot_id(header.boot);
+    memcpy(header.session, own->identity, sizeof(header.session));
     size_t size = own->known_count * sizeof(*own->known);
     int error = write(fd, &header, sizeof(header)) != sizeof(header) ||
                         (size && write(fd, own->known, size) != (ssize_t)size)
@@ -164,7 +171,8 @@ static int load_state(struct CloudfsCommitter *own, const char *name, uint64_t p
     struct stat status;
     boot_id(boot);
     int good = read(fd, &header, sizeof(header)) == sizeof(header) && header.magic == STATE_MAGIC &&
-               header.pack == pack && !memcmp(header.boot, boot, sizeof(boot)) && !fstat(fd, &status) &&
+               header.pack == pack && !memcmp(header.session, own->identity, sizeof(header.session)) &&
+               !memcmp(header.boot, boot, sizeof(boot)) && !fstat(fd, &status) &&
                (uint64_t)status.st_size == sizeof(header) + header.count * sizeof(KnownFile);
     size_t size = good ? (size_t)header.count * sizeof(KnownFile) : 0;
     KnownFile *known = good ? malloc(size + 1) : NULL;
@@ -527,8 +535,10 @@ static int spool_read(void *context, uint64_t offset, void *buffer, size_t size)
 // ---- Commits --------------------------------------------------------------------------------------------
 
 static void say(const LinuxCloudfs *volume, const char *what, int error) {
-    fprintf(stderr, "vmia: cloudfs %s: %s%s%s\n", volume->committer->store.directory, what, error ? ": " : "",
-            error ? strerror(-error) : "");
+    const struct CloudfsCommitter *own = volume->committer;
+    const char *why = error && own->servers ? cloudfs_servers_why(own->servers) : "";
+    fprintf(stderr, "vmia: cloudfs %s: %s%s%s\n", own->directory, what, error ? ": " : "",
+            *why ? why : error ? strerror(-error) : "");
 }
 
 // The session is another's, for good. Writes fail from here on, and the instance ends: what runs in it might
@@ -622,6 +632,7 @@ static void *commit_thread(void *argument) {
     struct CloudfsCommitter *own = volume->committer;
     CloudfsShared *shared = volume->shared;
     int64_t due = 0; // 0: nothing has changed
+    cloudfs_remote_sweep(&own->remote);
     for (;;) {
         uint32_t bell = atomic_load(&shared->bell);
         int ending = atomic_load(&own->ending);
@@ -650,18 +661,24 @@ void linux_cloudfs_start(KernelProcessTable *processes, void (*end)(void)) {
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
+    // What a C library gives a thread may be too little for a TLS handshake.
+    enum { STACK_BYTES = 1 << 20 };
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, STACK_BYTES);
     for (size_t i = 0; i < volume_count; ++i) {
         LinuxCloudfs *volume = volumes[i];
         struct CloudfsCommitter *own = volume->committer;
         volume->processes = processes;
         srand((unsigned)getpid());
         own->started = !pthread_create(&own->counts, NULL, count_thread, volume);
-        if (own->started && pthread_create(&own->commits, NULL, commit_thread, volume)) own->started = 0;
+        if (own->started && pthread_create(&own->commits, &attributes, commit_thread, volume)) own->started = 0;
         if (!own->started) {
             say(volume, "cannot start its threads", -LINUX_EAGAIN);
             _exit(125);
         }
     }
+    pthread_attr_destroy(&attributes);
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
 }
 
@@ -830,15 +847,23 @@ static int restore_work(LinuxCloudfs *volume, const char *work) {
     return error;
 }
 
-static int open_session(LinuxCloudfs *volume, const char *store, const char **what) {
+// `why`: more than the error says, or "".
+static int open_session(LinuxCloudfs *volume, const char *store, const char **what, char *why, size_t capacity) {
     struct CloudfsCommitter *own = volume->committer;
-    char parent[PATH_MAX + 8], work[WORK_PATH], resolved[PATH_MAX];
+    char parent[PATH_MAX + 8], work[WORK_PATH];
     *what = "cannot open the store";
     int error = make_directory(store);
-    if (!error && !realpath(store, resolved)) error = failure();
-    if (!error) error = cloudfs_directory_store_open(&own->store, resolved, &own->metadata, &own->objects);
+    if (!error && !realpath(store, own->directory)) error = failure();
+    if (!error) error = cloudfs_servers_open(&own->servers, own->directory, why, capacity);
+    if (!error && own->servers) {
+        own->metadata = cloudfs_servers_metadata(own->servers);
+        own->objects = cloudfs_servers_objects(own->servers);
+        cloudfs_servers_identity(own->servers, own->identity);
+    } else if (!error) {
+        error = cloudfs_directory_store_open(&own->store, own->directory, &own->metadata, &own->objects);
+    }
     if (error) return error;
-    snprintf(parent, sizeof(parent), "%s/work", resolved);
+    snprintf(parent, sizeof(parent), "%s/work", own->directory);
     if ((error = make_directory(parent))) return error;
     // The last instance's processes may be ending still: what they hold is newer than the store.
     enum { ENDING_MS = 1000 };
@@ -846,7 +871,8 @@ static int open_session(LinuxCloudfs *volume, const char *store, const char **wh
     snprintf(own->work, sizeof(own->work), "%s/%" PRIu64, parent, last);
     int lock = last ? lock_work(own->work, ENDING_MS) : -1;
     *what = "cannot open the session";
-    error = cloudfs_remote_open(&own->remote, &own->metadata, &own->objects, "session");
+    error = cloudfs_remote_open(&own->remote, &own->metadata, &own->objects,
+                                own->servers ? cloudfs_servers_session(own->servers) : "session");
     if (error) return error;
     const uint64_t term = own->remote.opening.term;
     uint64_t position = 0;
@@ -881,7 +907,6 @@ static int open_session(LinuxCloudfs *volume, const char *store, const char **wh
     if (!error) error = count_files(volume);
     if (error) return error;
     remove_others(parent, term);
-    cloudfs_remote_sweep(&own->remote);
     return 0;
 }
 
@@ -901,12 +926,16 @@ LinuxCloudfs *linux_cloudfs_open(const char *store, uint64_t limit, char *messag
     const char *interval = debug_option("cloudfs-interval"), *what;
     own->interval = interval ? strtol(interval, NULL, 10) : INTERVAL_MS;
     if (own->interval < 1) own->interval = 1;
-    int error = open_session(volume, store, &what);
+    char why[PATH_MAX + 128] = "";
+    int error = open_session(volume, store, &what, why, sizeof(why));
     if (error) {
+        const char *said = *why ? why : own->servers ? cloudfs_servers_why(own->servers) : "";
         snprintf(message, capacity, "%s in %s: %s", what, store,
-                 error == -LINUX_EPROTONOSUPPORT ? "a vmia of another version wrote it" : strerror(-error));
+                 error == -LINUX_EPROTONOSUPPORT ? "a vmia of another version wrote it" : *said ? said : strerror(-error));
         return NULL;
     }
+    // The broker and the first process part soon.
+    if (own->servers) cloudfs_servers_rest(own->servers);
     volumes[volume_count++] = volume;
     return volume;
 }
