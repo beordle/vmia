@@ -405,6 +405,13 @@ static KernelNodeId view_id(const KernelOverlayFs *fs, const View *view) {
     return (KernelNodeId){fs->device, merged_ino(view->bottom, view->bottom_ino)};
 }
 
+// Whether two views are of one directory. Not by view_id: that has the inode of the bottom layer's
+// directory without its device, and a layer may lie on several, whose roots share one number.
+static int same_directory(const View *left, const View *right) {
+    return left->bottom == right->bottom && left->bottom_dev == right->bottom_dev &&
+           left->bottom_ino == right->bottom_ino;
+}
+
 // ---- Lookup -------------------------------------------------------------------------------------
 
 // What a name is. A directory merges the layers in `merge`, whose bottom one is `bottom` with
@@ -2191,8 +2198,7 @@ static int rename_entries(KernelOverlayFs *fs, Where *source, Found *moved, Wher
     if ((flags & KERNEL_RENAME_EXCHANGE) && !exists) return -LINUX_ENOENT;
     if ((flags & KERNEL_RENAME_NOREPLACE) && exists) return -LINUX_EEXIST;
     // By what the directories are: their paths may be a moment old.
-    KernelNodeId leaves = view_id(fs, &source->dir), enters = view_id(fs, &target->dir);
-    if (leaves.dev == enters.dev && leaves.ino == enters.ino && !strcmp(source->name, target->name)) return 0;
+    if (same_directory(&source->dir, &target->dir) && !strcmp(source->name, target->name)) return 0;
     if ((moved->status.file_flags | (exists ? replaced->status.file_flags : 0)) & KERNEL_FILE_NOUNLINK)
         return -LINUX_EPERM;
     size_t length = strlen(source->full);

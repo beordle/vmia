@@ -12,8 +12,8 @@
 struct GuestSockets;
 
 // A pathname socket is found by inode. Bind makes the inode with the caller's mode and owner.
-int kernel_unix_path_node(const KernelPath *path, uint32_t umask, int bind, KernelStat *status);
-void kernel_unix_path_rollback(const KernelPath *path, const KernelStat *created);
+int kernel_unix_path_node(KernelPath *path, uint32_t umask, int bind, KernelStat *status);
+void kernel_unix_path_rollback(KernelPath *path, const KernelStat *created);
 
 // socket(AF_UNIX, type, protocol) and socketpair(AF_UNIX, ...) with Linux's arguments (args[3]:
 // where socketpair's two descriptors go).

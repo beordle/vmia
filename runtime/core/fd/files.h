@@ -386,7 +386,8 @@ void kernel_path_changed(const KernelPath *path);
 // instance goes by what it knew of it meanwhile (core/fs/dcache.h, "Changes under way"):
 // kernel_path_change_end reports it, when the call failed too: a file system may have made something
 // and taken it away again, and another process may have seen it in between.
-void kernel_path_changing(const KernelPath *path, KernelChange *change);
+// kernel_path_changing learns who the path's directory is, when the walk did not (has_id).
+void kernel_path_changing(KernelPath *path, KernelChange *change);
 void kernel_path_change_end(const KernelPath *path, KernelChange *change);
 
 #endif

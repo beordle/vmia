@@ -165,7 +165,13 @@ static int hooked_lookup(void *fs, KernelFsNode dir, const char *name, KernelSta
         lookup_error = 0;
         return error;
     }
-    return kernel_tmpfs_ops.lookup(fs, dir, name, out, child);
+    int error = kernel_tmpfs_ops.lookup(fs, dir, name, out, child);
+    // Two roots of other file systems, whose inodes have one number.
+    if (!error && !strncmp(name, "twin", 4)) {
+        out->ino = 1;
+        out->dev = (uint64_t)name[4];
+    }
+    return error;
 }
 
 static void setup(void) {
@@ -659,6 +665,42 @@ static void test_acl(void) {
     close_fd(dir);
 }
 
+// A file moves between two directories that differ in their device only, under the same name.
+static void test_equal_inodes(void) {
+    CHECK_EQ(make_dir("/twin1", 0755), 0);
+    CHECK_EQ(make_dir("/twin2", 0755), 0);
+    CHECK_EQ(make_file("/twin1/f", "f"), 0);
+    CHECK_EQ(rename_at("/twin1/f", "/twin2/f", 0), 0);
+    kernel_dcache_flush(&shared->dcache);
+    CHECK(!exists("/twin1/f") && exists("/twin2/f"));
+    CHECK_EQ(rename_at("/twin2/f", "/twin2/f", 0), 0);
+    CHECK(exists("/twin2/f"));
+}
+
+// A change from a descriptor or the working directory is about its name only, whether it is made or
+// refused: what the cache has of other names stays.
+static void test_relative_changes(void) {
+    CHECK_EQ(make_dir("/rel", 0755), 0);
+    CHECK_EQ(make_dir("/rel/there", 0755), 0);
+    int64_t dir = open_path("/rel", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    CHECK(exists("/etc/deep/er/."));
+    CHECK_EQ(asked("/etc/deep/er/."), 0);
+    uint64_t flushes = stats().flushes;
+    const uint64_t create = KOPEN_WRONLY | KOPEN_CREAT;
+    CHECK_EQ(call(KFILE_MKDIRAT, (uint64_t)dir, guest_string("there"), 0755, 0, 0), -LINUX_EEXIST);
+    CHECK_EQ(call(KFILE_UNLINKAT, (uint64_t)dir, guest_string("missing"), 0, 0, 0), -LINUX_ENOENT);
+    CHECK_EQ(open_at(dir, "there", create | KOPEN_EXCL, 0644), -LINUX_EEXIST);
+    close_fd(open_at(dir, "file", create, 0644));
+    CHECK_EQ(call(KFILE_UNLINKAT, (uint64_t)dir, guest_string("file"), 0, 0, 0), 0);
+    CHECK_EQ(change_dir("/rel"), 0);
+    CHECK_EQ(make_dir("there", 0755), -LINUX_EEXIST);
+    CHECK_EQ(make_dir("new", 0755), 0);
+    CHECK_EQ(change_dir("/"), 0);
+    CHECK_EQ(stats().flushes, flushes);
+    CHECK_EQ(asked("/etc/deep/er/."), 0);
+    close_fd(dir);
+}
+
 int main(void) {
     setup();
     test_hits();
@@ -674,6 +716,8 @@ int main(void) {
     test_unknown_once();
     test_undone();
     test_acl();
+    test_equal_inodes();
+    test_relative_changes();
     test_announced();
     test_killed_while_changing();
     guest_fd_table_close_all(&table);

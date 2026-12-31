@@ -1389,10 +1389,18 @@ void kernel_path_changed(const KernelPath *path) {
     else kernel_dcache_changed(journal, mount, path->id, path->rest);
 }
 
-void kernel_path_changing(const KernelPath *path, KernelChange *change) {
+void kernel_path_changing(KernelPath *path, KernelChange *change) {
     *change = (KernelChange){0};
     const KernelMount *mount = kernel_path_mount(path);
     KernelDcacheJournal *journal = kernel_dcache_current_journal();
+    // A walk of one name from a descriptor or the working directory need not know who the directory
+    // is, but the announcement and the report do: without it they are about everything.
+    KernelStat status;
+    if (!path->has_id && mount && mount->ops->lookup && mount->ops->stat && !strchr(path->rest, '/') &&
+        !mount->ops->stat(mount->fs, path->node, "", 1, &status)) {
+        path->id = (KernelNodeId){status.dev, status.ino};
+        path->has_id = 1;
+    }
     if (!mount || kernel_dcache_policy(mount, journal) != KERNEL_FS_CACHE_TRUST) return; // no other is used unasked
     if (path->has_id && !*path->rest) kernel_dcache_changing(journal, KERNEL_CHANGE_FILE, path->id, NULL, change);
     else if (!path->has_id || strchr(path->rest, '/'))

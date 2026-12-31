@@ -944,7 +944,7 @@ static int read_address(const GuestSockets *sockets, uint64_t address, uint64_t 
     return 0;
 }
 
-int kernel_unix_path_node(const KernelPath *path, uint32_t umask, int bind, KernelStat *status) {
+int kernel_unix_path_node(KernelPath *path, uint32_t umask, int bind, KernelStat *status) {
     const KernelMount *mount = path->mount;
     if (bind) {
         int error = kernel_files_mknod(path, MODE_SOCKET | 0777, 0, umask);
@@ -958,7 +958,7 @@ int kernel_unix_path_node(const KernelPath *path, uint32_t umask, int bind, Kern
     return bind ? 0 : kernel_fs_permitted(status->mode, status->uid, status->gid, KERNEL_ACCESS_WRITE);
 }
 
-void kernel_unix_path_rollback(const KernelPath *path, const KernelStat *created) {
+void kernel_unix_path_rollback(KernelPath *path, const KernelStat *created) {
     const KernelMount *mount = path->mount;
     KernelStat current;
     if (mount->ops->unlink && mount->ops->stat &&

@@ -465,6 +465,8 @@ The first public development line. Everything below is new to users of this repo
 - With `--upper` and in `vmia shell`, a file made in a directory while another process is copying that
   directory to the upper layer no longer seems missing for a moment
   (`runtime/refactor/63-overlay-objects.md`, section 5.4).
+- With `--upper`, making and removing files relative to an open directory or the working directory no
+  longer makes the instance forget every path it knew.
 - Setting or removing a directory's POSIX ACL takes effect at once for users who had walked through the
   directory before, on the file systems whose names the instance keeps in its cache.
 - With `--upper` and in `vmia shell`, a file that was deleted no longer comes back when vmia is killed, or

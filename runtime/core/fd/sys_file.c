@@ -1083,7 +1083,7 @@ static int resolve_change(KernelFiles *files, const GuestMemory *memory, uint64_
     return error;
 }
 
-int kernel_files_mkdir(const KernelPath *path, uint32_t mode, uint32_t umask) {
+int kernel_files_mkdir(KernelPath *path, uint32_t mode, uint32_t umask) {
     const KernelMount *mount = path->mount;
     KernelStat dir;
     int have_dir;
@@ -1114,7 +1114,7 @@ static int64_t sys_mkdirat(KernelFiles *files, const GuestMemory *memory, const 
     return error;
 }
 
-int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device, uint32_t umask) {
+int kernel_files_mknod(KernelPath *path, uint32_t mode, uint64_t device, uint32_t umask) {
     const KernelMount *mount = path->mount;
     if (read_only(path)) return -LINUX_EROFS;
     if (!*path->rest && path->node.handle == mount->root.handle) return -LINUX_EEXIST;

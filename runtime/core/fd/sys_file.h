@@ -127,10 +127,10 @@ int kernel_files_chroot_path(KernelFiles *files, const char *name);
 // Create a special inode at an already resolved entry, applying the guest's permissions and owner.
 // `mode` is as the call asked; `umask` is taken off it, or by a file system that keeps POSIX ACLs
 // only where the directory has no default ACL (vfs_prepare_mode).
-int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device, uint32_t umask);
+int kernel_files_mknod(KernelPath *path, uint32_t mode, uint64_t device, uint32_t umask);
 // A directory at an already resolved entry, of permissions `mode` less `umask` as for mknod,
 // owned as mkdir(2) makes it.
-int kernel_files_mkdir(const KernelPath *path, uint32_t mode, uint32_t umask);
+int kernel_files_mkdir(KernelPath *path, uint32_t mode, uint32_t umask);
 // Create a directory and any missing parent directories at host-string guest path `path`.
 int kernel_files_mkdir_path(KernelFiles *files, const char *path, uint32_t mode);
 
