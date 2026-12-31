@@ -16,7 +16,7 @@ const char vmia_usage[] =
     "       vmia ps [-a]\n"
     "       vmia stop NAME...\n"
     "       vmia rm [-f] NAME...\n"
-    "       vmia snapshot [--exit | --hold [--defer-sync]] [--same-cpu] NAME FILE\n"
+    "       vmia snapshot [--exit | --hold [--defer-sync]] [--same-cpu] [--mappable] NAME FILE\n"
     "       vmia preflight [--root DIR_OR_PACK[:MODE]] [-v HOST:GUEST[:MODE]]... FILE\n"
     "       vmia restore [OPTIONS] [--remap /GUEST]... [--yes] FILE|URL   (without --root: the pack it names)\n"
     "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
@@ -594,14 +594,17 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
     }
     if (!strcmp(word, "snapshot")) {
         command->kind = VMIA_SNAPSHOT;
-        const char *flags[] = {"--exit", "--same-cpu", "--hold", "--defer-sync", "--stop", NULL};
+        const char *flags[] = {"--exit", "--same-cpu", "--hold", "--defer-sync", "--stop", "--mappable", NULL};
         if (take_flags(&report, word, flags, argc, argv, &at, &found)) return -1;
+        command->mappable = found & 32;
         command->exit_after = (found & 1) || (found & 16);
         command->same_cpu = found & 2;
         if (argc - at != 2) return wrong(&report, "snapshot needs an instance's name and a file");
         command->hold = found & 4;
         command->defer_sync = found & 8;
         if (command->defer_sync && !command->hold) return wrong(&report, "--defer-sync requires --hold");
+        if (command->mappable && (command->hold || strstr(argv[at + 1], "://")))
+            return wrong(&report, "--mappable writes a local file, without --hold");
         if (command->hold && (command->exit_after || command->same_cpu || strstr(argv[at + 1], "://")))
             return wrong(&report, "--hold requires a portable snapshot to a local file without --exit");
         command->output = argv[at + 1];

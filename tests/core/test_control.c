@@ -39,7 +39,8 @@ typedef struct {
     int refuse;          // take fails with this errno and `why`
     const char *why;
     int has_other;
-    int taken, same_cpu, resumed, ended, stopped, kept, kept_first;
+    int maps; // it can take a mappable snapshot
+    int mappable, taken, same_cpu, resumed, ended, stopped, kept, kept_first;
     char other[64];
 } Instance;
 
@@ -64,6 +65,12 @@ static int take(void *host, int same_cpu, int (*emit)(void *context, const void 
         done += part;
     }
     return 0;
+}
+
+static int take_mappable(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
+                         void *context, char *message, size_t capacity) {
+    ((Instance *)host)->mappable++;
+    return take(host, same_cpu, emit, context, message, capacity);
 }
 
 static void resume(void *host, int end) {
@@ -92,7 +99,8 @@ static int other(void *host, const char *command, char *message, size_t capacity
 static void *serve(void *argument) {
     Instance *instance = argument;
     ControlStream stream = {stream_read, stream_write, &instance->fd};
-    ControlHost host = {take, resume, stop, instance->has_other ? other : NULL, instance, NULL, keep};
+    ControlHost host = {take, resume, stop, instance->has_other ? other : NULL, instance, NULL, keep,
+                        instance->maps ? take_mappable : NULL};
     kernel_control_serve(&stream, &host);
     close(instance->fd);
     return NULL;
@@ -222,7 +230,7 @@ static void check_other_commands(void) {
 static void *serve_handed(void *argument) {
     Instance *instance = argument;
     ControlStream stream = {stream_read, stream_write, &instance->fd};
-    ControlHost host = {take, resume, NULL, NULL, instance, NULL, NULL};
+    ControlHost host = {take, resume, NULL, NULL, instance, NULL, NULL, NULL};
     char line[CONTROL_LINE_BYTES];
     size_t used = 0;
     while (used < sizeof(line) && !stream_read(&instance->fd, line + used, 1) && line[used] != '\n') used++;
@@ -262,7 +270,7 @@ static void check_handed(void) {
     CHECK_EQ(instance.stopped, 1);
     CHECK(kernel_control_is_stop("stop") && !kernel_control_is_stop("stop now") && !kernel_control_is_stop("snapshot"));
     // The second half has no stop: handed one all the same, it says so rather than end anything.
-    ControlHost host = {take, resume, NULL, NULL, &instance, NULL, NULL};
+    ControlHost host = {take, resume, NULL, NULL, &instance, NULL, NULL, NULL};
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) abort();
     ControlStream served = {stream_read, stream_write, &pair[0]};
@@ -272,6 +280,26 @@ static void check_handed(void) {
     CHECK_EQ(header[0], CONTROL_FAILED);
     close(pair[0]);
     close(pair[1]);
+}
+
+// A snapshot whose restores map its file is asked of the host's own function, where it has one.
+static void check_mappable(void) {
+    char message[CONTROL_MESSAGE_BYTES];
+    Instance instance = {.image_bytes = 5000, .maps = 1};
+    Sink sink = {0};
+    CHECK_EQ(request(&instance, "snapshot mappable", &sink, message, sizeof(message)), CONTROL_OK);
+    CHECK_EQ(instance.mappable, 1);
+    CHECK_EQ(instance.same_cpu, 0);
+    CHECK_EQ(instance.ended, 0);
+    CHECK_EQ(request(&instance, "snapshot-exit mappable same-cpu", &sink, message, sizeof(message)), CONTROL_OK);
+    CHECK_EQ(instance.mappable, 2);
+    CHECK_EQ(instance.same_cpu, 1);
+    CHECK_EQ(instance.ended, 1);
+    CHECK_EQ(request(&instance, "snapshot same-cpu", &sink, message, sizeof(message)), CONTROL_OK);
+    CHECK_EQ(instance.mappable, 2);
+    Instance without = {.image_bytes = 5000};
+    CHECK_EQ(request(&without, "snapshot mappable", &sink, message, sizeof(message)), CONTROL_REJECTED);
+    CHECK_EQ(without.taken, 0);
 }
 
 static void check_gone(void) {
@@ -390,7 +418,7 @@ static int run_exec(void *host, const ControlStream *stream, char *message, size
 static void *serve_exec(void *argument) {
     Execer *execer = argument;
     ControlStream stream = {stream_read, stream_write, &execer->fd};
-    ControlHost host = {take, resume, stop, NULL, execer, run_exec, NULL};
+    ControlHost host = {take, resume, stop, NULL, execer, run_exec, NULL, NULL};
     kernel_control_serve(&stream, &host);
     close(execer->fd);
     return NULL;
@@ -436,7 +464,7 @@ static void check_exec(void) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) abort();
     Instance plain = {0};
-    ControlHost host = {take, resume, stop, NULL, &plain, NULL, NULL};
+    ControlHost host = {take, resume, stop, NULL, &plain, NULL, NULL, NULL};
     ControlStream served = {stream_read, stream_write, &pair[0]};
     kernel_control_serve_command(&served, "exec", &host);
     ControlStream client = {stream_read, stream_write, &pair[1]};
@@ -489,6 +517,7 @@ int main(void) {
     check_exit();
     check_other_commands();
     check_handed();
+    check_mappable();
     check_gone();
     check_exec_request();
     check_exec();

@@ -87,6 +87,12 @@ typedef struct {
     // at once, as commit_code does for a bank's own code). 0, or -1 when it has no memory for them.
     // Optional for an engine whose own banks the host commits whole (AArch64).
     int (*prepare_code)(uintptr_t address, size_t size);
+    // For a host whose banks start with code that is not the instance's to write: kept translations
+    // it maps from their file, which other instances map too. Before the engine reads code there to
+    // change it, under `lock`: makes [address, address + size) the instance's own, the same bytes,
+    // with what its other processes changed there. 0, or -1 when it cannot: the engine then changes
+    // nothing there. NULL: all of it is the instance's.
+    int (*own_code)(uintptr_t address, size_t size);
     // For an engine with cells. Which of the `pages` pages of cells from `address` this process has
     // written (its own, no longer the template's): written[i] is nonzero for those. 0, or -1 when
     // the host cannot say (the engine then reads them all).

@@ -520,7 +520,10 @@ static void test_turns(void) {
     Guest *b = guest_new((Step[]){{.kind = SPIN, .slices = -1, .until = &stop}}, 1);
     // Z sleeps 30 ms while they work: it runs at the next slice's end once it is due.
     Guest *z = guest_new((Step[]){call(NR_NANOSLEEP, at(guest.sleep), 0, 0, 0)}, 1);
+    // They work for 80 ms of this host thread's CPU time: on a busy host the clock moves on while neither
+    // runs, and 80 ms of it may hold a turn or two.
     const int64_t began = kernel_clock_monotonic_ns();
+    const int64_t used = host_thread_cpu_ns();
     unsigned switches = 0, steps = 0, late = 0;
     int64_t deadline, slept = 0;
     const Guest *last = NULL;
@@ -531,11 +534,12 @@ static void test_turns(void) {
         if (slept && now - slept > 30 * MS && !z->ended && latest != z) ++late;
         last = latest;
         ++steps;
-        if (now - began > 80 * MS) atomic_store(&stop, 1);
+        if (host_thread_cpu_ns() - used > 80 * MS) atomic_store(&stop, 1);
     }
     CHECK(z->ended);
     CHECK(late <= 2); // the slice in which it came due, and what the clock moves between two looks
-    CHECK(switches >= 2 && switches <= 27); // 80 ms in turns of 3
+    // A turn is 3 ms by the clock.
+    CHECK(switches >= 2 && switches <= (kernel_clock_monotonic_ns() - began) / (3 * MS) + 1);
     CHECK(steps > 10 * switches);
     kernel_sched_run(&sched);
     CHECK(a->ended && b->ended);

@@ -13,7 +13,8 @@
 // last in the instance's memory, whose pages are taken only as translations are published (Windows
 // reserves it, and commits it only for an instance that shares, host/win32's worker).
 //
-// Host state, as the image table is: no snapshot saves it, and a restored process does not share.
+// Host state, as the image table is: no snapshot saves it, and a restored process shares what
+// its own instance records (host/linux/engine.h; on other hosts nothing).
 // Zeroed is empty. Pointer-free.
 
 #include "core/instance/instance_limits.h"
