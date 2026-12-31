@@ -349,7 +349,7 @@ void aarch64_shadow_set_host_pauth(int supported);
 // Assembly entrypoints provided by shadow_entry.S
 extern void aarch64_shadow_enter_asm(AArch64ThreadState *state, uintptr_t shadow_pc) __attribute__((noreturn));
 extern const unsigned char aarch64_shadow_bank_indirect[], aarch64_shadow_bank_direct[], aarch64_shadow_bank_hit[],
-    aarch64_shadow_bank_miss[], aarch64_shadow_bank_indirect_end[];
+    aarch64_shadow_bank_miss[], aarch64_shadow_bank_fast_ret[], aarch64_shadow_bank_indirect_end[];
 extern void aarch64_shadow_dispatch_indirect(void);
 extern void aarch64_shadow_direct_trampoline(void);
 extern void aarch64_shadow_learn_trampoline(void);

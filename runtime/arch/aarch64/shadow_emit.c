@@ -144,6 +144,7 @@ int aarch64_build_bank_header(void *header_buf, size_t header_bytes) {
         {aarch64_shadow_bank_direct, FN_BANK_DIRECT},
         {aarch64_shadow_bank_hit, FN_BANK_HIT},
         {aarch64_shadow_bank_miss, FN_BANK_MISS},
+        {aarch64_shadow_bank_fast_ret, FN_BANK_FAST_RET},
     };
     if (dispatch_bytes > header_bytes - FN_BANK_INDIRECT || dispatch_bytes < sizeof(miss_targets)) return -1;
     for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
@@ -628,6 +629,17 @@ static void emit_lookup_miss(EmitCtx *c, uint32_t insn) {
 // The target is in x26, and in `target` too. `found`: the count of a hit in line, the one of the
 // rare case next to it.
 static void emit_lookup(EmitCtx *c, TargetSrc target, uint32_t final, AArch64CountKind found) {
+#if !AARCH64_SHADOW_COUNTERS
+    // For RET misses (cold path after the 256-deep return stack), route to the bank header's
+    // shared FN_BANK_FAST_RET to save ~100 bytes per RET stub without causing BTB aliasing on
+    // hot polymorphic BR/BLR sites (which keep their own inline `br x26`).
+    if (final == FN_RET_X26) {
+        (void)target;
+        (void)found;
+        emit_branch_to_bank(c, FN_BANK_FAST_RET);
+        return;
+    }
+#endif
     const unsigned s0 = FN_SCRATCH0 / 8;
     emit(c, 0xa9000000u | s0 << 15 | 17u << 10 | 28u << 5 | 16u);           // stp x16, x17, [x28, #S0]
     emit(c, ldr_x28(16, FN_TABLE_BASE));

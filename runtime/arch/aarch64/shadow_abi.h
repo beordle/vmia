@@ -149,9 +149,14 @@
 #define FN_BANK_MISS 100
 // An inline target site's compare missed (shadow_emit.c, "Inline target sites"): x26 = guest
 // target, x16 = the site's entry word, guest x16 and x17 in FN_SCRATCH0 and FN_SCRATCH1.
+// emit_bank_stub writes 24 bytes (104..127).
 #define FN_BANK_LEARN 104
+// Shared fast RET-miss lookup in the bank header: x26 = guest target PC, x28 = AArch64ThreadState*.
+// Eliminates the 26-instruction inline lookup on every RET stub's cold return-stack miss path,
+// shrinking translated code size and I-cache footprint while keeping hot BR/BLR sites inline.
+#define FN_BANK_FAST_RET 128
 // The whole lookup, for a direct branch of a page the guest can write to another region.
-#define FN_BANK_INDIRECT 128
+#define FN_BANK_INDIRECT 136
 #define FN_BANK_HEADER_SIZE FN_PAGE_SIZE
 
 // The frame the threaded tier runs one guest instruction in (threaded.c, AArch64ThreadedFrame;

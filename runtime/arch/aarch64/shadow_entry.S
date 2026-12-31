@@ -115,6 +115,7 @@ FN_SYM(aarch64_shadow_enter_asm):
 .p2align 3
 .globl FN_SYM(aarch64_shadow_bank_indirect), FN_SYM(aarch64_shadow_bank_direct)
 .globl FN_SYM(aarch64_shadow_bank_hit), FN_SYM(aarch64_shadow_bank_miss)
+.globl FN_SYM(aarch64_shadow_bank_fast_ret)
 .globl FN_SYM(aarch64_shadow_bank_indirect_end)
 FN_SYM(aarch64_shadow_bank_indirect):
     str x16, [x28, #FN_SCRATCH0]
@@ -126,6 +127,7 @@ FN_SYM(aarch64_shadow_bank_indirect):
 FN_SYM(aarch64_shadow_bank_hit):
 L_bank_hit:
     str x15, [x28, #FN_SCRATCH2]
+L_bank_hit_saved15:
     ldr x17, [x16, #FN_PAGE_GEN]
     ldr x15, [x28, #FN_SEEN_GEN]
     sub x15, x15, x17
@@ -147,6 +149,35 @@ FN_SYM(aarch64_shadow_bank_miss):
 L_bank_miss:
     ldr x16, L_bank_miss_target
     br x16
+
+// Shared fast RET-miss lookup in the bank header (ends with `ret x26` for RSB balance).
+// Entry: x26 = guest target PC, x28 = AArch64ThreadState*. Preserves all guest regs and NZCV.
+FN_SYM(aarch64_shadow_bank_fast_ret):
+    stp x16, x17, [x28, #FN_SCRATCH0]
+    ldr x16, [x28, #FN_TABLE_BASE]
+    ubfx x17, x26, #FN_CODE_SHIFT, #FN_TABLE_BITS
+    ldr x16, [x16, x17, lsl #3]
+    cbz x16, L_bank_miss
+    ldr x17, [x16, #FN_PAGE_GUEST]
+    eor x17, x17, x26
+    and x17, x17, #~(FN_CODE_SIZE - 4)
+    cbnz x17, L_bank_miss
+    str x15, [x28, #FN_SCRATCH2]
+    ldr x17, [x16, #FN_PAGE_LOOKUP_GEN]
+    ldr x15, [x28, #FN_SEEN_GEN]
+    sub x15, x15, x17
+    tbnz x15, #63, L_bank_hit_saved15
+    ubfx x17, x26, #(2 + FN_OFFSET_GROUP_SHIFT), #(FN_CODE_SHIFT - 2 - FN_OFFSET_GROUP_SHIFT)
+    ldrh w17, [x16, x17, lsl #1]
+    ubfx x15, x26, #2, #(FN_CODE_SHIFT - 2)
+    add x15, x16, x15
+    ldrb w15, [x15, #FN_OFFSET_DELTA_START]
+    add w17, w17, w15
+    ldr x16, [x16, #FN_PAGE_SHADOW]
+    add x26, x16, x17, lsl #2
+    ldr x15, [x28, #FN_SCRATCH2]
+    ldp x16, x17, [x28, #FN_SCRATCH0]
+    ret x26
 
 // A direct edge can be chained only to an immutable target within B's signed 28-bit byte range.
 // Published targets that cannot be chained use the existing cache-hit path without the engine lock.
