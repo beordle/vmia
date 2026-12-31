@@ -67,6 +67,8 @@ case ",$browsers," in
     *,chromium,*)
         python3 "$repo/website/build.py" "$out/website" || exit 1
         "$node" "$repo/tests/website/home.mjs" "$playwright" "$out/website" "$out/website-shots" || exit 1
+        # Modules arrive while the worker that asked for them sleeps (runtime/embed/web/downloads.mjs).
+        "$node" "$repo/tests/web/downloads.mjs" "$playwright" || exit 1
         # A fence is done when the GPU is, and says so (runtime/embed/web/gl.mjs, Fences).
         "$node" "$repo/tests/web/gl_fences.mjs" "$playwright" || exit 1
         # What the page keeps of a WebGL2 context's state (runtime/embed/web/gl_state.mjs) is what the

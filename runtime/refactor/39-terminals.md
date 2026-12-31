@@ -118,6 +118,7 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 | --- | --- |
 | `runtime/embed/web/index.html`、`page.mjs` | 主线程：顶上一条横幅，给第一次来的人（一行："Linux in your browser tab. Save it, share a link, or open it again on your laptop."，然后 GitHub 和 How it works 两个链接：`site.json` 的 `repo` 和它的 `#readme`，`build_web.sh --repo` 写的，默认 `https://github.com/beordle/vmia`，即安装脚本下载的仓库，`--repo ''` 不要链接；细节不放在屏幕上：按钮的 title、Run locally 后面的 #hint、README；状态栏用平常的话，"Ready: an Alpine Linux shell, running in this tab, …"，隔离与否、`?aot=off` 只写到控制台；手机宽度（640 px 以下）状态单占一行可以折行，按钮折行，不显示 Download & stop；横幅一开始就显示，例子的按钮接在它后面，链接等读到 `site.json` 再插到提示之后，不让横幅等 `site.json`，否则例子先到时横幅还藏着，按钮就丢了，check H 的 examples 会报），终端（xterm.js）、一行状态；把按键、粘贴（xterm.js 的 `onData`，guest 要了就加括号粘贴）、窗口大小（`FitAddon` 加 `ResizeObserver`）发给 worker，把 guest 的字节写进终端 |
 | `runtime/embed/web/worker.mjs` | 专用 Web Worker：取 `vmia.wasm` 和根文件系统（压缩的 `rootfs.gzpack`，6.3 节；显示进度），经 `vmia.mjs` 运行 `vmia run -t -w /root rootfs /bin/sh -l`。vmia 不在主线程上跑，guest 再忙页面也不卡。开始前交上预先翻译的代码的索引，模块在 shell 跑起来之后装（发布的映像和页面以前做的），运行中把解释器跑过的块交给翻译器（[39-aot.md](39-aot.md) 第 10 节）；`?aot=off` 全部解释 |
+| `runtime/embed/web/downloads.mjs`、`downloads_worker.mjs` | 又一个 Web Worker，只下载和编译提前翻译好的模块；它从不睡，`worker.mjs` 会（39-aot 第 10.2 节） |
 | `runtime/embed/web/translator.mjs` | 嵌套的 Web Worker，自己一个 `vmia.wasm` 实例，用里面的翻译器把解释器跑过的块翻译成模块，存下、发回（39-aot 第 10.2 节） |
 | `runtime/embed/web/store.mjs` | IndexedDB 里的存放：模块和页面做的映像，按翻译器的摘要和内容的摘要（39-aot 第 10.3 节） |
 | `runtime/embed/js/vmia.mjs` | 和 Node 共用的嵌入方，没有页面专用的代码 |

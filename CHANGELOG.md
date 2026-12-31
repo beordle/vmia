@@ -573,6 +573,8 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- The browser page could stop for half a minute, or for good, while it restored a snapshot lazily: the
+  translated code it was downloading had filled the connection that the snapshot comes through.
 - WebAssembly: which code is translated while a program runs no longer depends on how soon the shipped
   translations arrive. On a slow first visit the page's shell never had its line editor translated.
 - After a lazy restore, a forked process reads memory that is stored in the root pack or in an earlier snapshot,

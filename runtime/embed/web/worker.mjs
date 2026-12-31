@@ -29,6 +29,7 @@ onmessage = ({data}) => beforeLoaded.push(data);
 const [
   {Vmia, AotTier2Scheduler, compileRuntime, connectPostCopyWs, WispNetwork, fetchRange},
   {AotStore},
+  {Downloads, compileFrom},
   {AppInstaller},
   {WebGL2Gl},
   {WebGPUGl},
@@ -38,6 +39,7 @@ const [
 ] = await Promise.all([
   import('./sdk.mjs'),
   import('./store.mjs'),
+  import('./downloads.mjs'),
   import('./installer.mjs'),
   import('./gl.mjs'),
   import('./webgpu_gl.mjs'),
@@ -163,26 +165,13 @@ const aot = {
   counts: null, // Vmia.aotCounts
 };
 
-// A module's bytes compiled: as they stream where the browser can (a Response or a Blob, whose bytes
-// then never come into JavaScript, to wait there for the collector as long as the shell runs), else
-// from their bytes.
-async function compileFrom(source) {
-  if (source instanceof Blob) source = new Response(source, {headers: {'content-type': 'application/wasm'}});
-  if (!(source instanceof Response)) return WebAssembly.compile(source);
-  if (WebAssembly.compileStreaming) {
-    const streamed = await WebAssembly.compileStreaming(source.clone()).catch(() => null);
-    if (streamed) return streamed;
-  }
-  return WebAssembly.compile(await source.arrayBuffer());
-}
-
 // Subresource Integrity's form of a hex SHA-256: the browser checks what it fetched against it.
 const integrity = digest => `sha256-${btoa(String.fromCharCode(...digest.match(/../g).map(h => parseInt(h, 16))))}`;
 
-// The module named `name` (its SHA-256), compiled: from the store, or else fetched from `url` (the
-// browser checking its digest) and kept, as a Blob (store.mjs). One promise a name, until the
+// The module named `name` (its SHA-256), compiled: from the store, or else fetched from `url` (by
+// `downloads`, the browser checking its digest) and kept, as a Blob (store.mjs). One promise a name, until the
 // instance takes the module: it asks for each once, and keeps it as long as its image is in use.
-function moduleLoader(store, url, onUse = null) {
+function moduleLoader(store, downloads, url, onUse = null) {
   const loading = new Map();
   const load = async name => {
     const kept = await store?.module(name).catch(() => undefined);
@@ -194,9 +183,7 @@ function moduleLoader(store, url, onUse = null) {
       return module;
     }
     trail(`module ${name.slice(0, 8)} fetched`);
-    const response = await fetch(url(name), {integrity: integrity(name)});
-    if (!response.ok) throw new Error(`${name}: ${response.status}`);
-    const [module, blob] = await Promise.all([compileFrom(response.clone()), response.blob()]);
+    const {module, blob} = await (await downloads).module(url(name), integrity(name));
     trail(`module ${name.slice(0, 8)} compiled (${blob.size} bytes)`);
     ++aot.modules.fetched;
     store?.putModule(name, blob, module).catch(() => {});
@@ -833,6 +820,7 @@ async function takeImages(wasm, manifest) {
   if (store) trail(`AOT cache: ${store.backend}`);
   const resolvedManifest = await manifest;
   const manifestSha = resolvedManifest?.sha256 || '';
+  const downloads = manifestSha ? Downloads.start() : new Downloads(); // only a shipped image's modules are fetched
   const modDir = resolvedManifest?.index ? `${resolvedManifest.index}.d` : 'rootfs.aot.d';
   const HOT_PRELOAD_LIMIT = 96;
   const usedShards = new Set();
@@ -848,7 +836,7 @@ async function takeImages(wasm, manifest) {
       }, 1500);
     }
   };
-  const load = moduleLoader(store, name => new URL(`${modDir}/${name}.wasm`, import.meta.url), recordHotShard);
+  const load = moduleLoader(store, downloads, name => new URL(`${modDir}/${name}.wasm`, import.meta.url), recordHotShard);
   const wanted = []; // the modules compiled ahead of their use, in this order
   const index = await shippedIndex(store, resolvedManifest);
   if (index) {
@@ -891,6 +879,7 @@ async function takeImages(wasm, manifest) {
     aot.taken = true;
     trail(`code made ahead of time taken: ${aot.modules.fromStore + aot.modules.fetched} modules, ${aot.modules.failed} failed`);
   };
+  await downloads; // it runs before this worker sleeps for the first time
   vmia.aotRecord({hot: true}); // the live JIT runs it meanwhile; what ran a few times is not worth an image
   return {
     loadModules, wasm, regions, tier2: new AotTier2Scheduler(),
