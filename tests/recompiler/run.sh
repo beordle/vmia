@@ -137,14 +137,14 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             { echo "recompiler: level $level: types.txt lacks hash(p, n)" >&2; exit 1; }
         # The frame's objects by what they are made of: r[4] of the interpreter an array, indexed;
         # a record's fields by name; a buffer written a byte at a time bytes.
-        grep -q '^    uint32_t frame_[0-9]*\[4\];$' "$dir/reading.c" && grep -q '^ *frame_[0-9]*\[r_[a-z0-9_]*\] = ' "$dir/reading.c" ||
+        grep -q '^    uint32_t frame_[0-9]*\[4\];$' "$dir/reading.c" && grep -q '^ *frame_[0-9]*\[[rv][a-z0-9_]*\] = ' "$dir/reading.c" ||
             { echo "recompiler: the reading form has no array of the frame indexed by a register" >&2; exit 1; }
         grep -q '^    struct { uint32_t f_0; uint32_t f_4; uint32_t f_8; } __attribute__((packed)) frame_[0-9]*;$' "$dir/reading.c" &&
             grep -q '^ *frame_[0-9]*\.f_4 = ' "$dir/reading.c" || { echo "recompiler: the reading form has no record of the frame with its fields" >&2; exit 1; }
         grep -q ' objects: of [0-9]*, [1-9][0-9]* are records, [1-9][0-9]* arrays of elements of 2, 4 or 8 bytes and [1-9][0-9]* of bytes; ' "$out/emit.$level.log" ||
             { grep ' objects: of' "$out/emit.$level.log" >&2; echo "recompiler: level $level: no record, array or bytes among the frames' objects" >&2; exit 1; }
         grep -q '^uint32_t f_[0-9a-f]*(uint32_t [ar]_rdi, uint32_t [ar]_rsi, uint32_t [ar]_rdx, uint32_t [ar]_rcx, uint32_t [ar]_r8, uint32_t [ar]_r9, uint64_t stack_0, uint64_t stack_8) {$' "$dir/reading.c" &&
-            grep -q ' = f_[0-9a-f]*(r_rdi[_0-9]*, r_rsi[_0-9]*, r_rdx[_0-9]*, r_rcx[_0-9]*, r_r8[_0-9]*, r_r9[_0-9]*, [a-z_0-9()-]*, [a-z_0-9()-]*);' "$dir/reading.c" &&
+            grep -q ' = f_[0-9a-f]*([a-z_0-9]*, [a-z_0-9]*, [a-z_0-9]*, [a-z_0-9]*, [a-z_0-9]*, [a-z_0-9]*, [a-z_0-9()-]*, [a-z_0-9()-]*);' "$dir/reading.c" &&
             grep -q 'u32(stack_0)\|= stack_8;' "$dir/reading.c" ||
             { echo "recompiler: the reading form has no arguments on the stack in a signature and at its call" >&2; exit 1; }
         grep -q ' r_rax[_0-9]* = rc_call([a-z_0-9]*, r_rdi[_0-9]*);' "$dir/reading.c" ||
@@ -172,6 +172,9 @@ for level in 0 1 2 3 4 5 6 7 8 9; do
             # Nothing is given a value nobody reads (tidy.c).
             python3 "$here/reading_stats.py" "$dir/reading.c" | grep -q '^reading: 0 variables given a value nobody reads$' ||
                 { echo "recompiler: the reading form gives a variable a value nobody reads" >&2; exit 1; }
+            # One value has one name: which register held it is nothing a reader is told (tidy.c).
+            python3 "$here/reading_stats.py" "$dir/reading.c" | grep -q '^reading: 0 values given a second name$' ||
+                { echo "recompiler: the reading form gives a value a second name" >&2; exit 1; }
             # A variable given its one value is declared there.
             grep -q '^ *uint64_t r_[a-z0-9_]* = ' "$dir/reading.c" ||
                 { echo "recompiler: the reading form declares no variable where it is given its value" >&2; exit 1; }

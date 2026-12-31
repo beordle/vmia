@@ -40,3 +40,31 @@ print("reading: %d variables given a value nobody reads" % unread)
 # say which arithmetic is meant or let a field be reached.
 print("reading: %d conversions of an address to a number, %d of something to a structure's address"
       % (len(re.findall(r"\(uint64_t\)&?[vr][a-z0-9_]*", text)), len(re.findall(r"\bS\d+\(", "\n".join(bodies)))))
+
+# Statements that only give one name's value to another. Where the second name has no other value
+# and the first none after it, tidy.c writes the first for the second and the statement is gone;
+# what is left are variables given more than one value, and names declared differently.
+moved = re.findall(r"(?m)^ *(?:const )?(?:uint64_t |struct s\d+ \*(?:const )?)?[rv][a-z0-9_]* = [vr][a-z0-9_]*;$", "\n".join(bodies))
+print("reading: %d statements only give one name's value to another" % len(moved))
+
+# A value given a second name: `T x = y;` where y is given a value once at most (a parameter no
+# statement assigns, or a name declared where it is given its one value) and is declared as x is.
+# tidy.c writes y for x; one left is a mistake.
+second = 0
+heads = re.findall(r"(?m)^(?:void |IrV128 |ptr_t |u?int(?:8|16|32|64)_t |struct s[0-9]+ \*)f_[0-9a-f]+\(([^;{]*)\) \{\n", text)
+kind = lambda t: re.sub(r"\bconst |\s", "", t).replace("ptr_t", "uint64_t")
+for params, b in zip(heads, bodies):
+    b = b.split("\n}\n")[0]
+    declared = {}
+    for t, name in re.findall(r"((?:uint64_t|ptr_t|struct s\d+ \*) ?)(\w+)(?:,|$)", params):
+        declared[name] = [kind(t)]
+    for t, name in re.findall(r"(?m)^ +((?:const )?(?:uint64_t |struct s\d+ \*(?:const )?))(\w+) = ", b):
+        declared.setdefault(name, []).append(kind(t))
+    assigned = set(re.findall(r"(?m)^ *(?:\{ )?(\w+) = ", b))
+    at_head = set()
+    for m in re.finditer(r"(?m)^    (?:uint64_t|struct s\d+ \*)\s*((?:\w+(?:, )?)+);$", b):
+        at_head.update(m.group(1).split(", "))
+    for t, x, y in re.findall(r"(?m)^ +((?:const )?(?:uint64_t |struct s\d+ \*(?:const )?))([rv]\w*) = ([a-z_]\w*);$", b):
+        if len(declared.get(y, ())) == 1 and y not in assigned and y not in at_head and declared[y][0] == kind(t) and len(declared[x]) == 1:
+            second += 1
+print("reading: %d values given a second name" % second)

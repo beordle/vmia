@@ -466,6 +466,117 @@ static int plain(Line *lines, size_t n) {
     return 0;
 }
 
+// ---- One name for one value ------------------------------------------------------------------
+//
+// `T x = y;`, where x is given no other value, y none after this one, and the two are declared the
+// same (both numbers of 64 bits, or both addresses of one structure), says only that the value was
+// moved to another register: x is y from there on, and the statement goes. Which register held a
+// value is nothing the function's callers or callees see.
+
+// The type a declaration starts with at p: 1 a number of 64 bits, 2 + N an address of struct sN, 0
+// neither; *after is where the name starts.
+static unsigned type_at(const char *p, const char *end, const char **after) {
+    if (end - p > 6 && !memcmp(p, "const ", 6)) p += 6;
+    if ((end - p >= 9 && !memcmp(p, "uint64_t ", 9)) || (end - p >= 6 && !memcmp(p, "ptr_t ", 6))) return *after = p + (*p == 'u' ? 9 : 6), 1;
+    if (end - p > 8 && !memcmp(p, "struct s", 8)) {
+        unsigned n = 0;
+        const char *q = p + 8;
+        if (q >= end || !isdigit((unsigned char)*q)) return 0;
+        for (; q < end && isdigit((unsigned char)*q); ++q) n = n * 10 + (unsigned)(*q - '0');
+        if (end - q < 2 || q[0] != ' ' || q[1] != '*') return 0;
+        q += 2;
+        if (end - q > 6 && !memcmp(q, "const ", 6)) q += 6;
+        return *after = q, 2 + n;
+    }
+    return 0;
+}
+
+static size_t name_at(const char *p, const char *end) {
+    size_t n = 0;
+    while (p + n < end && word(p[n])) n++;
+    return n;
+}
+
+// Whether the line is `TYPE name = ...;`: the name, its type, and where what it is given starts.
+static unsigned given_once(const Line *l, const char **name, size_t *name_n, const char **value) {
+    const char *t = text_of(l), *end = t + l->n, *p = t + indent_of(l), *q;
+    if (p == t || end - p < 8) return 0;
+    unsigned type = type_at(p, end, &q);
+    size_t n = type ? name_at(q, end) : 0;
+    if (!n || end - (q + n) < 4 || memcmp(q + n, " = ", 3)) return 0;
+    return *name = q, *name_n = n, *value = q + n + 3, type;
+}
+
+// The type the name is declared with, when it is given a value once at most (it is a parameter no
+// statement gives a value, or declared where it is given its one), else 0.
+static unsigned one_value(const Line *lines, size_t n, const char *name, size_t len) {
+    unsigned type = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const Line *l = &lines[i];
+        if (l->gone) continue;
+        const char *t = text_of(l), *end = t + l->n, *x, *value, *q;
+        size_t x_n;
+        unsigned its = i ? given_once(l, &x, &x_n, &value) : 0;
+        if (its && x_n == len && !memcmp(x, name, len)) {
+            if (type) return 0;
+            type = its;
+            continue;
+        }
+        for (const char *p = t; end - p >= (ptrdiff_t)len; ++p) {
+            if (memcmp(p, name, len) || (p > t && word(p[-1])) || (p + len < end && word(p[len]))) continue;
+            if (!i) { // the signature: its type is what stands before it
+                const char *from = p;
+                while (from > t && from[-1] != '(' && !(from[-1] == ' ' && from - 2 >= t && from[-2] == ',')) from--;
+                if (type || !(type = type_at(from, p, &q)) || q != p) return 0;
+            } else if (end - (p + len) >= 3 && !memcmp(p + len, " = ", 3)) {
+                return 0; // given a value by a statement
+            } else if (declares(&(Line){.at = t, .n = l->n})) {
+                return 0; // declared at the head: given values elsewhere
+            }
+        }
+    }
+    return type;
+}
+
+static int same(Line *lines, size_t n) {
+    for (size_t i = 1; i < n; ++i) {
+        const char *x, *value;
+        size_t x_n;
+        unsigned type = lines[i].gone ? 0 : given_once(&lines[i], &x, &x_n, &value);
+        if (!type || !tracked(x, x + x_n)) continue;
+        const char *end = text_of(&lines[i]) + lines[i].n - 1; // the `;`
+        if (*end != ';') continue;
+        size_t y_n = name_at(value, end);
+        if (!y_n || value + y_n != end || isdigit((unsigned char)*value)) continue;
+        if (one_value(lines, n, value, y_n) != type) continue;
+        // x is y in every line after.
+        char *y = malloc(y_n + 1), *was = malloc(x_n + 1);
+        if (!y || !was) return free(y), free(was), -1;
+        memcpy(y, value, y_n), y[y_n] = 0;
+        memcpy(was, x, x_n), was[x_n] = 0;
+        lines[i].gone = 1;
+        for (size_t k = i + 1; k < n; ++k) {
+            Line *l = &lines[k];
+            if (l->gone) continue;
+            const char *t = text_of(l), *e = t + l->n;
+            size_t hits = 0;
+            for (const char *p = t; e - p >= (ptrdiff_t)x_n; ++p)
+                hits += !memcmp(p, was, x_n) && (p == t || !word(p[-1])) && (p + x_n == e || !word(p[x_n]));
+            if (!hits) continue;
+            char *text = malloc(l->n + hits * y_n + 1), *o = text;
+            if (!text) return free(y), free(was), -1;
+            for (const char *p = t; p < e;) {
+                if (e - p >= (ptrdiff_t)x_n && !memcmp(p, was, x_n) && (p == t || !word(p[-1])) && (p + x_n == e || !word(p[x_n]))) memcpy(o, y, y_n), o += y_n, p += x_n;
+                else *o++ = *p++;
+            }
+            free(l->own);
+            l->own = text, l->n = (size_t)(o - text);
+        }
+        free(y), free(was);
+    }
+    return 0;
+}
+
 int rc_tidy(const char *text, FILE *out) {
     size_t n = 0, cap = 0;
     Line *lines = NULL;
@@ -505,7 +616,7 @@ int rc_tidy(const char *text, FILE *out) {
             if (!used) l->gone = 1, more = 1;
         }
     }
-    if (unread(lines, n) || late(lines, n) || plain(lines, n)) {
+    if (unread(lines, n) || late(lines, n) || plain(lines, n) || same(lines, n)) {
         for (size_t i = 0; i < n; ++i) free(lines[i].own);
         return free(lines), -1;
     }
