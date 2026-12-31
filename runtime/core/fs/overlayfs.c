@@ -355,6 +355,7 @@ typedef struct {
 } View;
 
 static int view_load(KernelOverlayFs *fs, OverlayNode *node, View *out) {
+    assert(node); // a held one, or the root's, which is there from init to destroy
     int error = node == fs->root_node ? root_ready(fs) : refresh(fs, node);
     if (error) return error;
     uint32_t merge = atomic_load_explicit(&node->merge, memory_order_acquire);
