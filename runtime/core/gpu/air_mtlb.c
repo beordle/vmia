@@ -807,6 +807,10 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
         } else if (strcmp(s, "air.texture") == 0) {
             b.kind = AIR_BIND_TEXTURE_2D;
             matched = 1;
+        } else if (strcmp(s, "air.visible_function_table") == 0) {
+            b.kind = AIR_BIND_BUFFER;
+            b.addr_space = 1u;
+            matched = 1;
         } else if (strcmp(s, "air.sampler") == 0) {
             b.kind = AIR_BIND_SAMPLER;
             matched = 1;

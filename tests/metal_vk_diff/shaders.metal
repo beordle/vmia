@@ -45613,3 +45613,64 @@ fragment float4 fs_w122_glass_blend(W96VOut in [[stage_in]]) {
     float ndl = max(dot(n, normalize(float3(0.55f, 0.72f, 0.62f))), 0.0f);
     return float4(saturate(float3(0.20f, 0.78f, 0.95f) * (0.28f + 0.72f * ndl)), 0.65f);
 }
+
+// ============================================================================
+// Wave 123: P5 #1 — MTLVisibleFunctionTable ([[visible]] Dynamic Shader Dispatch, Render & Compute) (+6 tests)
+// ============================================================================
+
+[[visible]] float3 w123_mat_stripe(float3 n, float2 uv) {
+    float s = step(0.5f, fract(uv.x * 5.0f));
+    return mix(float3(0.92f, 0.28f, 0.22f), float3(0.95f, 0.80f, 0.26f), s) * (0.35f + 0.65f * max(n.y, 0.0f));
+}
+
+[[visible]] float3 w123_mat_checker(float3 n, float2 uv) {
+    float cx = step(0.5f, fract(uv.x * 4.0f));
+    float cy = step(0.5f, fract(uv.y * 4.0f));
+    float ck = abs(cx - cy);
+    return mix(float3(0.22f, 0.52f, 0.94f), float3(0.24f, 0.88f, 0.66f), ck) * (0.35f + 0.65f * max(n.y, 0.0f));
+}
+
+[[visible]] float3 w123_mat_rings(float3 n, float2 uv) {
+    float d = length(uv - float2(0.5f));
+    float r = step(0.5f, fract(d * 6.0f));
+    return mix(float3(0.78f, 0.26f, 0.92f), float3(0.96f, 0.65f, 0.24f), r) * (0.35f + 0.65f * max(n.y, 0.0f));
+}
+
+fragment float4 fs_w123_vft_mat(W96VOut in [[stage_in]],
+                                constant uint &matId [[buffer(0)]],
+                                visible_function_table<float3(float3, float2)> vft [[buffer(1)]]) {
+    float3 n = normalize(in.world_nrm);
+    float3 albedo = vft[matId](n, in.uv);
+    float ndl = max(dot(n, normalize(float3(0.5f, 0.75f, 0.6f))), 0.0f);
+    return float4(saturate(albedo * (0.45f + 0.55f * ndl)), 1.0f);
+}
+
+fragment float4 fs_w123_vft_per_pixel(W96VOut in [[stage_in]],
+                                      visible_function_table<float3(float3, float2)> vft [[buffer(1)]]) {
+    float3 n = normalize(in.world_nrm);
+    uint slot = (in.world_pos.x > 0.0f) ? 1u : 0u;
+    float3 albedo = vft[slot](n, in.uv);
+    float ndl = max(dot(n, normalize(float3(0.5f, 0.75f, 0.6f))), 0.0f);
+    return float4(saturate(albedo * (0.45f + 0.55f * ndl)), 1.0f);
+}
+
+[[visible]] uint w123_op_add_mul(uint a, uint b) { return a * 3u + b * 7u + 11u; }
+[[visible]] uint w123_op_xor_shift(uint a, uint b) { return ((a ^ (b << 2u)) + 0x5Au); }
+[[visible]] uint w123_op_mix_hash(uint a, uint b) { return (a * 17u) ^ (b * 31u + 5u); }
+
+kernel void cs_w123_vft_alu(const device uint *inA [[buffer(0)]],
+                            const device uint *inB [[buffer(1)]],
+                            device uint *outC [[buffer(2)]],
+                            visible_function_table<uint(uint, uint)> vft [[buffer(3)]],
+                            uint lid [[thread_position_in_threadgroup]]) {
+    outC[lid] = vft[lid % 3u](inA[lid], inB[lid]);
+}
+
+[[visible]] void w123_void_fill_a(device uint *dst, uint idx) { dst[idx] = idx * 10u + 1u; }
+[[visible]] void w123_void_fill_b(device uint *dst, uint idx) { dst[idx] = (idx ^ 0xFFu) + 500u; }
+
+kernel void cs_w123_vft_void(device uint *dst [[buffer(0)]],
+                             visible_function_table<void(device uint *, uint)> vft [[buffer(1)]],
+                             uint lid [[thread_position_in_threadgroup]]) {
+    vft[lid & 1u](dst, lid);
+}
