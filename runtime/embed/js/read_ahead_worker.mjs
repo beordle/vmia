@@ -14,5 +14,5 @@ const reader = (url, etag) => async (start, end) => {
   return new Uint8Array(await response.arrayBuffer());
 };
 
-onmessage = ({data: {url, etag, blocks}}) => void readAhead(new RangeBlocks(blocks), reader(url, etag));
+onmessage = ({data: {url, etag, blocks, whole}}) => void readAhead(new RangeBlocks(blocks), reader(url, etag), {whole});
 postMessage('ready');

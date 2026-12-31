@@ -85,7 +85,8 @@ import {nativeWasmSwapSyscall, openSwapBackend, swapImports} from './swap.mjs';
 import {RangeBlocks, rangeReader} from './blocks.mjs';
 
 // A lazy source over HTTP is read in blocks of 1 MiB (a request each, or fewer), of which the instance
-// keeps 128 MiB at most, whatever the number of its workers (blocks.mjs).
+// keeps 128 MiB at most, whatever the number of its workers (blocks.mjs); of a snapshot that is brought
+// whole, all (snapshotSource).
 const SOURCE_BLOCK_BYTES = 1024 * 1024, SOURCE_BLOCKS = 128;
 // Enough for every worker's read at once: core asks for 4 MiB at most (core/fs/imagefs.c,
 // block_cache_read), and a read that waits is done only when all its blocks are there.
@@ -2440,11 +2441,13 @@ export class Vmia {
   // (`snapshot({incremental: true})`) can name what of it was not loaded. The other
   // workers of vmia-mt.wasm read it from `url` themselves, or from `readUrl`, a place to read that no
   // snapshot is to refer to (a local file); with neither, what needs it runs on the first worker.
-  // Without `readRange` the first worker reads `url` as they do, with them through one cache.
+  // Without `readRange` the first worker reads `url` as they do, with them through one cache; `whole`:
+  // where something reads ahead (readAhead), that brings all of it from now on, and all of it is kept.
   snapshotSource(size, readRange, options = {}) {
-    let blocks = null;
+    let blocks = null, whole = false;
     if (!readRange) {
-      blocks = RangeBlocks.create(Number(size), SOURCE_BLOCK_BYTES, SOURCE_BLOCKS);
+      whole = Boolean(options.whole && this.#aheadWorker);
+      blocks = RangeBlocks.create(Number(size), SOURCE_BLOCK_BYTES, whole ? Infinity : SOURCE_BLOCKS, undefined, SOURCE_BLOCKS);
       readRange = rangeReader(options.url, blocks, options.etag);
     }
     this.#snapshotSize = BigInt(size);
@@ -2452,7 +2455,7 @@ export class Vmia {
     this.#asyncSnapshot = null;
     this.#setPrimaryRef(options);
     const rangeUrl = options.readUrl || options.url || '';
-    this.#shareSource('snapshot_source', rangeUrl, Number(size), options.etag, blocks);
+    this.#shareSource('snapshot_source', rangeUrl, Number(size), options.etag, blocks, whole);
   }
 
   // Before the sources of the instance are registered: their blocks are read ahead from now on, by a
@@ -2802,13 +2805,13 @@ export class Vmia {
 
   // The helpers read the source at `url` themselves, all through one cache of its blocks (blocks.mjs):
   // the first worker's own, when it has one.
-  #shareSource(type, url, size, etag = '', blocks = null) {
+  #shareSource(type, url, size, etag = '', blocks = null, whole = false) {
     if (!url) return;
     if (this.#workers.length) {
       if (!url.startsWith('file:')) blocks ??= RangeBlocks.create(size, SOURCE_BLOCK_BYTES, SOURCE_BLOCKS);
       this.#tellHelpers({type, url, size, etag, blocks: blocks?.handle});
     }
-    if (blocks?.shared) this.#aheadWorker?.postMessage({url, etag, blocks: blocks.handle});
+    if (blocks?.shared) this.#aheadWorker?.postMessage({url, etag, blocks: blocks.handle, whole});
   }
 
   // Registers a lazy ELFROOT3 rootfs image backed by random-access reads (e.g. COS HTTP 206 Range).

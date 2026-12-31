@@ -259,6 +259,11 @@ function follow(lost, prefer) {
   });
 }
 
+// A snapshot restored lazily starts before it is there; one of up to this size is brought whole behind
+// the program's back, so that it does not stop later for a page of its memory. ?whole=off: only what is
+// used, and a little ahead of it.
+const WHOLE_SNAPSHOT_BYTES = 256 * 1024 * 1024;
+
 // A file on an HTTP server that is read in parts (Range), with no more of it than its size known yet.
 async function createCosRangeReader(rawUrl) {
   const url = new URL(rawUrl, import.meta.url).href;
@@ -669,7 +674,9 @@ onmessage = async ({data}) => {
       if (canSab) {
         const snapReader = await createCosRangeReader(data.restore);
         snapSize = snapReader.size;
-        vmia.snapshotSource(snapReader.size, null, {url: snapReader.url, etag: snapReader.etag});
+        vmia.snapshotSource(snapReader.size, null, {
+          url: snapReader.url, etag: snapReader.etag, whole: data.whole !== 'off' && snapReader.size <= WHOLE_SNAPSHOT_BYTES,
+        });
       } else {
         const asyncReader = await createAsyncHttpRangeReader(data.restore);
         snapSize = asyncReader.size;

@@ -33,11 +33,12 @@ export class RangeBlocks {
   }
 
   // A cache of at most `slots` blocks of a source of `size` bytes. The buffer is whole from the start,
-  // but a page of it takes memory only once a block is written there.
-  static create(size, blockSize, slots, shared = typeof SharedArrayBuffer !== 'undefined') {
+  // but a page of it takes memory only once a block is written there. Where there is no room for so
+  // many: `otherwise`, and then half as many each time.
+  static create(size, blockSize, slots, shared = typeof SharedArrayBuffer !== 'undefined', otherwise = slots) {
     slots = Math.max(1, Math.min(slots, Math.ceil(size / blockSize)));
     const Buffer = shared ? SharedArrayBuffer : ArrayBuffer;
-    for (;; slots = Math.ceil(slots / 2)) {
+    for (;; slots = slots > otherwise ? otherwise : Math.ceil(slots / 2)) {
       try {
         const buffer = new Buffer((HEADER + slots * WORDS) * 4 + slots * blockSize);
         return new RangeBlocks({buffer, size, blockSize, slots});

@@ -324,6 +324,83 @@ if (!isMainThread && !workerData.handle) { // a helper of the instance `guest` m
     console.log(`range_blocks: read ahead ${brought.length - failed} of 41 blocks, ${failed} requests failed, ${ms.toFixed(0)} ms ok`);
   }
 
+  // The whole of a source: all of it comes in its order though nobody reads, each block once; where a
+  // reader is, sooner. What fails comes later; with no answer at all it gives up, until something comes
+  // again. Without room for all of it, only what is read.
+  const whole = async ({size = SIZE, slots = 41, fails = () => false, reads = [], claims = []} = {}) => {
+    const blocks = RangeBlocks.create(size, BLOCK, slots), brought = [], pauses = [];
+    const claimed = claims.map(b => blocks.claim(b));
+    void readAhead(blocks, async (from, to) => {
+      brought.push(from / BLOCK);
+      await new Promise(resolve => setTimeout(resolve, 1));
+      if (fails(brought.length)) throw new Error('no network');
+      return part(from, to);
+    }, {parallel: 2, most: 8, whole: true, sleep: async ms => { pauses.push(ms); await new Promise(resolve => setTimeout(resolve, 1)); }});
+    for (const b of [...claims, ...reads]) blocks.use(b);
+    const settle = async () => {
+      for (let n = -1; n !== brought.length;) {
+        n = brought.length;
+        await new Promise(resolve => setTimeout(resolve, 60));
+      }
+    };
+    await settle();
+    return {blocks, brought, pauses, settle, claimed};
+  };
+  const all = Array.from({length: 41}, (_, b) => b);
+  const complete = ({blocks}) => blocks.size === 41 && all.every(b => blocks.read(b * BLOCK, out.subarray(0, 100)) && same(out.subarray(0, 100), b * BLOCK));
+  let run = await whole();
+  assert.ok(complete(run));
+  assert.deepEqual(run.brought, all);
+  run = await whole({reads: [30, 31]});
+  assert.ok(complete(run) && run.brought.length === 41 && run.brought.indexOf(32) < 8, `${run.brought}`);
+  run = await whole({fails: n => n % 5 === 0});
+  assert.ok(complete(run) && run.pauses.length > 5 && Math.max(...run.pauses) <= 500, `${run.pauses}`);
+  let line = false;
+  run = await whole({fails: () => !line});
+  assert.ok(run.blocks.size === 0 && run.brought.length <= 24, `${run.brought.length} requests with no answer`);
+  assert.deepEqual([run.pauses.length, run.pauses[0], run.pauses.at(-1)], [12, 250, 10000]);
+  line = true;
+  run.blocks.use(3);
+  run.blocks.use(4); // a reader goes on: what is ahead of it comes, and then all
+  await run.settle();
+  assert.ok(complete(run));
+  run = await whole({slots: 20, reads: [3, 4]});
+  assert.ok(run.blocks.size === 2 && run.brought.join() === '5,6', `${run.brought}`);
+  run = await whole({slots: 20, reads: [3, 4], fails: n => n === 1});
+  assert.equal(run.brought.join(), '5,6'); // a failure does not start it either
+  for (const size of [1, 2, 3]) assert.equal((await whole({size: size * BLOCK, slots: 41})).brought.length, size);
+  // A reader waits for a block it fetches itself: what was asked for comes, no more; then all of it. It
+  // goes on too after it has given up, once a reader has a block.
+  run = await whole({claims: [20]});
+  assert.ok(run.brought.length <= 1, `${run.brought}`);
+  run.blocks.fill(run.claimed[0], part(20 * BLOCK, 21 * BLOCK));
+  await run.settle();
+  assert.ok(complete(run) && !run.brought.includes(20));
+  line = false;
+  run = await whole({fails: () => !line});
+  line = true;
+  const own = run.blocks.claim(25);
+  run.blocks.use(25);
+  await run.settle();
+  assert.equal(run.blocks.size, 1); // the one that is coming
+  run.blocks.fill(own, part(25 * BLOCK, 26 * BLOCK));
+  await run.settle();
+  assert.ok(complete(run));
+  // One that the reader gave up is brought like any other.
+  run = await whole({claims: [7]});
+  run.blocks.abandon(run.claimed[0]);
+  await run.settle();
+  assert.ok(complete(run));
+  // No room for all: as many as asked for otherwise, and not half of all.
+  {
+    const {SharedArrayBuffer: Real} = globalThis;
+    globalThis.SharedArrayBuffer = class { constructor(bytes) { if (bytes > 30 * BLOCK) throw new RangeError('no room'); return new Real(bytes); } };
+    const made = [RangeBlocks.create(SIZE, BLOCK, Infinity, true, 25).slots, RangeBlocks.create(SIZE, BLOCK, Infinity, true).slots];
+    globalThis.SharedArrayBuffer = Real;
+    assert.deepEqual(made, [25, 21]);
+  }
+  console.log('range_blocks: a source brought whole ok');
+
   const [wasmPath, rootfs] = process.argv.slice(2);
   if (wasmPath) await guest(wasmPath, rootfs);
   process.exit(0); // the instance's workers wait for more

@@ -3,6 +3,8 @@
 // the next blocks there, or coming, for a worker that only fetches brings several at once. It is a
 // hint and nothing more: a block it did not bring, or in vain, is its reader's to fetch.
 
+const FAILURES = 12; // of the whole source's requests one after another, a longer pause after each
+
 const STREAMS = 16; // of readers followed at once, each at its own place in the source
 
 // Which blocks to bring, from the ones that are used: none for a use that follows no other (most of a
@@ -38,14 +40,24 @@ export class ReadAhead {
   }
 }
 
+const later = ms => new Promise(resolve => setTimeout(resolve, ms));
+
 // Brings `blocks`' blocks ahead of their readers from now on, `parallel` requests at a time.
 // `fetchRange(start, end)` gives the source's bytes, a promise, and throws when it cannot: then the
 // readers' own requests say what is wrong.
-export async function readAhead(blocks, fetchRange, {parallel = 8, most = 16} = {}) {
+//
+// `whole`: all of the source, in its order, for a cache that has room for all of it. It gives way: to
+// what a reader comes to sooner, and it asks for nothing more while a reader waits for a block it
+// fetches itself; of the requests it takes half at most. What fails is asked for again after a pause
+// (`sleep`).
+export async function readAhead(blocks, fetchRange, {parallel = 8, most = 16, whole = false, sleep = later} = {}) {
   const count = Math.ceil(blocks.sourceSize / blocks.blockSize);
+  whole &&= blocks.slots >= count;
+  let rest = whole ? 0 : count; // the first block of the whole not asked for yet
+  let failures = 0, pausing = false, waiting = 0; // waiting: readers, for blocks they fetch themselves
   // Never so much of the cache that what is read ahead drives out what is being read.
   most = Math.min(most, blocks.slots >> 2);
-  if (!most) return;
+  if (!most && !whole) return;
   const ahead = new ReadAhead(count, most);
   const queue = [];
   let running = 0;
@@ -57,18 +69,39 @@ export async function readAhead(blocks, fetchRange, {parallel = 8, most = 16} = 
       const bytes = await fetchRange(start, end);
       if (bytes.length !== end - start) throw new Error('not the range that was asked for');
       blocks.fill(slot, bytes, true);
+      failures = 0;
     } catch {
       blocks.abandon(slot);
+      if (whole) rest = Math.min(rest, block);
+      if (pausing) return;
+      pausing = true;
+      void sleep(Math.min(10000, 250 * 2 ** failures++)).then(() => { pausing = false; next(); });
     }
+  };
+  const following = () => {
+    if (queue.length) return queue.shift();
+    if (pausing || waiting || failures >= FAILURES || running >= Math.ceil(parallel / 2)) return -1;
+    while (rest < count && blocks.has(rest)) ++rest;
+    return rest < count ? rest++ : -1;
   };
   const next = () => {
-    while (running < parallel && queue.length) {
+    for (let block; running < parallel && (block = following()) >= 0;) {
       ++running;
-      bring(queue.shift()).finally(() => { --running; next(); });
+      bring(block).finally(() => { --running; next(); });
     }
   };
+  const giveWay = async block => {
+    ++waiting;
+    await blocks.arrived(block);
+    --waiting;
+    if (blocks.has(block)) failures = 0; // the server answers
+    else rest = Math.min(rest, block);
+    next();
+  };
+  next();
   for (let seen = blocks.uses;;) {
     seen = await blocks.used(seen, block => {
+      if (whole && blocks.coming(block)) void giveWay(block);
       const [from, end] = ahead.used(block);
       for (let b = from; b < end; ++b) queue.push(b);
       // Of more than can be brought in time, the newest are the ones still wanted.

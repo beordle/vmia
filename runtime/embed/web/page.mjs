@@ -98,7 +98,8 @@ const gpu = (gpuParam === '0' || gpuParam === 'off' || gpuParam === 'false') ? n
 const audioPlayer = ['0', 'off', 'false'].includes(query.get('audio')) ? null : new WebAudioPlayer();
 globalThis.vmiaAudio = audioPlayer;
 // ?restore=URL: a shared session (or any snapshot an http(s) URL serves), loaded as Load loads a
-// file; with &lazy=1 restored lazily over range requests instead (worker.mjs).
+// file; with &lazy=1 restored lazily over range requests instead, while the rest of it comes
+// (?whole=off: only as it is used; worker.mjs).
 const restoreParam = query.get('restore') || undefined;
 const restoreLazily = Boolean(restoreParam) && query.get('lazy') === '1';
 const restoreUrl = restoreLazily ? restoreParam : undefined;
@@ -736,7 +737,7 @@ if (pushBackBtn) {
 }
 
 const settings = {isolated: self.crossOriginIsolated, wisp: relay, ticket, dns, aot: query.get('aot'), rootSource: packUrl, packed: site.packed,
-                  preload: query.get('preload'), translate: query.get('translate'), mt: query.get('mt'),
+                  preload: query.get('preload'), translate: query.get('translate'), mt: query.get('mt'), whole: query.get('whole'),
                   noWarm: query.get('noWarm') ?? query.get('nowarm'),
                   restore: restoreUrl, postcopy: postcopyUrl, lazyRoot: query.get('lazy-root') ?? query.get('lazyRoot')};
 if (gui) startDesktop();

@@ -16,6 +16,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- The browser page fetches the whole of a snapshot it restores lazily (up to 256 MiB) while the program
+  already runs, so that the program does not stop later for a page of its memory; `?whole=off`: only what
+  is used.
 - The browser page can be one program's own: a site that describes the program (`build_web.sh --app`)
   shows a cover while it starts, then its window as large as the page or the screen, sharp at any size,
   with a menu for full screen, sound and keys.
