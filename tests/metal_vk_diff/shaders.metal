@@ -47064,3 +47064,87 @@ fragment W137DepthOut fs_w137_discard_depth_any(W128VOut in [[stage_in]]) {
     o.col = float4(0.95f - 0.5f * r2, 0.35f + 0.5f * (1.0f - r2), 0.25f, 1.0f);
     return o;
 }
+
+
+// ==================== Wave 138 (P5 #16): Rasterizer Discard, WriteMask, BlendOps, sRGB Pack, Shadow Compare ====================
+vertex void vs_w138_raster_discard_tf(device const float4 *in_pos [[buffer(0)]],
+                                      device uint *out_u32 [[buffer(1)]],
+                                      uint vid [[vertex_id]]) {
+    float4 p = in_pos[vid];
+    float v = p.x * 2.0f + p.y * 3.0f + p.z * 5.0f + p.w;
+    out_u32[vid] = uint(rint(v * 16.0f));
+}
+
+kernel void cs_w138_pack_unpack_srgb4x8(device uint *out_u32 [[buffer(0)]],
+                                        uint gid [[thread_position_in_grid]]) {
+    if (gid < 32u) {
+        float t = float(gid) / 31.0f;
+        float4 lin = float4(t * 0.004f, t, t * t, 0.25f + 0.75f * t);
+        uint pk = pack_float_to_srgb_unorm4x8(lin);
+        float4 unp = unpack_unorm4x8_srgb_to_float(pk);
+        uint r = uint(rint(unp.r * 255.0f));
+        uint g = uint(rint(unp.g * 255.0f));
+        uint b = uint(rint(unp.b * 255.0f));
+        uint a = uint(rint(unp.a * 255.0f));
+        out_u32[gid * 2u] = pk;
+        out_u32[gid * 2u + 1u] = r | (g << 8) | (b << 16) | (a << 24);
+    }
+}
+
+fragment float4 fs_w138_gather_compare_pcf(W128VOut in [[stage_in]],
+                                           depth2d<float> shadow [[texture(0)]]) {
+    constexpr sampler s(filter::linear, compare_func::less, address::clamp_to_edge);
+    float2 uv = clamp(in.col.xy, 0.0f, 1.0f);
+    float4 g = shadow.gather_compare(s, uv, 0.50f);
+    float vis = 0.25f * (g.x + g.y + g.z + g.w);
+    return float4(vis, vis * 0.8f + 0.1f, 0.2f + 0.6f * (1.0f - vis), 1.0f);
+}
+
+struct W138CubeDepthOut {
+    float4 pos [[position]];
+    uint layer [[render_target_array_index]];
+};
+
+vertex W138CubeDepthOut vs_w138_cube_depth(W128VIn in [[stage_in]], uint iid [[instance_id]]) {
+    W138CubeDepthOut o;
+    float d = 0.20f + 0.12f * float(iid);
+    o.pos = float4(in.pos.x, in.pos.y, d, 1.0f);
+    o.layer = iid;
+    return o;
+}
+
+fragment float4 fs_w138_cube_sample_compare(W128VOut in [[stage_in]],
+                                            depthcube<float> dcube [[texture(0)]]) {
+    constexpr sampler s(filter::nearest, compare_func::less, address::clamp_to_edge);
+    float2 uv = clamp(in.col.xy, 0.0f, 1.0f);
+    uint fx = min(uint(uv.x * 3.0f), 2u);
+    uint fy = min(uint(uv.y * 2.0f), 1u);
+    uint face = fy * 3u + fx;
+    float2 luv = float2(fract(uv.x * 3.0f), fract(uv.y * 2.0f)) * 2.0f - 1.0f;
+    float3 dir;
+    if (face == 0u)      dir = float3( 1.0f, -luv.y, -luv.x);
+    else if (face == 1u) dir = float3(-1.0f, -luv.y,  luv.x);
+    else if (face == 2u) dir = float3( luv.x,  1.0f,  luv.y);
+    else if (face == 3u) dir = float3( luv.x, -1.0f, -luv.y);
+    else if (face == 4u) dir = float3( luv.x, -luv.y,  1.0f);
+    else                 dir = float3(-luv.x, -luv.y, -1.0f);
+    float vis = dcube.sample_compare(s, dir, 0.50f);
+    return float4(vis * 0.9f + 0.1f, 0.25f + 0.5f * (1.0f - vis), 0.35f, 1.0f);
+}
+
+kernel void cs_w138_tex_queries(texture2d<float> t2d [[texture(0)]],
+                                texture2d_array<float> t2da [[texture(1)]],
+                                texture3d<float> t3d [[texture(2)]],
+                                device uint *out_u32 [[buffer(0)]],
+                                uint gid [[thread_position_in_grid]]) {
+    if (gid == 0u) {
+        out_u32[0] = t2d.get_width();
+        out_u32[1] = t2d.get_height();
+        out_u32[2] = t2d.get_num_mip_levels();
+        out_u32[3] = t2da.get_width();
+        out_u32[4] = t2da.get_array_size();
+        out_u32[5] = t3d.get_width();
+        out_u32[6] = t3d.get_height();
+        out_u32[7] = t3d.get_depth();
+    }
+}
