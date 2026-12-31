@@ -1329,7 +1329,19 @@ retry:
         const ShadowShareRecord *rec = shadow_share_record_at(&engine->share, unit);
         if (rec && rec->region && unit + FN_CODE_SIZE <= rec->key.end) {
             page = share_adopt_locked(engine, unit, rec->region, NULL);
-            if (page) goto found;
+            if (page) {
+                // Amortize engine->lock + FN_BANK_MISS over spatially adjacent hot units:
+                // adopt up to 7 following already-translated units in the same shared record
+                // without evicting any existing table slot.
+                for (uint64_t step = 1; step <= 7; ++step) {
+                    uint64_t next = unit + step * FN_CODE_SIZE;
+                    if (next + FN_CODE_SIZE > rec->key.end) break;
+                    if (atomic_load_explicit(&engine->table[table_index(next)], memory_order_relaxed)) continue;
+                    if (*cached_unit(engine, next)) continue;
+                    (void)share_adopt_locked(engine, next, rec->region, NULL);
+                }
+                goto found;
+            }
         }
     }
     // Each time again: the lock may have been let go, and guest memory changed meanwhile.

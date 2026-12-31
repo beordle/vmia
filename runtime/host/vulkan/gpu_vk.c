@@ -1089,6 +1089,7 @@ typedef struct {
     PFN_vkResetFences reset_fences;
     VkFence async_render_fence;
     VkFence async_ahb_fence;
+    VkFence sync_submit_fence;
 
     // Fallback soft GPU context for host-visible buffers/textures/submits.
     void *soft_ctx;
@@ -2039,6 +2040,7 @@ static void *vk_context_create(void) {
         VkFenceCreateInfo fci = {.sType = 8 /* VK_STRUCTURE_TYPE_FENCE_CREATE_INFO */, .flags = 0};
         (void)c->create_fence(dev, &fci, NULL, &c->async_render_fence);
         (void)c->create_fence(dev, &fci, NULL, &c->async_ahb_fence);
+        (void)c->create_fence(dev, &fci, NULL, &c->sync_submit_fence);
     }
 #ifndef _WIN32
     pthread_mutex_init(&c->tex_mu, NULL);
@@ -2522,6 +2524,8 @@ static void vk_context_destroy(void *ctx) {
         c->destroy_fence(c->device, c->async_render_fence, NULL);
     if (c->async_ahb_fence && c->device && c->destroy_fence)
         c->destroy_fence(c->device, c->async_ahb_fence, NULL);
+    if (c->sync_submit_fence && c->device && c->destroy_fence)
+        c->destroy_fence(c->device, c->sync_submit_fence, NULL);
     if (c->mega_mem && c->device && c->free_mem) c->free_mem(c->device, c->mega_mem, NULL);
     if (c->dummy_buf && c->device && c->destroy_buf) c->destroy_buf(c->device, c->dummy_buf, NULL);
     if (c->dummy_buf_mem && c->device && c->free_mem) c->free_mem(c->device, c->dummy_buf_mem, NULL);
@@ -8784,8 +8788,11 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
             }
 #endif
             int64_t t_sub = g_vk_trace >= 1 ? vk_now_ns() : 0;
-            if (cb && c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
-                (void)c->queue_wait_idle(c->queue);
+            VkFence sf = (cb && c->sync_submit_fence && c->reset_fences && c->wait_fences) ? c->sync_submit_fence : 0;
+            if (sf) (void)c->reset_fences(c->device, 1, &sf);
+            if (cb && c->queue_submit(c->queue, 1, &si, sf) == VK_SUCCESS) {
+                if (sf) (void)c->wait_fences(c->device, 1, &sf, 1u, UINT64_MAX);
+                else (void)c->queue_wait_idle(c->queue);
                 int64_t t_wait = g_vk_trace >= 1 ? vk_now_ns() : 0;
                 if (g_vk_trace >= 2) {
                     fprintf(stderr, "[vk-submit] queue_wait_idle done\n");
@@ -9624,8 +9631,11 @@ int kernel_gpu_vulkan_present_ahb(const void *pixels_va, uint32_t width, uint32_
                         .commandBufferCount = 1,
                         .pCommandBuffers = &cb,
                     };
-                    if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
-                        (void)c->queue_wait_idle(c->queue);
+                    VkFence sf = (c->sync_submit_fence && c->reset_fences && c->wait_fences) ? c->sync_submit_fence : 0;
+                    if (sf) (void)c->reset_fences(c->device, 1, &sf);
+                    if (c->queue_submit(c->queue, 1, &si, sf) == VK_SUCCESS) {
+                        if (sf) (void)c->wait_fences(c->device, 1, &sf, 1u, UINT64_MAX);
+                        else (void)c->queue_wait_idle(c->queue);
                         ok = 1;
                     }
                 }
