@@ -2258,14 +2258,48 @@ static void *vk_context_create(void) {
             .colorAttachmentCount = 1,
             .pColorAttachments = &color_ref,
         };
-        VkSubpassDependency dep = {
-            .srcSubpass = 0,
-            .dstSubpass = 0,
-            .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
-            .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+        VkSubpassDependency deps[3] = {
+            {
+                .srcSubpass = 0,
+                .dstSubpass = 0,
+                .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+                .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+            },
+            {
+                .srcSubpass = ~0u, // VK_SUBPASS_EXTERNAL
+                .dstSubpass = 0,
+                .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                 VK_ACCESS_SHADER_WRITE_BIT |
+                                 VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                 VK_ACCESS_SHADER_READ_BIT,
+                .dependencyFlags = 0,
+            },
+            {
+                .srcSubpass = 0,
+                .dstSubpass = ~0u, // VK_SUBPASS_EXTERNAL
+                .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                                 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                 VK_ACCESS_TRANSFER_READ_BIT,
+                .dependencyFlags = 0,
+            },
         };
         VkRenderPassCreateInfo rpci = {
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
@@ -2273,8 +2307,8 @@ static void *vk_context_create(void) {
             .pAttachments = &color_att,
             .subpassCount = 1,
             .pSubpasses = &subpass,
-            .dependencyCount = 1,
-            .pDependencies = &dep,
+            .dependencyCount = 3,
+            .pDependencies = deps,
         };
         (void)create_rp(dev, &rpci, NULL, &c->default_rp);
         color_att.loadOp = 0; // VK_ATTACHMENT_LOAD_OP_LOAD
@@ -3702,14 +3736,48 @@ static VkRenderPass vk_get_render_pass_mrt(VkGpuCtx *c, const uint32_t *vk_fmts,
         .pResolveAttachments = has_resolve ? res_refs : NULL,
         .pDepthStencilAttachment = has_depth ? &dref : NULL,
     };
-    VkSubpassDependency dep = {
-        .srcSubpass = 0,
-        .dstSubpass = 0,
-        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
-        .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+    VkSubpassDependency deps[3] = {
+        {
+            .srcSubpass = 0,
+            .dstSubpass = 0,
+            .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+            .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+        },
+        {
+            .srcSubpass = ~0u, // VK_SUBPASS_EXTERNAL
+            .dstSubpass = 0,
+            .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                            VK_PIPELINE_STAGE_TRANSFER_BIT | 0x300u,
+            .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | 0x300u,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_SHADER_WRITE_BIT |
+                             VK_ACCESS_TRANSFER_WRITE_BIT | 0x400u,
+            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_SHADER_READ_BIT | 0x200u | 0x400u,
+            .dependencyFlags = 0,
+        },
+        {
+            .srcSubpass = 0,
+            .dstSubpass = ~0u, // VK_SUBPASS_EXTERNAL
+            .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | 0x200u,
+            .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_TRANSFER_BIT | 0x300u,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | 0x400u,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_TRANSFER_READ_BIT | 0x200u | 0x400u,
+            .dependencyFlags = 0,
+        },
     };
     VkRenderPassCreateInfo rpci = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
@@ -3717,8 +3785,8 @@ static VkRenderPass vk_get_render_pass_mrt(VkGpuCtx *c, const uint32_t *vk_fmts,
         .pAttachments = atts,
         .subpassCount = 1,
         .pSubpasses = &sp,
-        .dependencyCount = 1,
-        .pDependencies = &dep,
+        .dependencyCount = 3,
+        .pDependencies = deps,
     };
     VkRenderPass rp = 0;
     if (c->create_render_pass(c->device, &rpci, NULL, &rp) == VK_SUCCESS && rp) {
@@ -6440,7 +6508,22 @@ static uint32_t vk_upload_iosurface_textures(VkGpuCtx *c, const KernelGpuContext
                         }
                     } else {
                         if (want_general) tex->rt_initialized = 1;
-                        if (vk_tex_layout(tex) != target_layout) {
+                        uint32_t cur_lay = vk_tex_layout(tex);
+                        if (cur_lay == VK_IMAGE_LAYOUT_UNDEFINED && !tex->rt_initialized &&
+                            !tex->is_depth && tex->block_w <= 1u && tex->sample_count <= 1u &&
+                            c->cmd_clear_color_image) {
+                            VkGpuTexture *ow = (tex->is_view && tex->parent_tex) ? (VkGpuTexture *)tex->parent_tex : tex;
+                            vk_transition_image(c, cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                            VkClearValue zero_clr = {.uint32 = {0u, 0u, 0u, 0u}};
+                            VkImageSubresourceRange clr_rng = {
+                                VK_IMAGE_ASPECT_COLOR_BIT, 0u, ow->mip_levels ? ow->mip_levels : 1u,
+                                0u, ow->array_layers ? ow->array_layers : 1u,
+                            };
+                            c->cmd_clear_color_image(cb, tex->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                     &zero_clr, 1u, &clr_rng);
+                            vk_transition_image(c, cb, tex, target_layout);
+                            synced_handles[synced_n++] = bs.handle;
+                        } else if (cur_lay != target_layout) {
                             // Pitfall 6: Offscreen RT or storage image -> transition to required layout.
                             vk_transition_image(c, cb, tex, target_layout);
                             synced_handles[synced_n++] = bs.handle;
@@ -6898,9 +6981,11 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             for (uint32_t ci = 0; ci < natt; ++ci) {
                                 VkGpuTexture *ow_rt = (rts[ci]->is_view && rts[ci]->parent_tex)
                                                           ? (VkGpuTexture *)rts[ci]->parent_tex : rts[ci];
+                                uint32_t prev_lay = vk_tex_layout(rts[ci]);
                                 if (rp_lops[ci] == 0u || ow_rt->array_layers > 1u || ow_rt->mip_levels > 1u) {
                                     vk_transition_image(c, cb, rts[ci], VK_IMAGE_LAYOUT_GENERAL);
-                                } else if (ow_rt->mip_levels > 1u && vk_tex_layout(rts[ci]) == VK_IMAGE_LAYOUT_GENERAL && c->cmd_barrier) {
+                                }
+                                if (ow_rt->mip_levels > 1u && prev_lay == VK_IMAGE_LAYOUT_GENERAL && c->cmd_barrier) {
                                     // Ensure previous mip level writes are visible when downsampling into the next mip level.
                                     VkImageMemoryBarrier mbar = {
                                         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
