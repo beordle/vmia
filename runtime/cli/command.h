@@ -61,6 +61,7 @@ typedef struct {
     const char *output;
     bool exit_after, hold, defer_sync;
     bool same_cpu;
+    bool mappable; // --mappable: restores map the file and share its memory
 
     // compile: the executable to start from (NULL for the running one), and what it is to carry.
     const char *template_path;

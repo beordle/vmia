@@ -31,6 +31,13 @@ enum {
     // mremap's growth adds reads the file already (core/mm/mm.c, fill_grown). Core's own: never
     // written to a snapshot, never read from one (a restored mapping is the restore's own).
     GUEST_FILE_PAGES = 131072,
+    // Private memory of which the host may have pages in a snapshot's file, mapped copy on
+    // write where they were restored (KernelSnapshotRestore.pages_file). What the host does with such a
+    // page is not what it does with anonymous memory: dropped, the file's bytes come back; moved or
+    // grown, the file goes on into its next bytes. core/mm/mm.c gives the guest anonymous memory's
+    // meaning. Core's own, as GUEST_FILE_PAGES.
+    GUEST_SNAPSHOT_PAGES = 262144,
+    GUEST_HOST_PAGES = GUEST_FILE_PAGES | GUEST_SNAPSHOT_PAGES, // what is the host's alone, in no snapshot
 };
 
 // Guest file identity and byte position at the start of a VMA. Independent of the

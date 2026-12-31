@@ -632,6 +632,75 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
 
 **vDSO 的时钟页。** x86-64 的 vDSO（第 1 版起）的 `clock_gettime`、`gettimeofday`、`time`、`clock_getres` 读数据页，不进内核：页上是 guest 的 RDTSC 在翻译代码里读到的计数器（策略 run 且宿主 TSC 可信时是宿主 TSC，emulate 时是模拟的计数器，forbid 时页不开）和把它换成 guest 单调时间、实时时间的参数。worker 在 guest 的系统调用入口刷新它（`guest_vdso_clock_tick`，`core/task/vdso.h`），参数里含实例的时钟偏移。拍摄时 `kernel_snapshot_take` 先把页关掉（`enabled` 为 0，`guest_vdso_clock_suspend`）再写快照，所以快照里的页是关着的：不管哪个构建、哪个宿主恢复，guest 的时钟先走系统调用，得到按新宿主重算偏移的 guest 时间；本构建恢复时按 PROCESS 记下的基址和版本重新维护这一页（`guest_vdso_clock_attach`），在新宿主上测出计数器的速率后再打开。不认识的版本不维护，页一直关着。
 
+## 从一个文件起许多实例（`--mappable`）
+
+同一个程序要起很多份、而它自己要先预热（JIT 的程序，启动慢的程序）时，拍一次预热好的进程，之后每个实例都从这个文件恢复。没有常驻的模板进程：模板就是一个文件。
+
+```
+vmia run --name warm --cpu x86-64-v3 --root ROOT /bin/agent …   # 预热到要的状态
+vmia snapshot --exit --mappable warm agent-1.2.snap
+vmia restore --root ROOT agent-1.2.snap                          # 每个实例一次，各有自己的输出和网络
+```
+
+**格式。** `--mappable`（`KernelSnapshotSave.mappable`）不压缩，私有内存写成长的页段，每段前放一节可选的 `SNAPSHOT_PAGES_ALIGN`（36，内容是填充），使页段里的页从文件的页边界开始。别的都不变：旧的读者跳过这一节，照常复制。一段最多 4096 页，跨过不超过 16 页的零页，因为每段在宿主上是一个映射，宿主限制映射的个数。会话快照（多个进程）和 `s3://` 之类的目标不支持。
+
+**恢复。** 前面有这一节、又落在私有映射里的页段，用 `MmHost.map` 从快照文件写时复制地映射（`KernelSnapshotRestore.pages_file`），不读也不复制。没写过的页是宿主页缓存里的同一份，所有实例共用，内存紧张时宿主可以直接丢掉；写过的页是各自的。宿主映射不了（它的页比 guest 的大）就照旧复制。
+
+**guest 看到的仍是普通的私有内存。** 这样的区域带 `GUEST_SNAPSHOT_PAGES`（core/guest.h，只在本机有意义，不进快照），core/mm/mm.c 按它处理宿主对文件页做法不同的几处：
+
+- 丢弃（`MADV_DONTNEED`、`MADV_FREE`）：宿主会让文件的字节回来，所以换上新的匿名内存。恢复出的私有文件映射也这样，和复制页的恢复相同（Linux 会读回原文件的内容，恢复的进程没有它；程序映像的 bss 在同一个区域里，读到的必须是零）。
+- `mremap`：宿主会接着映射文件后面的字节，所以原地增长时在后面接新内存，要搬走时先变成自己的一份再搬。
+- `MADV_WIPEONFORK`：宿主不接受文件映射，先变成自己的一份。复制期间 guest 的别的线程写同一段会丢失；程序在用一段内存之前才这样标记它。
+- 再拍快照、`fork` 到另一个地址空间：没碰过的页也有内容，不能用宿主的"没碰过"判断。
+
+**文件在用时不能改。** 截短它，正在用它的实例会收到 SIGBUS。`vmia snapshot` 写临时文件再改名，替换总是新文件。旧版本的文件在不再有新实例从它启动时就可以删：正在跑的实例还持有它，最后一个退出时宿主收回空间。
+
+**模板里不能有的东西。** 每个实例都带着模板内存的一份，所以拍摄前不能有用户的数据和密钥。宿主目录上的 SQLite WAL 有共享映射，拍摄会拒绝，所以要在打开用户的会话之前拍。
+
+**随机数。** 内核的随机数和 `MADV_WIPEONFORK` 的状态在恢复后是新的，但程序自己存着的种子和预取的随机字节不是，同一个文件起的实例会给出相同的值，密钥也一样。只有程序知道自己的状态在哪，所以 vmia 只告诉它"你是新的一份"：`/dev/sysgenid` 是一个 4 字节小端计数，快照恢复一次加一，在 guest 的任何线程运行之前。名字和用法取自 Linux 上提出过、没有合入的 sysgenid 驱动，AWS-LC（`crypto/ube/vm_ube_detect.c`）已经认它：映射一次，每次取随机数前比较。它是 devfs 可写部分里的一个 tmpfs 文件（core/fs/devfs.c `KERNEL_SYSGENID`），第一次有程序找它时才建，所以读、共享映射、随快照保存都是 tmpfs 的。和那个驱动不同，它是普通文件：没有 `poll`、确认和 ioctl，`read` 立即返回当前值。所有从快照恢复的实例都加一，不只是 `--mappable`。
+
+程序分三种（2026-12-31 实测，每种从同一个文件起两个实例比较）：
+
+- 不用做什么：每次向内核要随机数的、用 `MADV_WIPEONFORK` 的、认 `/dev/sysgenid` 的。Codex 0.180.0 的会话 id 和 TLS 握手的随机数在两个实例里不同。
+- Node 22 要自己处理：它启动时就给 OpenSSL 播了种，之前没用过随机数也会重复，连 ECDH 私钥都相同。接到第一件工作之前比较 `/dev/sysgenid`，变了就：用一个小的原生模块调用 `RAND_poll()`（node 导出了自己的 OpenSSL；其他线程的生成器在下次取数前从它重新取种）；调用 128 次 `crypto.randomUUID()` 用完预取的；把 `Math.random` 换成取自 `crypto.getRandomValues` 的（V8 只播一次种）。这样做以后 `randomBytes`、`randomUUID`、ECDH、WebCrypto、`Math.random` 都不同。
+- 别的程序：拍模板之前先按上面的办法比较两个实例。哈希表的种子也会相同，vmia 不处理。
+
+**数字**（2026-12-31，4 核 x86-64，每实例是整机内存增量除以实例数）：
+
+| 程序 | 方式 | 到可用 | 刚就绪 | 做了几次任务后 |
+| --- | --- | --- | --- | --- |
+| Codex 0.180.0，4 个，假模型 | `vmia run` | 0.34 s | 121 MB | 142 MB（5 轮） |
+| | 普通快照恢复 | 1.05 s | 393 MB | 462 MB |
+| | `--mappable` | 0.18 s | 68 MB | 140 MB |
+| Node 22 预热 15 次转译，3 个 | `vmia run` | 4.7 s | 166 MB | 166 MB（6 次） |
+| | 普通快照恢复 | 0.49 s | 261 MB | 298 MB |
+| | `--mappable` | 0.04 s | 22 MB | 78 MB |
+
+上表是每个实例各自翻译时测的。现在恢复的实例共用保留下来的翻译（27-shared-translations.md 第 17 节），恢复时也不再占满整个空的进程表（约 12 MB）。同一台机器同一天再测，每个实例的内存：
+
+| 程序 | 各自翻译 | 共用翻译 |
+|---|---|---|
+| Codex，`--mappable`，4 个，5 轮后 | 145 MB | 80–82 MB |
+| 同上，20 轮后 | 160 MB | 118 MB |
+| Codex，`vmia run`，4 个，5 轮后 | 没有单独测 | 109 MB |
+
+数量增加时每个实例的内存不变（2026-12-31，一台 4 核虚拟机，会话内存上限 13.4 GB，同一个 `--mappable` 文件，每个 Codex 至少跑过 5 轮，含分摊的共享部分）：
+
+| 实例数 | 每个实例 | 空闲时整机 CPU | 同时各跑一轮，每轮 CPU |
+|---|---|---|---|
+| 50 | 69 MB | 0.13 核 | 0.28 s |
+| 75 | 75 MB | 0.16 核 | 0.32 s |
+| 100 | 78 MB | 0.20 核 | 0.32 s |
+| 115 | 80 MB | 0.23 核 | 0.36 s |
+
+150 个超过了上限。CPU 是整机的，包括假模型和驱动脚本。从 5 轮到 20 轮每个实例再涨约 25–37 MB：约 18 MB 是放在 `/dev/shm` 里的会话文件，约 14 MB 是 Codex 自己的堆，vmia 的部分涨不到 2 MB。
+
+每轮的时间和 CPU 与各自翻译时一样（中位数约 0.22 秒，250 ms CPU）；起来后的第一轮从约 0.5 秒降到约 0.28 秒，到可用从约 0.2 秒降到约 0.1 秒。一个新模板要先恢复一次、跑一遍再结束，之后的实例才有翻译可用。
+
+**和原地热迁移的关系**（47-hostfs-handoff.md）。共用的：停住所有线程、保存和重建线程、描述符、定时器这些节，以及这里的内存映射。不共用的：热迁移要把唯一的写权从旧进程交给新进程、保住还连着的外部连接和身份；从模板启动正好相反，要的是新的身份，也不带外部连接。
+
+检查：`shadow-snapshot-mappable`、`shadow-snapshot-mappable-again`（tests/linux/snapshot_memory.c，也看映射着的 `/dev/sysgenid`），`tests/core/test_tmpfs.c` 的 `test_sysgenid`。Node 和 Codex 的比较是手工做的，不在检查里。没有测：AArch64 宿主，几千个实例同时跑，内存紧张时的表现。
+
 ## 兼容
 
 快照要在 vmia 的版本之间保持可用。规则（从格式 1 起；格式 1 之前的流都只用于测试，不在承诺之内）：
@@ -772,6 +841,9 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 **未在真机上验证。** Windows ARM64 和 macOS 上的运行时行为都只经过编译（check_build 的 B、D、G、H）：ARM64 上的 `SuspendThread`/`SetThreadContext` 改道、控制通道和 `--restore`、macOS 的信号改道和停驻、aarch64 guest 在 Windows ARM64 和 macOS 之间的迁移（macOS 一侧尚未接入）。x86-64 一侧（`tests/linux` 的 snapshot、`tests/migrate`）照旧通过。
 
 ## 尚缺
+
+- **不认 `/dev/sysgenid` 的程序仍会重复随机数**（"从一个文件起许多实例"）：Node 要在模板的脚本里自己处理。
+- **恢复的实例起的新程序不共享翻译**：经 zygote 起的程序（posix_spawn、exec 换到干净的 worker）自己翻译；多个进程的会话快照也不共享。
 
 | 缺口 | 现状 |
 | --- | --- |

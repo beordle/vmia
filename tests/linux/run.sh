@@ -282,7 +282,9 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 # Snapshots, FUSE and AF_UNIX sockets in the guest.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot.c" -o "$out/snapshot"
 "${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot_memory.c" -o "$out/snapshot_memory"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit_calls_shared.c" -o "$out/jit_calls_shared"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rights.c" -o "$out/rights"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/../android/devices.c" -o "$out/android-devices"
@@ -1105,6 +1107,18 @@ else
         '[ "$(cache_taken shadow-cache-warm)" -ge 500 ] &&
          [ $(( 4 * $(cache_blocks shadow-cache-warm) )) -le "$(cache_blocks shadow-cache-cold)" ]'
 fi
+# Kept translations run from their file, which no process writes: processes that fork and link code
+# there at once each go on in what one of them changed (runtime/refactor/27-shared-translations.md, 17).
+cache_forks='f() { i=0; s=0; while [ $i -lt 3000 ]; do s=$((s + i % 7)); i=$((i + 1)); done; echo $1 $s; }
+    for n in 1 2 3 4 5 6; do f $n & done; wait; /bin/ls / >/dev/null; f 7'
+for name in shadow-cache-cold-forks shadow-cache-warm-forks shadow-cache-warm-forks; do
+    expect $name 0 env VMIA_HOME="$cache_home" $cached --debug shadow-trace --debug shadow-stats --root / \
+        /bin/sh -c "$cache_forks"
+    for n in 1 2 3 4 5 6 7; do expect_line $name stdout "$n 8994"; done
+done
+[ "$sharing" = 0 ] ||
+    share_check shadow-cache-warm-forks "the later run took the first one's translations" \
+        '[ "$(cache_taken shadow-cache-warm-forks)" -ge 500 ]'
 cp "$out/libdlopen3.so" "$out/libcache.so.new" && mv "$out/libcache.so.new" "$out/libcache.so"
 cache_run shadow-cache-renamed "$out/libcache.so"
 expect_line shadow-cache-renamed stdout 'value 3'
@@ -1234,6 +1248,13 @@ for change in patch reload fixed; do
          [ \$(share_stat shadow-share-$change 2 shared_exits) = 0 ] &&
          [ \$(( \$(share_stat shadow-share-$change 1 shared_adopted) > \$(share_stat shadow-share-$change 3 shared_adopted) )) = $sharing ]"
 done
+# Code a program made calls the program's shared text two million times: linked, though its bank is the
+# process's own, so that few of the calls come back to the engine (allocate_bank, x86_64.c).
+expect share-reach-host 0 "$out/jit_calls_shared"
+expect shadow-share-reach 0 $run --debug shadow-trap-sites=1 --root / "$out/jit_calls_shared"
+expect_line shadow-share-reach stdout 'sum 2000000'
+share_check shadow-share-reach "the calls are linked" \
+    '[ "$(sed -n "s/.*trap-sites at .* s: \([0-9]*\) at .*/\1/p" "$out/shadow-share-reach.err" | head -n 1)" -lt 100000 ]'
 # A process that left sharing shares again after execve: it leaves twice.
 expect share-rejoin-host 0 "$out/share" rejoin first
 expect shadow-share-rejoin 0 $run --debug shadow-stats --root / "$out/share" rejoin first
@@ -3077,6 +3098,56 @@ for program in snapshot snapshot_dynamic; do
         failed="$failed $test_name-continued"
     fi
 done
+# A snapshot whose restores map its file (--mappable): twice from one file, which stays as it was; and
+# one of an instance started so, whose memory is still in that file.
+test_name=shadow-snapshot-mappable
+snapshot_options=--mappable
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot_memory"
+if selected "$test_name"; then
+    cp "$out/$test_name.snap" "$out/$test_name-before.snap"
+    for again in 1 2; do
+        expect "$test_name" 0 timeout 30 $restore --root / "$out/$test_name.snap"
+        expect_line "$test_name" stdout done
+        if grep FAILED "$out/$test_name.out"; then failed="$failed $test_name-memory-$again"; fi
+    done
+    cmp "$out/$test_name.snap" "$out/$test_name-before.snap" || failed="$failed $test_name-file"
+fi
+# The instances of one snapshot file share the translations the first of them kept, and what a
+# program finds in its memory is the same with them.
+test_name=shadow-snapshot-mappable-cache
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot_memory"
+if selected "$test_name"; then
+    rm -rf "$out/snapshot-cache-home"
+    sleep 1 # a file written this moment is not one to know code by (core/task/image.h)
+    cached_restore="$vmia restore"
+    [ "$sharing" = 1 ] || cached_restore="$cached_restore --debug shadow-no-share"
+    for again in 1 2 3; do
+        expect "$test_name" 0 timeout 30 env VMIA_HOME="$out/snapshot-cache-home" $cached_restore \
+            --debug shadow-trace --root / "$out/$test_name.snap"
+        expect_line "$test_name" stdout done
+        if grep FAILED "$out/$test_name.out"; then failed="$failed $test_name-memory-$again"; fi
+    done
+    [ "$sharing" = 0 ] ||
+        share_check "$test_name" "a later restore took the first one's translations" \
+            '[ "$(cache_taken shadow-snapshot-mappable-cache)" -ge 50 ]'
+fi
+test_name=shadow-snapshot-mappable-again
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot_memory" twice
+if selected "$test_name"; then
+    $restore --name "$test_name" --root / "$out/$test_name.snap" >"$out/$test_name-second.out" 2>&1 </dev/null &
+    guest=$!
+    for options in --mappable ''; do
+        # shellcheck disable=SC2086 # options without spaces
+        wait_line "$out/$test_name-second.out" again &&
+            expect "$test_name" 0 timeout 30 "$vmia" snapshot $options "$test_name" "$out/$test_name-second.snap"
+        expect "$test_name" 0 timeout 30 $restore --root / "$out/$test_name-second.snap"
+        expect_line "$test_name" stdout done
+        if grep FAILED "$out/$test_name.out"; then failed="$failed $test_name-memory"; fi
+    done
+    kill -9 "$guest" 2>/dev/null || :
+    wait "$guest" 2>/dev/null || :
+fi
+snapshot_options=
 # The same, kicked between its attach to the engine and the restore of its registers, as a busy host
 # now and then delivers the SIGWINCH a restored terminal sends (vmia restore of the browser page's
 # Save, check H): it once ended the worker with SIGSEGV before the guest ran.

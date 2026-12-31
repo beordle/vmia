@@ -15,6 +15,7 @@
 //
 //   snapshot        the reply is the instance's snapshot; the instance goes on. " same-cpu"
 //                   after the word allows a snapshot that only resumes on a CPU like this one
+//                   (a snapshot kept for many restores: " mappable", ControlHost.take_mappable)
 //   snapshot-exit   the same, and the instance stays stopped after CONTROL_DONE: the client
 //                   publishes the file and sends CONTROL_COMMIT, the instance answers
 //                   CONTROL_COMMITTED and ends with status 0. A client that goes away before it
@@ -94,6 +95,10 @@ typedef struct {
     // refactor/30-persistent-translations.md), before the answer, so that an instance the client
     // starts next finds it. NULL when it keeps nothing.
     void (*keep)(void *host);
+    // `take`, for a snapshot whose restores map its file and share the memory they do not write
+    // (KernelSnapshotSave.mappable). NULL when the host has none.
+    int (*take_mappable)(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
+                         void *context, char *message, size_t capacity);
 } ControlHost;
 
 // In the instance: answers the one command of the client at `stream`.

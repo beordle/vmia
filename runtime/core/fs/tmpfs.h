@@ -408,5 +408,10 @@ int kernel_tmpfs_identity_ino(const KernelTmpFs *fs, uint64_t identity, uint64_t
 int kernel_tmpfs_node_object(KernelTmpFs *fs, uint64_t ino, uint64_t end, int64_t *handle, uint64_t *capacity,
                              uint64_t *identity);
 int kernel_tmpfs_node_read(KernelTmpFs *fs, uint64_t ino, uint64_t offset, void *dst, size_t size);
+// A read-only file `name` of the root directory that holds a 32-bit counter in the guest's byte order
+// (little-endian): kernel_tmpfs_counter_add makes it with 0 unless the name is there already, and
+// kernel_tmpfs_counter_advance adds 1 to it, seen at once by who has it open or mapped, when it is.
+int kernel_tmpfs_counter_add(KernelTmpFs *fs, const char *name);
+int kernel_tmpfs_counter_advance(KernelTmpFs *fs, const char *name);
 
 #endif

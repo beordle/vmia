@@ -504,6 +504,12 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
     return linux_memory_map(context, args, source);
 }
 
+static ShadowFileIdentity file_identity(const KernelStat *status) {
+    return (ShadowFileIdentity){.dev = status->dev, .ino = status->ino, .size = (uint64_t)status->size,
+                                .mtime_sec = status->mtime.sec, .mtime_nsec = status->mtime.nsec,
+                                .ctime_sec = status->ctime.sec, .ctime_nsec = status->ctime.nsec};
+}
+
 // A private mapping of host file `host` at `address` (mmap's `args`): when it is executable and not
 // writable, and the file was settled as it was mapped (core/task/image.h, kernel_file_settled), the
 // engine may share its translations with the instance's other processes that map the same file
@@ -519,9 +525,7 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
     if (clock_gettime(CLOCK_REALTIME, &now) || host->ops->stat(host->metadata, &status)) return;
     int64_t tick = host->ops->time_granularity ? host->ops->time_granularity(host->metadata) : -1;
     if (!kernel_file_settled(&status, (int64_t)now.tv_sec * 1000000000 + now.tv_nsec, tick)) return;
-    ShadowFileIdentity file = {.dev = status.dev, .ino = status.ino, .size = (uint64_t)status.size,
-                               .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
-                               .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
+    ShadowFileIdentity file = file_identity(&status);
     uint64_t mask = self->space.memory.page_size - 1;
     worker.engine->mapped_file(self->engine, address, (args[1] + mask) & ~mask, args[5], &file);
 }
@@ -3491,7 +3495,7 @@ typedef struct {
     WorkerProcess *inproc[SNAPSHOT_SESSION_LIMIT];
     KernelTask inproc_ctrl[SNAPSHOT_SESSION_LIMIT];
     unsigned inproc_count;
-    int same_cpu;
+    int same_cpu, mappable;
 } LinuxSessionSaveCtx;
 
 static int linux_extra_save_cb(void *host, SnapshotWriter *out) {
@@ -3587,7 +3591,7 @@ static int linux_capture_process(LinuxSessionSaveCtx *ctx, unsigned index, Snaps
         .description_key = role == SNAPSHOT_STANDALONE ? NULL : linux_description_key,
         .extra_save = (role != SNAPSHOT_SESSION_PEER && worker.gui) ? linux_extra_save_cb : NULL,
         .personality = &kernel_darwin_snapshot,
-        .compress_blocks = 1};
+        .compress_blocks = !ctx->mappable, .mappable = ctx->mappable};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, emit, context);
     int err = kernel_snapshot_capture(ctrl, &save, &writer);
@@ -3611,6 +3615,10 @@ static int linux_emit_snapshot(LinuxSessionSaveCtx *ctx, const uint32_t *pids, u
                                char *message, size_t capacity) {
     if (count == 1)
         return linux_capture_process(ctx, 0, SNAPSHOT_STANDALONE, emit, context, message, capacity);
+    if (ctx->mappable) {
+        snprintf(message, capacity, "a mappable snapshot is of one process, and the instance has %u", count);
+        return -LINUX_ENOTSUP;
+    }
     const KernelSnapshotSessionSaveOps ops = {.capture_member = linux_capture_member_cb};
     return kernel_snapshot_session_save(emit, context, pids, count, &ops, ctx, message, capacity);
 }
@@ -3676,8 +3684,13 @@ static void start_linux_peer_checkpoint_watcher(WorkerProcess *self) {
 
 // ControlHost.take: stops the process (and any peer host processes via KernelSnapshotCoord) and
 // writes its standalone or SNAPSHOT_SESSION image through `emit`.
-static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
-                         void *context, char *message, size_t capacity) {
+static int capture_instance(void *host, int same_cpu, int mappable,
+                            int (*emit)(void *context, const void *data, size_t size), void *context, char *message,
+                            size_t capacity) {
+    if (mappable && (wasm32_guest_is_active() || worker.multi)) {
+        snprintf(message, capacity, "a mappable snapshot is of a process in a host process of its own");
+        return -LINUX_ENOTSUP;
+    }
     if (wasm32_guest_is_active()) {
         return wasm32_guest_take_snapshot(emit, context, message, capacity);
     }
@@ -3758,12 +3771,23 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
             ctx->control_task = control_task;
             ctx->inst = inst;
             ctx->same_cpu = same_cpu;
+            ctx->mappable = mappable;
             error = linux_emit_snapshot(ctx, pids, count, emit, context, message, capacity);
             free(ctx);
         }
     }
     if (error && multi) posix_snapshot_leader_abort(inst, count);
     return error;
+}
+
+static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
+                         void *context, char *message, size_t capacity) {
+    return capture_instance(host, same_cpu, 0, emit, context, message, capacity);
+}
+
+static int take_mappable_snapshot(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
+                                  void *context, char *message, size_t capacity) {
+    return capture_instance(host, same_cpu, 1, emit, context, message, capacity);
 }
 
 // ControlHost.resume: lets the stopped process(es) go on, or ends them once published.
@@ -3895,7 +3919,8 @@ static void *control_main(void *argument) {
     WorkerProcess *self = argument;
     int pair = self->control;
     kernel_current = &self->control_task; // what the waits it makes let go of (HostThread.wait_signal)
-    const ControlHost host = {take_snapshot, resume_snapshot, stop_first, other_command, self, exec_command, keep_on_stop};
+    const ControlHost host = {take_snapshot, resume_snapshot, stop_first, other_command, self, exec_command, keep_on_stop,
+                              take_mappable_snapshot};
     for (;;) {
         PosixControlCommand command; // the client's connection, which a guest's fork meanwhile must not keep
         char line[CONTROL_LINE_BYTES];
@@ -3935,7 +3960,8 @@ static void *control_client_main(void *argument) {
     ControlClient client = *(ControlClient *)argument;
     free(argument);
     WorkerProcess *self = client.process;
-    const ControlHost host = {take_snapshot, resume_snapshot, stop_instance, other_command, self, exec_command, keep_on_stop};
+    const ControlHost host = {take_snapshot, resume_snapshot, stop_instance, other_command, self, exec_command, keep_on_stop,
+                              take_mappable_snapshot};
     struct timeval patience = {.tv_sec = 30}, forever = {0};
     setsockopt(client.client, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
     ControlStream stream = posix_control_stream(&client.client);
@@ -4048,7 +4074,23 @@ static int snapshot_is_tcp(const char *path) {
     return strncmp(path, "tcp://", 6) == 0;
 }
 
-static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineConfig *config) {
+// The identity of the file `fd`, whose `status` this is, when its last change was settled before now
+// (core/task/image.h, kernel_file_settled): 1 with it in *file, or 0.
+static int snapshot_file_identity(int fd, const struct stat *status, ShadowFileIdentity *file) {
+    struct timespec now;
+    KernelStat seen;
+    host_stat_to_kernel(status, &seen);
+    if (clock_gettime(CLOCK_REALTIME, &now) ||
+        !kernel_file_settled(&seen, (int64_t)now.tv_sec * 1000000000 + now.tv_nsec, host_file_fd_time_granularity(fd)))
+        return 0;
+    *file = file_identity(&seen);
+    return 1;
+}
+
+// Returns 1 with the identity of the snapshot's file in *file when the restored process may share the
+// translations of its code (share_restored_code): it is the instance's only one, and all of its
+// memory came from that file, a settled one of this host.
+static int restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineConfig *config, ShadowFileIdentity *file) {
     int is_tcp = snapshot_is_tcp(path);
     int is_http = snapshot_is_http(path);
     int fd = -1;
@@ -4234,7 +4276,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         self->space.brk_start = restore.brk_start;
         self->space.brk = restore.brk;
         show_cpu(&self->process);
-        return;
+        return 0;
     }
 
     snapshot_session_source_release(sess_src);
@@ -4264,7 +4306,10 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
                                &self->lazy_host, 0);
             restore.lazy = &self->lazy;
         }
+        const MmSource pages = {.host_file = fd, .length = (uint64_t)status.st_size};
+        restore.pages_file = &pages;
         error = kernel_snapshot_restore(&restore, data, (size_t)status.st_size);
+        restore.pages_file = NULL;
     }
     if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, background_fetch))
         error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,
@@ -4290,12 +4335,26 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
     }
     kernel_snapshot_restore_release(&restore);
     free(remap);
+    int shares = data != MAP_FAILED && !lazy_mode && snapshot_file_identity(fd, &status, file);
     if (data != MAP_FAILED) munmap(data, (size_t)status.st_size);
     if (!is_http && !lazy_mode && fd >= 0) close(fd);
     if (is_http && !lazy_mode) snapshot_source_http_destroy(&self->lazy_http);
     self->space.brk_start = restore.brk_start;
     self->space.brk = restore.brk;
     show_cpu(&self->process);
+    return shares;
+}
+
+// The code of a process restored from the snapshot `file`, which nothing has changed since: the
+// engine shares its translations as those of a file's private mapping (mapped_code). Where the memory
+// is says which bytes of the snapshot it has, so the address stands for the file's offset.
+static void share_restored_code(WorkerProcess *self, const ShadowFileIdentity *file) {
+    if (!worker.engine->mapped_file) return;
+    const GuestMemory *memory = &self->space.memory;
+    for (const GuestRegion *r = guest_region_overlapping(memory, 0, UINT64_MAX, NULL); r;
+         r = guest_region_overlapping(memory, 0, UINT64_MAX, r))
+        if ((r->permissions & (GUEST_EXEC | GUEST_WRITE | GUEST_SHARED)) == GUEST_EXEC)
+            worker.engine->mapped_file(self->engine, r->start.value, r->size, r->start.value, file);
 }
 
 // Starts the restored threads; the first runs on this host thread once it calls run_thread. The
@@ -4975,7 +5034,20 @@ int instance_run(const RunSpec *spec) {
         worker.multi ? NULL : linux_zygote_start(processes(), &worker.process_host, zygote_fork, self);
     if (started) restore = 0;
     if (restore) {
-        restore_snapshot(self, spec->restore, &config);
+        ShadowFileIdentity snapshot;
+        const int shares = restore_snapshot(self, spec->restore, &config, &snapshot) &&
+                           chosen_engine() == &linux_shadow_engine;
+        // The shared banks, now that the restored memory has the addresses it needs. What an instance
+        // keeps of its translations is for the next one of the same snapshot. The zygote was forked
+        // before: programs its workers start translate for themselves, forks of this process share.
+        if (shares) {
+            char name[128];
+            snprintf(name, sizeof(name), "snapshot %llx:%llx %llx %llx.%llx", (unsigned long long)snapshot.dev,
+                     (unsigned long long)snapshot.ino, (unsigned long long)snapshot.size,
+                     (unsigned long long)snapshot.ctime_sec, (unsigned long long)snapshot.ctime_nsec);
+            const LinuxShadowShare kept = {.cache_directory = share.cache_directory};
+            linux_shadow_share_reserve(name, &kept, &worker.instance.shared->code_share_area);
+        }
         // Snapshot file is now closed: lock restored worker into the same seccomp-bpf cage.
         enter_worker_cage(spec, 0);
         GuestFileDescription *restored_pty = NULL;
@@ -5017,6 +5089,7 @@ int instance_run(const RunSpec *spec) {
             kernel_wake_ring_self(&worker.instance.wake);
         }
         worker.engine = start_engine(self, self->process.abi->machine, &config);
+        if (shares) share_restored_code(self, &snapshot);
         start_restored_threads(self);
         if (restored_pty_notify) {
             // Now that start_restored_threads has registered host PID/TID and armed signal delivery,
