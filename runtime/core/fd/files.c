@@ -268,8 +268,13 @@ int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribut
         error = absolute_path(mount, node, name, sizeof(name));
         if (!error) error = check(context, name, kernel_mount_relative_path(mount, name), &status);
     }
-    if (!error) error = mount->ops->set_dir_attribute(mount->fs, node, attribute, value, label);
-    if (!error) kernel_files_file_changed(&status);
+    if (!error) {
+        KernelChange change;
+        kernel_files_file_changing(&status, &change);
+        error = mount->ops->set_dir_attribute(mount->fs, node, attribute, value, label);
+        if (!error) kernel_files_file_changed(&status);
+        kernel_change_end(&change);
+    }
     release_node(mount, node);
     return error;
 }
@@ -302,8 +307,13 @@ int kernel_files_set_file_flags(KernelFiles *files, int fd, const char *path, ui
         error = kernel_path_guest_name(&resolved, name, sizeof(name));
         if (!error) error = check(context, name, kernel_mount_relative_path(mount, name), &status);
     }
-    if (!error) error = mount->ops->set_file_flags(mount->fs, resolved.node, resolved.rest, value, nofollow);
-    if (!error) kernel_files_file_changed(&status);
+    if (!error) {
+        KernelChange change;
+        kernel_files_file_changing(&status, &change);
+        error = mount->ops->set_file_flags(mount->fs, resolved.node, resolved.rest, value, nofollow);
+        if (!error) kernel_files_file_changed(&status);
+        kernel_change_end(&change);
+    }
     kernel_path_release(&resolved);
     return error;
 }
@@ -1377,6 +1387,22 @@ void kernel_path_changed(const KernelPath *path) {
     if (path->has_id && !*path->rest) kernel_dcache_changed_inode(journal, path->id); // the directory itself
     else if (!path->has_id || strchr(path->rest, '/')) kernel_dcache_flush(journal);
     else kernel_dcache_changed(journal, mount, path->id, path->rest);
+}
+
+void kernel_path_changing(const KernelPath *path, KernelChange *change) {
+    *change = (KernelChange){0};
+    const KernelMount *mount = kernel_path_mount(path);
+    KernelDcacheJournal *journal = kernel_dcache_current_journal();
+    if (!mount || kernel_dcache_policy(mount, journal) != KERNEL_FS_CACHE_TRUST) return; // no other is used unasked
+    if (path->has_id && !*path->rest) kernel_dcache_changing(journal, KERNEL_CHANGE_FILE, path->id, NULL, change);
+    else if (!path->has_id || strchr(path->rest, '/'))
+        kernel_dcache_changing(journal, KERNEL_CHANGE_ANY, (KernelNodeId){0}, NULL, change);
+    else kernel_dcache_changing(journal, KERNEL_CHANGE_NAME, path->id, path->rest, change);
+}
+
+void kernel_path_change_end(const KernelPath *path, KernelChange *change, int error) {
+    if (!error) kernel_path_changed(path);
+    kernel_change_end(change);
 }
 
 int kernel_files_directory_info(KernelFiles *files, int fd, char *out, size_t cap, KernelStat *status) {

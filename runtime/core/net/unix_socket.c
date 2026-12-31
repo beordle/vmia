@@ -963,9 +963,10 @@ void kernel_unix_path_rollback(const KernelPath *path, const KernelStat *created
     KernelStat current;
     if (mount->ops->unlink && mount->ops->stat &&
         !mount->ops->stat(mount->fs, path->node, path->rest, 1, &current) &&
-        current.dev == created->dev && current.ino == created->ino &&
-        !mount->ops->unlink(mount->fs, path->node, path->rest, 0)) {
-        kernel_path_changed(path);
+        current.dev == created->dev && current.ino == created->ino) {
+        KernelChange change;
+        kernel_path_changing(path, &change);
+        kernel_path_change_end(path, &change, mount->ops->unlink(mount->fs, path->node, path->rest, 0));
     }
 }
 

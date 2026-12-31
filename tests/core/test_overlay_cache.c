@@ -47,12 +47,19 @@ static const ImageRecord image_records[] = {
     {"/etc/deep/er", 040755, NULL},
     {"/etc/deep/er/f", 0100644, "f"},
     {"/etc/hosts", 0100644, "hosts"},
+    {"/lib", 040755, NULL},
+    {"/lib/d", 040755, NULL},
+    {"/lib/d/old", 0100644, "old"},
+    {"/lib/e", 040755, NULL},
+    {"/lib/e/old", 0100644, "old"},
     {"/opt", 040755, NULL},
     {"/opt/a", 040755, NULL},
     {"/opt/a/x", 0100644, "x"},
     {"/srv", 040755, NULL},
     {"/srv/d", 040755, NULL},
     {"/srv/d/old", 0100644, "old"},
+    {"/srv/e", 040755, NULL},
+    {"/srv/e/old", 0100644, "old"},
     {"/usr", 040755, NULL},
     {"/usr/lib", 040755, NULL},
     {"/usr/lib/a", 0100644, "a"},
@@ -342,6 +349,148 @@ static void test_copy_up_under_way(void) {
     CHECK_EQ(change_dir("/"), 0);
 }
 
+// The same with the copy-up in another process: it stops between the directory's being there and its
+// report, and this process, whose cache and working directory hold the directory from before, makes
+// a file in it. Pipes: [0] says the copy is there, [1] lets it go on.
+static int steps[2][2];
+static void stop_until_told(void) {
+    char byte = 1;
+    if (write(steps[0][1], &byte, 1) != 1 || read(steps[1][0], &byte, 1) != 1) _exit(3);
+}
+
+static void test_copy_up_in_another_process(void) {
+    CHECK_EQ(pipe(steps[0]), 0);
+    CHECK_EQ(pipe(steps[1]), 0);
+    CHECK_EQ(make_file("/lib/first", "f"), 0); // /lib is in the upper layer, /lib/d is not
+    CHECK_EQ(change_dir("/lib/d"), 0);
+    LinuxStatX86_64 status;
+    CHECK_EQ(stat_path("/lib", &status), 0);
+    CHECK(exists("/lib/d/old") && exists("old"));
+    pid_t child = fork();
+    if (!child) {
+        kernel_local_instance_forked(&local);
+        meanwhile = stop_until_told;
+        _exit(make_file("/lib/d/old", "newer") || meanwhile ? 1 : 0);
+    }
+    char byte;
+    CHECK_EQ(read(steps[0][0], &byte, 1), 1);
+    // Another walk's node than the working directory's.
+    kernel_dcache_changed(&shared->dcache, NULL, (KernelNodeId){status.st_dev, status.st_ino}, "d");
+    CHECK_EQ(make_file("/lib/d/new", "new"), 0);
+    CHECK(exists("new") && exists("/lib/d/new"));
+    CHECK_EQ(write(steps[1][1], &byte, 1), 1);
+    int result = -1;
+    CHECK(waitpid(child, &result, 0) == child && !result);
+    CHECK(exists("new") && exists("/lib/d/new") && exists("old"));
+    CHECK_EQ(change_dir("/"), 0);
+    for (int i = 0; i < 4; ++i) close(steps[i / 2][i % 2]);
+}
+
+static int add_files(void) { return make_file("/lib/e/new", "new") || make_file("/lib/e/late", "late"); }
+
+// What a call that resolves no path goes by is checked as well: an open directory lists what another
+// process made in it, and one entry is not used once a change to it was reported, whatever the walk
+// it belongs to read before.
+static void test_without_a_walk(void) {
+    int64_t dir = open_path("/lib/e", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    LinuxStatX86_64 status;
+    CHECK_EQ(stat_path("/lib/e", &status), 0);
+    CHECK_EQ(stat_path("/lib/e/late/x", &status), -LINUX_ENOENT);
+    CHECK_EQ(stat_path("/lib/e", &status), 0);
+    KernelNodeId id = {status.st_dev, status.st_ino};
+    const KernelMount *root = NULL;
+    for (unsigned i = 0; i < files.fs->mount_count; ++i)
+        if (files.fs->mounts[i].fs == &overlay) root = &files.fs->mounts[i];
+    CHECK(root != NULL);
+    KernelDentry *entry = kernel_dcache_find(root, KERNEL_FS_CACHE_TRUST, id, (KernelFsNode){0}, "late");
+    CHECK(entry && kernel_dentry_negative(entry));
+    kernel_dcache_put(entry);
+    CHECK_EQ(in_child(add_files), 0);
+    CHECK(!kernel_dcache_find(root, KERNEL_FS_CACHE_TRUST, id, (KernelFsNode){0}, "late"));
+    CHECK(!strcmp(listing_of(dir), ". .. late new old "));
+    close_fd(dir);
+}
+
+// The same for the listing alone, with nothing else asked in between.
+static int add_one_more(void) { return make_file("/srv/e/new", "new"); }
+
+static void test_listing_alone(void) {
+    int64_t dir = open_path("/srv/e", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    CHECK(!strcmp(listing_of(dir), ". .. old "));
+    CHECK_EQ(in_child(add_one_more), 0);
+    CHECK(!strcmp(listing_of(dir), ". .. new old "));
+    close_fd(dir);
+}
+
+// How many of the entries a stat of `path` walks are asked of the file system.
+static uint64_t asked(const char *path) {
+    LinuxStatX86_64 status;
+    uint64_t before = stats().misses;
+    (void)stat_path(path, &status);
+    return stats().misses - before;
+}
+
+// An announced change makes the cache ask for what it is about and for nothing else, until it ends.
+static void test_announced(void) {
+    LinuxStatX86_64 dir, file;
+    CHECK_EQ(stat_path("/lib/d", &dir), 0);
+    CHECK_EQ(stat_path("/lib/d/old", &file), 0);
+    CHECK_EQ(asked("/lib/d/old"), 0);
+    KernelNodeId dir_id = {dir.st_dev, dir.st_ino}, file_id = {file.st_dev, file.st_ino};
+    const struct {
+        KernelChangeKind kind;
+        KernelNodeId id;
+        const char *name;
+        int here; // whether it is about what /lib/d/old's walk uses
+    } cases[] = {
+        {KERNEL_CHANGE_NAME, dir_id, "old", 1},   {KERNEL_CHANGE_NAME, dir_id, "other", 0},
+        {KERNEL_CHANGE_NODE, dir_id, NULL, 1},    {KERNEL_CHANGE_NODE, {1, 2}, NULL, 0},
+        {KERNEL_CHANGE_FILE, file_id, NULL, 1},   {KERNEL_CHANGE_FILE, {1, 2}, NULL, 0},
+        {KERNEL_CHANGE_ANY, {0, 0}, NULL, 1},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        KernelChange change;
+        kernel_dcache_changing(&shared->dcache, cases[i].kind, cases[i].id, cases[i].name, &change);
+        CHECK_EQ(asked("/lib/d/old") != 0, cases[i].here);
+        CHECK(exists("/lib/d/old"));
+        kernel_change_end(&change);
+        kernel_change_end(&change); // once is enough, twice does nothing
+        (void)exists("/lib/d/old");
+        CHECK_EQ(asked("/lib/d/old"), 0);
+    }
+    // More at once than the table has places for: none is lost.
+    KernelChange many[KERNEL_CHANGE_GROUP + 2];
+    enum { MANY = sizeof(many) / sizeof(many[0]) };
+    for (int i = 0; i < MANY; ++i)
+        kernel_dcache_changing(&shared->dcache, KERNEL_CHANGE_FILE, (KernelNodeId){1, (uint64_t)i + 1}, NULL, &many[i]);
+    CHECK_EQ(atomic_load(&shared->dcache.changes.crowd), 2);
+    CHECK(asked("/lib/d/old") != 0);
+    for (int i = 0; i < MANY; ++i) kernel_change_end(&many[i]);
+    CHECK_EQ(atomic_load(&shared->dcache.changes.crowd), 0);
+    (void)exists("/lib/d/old");
+    CHECK_EQ(asked("/lib/d/old"), 0);
+}
+
+// A process that is killed between its change and the report: its end reports it.
+static void test_killed_while_changing(void) {
+    CHECK(exists("/lib/d/old") && !exists("/lib/d/late/x"));
+    CHECK_EQ(asked("/lib/d/late/x"), 0);
+    int32_t mine = process.pid;
+    process.pid = 77;
+    KernelChange change;
+    LinuxStatX86_64 dir;
+    CHECK_EQ(stat_path("/lib/d", &dir), 0);
+    kernel_dcache_changing(&shared->dcache, KERNEL_CHANGE_NAME, (KernelNodeId){dir.st_dev, dir.st_ino}, "late", &change);
+    process.pid = mine;
+    kernel_dcache_process_gone(&shared->dcache, 78); // another's end changes nothing
+    CHECK(asked("/lib/d/late/x") != 0);
+    uint64_t flushes = stats().flushes;
+    kernel_dcache_process_gone(&shared->dcache, 77);
+    CHECK(!exists("/lib/d/late/x"));
+    CHECK_EQ(stats().flushes, flushes + 1);
+    CHECK_EQ(asked("/lib/d/late/x"), 0);
+}
+
 int main(void) {
     setup();
     test_hits();
@@ -349,6 +498,11 @@ int main(void) {
     test_other_process();
     test_same_process();
     test_copy_up_under_way();
+    test_copy_up_in_another_process();
+    test_without_a_walk();
+    test_listing_alone();
+    test_announced();
+    test_killed_while_changing();
     guest_fd_table_close_all(&table);
     kernel_local_instance_destroy(&local);
     return check_result();

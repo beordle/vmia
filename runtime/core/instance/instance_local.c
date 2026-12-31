@@ -348,6 +348,7 @@ static void release_process(Instance *instance, int64_t host, int32_t pid) {
     kernel_perf_process_gone(instance->perf, pid);
     if (instance->wake) kernel_wake_process_gone(instance->wake->area, pid);
     kernel_mount_space_process_gone(instance, pid);
+    kernel_dcache_process_gone(instance->dcache, pid);
 }
 
 // What the instance's objects do once their holders are gone: the descriptions, sockets and pipe

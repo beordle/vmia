@@ -292,6 +292,18 @@ void kernel_files_file_changed(const KernelStat *status);
 void kernel_files_entry_changed(KernelNodeId dir, const char *name);
 void kernel_files_node_changed(KernelNodeId dir);
 
+// A change under way, which the whole instance knows of (core/fs/dcache.h, "Changes under way"):
+// from before its effect until after its report. Zeroed says nothing.
+typedef struct {
+    struct KernelDcacheChanges *table;
+    uint32_t place;
+} KernelChange;
+// The three above, about to be made; kernel_change_end once they are reported, or did not happen.
+void kernel_files_file_changing(const KernelStat *status, KernelChange *change);
+void kernel_files_entry_changing(KernelNodeId dir, const char *name, KernelChange *change);
+void kernel_files_node_changing(KernelNodeId dir, KernelChange *change);
+void kernel_change_end(KernelChange *change);
+
 // Joins `path` to `cwd` when it is relative and normalizes the result lexically: an absolute
 // path with no ".", "..", repeated or trailing slashes ("/" stays "/"). Sets *dir_required when
 // `path` ends in a slash. "" is -LINUX_ENOENT.

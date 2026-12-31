@@ -382,5 +382,10 @@ void kernel_path_stamp(const KernelPath *path, GuestFdResource *file);
 // cache (core/fs/dcache.h) knew of it is forgotten, in this process and, through the instance's
 // journal, in the others.
 void kernel_path_changed(const KernelPath *path);
+// Around a call to the file system that may change what `path` names, so that no process of the
+// instance goes by what it knew of it meanwhile (core/fs/dcache.h, "Changes under way"):
+// kernel_path_change_end reports the change when `error` is 0.
+void kernel_path_changing(const KernelPath *path, KernelChange *change);
+void kernel_path_change_end(const KernelPath *path, KernelChange *change, int error);
 
 #endif

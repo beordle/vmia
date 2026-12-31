@@ -322,8 +322,8 @@ static int find_upper(KernelOverlayFs *fs, OverlayNode *node) {
 // generation says: a third thread may have seen that directory and made a file in it already.
 static int refresh(KernelOverlayFs *fs, OverlayNode *node) {
     const KernelFsNode *above = upper_of(node);
-    int unsettled = !above && kernel_dcache_changing(); // before the generation is read
-    uint64_t now = kernel_dcache_generation();
+    uint64_t now;
+    int unsettled = kernel_dcache_unsettled(&now) && !above;
     if (!unsettled && atomic_load_explicit(&node->generation, memory_order_acquire) == now) return 0;
     if (above) {
         // An upper directory may have moved: the upper layer knows where it is.
@@ -1162,13 +1162,14 @@ static int copy_directory(const KernelOverlayFs *fs, KernelFsNode dir, const cha
                           KernelNodeId id) {
     const KernelFsLayer *at = upper(fs);
     KernelNewOwner owner = owner_of(status);
-    kernel_dcache_change_begin();
+    KernelChange change;
+    kernel_files_node_changing(id, &change);
     int error = at->ops->mkdir ? at->ops->mkdir(at->fs, dir, name, status->mode & 07777, &owner) : -LINUX_EPERM;
     int there = !error || error == -LINUX_EEXIST; // another process sharing the upper layer was first
     if (!error) error = copy_attributes(fs, dir, name, status);
     else if (there) error = 0;
     if (there) kernel_files_node_changed(id);
-    kernel_dcache_change_end();
+    kernel_change_end(&change);
     return error;
 }
 
@@ -1324,8 +1325,11 @@ static int copy_up(KernelOverlayFs *fs, Where *at, Found *found, int truncate) {
     if (is_directory(&found->status)) {
         error = copy_directory(fs, dir, at->name, &found->status, found_id(fs, found));
     } else {
+        KernelChange change;
+        kernel_files_entry_changing(view_id(fs, &at->dir), at->name, &change);
         error = copy_object(fs, at->dir.layers[found->layer], at->name, found, dir, truncate);
         if (!error) kernel_files_entry_changed(view_id(fs, &at->dir), at->name);
+        kernel_change_end(&change);
     }
     if (!error) {
         // The copy is the name's now, over the lower layer's.
@@ -2088,6 +2092,7 @@ static int overlay_mkdir(void *instance, KernelFsNode node, const char *path, ui
         int marked = make_opaque(fs, at.dir.layers[0], at.name);
         if (marked && has_whiteout(fs, 0, at.dir.layers[0], at.name) <= 0) { // the name is too long for one
             (void)unlink_upper(fs, at.dir.layers[0], at.name, 1);
+            kernel_files_entry_changed(view_id(fs, &at.dir), at.name); // it may have been seen
             error = marked;
         }
     }
@@ -2175,10 +2180,15 @@ static int rename_entries(KernelOverlayFs *fs, Where *source, Found *moved, Wher
         if ((moves_directory && lies_over(replaced) && (error = make_marker(fs, moved->child[0], OPAQUE_NAME))) ||
             (replaces_directory && lies_over(moved) && (error = make_marker(fs, replaced->child[0], OPAQUE_NAME))))
             return error;
+        KernelChange moving = {0}, replacing = {0};
+        if (moves_directory) kernel_files_node_changing(found_id(fs, moved), &moving);
+        if (replaces_directory) kernel_files_node_changing(found_id(fs, replaced), &replacing);
         error = rename_upper(fs, source->dir.layers[0], source->name, target->dir.layers[0], target->name,
                              KERNEL_RENAME_EXCHANGE);
         if (!error && moves_directory) kernel_files_node_changed(found_id(fs, moved));
         if (!error && replaces_directory) kernel_files_node_changed(found_id(fs, replaced));
+        kernel_change_end(&moving);
+        kernel_change_end(&replacing);
         return error;
     }
     if (exists) {
@@ -2213,14 +2223,16 @@ static int rename_entries(KernelOverlayFs *fs, Where *source, Found *moved, Wher
         if (hides < 0) return hides;
         if ((error = make_empty(fs, target, replaced, replaced->child[0], hides, &taken))) return error;
     }
+    KernelChange moving = {0};
+    if (moves_directory) kernel_files_node_changing(found_id(fs, moved), &moving);
     error = rename_upper(fs, source->dir.layers[0], source->name, target->dir.layers[0], target->name,
                          flags & KERNEL_RENAME_NOREPLACE);
+    // Its nodes now have another path (refresh).
+    if (!error && moves_directory) kernel_files_node_changed(found_id(fs, moved));
+    kernel_change_end(&moving);
     if (error && empties) put_back(fs, target, replaced, replaced->child[0], &taken);
     else listing_free(&taken.cleared);
-    if (error) return error;
-    // Its nodes now have another path (refresh).
-    if (moves_directory) kernel_files_node_changed(found_id(fs, moved));
-    return 0;
+    return error;
 }
 
 KERNEL_SPARE_POOL(where_pair, Where, 4, 2 * sizeof(Where))

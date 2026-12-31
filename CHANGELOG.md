@@ -462,6 +462,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- With `--upper` and in `vmia shell`, a file made in a directory while another process is copying that
+  directory to the upper layer no longer seems missing for a moment
+  (`runtime/refactor/63-overlay-objects.md`, section 5.4).
 - With `--upper` and in `vmia shell`, a file that was deleted no longer comes back when vmia is killed, or
   the disk is full, in the middle of creating, renaming or removing something under its name
   (`runtime/refactor/63-overlay-objects.md`, section 4).

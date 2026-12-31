@@ -75,6 +75,19 @@ void kernel_files_entry_changed(KernelNodeId dir, const char *name) { kernel_dca
 
 void kernel_files_node_changed(KernelNodeId dir) { kernel_dcache_changed_node(kernel_dcache_current_journal(), dir); }
 
+void kernel_files_file_changing(const KernelStat *status, KernelChange *change) {
+    kernel_dcache_changing(kernel_dcache_current_journal(), KERNEL_CHANGE_FILE,
+                           (KernelNodeId){status->dev, status->ino}, NULL, change);
+}
+
+void kernel_files_entry_changing(KernelNodeId dir, const char *name, KernelChange *change) {
+    kernel_dcache_changing(kernel_dcache_current_journal(), KERNEL_CHANGE_NAME, dir, name, change);
+}
+
+void kernel_files_node_changing(KernelNodeId dir, KernelChange *change) {
+    kernel_dcache_changing(kernel_dcache_current_journal(), KERNEL_CHANGE_NODE, dir, NULL, change);
+}
+
 // ---- Helpers for file systems -----------------------------------------------------------------
 
 int kernel_fs_permitted(uint32_t mode, uint32_t uid, uint32_t gid, unsigned access) {
