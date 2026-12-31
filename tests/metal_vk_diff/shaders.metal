@@ -45787,3 +45787,119 @@ fragment float4 fs_w124_tess_lit(W124VOut in [[stage_in]]) {
     float ndl = max(dot(n, normalize(float3(0.45f, 0.65f, 0.75f))), 0.0f);
     return float4(saturate(in.col * (0.40f + 0.60f * ndl)), 1.0f);
 }
+
+// ---------- Wave 125: Metal 3 Tile Shaders & imageblock ----------
+struct W125VOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+vertex W125VOut vs_w125_fs_quad(uint vid [[vertex_id]]) {
+    float2 p = float2((vid == 1u) ? 3.0f : -1.0f, (vid == 2u) ? 3.0f : -1.0f);
+    W125VOut o;
+    o.pos = float4(p, 0.0f, 1.0f);
+    o.uv = p * 0.5f + 0.5f;
+    return o;
+}
+
+fragment float4 fs_w125_grad(W125VOut in [[stage_in]]) {
+    float2 uv = saturate(in.uv);
+    return float4(uv.x, uv.y, 0.5f * (1.0f - uv.x) + 0.5f * uv.y, 1.0f);
+}
+
+fragment float4 fs_w125_flat_bands(W125VOut in [[stage_in]]) {
+    // Constant per 16x16 quadrant so atomic luminance sum is 100% deterministic
+    float2 uv = saturate(in.uv);
+    float r = (uv.x < 0.5f) ? 0.25f : 0.75f;
+    float g = (uv.y < 0.5f) ? 0.25f : 0.75f;
+    return float4(r, g, 0.5f, 1.0f);
+}
+
+fragment float4 fs_w125_fg_overlay(W125VOut in [[stage_in]]) {
+    float2 d = in.uv - float2(0.5f, 0.5f);
+    if (length(d) > 0.28f) discard_fragment();
+    return float4(0.95f, 0.85f, 0.15f, 0.65f);
+}
+
+struct W125GBuf {
+    float4 albedo [[color(0)]];
+    float4 normal [[color(1)]];
+};
+
+fragment W125GBuf fs_w125_gbuffer(W125VOut in [[stage_in]]) {
+    float2 p = in.uv * 2.0f - 1.0f;
+    float r2 = dot(p, p);
+    float3 n = (r2 < 0.72f) ? normalize(float3(p.x, p.y, sqrt(max(0.72f - r2, 0.01f)))) : float3(0.0f, 0.0f, 1.0f);
+    W125GBuf g;
+    g.albedo = (r2 < 0.72f) ? float4(0.25f + 0.65f * in.uv.x, 0.35f + 0.55f * in.uv.y, 0.75f, 1.0f)
+                            : float4(0.12f, 0.16f, 0.22f, 1.0f);
+    g.normal = float4(n * 0.5f + 0.5f, 1.0f);
+    return g;
+}
+
+struct W125TilePix {
+    float4 color [[color(0)]];
+};
+
+kernel void tile_w125_post_process(imageblock<W125TilePix> img_blk,
+                                   constant float4 &params [[buffer(0)]],
+                                   ushort2 tid [[thread_position_in_threadgroup]],
+                                   uint2 gid [[thread_position_in_grid]]) {
+    W125TilePix p = img_blk.read(tid);
+    float2 uv = (float2(gid) + 0.5f) / 64.0f;
+    float vig = saturate(1.0f - dot(uv - 0.5f, uv - 0.5f) * 1.4f);
+    float3 inv = float3(1.0f) - p.color.rgb;
+    p.color = float4(saturate(mix(p.color.rgb, inv, params.x) * vig + params.y * float3(0.2f, 0.5f, 0.9f)), 1.0f);
+    img_blk.write(p, tid);
+}
+
+kernel void tile_w125_deferred_lit(imageblock<W125GBuf> gbuf,
+                                   constant float4 &light [[buffer(0)]],
+                                   ushort2 tid [[thread_position_in_threadgroup]]) {
+    W125GBuf g = gbuf.read(tid);
+    float3 n = normalize(g.normal.xyz * 2.0f - 1.0f);
+    float3 ldir = normalize(light.xyz);
+    float ndl = max(dot(n, ldir), 0.0f);
+    float rim = pow(saturate(1.0f - max(n.z, 0.0f)), 2.0f) * light.w;
+    g.albedo = float4(saturate(g.albedo.rgb * (0.25f + 0.75f * ndl) + float3(0.3f, 0.6f, 1.0f) * rim), 1.0f);
+    gbuf.write(g, tid);
+}
+
+kernel void tile_w125_atomic_hist(imageblock<W125TilePix> img_blk,
+                                  device atomic_uint *hist [[buffer(0)]],
+                                  ushort2 tid [[thread_position_in_threadgroup]],
+                                  uint2 tgid [[threadgroup_position_in_grid]]) {
+    W125TilePix p = img_blk.read(tid);
+    uint q = uint(p.color.r * 4.0f + 0.5f) + uint(p.color.g * 4.0f + 0.5f) * 8u;
+    uint tile_idx = tgid.y * 4u + tgid.x;
+    atomic_fetch_add_explicit(&hist[tile_idx], q, memory_order_relaxed);
+}
+
+kernel void tile_w125_tex_composite(imageblock<W125TilePix> img_blk,
+                                    texture2d<float> pat [[texture(0)]],
+                                    sampler smp [[sampler(0)]],
+                                    ushort2 tid [[thread_position_in_threadgroup]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+    W125TilePix p = img_blk.read(tid);
+    float2 uv = (float2(gid) + 0.5f) / 32.0f;
+    float4 tex_c = pat.sample(smp, uv);
+    p.color = float4(saturate(mix(p.color.rgb, tex_c.rgb, 0.45f)), 1.0f);
+    img_blk.write(p, tid);
+}
+
+kernel void tile_w125_tg_mosaic(imageblock<W125TilePix> img_blk,
+                                ushort2 tid [[thread_position_in_threadgroup]]) {
+    // Cross-pixel 3x3 neighborhood blur directly inside the tile's imageblock
+    float3 acc = float3(0.0f);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ushort nx = ushort(clamp(int(tid.x) + dx, 0, 15));
+            ushort ny = ushort(clamp(int(tid.y) + dy, 0, 15));
+            acc += img_blk.read(ushort2(nx, ny)).color.rgb;
+        }
+    }
+    acc *= (1.0f / 9.0f);
+    W125TilePix p;
+    p.color = float4(saturate(acc), 1.0f);
+    img_blk.write(p, tid);
+}
