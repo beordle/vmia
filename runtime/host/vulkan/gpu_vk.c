@@ -1117,6 +1117,7 @@ typedef struct {
     VkCommandBuffer async_ahb_done_cb;
     uint32_t async_ahb_slot;
     int async_ahb_pending;
+    int async_save_cache;
     VkFramebuffer *async_tmp_fbs;
     uint32_t async_tmp_fb_count;
     VkImageView *async_tmp_views;
@@ -2486,11 +2487,20 @@ static void vk_pipeline_cache_save(VkGpuCtx *c) {
 
 static void vk_pipeline_cache_maybe_save(VkGpuCtx *c) {
     if (!c || !c->pipeline_cache || !g_vk_cache_dir[0]) return;
-    if (++c->pipeline_cache_dirty < 16u) return;
+    if (++c->pipeline_cache_dirty < 32u) return;
     int64_t now = vk_now_ns();
-    if (c->pipeline_cache_saved_ns && now - c->pipeline_cache_saved_ns < 5000000000LL) return;
+    if (c->pipeline_cache_saved_ns && now - c->pipeline_cache_saved_ns < 30000000000LL) return;
     c->pipeline_cache_dirty = 0u;
     c->pipeline_cache_saved_ns = now;
+#ifndef _WIN32
+    if (c->async_ready == 2) {
+        (void)pthread_mutex_lock(&c->async_mu);
+        c->async_save_cache = 1;
+        (void)pthread_cond_signal(&c->async_cv);
+        (void)pthread_mutex_unlock(&c->async_mu);
+        return;
+    }
+#endif
     vk_pipeline_cache_save(c);
 }
 
@@ -5483,7 +5493,7 @@ static void *vk_async_worker(void *arg) {
     VkGpuCtx *c = (VkGpuCtx *)arg;
     for (;;) {
         (void)pthread_mutex_lock(&c->async_mu);
-        while (!c->async_busy && !c->async_ahb_pending && !c->async_stop)
+        while (!c->async_busy && !c->async_ahb_pending && !c->async_save_cache && !c->async_stop)
             (void)pthread_cond_wait(&c->async_cv, &c->async_mu);
         if (c->async_stop && !c->async_busy && !c->async_ahb_pending) {
             (void)pthread_mutex_unlock(&c->async_mu);
@@ -5499,6 +5509,8 @@ static void *vk_async_worker(void *arg) {
         int do_ahb = !do_render && c->async_ahb_pending && c->async_ahb_cb != NULL;
         VkCommandBuffer ahb_cb = do_ahb ? c->async_ahb_cb : NULL;
         uint32_t ahb_slot = c->async_ahb_slot;
+        int do_save_cache = !do_render && !do_ahb && c->async_save_cache;
+        if (do_save_cache) c->async_save_cache = 0;
 #ifdef __ANDROID__
         int ahb_sock = c->ahb_sock;
 #endif
@@ -5559,6 +5571,8 @@ static void *vk_async_worker(void *arg) {
             c->async_ahb_pending = 0;
             (void)pthread_cond_broadcast(&c->async_cv);
             (void)pthread_mutex_unlock(&c->async_mu);
+        } else if (do_save_cache) {
+            vk_pipeline_cache_save(c);
         }
     }
     return NULL;
