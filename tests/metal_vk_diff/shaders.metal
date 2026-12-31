@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 // ---- Shared fullscreen triangle vertex shader ----
@@ -46113,4 +46114,122 @@ vertex W128VOut vs_w128_simple_2d(W128VIn in [[stage_in]]) {
 
 fragment float4 fs_w128_solid(W128VOut in [[stage_in]]) {
     return float4(saturate(in.col), 1.0f);
+}
+
+// ---------- Wave 129: Metal 3 simdgroup_matrix_8x8 ----------
+kernel void cs_w129_sgm_f32_mma(const device float *A [[buffer(0)]],
+                                const device float *B [[buffer(1)]],
+                                device uint *out_u32 [[buffer(2)]],
+                                device float *C [[buffer(3)]],
+                                uint lidx [[thread_index_in_threadgroup]]) {
+    simdgroup_float8x8 mA, mB;
+    simdgroup_float8x8 mC = make_filled_simdgroup_matrix<float, 8, 8>(1.5f);
+    simdgroup_load(mA, A, 8);
+    simdgroup_load(mB, B, 8);
+    simdgroup_multiply_accumulate(mC, mA, mB, mC);
+    simdgroup_store(mC, C, 8);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = lidx; i < 64u; i += 32u) {
+        out_u32[i] = uint(C[i] * 2.0f + 0.5f);
+    }
+}
+
+kernel void cs_w129_sgm_f16_mul(const device half *A [[buffer(0)]],
+                                const device half *B [[buffer(1)]],
+                                device uint *out_u32 [[buffer(2)]],
+                                device half *C [[buffer(3)]],
+                                uint lidx [[thread_index_in_threadgroup]]) {
+    simdgroup_half8x8 mA, mB, mC;
+    simdgroup_load(mA, A, 8);
+    simdgroup_load(mB, B, 8);
+    simdgroup_multiply(mC, mA, mB);
+    simdgroup_store(mC, C, 8);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = lidx; i < 64u; i += 32u) {
+        out_u32[i] = uint(float(C[i]) + 0.5f);
+    }
+}
+
+kernel void cs_w129_sgm_transpose(const device float *A [[buffer(0)]],
+                                  const device float *B [[buffer(1)]],
+                                  device uint *out_u32 [[buffer(2)]],
+                                  device float *C [[buffer(3)]],
+                                  uint lidx [[thread_index_in_threadgroup]]) {
+    simdgroup_float8x8 mA, mB;
+    simdgroup_float8x8 mC = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_load(mA, A, 8, ulong2(0, 0), true);
+    simdgroup_load(mB, B, 8, ulong2(0, 0), false);
+    simdgroup_multiply_accumulate(mC, mA, mB, mC);
+    simdgroup_store(mC, C, 8, ulong2(0, 0), true);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = lidx; i < 64u; i += 32u) {
+        out_u32[i] = uint(C[i] + 0.5f);
+    }
+}
+
+kernel void cs_w129_sgm_gemm16(const device float *A [[buffer(0)]],
+                               const device float *B [[buffer(1)]],
+                               device uint *out_u32 [[buffer(2)]],
+                               device float *C [[buffer(3)]],
+                               uint2 tgid [[threadgroup_position_in_grid]],
+                               uint lidx [[thread_index_in_threadgroup]]) {
+    uint row0 = tgid.y * 8u;
+    uint col0 = tgid.x * 8u;
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint k = 0u; k < 16u; k += 8u) {
+        simdgroup_float8x8 mA, mB;
+        simdgroup_load(mA, A, 16, ulong2(k, row0), false);
+        simdgroup_load(mB, B, 16, ulong2(col0, k), false);
+        simdgroup_multiply_accumulate(acc, mA, mB, acc);
+    }
+    simdgroup_store(acc, C, 16, ulong2(col0, row0), false);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = lidx; i < 64u; i += 32u) {
+        uint r = row0 + (i >> 3u);
+        uint c = col0 + (i & 7u);
+        out_u32[r * 16u + c] = uint(C[r * 16u + c] + 0.5f);
+    }
+}
+
+kernel void cs_w129_sgm_tg_shared(const device float *A [[buffer(0)]],
+                                  const device float *B [[buffer(1)]],
+                                  device uint *out_u32 [[buffer(2)]],
+                                  uint lidx [[thread_index_in_threadgroup]]) {
+    threadgroup float tgA[64];
+    threadgroup float tgB[64];
+    threadgroup float tgC[64];
+    for (uint i = lidx; i < 64u; i += 32u) {
+        tgA[i] = A[i];
+        tgB[i] = B[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 mA, mB;
+    simdgroup_float8x8 mC = make_filled_simdgroup_matrix<float, 8, 8>(2.0f);
+    simdgroup_load(mA, tgA, 8);
+    simdgroup_load(mB, tgB, 8);
+    simdgroup_multiply_accumulate(mC, mA, mB, mC);
+    simdgroup_store(mC, tgC, 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lidx; i < 64u; i += 32u) {
+        out_u32[i] = uint(tgC[i] + 0.5f);
+    }
+}
+
+kernel void cs_w129_sgm_to_vtx(const device float *inM [[buffer(0)]],
+                               const device float *wtM [[buffer(1)]],
+                               device W126BufVert *out_v [[buffer(2)]],
+                               uint lidx [[thread_index_in_threadgroup]]) {
+    threadgroup float tgOut[64];
+    simdgroup_float8x8 mIn, mW;
+    simdgroup_float8x8 mR = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_load(mIn, inM, 8);
+    simdgroup_load(mW, wtM, 8);
+    simdgroup_multiply_accumulate(mR, mIn, mW, mR);
+    simdgroup_store(mR, tgOut, 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lidx < 6u) {
+        uint row = lidx * 8u;
+        out_v[lidx].pos = float4(tgOut[row + 0u], tgOut[row + 1u], tgOut[row + 2u], 1.0f);
+        out_v[lidx].col = float4(saturate(tgOut[row + 3u]), saturate(tgOut[row + 4u]), saturate(tgOut[row + 5u]), 1.0f);
+    }
 }
