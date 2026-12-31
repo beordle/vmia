@@ -566,6 +566,8 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- WebAssembly: which code is translated while a program runs no longer depends on how soon the shipped
+  translations arrive. On a slow first visit the page's shell never had its line editor translated.
 - A session saved in the browser page with a program that draws through the GPU opens on a Mac too. The
   default GPU baseline (`--gpu-caps virgl-es30-bc`) promised programs uniform blocks of 64 KiB, and
   browsers have 16 KiB there: `restore failed (-95): the programs were told of a GPU that can do more

@@ -172,6 +172,7 @@ typedef struct WasmAotLiveState {
     uint32_t pending_count;
     uint64_t pending_pcs[WASM_AOT_BATCH_SEEDS];
     _Atomic uint64_t compiled_blocks;
+    _Atomic uint64_t awaited_blocks; // of those, made of code an image has whose module is on its way
 } WasmAotLiveState;
 
 struct KernelProcess;
@@ -324,11 +325,20 @@ static inline int wasm_aot_taken(const WasmAotHitTable *ht, uint64_t serial, uin
            atomic_load_explicit(&e->to, memory_order_relaxed) == to;
 }
 
+// Whether code is still made of a block that ran a few times: a program's first blocks are, up to a
+// number. Blocks an image has, but whose module is not here yet (`awaited`), have a number of their
+// own: what the program is made code of otherwise must not depend on how soon the modules came.
+static inline int wasm_aot_starting(const WasmAotLiveState *st, int awaited) {
+    uint64_t stood_in = atomic_load_explicit(&st->awaited_blocks, memory_order_relaxed);
+    uint64_t made = atomic_load_explicit(&st->compiled_blocks, memory_order_relaxed);
+    return (awaited ? stood_in : made - stood_in) < WASM_AOT_JIT_INITIAL_BLOCKS;
+}
+
 // Bootstrap small hot loops as a unit. Thereafter only follow a static
 // successor taken by the interpreter. A new target can always become a seed.
 static inline int wasm_aot_follow(const WasmAotLiveState *st, const WasmAotHitTable *ht, uint64_t serial,
-                                  uint64_t from, uint64_t to) {
-    return st->compiled_blocks < WASM_AOT_JIT_INITIAL_BLOCKS || wasm_aot_taken(ht, serial, from, to);
+                                  uint64_t from, uint64_t to, int awaited) {
+    return wasm_aot_starting(st, awaited) || wasm_aot_taken(ht, serial, from, to);
 }
 
 // Once a program has enough code to fill a super-module, deep speculative
@@ -369,14 +379,13 @@ static inline uint32_t wasm_aot_hit(const WasmAotHitTable *ht, uint64_t serial, 
 // it was asked for may not have been made then, or have been let go of since (its mapping changed).
 enum { WASM_JIT_WAIT, WASM_JIT_COMPILE, WASM_JIT_FLUSH };
 static inline int wasm_aot_visit(WasmAotLiveState *st, WasmAotHitTable *ht, uint64_t serial,
-                                 uint64_t pc, uint32_t shift, int ran) {
+                                 uint64_t pc, uint32_t shift, int ran, int awaited) {
     uint32_t weight = 16;
     uint32_t interpreted = atomic_load_explicit(&st->interpreted, memory_order_relaxed);
     if (interpreted < WASM_AOT_JIT_STEADY) {
         interpreted += (uint32_t)(ran > 0 ? ran : 1);
         atomic_store_explicit(&st->interpreted, interpreted, memory_order_relaxed);
-        if (atomic_load_explicit(&st->compiled_blocks, memory_order_relaxed) >= WASM_AOT_JIT_INITIAL_BLOCKS &&
-            interpreted < WASM_AOT_JIT_STEADY)
+        if (!wasm_aot_starting(st, awaited) && interpreted < WASM_AOT_JIT_STEADY)
             weight = interpreted < WASM_AOT_JIT_WARM ? 1u : 4u;
     }
     uint32_t at = wasm_aot_hit(ht, serial, pc, shift);
@@ -530,9 +539,10 @@ static inline void wasm_aot_ctx_enter(IrWasmContext *ctx) { memset(ctx->refused,
 // read-only code and the current guest bytes, independently of the branch history.
 // When `force == 0` and fewer than WASM_AOT_BATCH_MIN_BLOCKS new blocks are found, queues `seed_pc`
 // until WASM_AOT_BATCH_SEEDS accumulate (or `force != 0` on a hot tight loop) to avoid tiny module storms.
+// `awaited`: an image has the seed's block, and its module is on its way (wasm_aot_starting).
 void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAotGlobalCache *gcache, void *ctx,
                                const WasmAotLiftOps *ops, WasmAotHitTable *hits, uint64_t serial,
-                               uint64_t seed_pc, int force, uint64_t *total_modules,
+                               uint64_t seed_pc, int force, int awaited, uint64_t *total_modules,
                                uint64_t *total_compiled);
 
 // Consolidates all hot blocks in `jumps` into one single Super-Module for zero cross-module exits.

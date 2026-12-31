@@ -1176,15 +1176,15 @@ void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
 }
 
 static void queue_successor(uint64_t *queue, size_t *tail, const WasmAotLiveState *st, const WasmAotHitTable *hits,
-                            uint64_t serial, uint64_t seed, uint64_t pc, uint64_t target) {
+                            uint64_t serial, uint64_t seed, uint64_t pc, uint64_t target, int awaited) {
     if (*tail == WASM_AOT_BFS_MAX || !target || target - seed + (16u << 20) >= (32u << 20)) return;
-    if (!wasm_aot_follow(st, hits, serial, pc, target)) return;
+    if (!wasm_aot_follow(st, hits, serial, pc, target, awaited)) return;
     queue[(*tail)++] = target;
 }
 
 void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAotGlobalCache *gcache, void *ctx,
                                const WasmAotLiftOps *ops, WasmAotHitTable *hits, uint64_t serial,
-                               uint64_t seed_pc, int force, uint64_t *total_modules,
+                               uint64_t seed_pc, int force, int awaited, uint64_t *total_modules,
                                uint64_t *total_compiled) {
     if ((seed_pc & ~ops->pc_tags & ops->align_mask) != 0) return;
     // Read, made and put in with what the address space maps held as it is (section 10.14).
@@ -1244,12 +1244,12 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
 
         for (uint32_t oi = 0; oi < b->nops && qtail < WASM_AOT_BFS_MAX; ++oi) {
             if (b->ops[oi].op == IR_EXIT_IF && b->ops[oi].aux == IR_TRAP_NONE)
-                queue_successor(queue, &qtail, st, hits, serial, seed_pc, pc, b->ops[oi].imm);
+                queue_successor(queue, &qtail, st, hits, serial, seed_pc, pc, b->ops[oi].imm, awaited);
         }
         if (b->term.kind == IR_TERM_JUMP || b->term.kind == IR_TERM_BRANCH)
-            queue_successor(queue, &qtail, st, hits, serial, seed_pc, pc, b->term.pc);
+            queue_successor(queue, &qtail, st, hits, serial, seed_pc, pc, b->term.pc, awaited);
         if (b->term.kind == IR_TERM_BRANCH)
-            queue_successor(queue, &qtail, st, hits, serial, seed_pc, pc, b->term.pc_false);
+            queue_successor(queue, &qtail, st, hits, serial, seed_pc, pc, b->term.pc_false, awaited);
     }
 
     if (nblocks > 0 && !flushing_batch && nblocks < WASM_AOT_BATCH_MIN_BLOCKS) {
@@ -1295,6 +1295,7 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
                 for (size_t i = 0; i < nblocks; ++i) wasm_aot_hit_done(hits, serial, blocks[i].pc, shift);
                 ++st->modules;
                 st->compiled_blocks += nblocks;
+                if (awaited) st->awaited_blocks += nblocks; // after compiled_blocks: never more than it
                 if (total_modules) ++(*total_modules);
                 if (total_compiled) *total_compiled += nblocks;
                 consolidate = 1;

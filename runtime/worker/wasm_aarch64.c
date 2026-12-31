@@ -663,10 +663,10 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             if (use_aot && !kind) {
                 uint64_t hit_serial = self->serial ^ ((uint64_t)self->jumps.alloc_gen << 24);
                 wasm_aot_record_path(&worker.hits, hit_serial, path, ran, &exit);
-                int action = wasm_aot_visit(&self->aot_live, &worker.hits, hit_serial, pc, 2u, ran);
+                int action = wasm_aot_visit(&self->aot_live, &worker.hits, hit_serial, pc, 2u, ran, 0);
                 if (action != WASM_JIT_WAIT)
                     wasm_aot_live_compile_hot(&self->jumps, &self->aot_live, &worker.gcache, self, &a64_lift_ops,
-                                              &worker.hits, hit_serial, pc, action == WASM_JIT_FLUSH, &worker.aot_modules,
+                                              &worker.hits, hit_serial, pc, action == WASM_JIT_FLUSH, 0, &worker.aot_modules,
                                               &worker.aot_compiled);
             }
             if (kind == 0) kind = exit.kind == IR_EXIT_JUMP ? AARCH64_EXIT_MISS : aarch64_cpu_exit(&t->s, &exit);

@@ -64,10 +64,10 @@ int main(void) {
     assert(wasm_aot_taken(&hits, 1, 0x1000, 0x1080));
     assert(!wasm_aot_taken(&hits, 1, 0x1040, 0x1080));
     assert(!wasm_aot_taken(&hits, 2, 0x1000, 0x1040));
-    assert(wasm_aot_follow(&state, &hits, 1, 0x1040, 0x1080));
+    assert(wasm_aot_follow(&state, &hits, 1, 0x1040, 0x1080, 0));
     state.compiled_blocks = WASM_AOT_JIT_INITIAL_BLOCKS;
-    assert(!wasm_aot_follow(&state, &hits, 1, 0x1040, 0x1080));
-    assert(wasm_aot_follow(&state, &hits, 1, 0x1000, 0x1080));
+    assert(!wasm_aot_follow(&state, &hits, 1, 0x1040, 0x1080, 0));
+    assert(wasm_aot_follow(&state, &hits, 1, 0x1000, 0x1080, 0));
     state.compiled_blocks = 0;
     exit.kind = IR_EXIT_FAULT;
     exit.pc = 0x2000;
@@ -80,43 +80,57 @@ int main(void) {
     state.compiled_blocks = 0;
     // A small hot loop can still compile before the initial budget is consumed.
     for (unsigned i = 0; i < 15; ++i)
-        assert(wasm_aot_visit(&state, &hits, 1, 0x8000, 0, 1) == WASM_JIT_WAIT);
-    assert(wasm_aot_visit(&state, &hits, 1, 0x8000, 0, 1) == WASM_JIT_COMPILE);
+        assert(wasm_aot_visit(&state, &hits, 1, 0x8000, 0, 1, 0) == WASM_JIT_WAIT);
+    assert(wasm_aot_visit(&state, &hits, 1, 0x8000, 0, 1, 0) == WASM_JIT_COMPILE);
     state.compiled_blocks = WASM_AOT_JIT_INITIAL_BLOCKS;
     // Short-lived code stays interpreted. Changing phase must not lose a compilation or a flush.
     for (unsigned i = 0; i < 255; ++i)
-        assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1) == WASM_JIT_WAIT);
+        assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1, 0) == WASM_JIT_WAIT);
     state.interpreted = WASM_AOT_JIT_WARM - 1;
-    assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1) == WASM_JIT_COMPILE);
+    assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1, 0) == WASM_JIT_COMPILE);
     for (unsigned i = 0; i < 63; ++i)
-        assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1) == WASM_JIT_WAIT);
+        assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1, 0) == WASM_JIT_WAIT);
     state.interpreted = WASM_AOT_JIT_STEADY - 1;
-    assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1) == WASM_JIT_FLUSH);
-    assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1) == WASM_JIT_WAIT);
+    assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1, 0) == WASM_JIT_FLUSH);
+    assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1, 0) == WASM_JIT_WAIT);
     // Still interpreted: asked for again each time the count has doubled, and not in between.
     unsigned asked = 0, visits = 0;
     for (uint32_t score = 512; score < (1u << 20); score += 16, ++visits)
-        asked += wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1) == WASM_JIT_FLUSH;
+        asked += wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1, 0) == WASM_JIT_FLUSH;
     assert(asked == 11 && visits > 60000);
 
     // Asked for where the queue to worker 0 was full: the next visit asks again, not the next doubling.
     static WasmAotHitTable full;
     WasmAotLiveState warm = {.interpreted = WASM_AOT_JIT_STEADY};
-    for (unsigned i = 0; i < 15; ++i) assert(wasm_aot_visit(&warm, &full, 1, 0x4000, 0, 1) == WASM_JIT_WAIT);
+    for (unsigned i = 0; i < 15; ++i) assert(wasm_aot_visit(&warm, &full, 1, 0x4000, 0, 1, 0) == WASM_JIT_WAIT);
     for (unsigned i = 0; i < 3; ++i) {
-        assert(wasm_aot_visit(&warm, &full, 1, 0x4000, 0, 1) == WASM_JIT_COMPILE);
+        assert(wasm_aot_visit(&warm, &full, 1, 0x4000, 0, 1, 0) == WASM_JIT_COMPILE);
         wasm_aot_hit_unasked(&full, 1, 0x4000, 0);
     }
-    while (wasm_aot_visit(&warm, &full, 1, 0x4000, 0, 1) != WASM_JIT_FLUSH) {}
+    while (wasm_aot_visit(&warm, &full, 1, 0x4000, 0, 1, 0) != WASM_JIT_FLUSH) {}
     wasm_aot_hit_unasked(&full, 1, 0x4000, 0);
-    assert(wasm_aot_visit(&warm, &full, 1, 0x4000, 0, 1) == WASM_JIT_FLUSH);
+    assert(wasm_aot_visit(&warm, &full, 1, 0x4000, 0, 1, 0) == WASM_JIT_FLUSH);
     wasm_aot_hit_unasked(&full, 1, 0x123456, 0); // of a block that is not counted: nothing
+
+    // Blocks an image has whose module is on its way, and the others: neither spends the other's number.
+    static WasmAotHitTable apart;
+    WasmAotLiveState waited = {.compiled_blocks = WASM_AOT_JIT_INITIAL_BLOCKS, .awaited_blocks = WASM_AOT_JIT_INITIAL_BLOCKS};
+    assert(!wasm_aot_starting(&waited, 1) && wasm_aot_starting(&waited, 0));
+    for (unsigned i = 0; i < 15; ++i) assert(wasm_aot_visit(&waited, &apart, 1, 0x4000, 0, 1, 0) == WASM_JIT_WAIT);
+    assert(wasm_aot_visit(&waited, &apart, 1, 0x4000, 0, 1, 0) == WASM_JIT_COMPILE);
+    for (unsigned i = 0; i < 255; ++i) assert(wasm_aot_visit(&waited, &apart, 1, 0x8000, 0, 1, 1) == WASM_JIT_WAIT);
+    assert(wasm_aot_visit(&waited, &apart, 1, 0x8000, 0, 1, 1) == WASM_JIT_COMPILE);
+    assert(wasm_aot_follow(&waited, &apart, 1, 0x1000, 0x1040, 0) && !wasm_aot_follow(&waited, &apart, 1, 0x1000, 0x1040, 1));
+    waited.compiled_blocks += WASM_AOT_JIT_INITIAL_BLOCKS;
+    assert(!wasm_aot_starting(&waited, 0));
+    waited.awaited_blocks = 0;
+    assert(wasm_aot_starting(&waited, 1));
 
     // A new mapping at the same PC starts afresh even if only the allocation generation changed.
     uint64_t serial = 1 ^ (UINT64_C(1) << 24);
     for (unsigned i = 0; i < 15; ++i)
-        assert(wasm_aot_visit(&state, &hits, serial, 0x4000, 0, 1) == WASM_JIT_WAIT);
-    assert(wasm_aot_visit(&state, &hits, serial, 0x4000, 0, 1) == WASM_JIT_COMPILE);
+        assert(wasm_aot_visit(&state, &hits, serial, 0x4000, 0, 1, 0) == WASM_JIT_WAIT);
+    assert(wasm_aot_visit(&state, &hits, serial, 0x4000, 0, 1, 0) == WASM_JIT_COMPILE);
 
     // Two blocks that take turns, where all four places they may have are of blocks run before: both
     // are asked for, in as many visits as their counts take. A compiled block gives its place back.
@@ -127,8 +141,8 @@ int main(void) {
         atomic_store(&crowded.pc[(0x40 ^ 9) + k], k + 1), atomic_store(&crowded.cnt[(0x40 ^ 9) + k], 600 + k);
     unsigned asked_a = 0, asked_b = 0;
     for (unsigned i = 0; i < 80; ++i) {
-        asked_a += wasm_aot_visit(&steady, &crowded, 9, a, 0, 1) != WASM_JIT_WAIT;
-        asked_b += wasm_aot_visit(&steady, &crowded, 9, b, 0, 1) != WASM_JIT_WAIT;
+        asked_a += wasm_aot_visit(&steady, &crowded, 9, a, 0, 1, 0) != WASM_JIT_WAIT;
+        asked_b += wasm_aot_visit(&steady, &crowded, 9, b, 0, 1, 0) != WASM_JIT_WAIT;
     }
     assert(asked_a && asked_b);
     uint32_t place = wasm_aot_hit(&crowded, 9, a, 0);

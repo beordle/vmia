@@ -201,7 +201,7 @@ typedef struct WasmThread {
     // Addresses (with the mode in bit 63) no image had a block for as of `as_of` (aot_as_of): most are
     // blocks of the live JIT, entered again and again, and asking every image takes longer than many
     // a block runs.
-    struct { uint64_t pc, as_of; } unheld[UNHELD_SLOTS];
+    struct { uint64_t pc, as_of; int awaited; } unheld[UNHELD_SLOTS];
     uint32_t looked_up_as_of; // aot.generation before the last look for an image's block (name_ahead)
     X86Misfits misfits;
     uint64_t aot_ctx_gen;
@@ -2687,8 +2687,9 @@ static int ask_home_for_code(const WasmProcess *self, uint64_t pc, int compat, i
 }
 #endif
 
-// The table's function of an image's block at `pc`, or 0: none, or not loaded yet.
-static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_t *delta_out) {
+// The table's function of an image's block at `pc`, or 0: none, or not loaded yet (*awaited_out: its
+// module is on its way).
+static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_t *delta_out, int *awaited_out) {
     WasmCode *code = &self->code[compat];
     // Without the lock, as most are found: the table is of this generation, or newer.
     if (atomic_load_explicit(&code->table_gen, memory_order_acquire) ==
@@ -2760,6 +2761,7 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_
                     im->modules[module].state = MODULE_WANT;
                     atomic_fetch_add_explicit(&aot.mt_want_loads, 1, memory_order_release);
                 }
+                if (awaited_out) *awaited_out = 1;
                 continue;
             }
             im->modules[module].state = MODULE_LOADING;
@@ -2775,7 +2777,10 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_
             aot_mt_lock();
             if (base) aot_module_set_ready(im, module, base > 0 ? (uint32_t)base : 0, 0);
         }
-        if (im->modules[module].state != MODULE_READY) continue; // another image may have it now
+        if (im->modules[module].state != MODULE_READY) { // another image may have it now
+            if (awaited_out && im->modules[module].state == MODULE_LOADING) *awaited_out = 1;
+            continue;
+        }
         uint64_t delta = m->key.start - im->image.regions[m->found[k].region - 1].start;
         uint32_t fn = im->modules[module].base + entry->code_bytes;
         aot_table_put(code, (IrWasmJump){.pc = pc, .function = fn, .pc_delta = delta});
@@ -3007,7 +3012,7 @@ static void aot_name_jump(WasmThread *t) {
     WasmCode *code = &self->code[mode];
     if (is_cross(self) || (tls_worker_id == 0 && wasm_aot_jumps_lookup(&code->live_jumps, pc))) return;
     const uint32_t as_of = atomic_load(&aot.generation);
-    uint32_t function = aot_function(self, pc, mode, &delta); // the images' own table has it by this
+    uint32_t function = aot_function(self, pc, mode, &delta, NULL); // the images' own table has it by this
     if (function) name_ahead(code, pc, function, delta, as_of);
 }
 
@@ -4054,17 +4059,24 @@ WASM_IMPORT("native_wasm_resume") void native_wasm_resume_import(uint32_t proc, 
 WASM_IMPORT("native_wasm_drop") void native_wasm_drop_import(uint32_t proc);
 
 // aot_function for the block the thread goes on at.
-static uint32_t thread_aot_function(WasmThread *t, uint64_t pc, int compat, uint64_t *delta) {
+static uint32_t thread_aot_function(WasmThread *t, uint64_t pc, int compat, uint64_t *delta, int *awaited) {
     WasmProcess *self = t->process;
     const uint64_t key = pc | (uint64_t)compat << 63, as_of = aot_as_of(self);
     t->looked_up_as_of = atomic_load(&aot.generation);
     const uint32_t slot = (uint32_t)((pc * UINT64_C(0x9e3779b97f4a7c15)) >> 32) % UNHELD_SLOTS;
-    if (t->unheld[slot].pc == key && t->unheld[slot].as_of == as_of) return 0;
+    if (t->unheld[slot].pc == key && t->unheld[slot].as_of == as_of) {
+        *awaited = t->unheld[slot].awaited;
+        return 0;
+    }
     void *held = wasm_memory_hold(&self->process); // before aot_mt_lock, as a lift takes them
-    uint32_t function = aot_function(self, pc, compat, delta);
+    uint32_t function = aot_function(self, pc, compat, delta, awaited);
     wasm_memory_release(held);
     // Memory that comes as it is touched gets its blocks as it does: nothing is known of it for good.
-    if (!function && !self->space.memory.lazy && !tls_lazy_pending) t->unheld[slot].pc = key, t->unheld[slot].as_of = as_of;
+    if (!function && !self->space.memory.lazy && !tls_lazy_pending) {
+        t->unheld[slot].pc = key;
+        t->unheld[slot].as_of = as_of;
+        t->unheld[slot].awaited = *awaited;
+    }
     return function;
 }
 
@@ -4178,8 +4190,9 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
         uint64_t a64_fault_addr = 0;
         uint64_t aot_delta = 0;
         uint32_t function = 0;
+        int awaited = 0; // an image has the block, and its module is on its way
         if (!a64 && aot.image_count && !aot.off) {
-            function = thread_aot_function(t, cur_pc, compat, &aot_delta);
+            function = thread_aot_function(t, cur_pc, compat, &aot_delta, &awaited);
         }
         if (tls_lazy_pending) {
             wasm_guest_leave(&self->quiesce);
@@ -4322,7 +4335,8 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 WasmCode *made = &self->code[compat]; // the mode `path` ran in, whatever it left to
                 uint64_t hit_serial = cache_owner(self, compat) ^ ((uint64_t)made->live_jumps.alloc_gen << 24);
                 wasm_aot_record_path(&worker.live_hits, hit_serial, path, ran, &exit);
-                int action = wasm_aot_visit(&made->live_aot, &worker.live_hits, hit_serial, pc, a64 ? process_cross(self)->align_shift : 0u, ran);
+                int action = wasm_aot_visit(&made->live_aot, &worker.live_hits, hit_serial, pc, a64 ? process_cross(self)->align_shift : 0u, ran,
+                                            awaited);
 #ifdef __wasm_atomics__
                 if (action != WASM_JIT_WAIT && tls_worker_id != 0) {
                     if (!ask_home_for_code(self, pc, compat, action == WASM_JIT_FLUSH))
@@ -4332,7 +4346,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 if (action != WASM_JIT_WAIT) {
                     WasmAotLiftOps ops = a64 ? cross_live_lift_ops(process_cross(self)) : x86_live_lift_ops[compat];
                     wasm_aot_live_compile_hot(&made->live_jumps, &made->live_aot, &worker.live_gcache, self, &ops,
-                                              &worker.live_hits, hit_serial, pc, action == WASM_JIT_FLUSH, &aot.loaded, NULL);
+                                              &worker.live_hits, hit_serial, pc, action == WASM_JIT_FLUSH, awaited, &aot.loaded, NULL);
                 }
             }
             if (!a64 && tls_worker_id == 0 && aot.record && kind == 0 && exit.kind == IR_EXIT_JUMP && ran == 1 &&
@@ -7313,10 +7327,11 @@ static void mt_jit_drain_requests(void) {
             }
         }
         if (!p || is_cross(p)) continue;
+        int awaited = 0;
         // First try attaching static AOT mappings for lazy-restored processes that ran on helper workers.
         if (aot.image_count) {
             void *held = wasm_memory_hold(&p->process);
-            uint32_t aot_fn = aot_function(p, pc, compat, NULL);
+            uint32_t aot_fn = aot_function(p, pc, compat, NULL, &awaited);
             wasm_memory_release(held);
             if (aot_fn || tls_lazy_pending) continue;
         }
@@ -7325,7 +7340,7 @@ static void mt_jit_drain_requests(void) {
         uint64_t hit_serial = cache_owner(p, compat) ^ ((uint64_t)code->live_jumps.alloc_gen << 24);
         wasm_guest_enter(&p->quiesce);
         wasm_aot_live_compile_hot(&code->live_jumps, &code->live_aot, &worker.live_gcache, p, &x86_live_lift_ops[compat],
-                                  &worker.live_hits, hit_serial, pc, flush, &aot.loaded, NULL);
+                                  &worker.live_hits, hit_serial, pc, flush, awaited, &aot.loaded, NULL);
         wasm_guest_leave(&p->quiesce);
     }
 #endif

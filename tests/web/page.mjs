@@ -283,7 +283,7 @@ async function promptFirst(browser, url) {
   }
 }
 
-// Two visits of the page in one browser (one context: one IndexedDB), and one with ?aot=off.
+// Three visits of the page in one browser (one context: one IndexedDB), and one with ?aot=off.
 async function aheadOfTime(browser, url) {
   const context = await browser.newContext({viewport: {width: 1000, height: 620}, deviceScaleFactor: 1});
   try {
@@ -296,6 +296,7 @@ async function aheadOfTime(browser, url) {
     else failed('aot: first visit', `modules ${JSON.stringify(state.modules)} of ${state.shipped}`);
     const firstMs = await workload(first.page, 'aot: first visit');
     state = await settle(first.page);
+    const learned = state.counts.recorded;
     if (state.made.built > 0 && !state.made.failed)
       ok(`aot: translated in the page: ${state.made.blocks} blocks in ${state.made.built} images, ${state.made.translateMs.toFixed(0)} ms`);
     else failed('aot: translated in the page', JSON.stringify(state.made));
@@ -304,7 +305,9 @@ async function aheadOfTime(browser, url) {
     else failed('aot: first visit mostly ahead of time', JSON.stringify(state.counts));
     await first.page.close();
 
-    // The second: everything from the store, nothing fetched, nothing translated again.
+    // The second: everything from the store, nothing fetched. What ran between blocks that had code by then
+    // was not counted on its own on the first visit, and may be found hot now: little beside what was
+    // learned then, which is there. (How soon the modules came decides nothing of it.)
     const second = await openShell(browser, url, 'aot: second visit', context);
     if (!second) return;
     state = await taken(second.page);
@@ -315,16 +318,27 @@ async function aheadOfTime(browser, url) {
     const before = state.counts;
     const secondMs = await workload(second.page, 'aot: second visit');
     state = await settle(second.page);
-    // A region's new blocks go to the translator four at a time (worker.mjs, translateMore), so fewer
-    // may be left of each region the first visit ran, and the interpreter runs them again.
-    const left = state.counts.recorded, regions = state.modules.fromStore;
-    if (state.made.built === 0 && left < 4 * regions) ok(`aot: second visit translated nothing again (${left} blocks short of a batch)`);
-    else failed('aot: second visit translated again', JSON.stringify({made: state.made, recorded: left, regions}));
+    const added = state.counts.recorded;
+    if (added <= learned / 4 && !state.made.failed) ok(`aot: second visit learned ${added} blocks more than the first's ${learned}`);
+    else failed('aot: second visit translated again', JSON.stringify({made: state.made, recorded: added, learned}));
     const ran = since(state.counts, before);
     if (share(ran) >= 0.999)
       ok(`aot: second visit ahead of time: ${percent(share(ran))} of ${ran.aot + ran.interpreted} blocks`);
     else failed('aot: second visit ahead of time', JSON.stringify({before, after: state.counts}));
     await second.page.close();
+
+    // The third: there is nothing left to learn of the same commands.
+    const third = await openShell(browser, url, 'aot: third visit', context);
+    if (!third) return;
+    await taken(third.page);
+    await workload(third.page, 'aot: third visit');
+    state = await settle(third.page);
+    // A region's new blocks go to the translator four at a time (worker.mjs, translateMore), so fewer
+    // may be left of each region the visits before ran, and the interpreter runs them again.
+    const left = state.counts.recorded, regions = state.modules.fromStore;
+    if (state.made.built === 0 && left < 4 * regions) ok(`aot: third visit translated nothing again (${left} blocks short of a batch)`);
+    else failed('aot: third visit translated again', JSON.stringify({made: state.made, recorded: left, regions}));
+    await third.page.close();
 
     // Every block in the interpreter, to compare.
     const interpreted = await openShell(browser, `${url}?aot=off`, 'aot: interpreter only', context);
