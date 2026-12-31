@@ -60,7 +60,7 @@ int main(void) {
     CHECK(!(desktop.v2.capability_bits & VIRGL_CAP_CLIP_HALFZ));
     CHECK_EQ(desktop.v2.max_vertex_attrib_stride, 2048);
     CHECK_EQ(desktop.v2.max_texture_2d_size, 8192);
-    CHECK_EQ(desktop.v2.max_uniform_block_size, 65536);
+    CHECK_EQ(desktop.v2.max_uniform_block_size, 16384); // ANGLE's over Metal
     CHECK_EQ(desktop.v2.max_const_buffer_size[1], 16384);
     CHECK(desktop.v2.max_anisotropy == 16.0f && desktop.v2.max_aliased_point_size == 64.0f);
 
@@ -77,7 +77,7 @@ int main(void) {
     WORSE(max_texture_cube_size = 4096, "size of textures");
     WORSE(capability_bits &= ~VIRGL_CAP_COPY_TRANSFER, "feature");
     WORSE(max_const_buffer_size[1] = 8192, "size of uniforms");
-    WORSE(max_uniform_block_size = 16384, "size of uniform blocks");
+    WORSE(max_uniform_block_size = 8192, "size of uniform blocks");
 
     // More is no reason, nor what says who the GPU is; but how the host draws is.
     Caps more = desktop;

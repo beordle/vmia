@@ -566,6 +566,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- A session saved in the browser page with a program that draws through the GPU opens on a Mac too. The
+  default GPU baseline (`--gpu-caps virgl-es30-bc`) promised programs uniform blocks of 64 KiB, and
+  browsers have 16 KiB there: `restore failed (-95): the programs were told of a GPU that can do more
+  than the one here`. Sessions saved before must be saved again.
 - A page that runs from a snapshot or a root file system read lazily over HTTP no longer ends when one
   request fails: it is made again, for up to five minutes.
 - In Safari the page's programs no longer stop when they wait for one another on several cores: its

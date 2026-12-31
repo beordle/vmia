@@ -1,6 +1,7 @@
 // The GPU's state through a snapshot (refactor/63-gpu-snapshot.md): guest_stream.c draws in the page's shell. Once
 // without a break; once saved half way with the page's Save, after which the page goes on, and once from that file in a
-// new page, whose renderer and GL contexts are new. Every texture must hold the same at the end of all three.
+// new page, whose renderer and GL contexts are new. Every texture must hold the same at the end of all three. Of every
+// second seed that new page has a Mac's limits (metal.mjs), which are lower than this GPU's.
 //
 //   node tests/gpu/web_restore.mjs PLAYWRIGHT DIR SEEDS [GPU]
 //
@@ -10,6 +11,7 @@ import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
+import {asMetal} from './metal.mjs';
 
 const [playwright, dir, seeds, gpu = 'webgl2'] = process.argv.slice(2);
 const {chromium} = await import(pathToFileURL(join(playwright, 'index.mjs')));
@@ -25,8 +27,9 @@ async function until(page, pattern, seconds) {
     throw new Error(`no ${pattern} in ${seconds} s; the screen:\n${await screen(page)}`);
   }
 }
-async function opened(browser, url) {
+async function opened(browser, url, metal = false) {
   const page = await browser.newPage();
+  if (metal) await asMetal(page.context());
   page.on('dialog', dialog => dialog.accept());
   page.on('pageerror', error => console.log(`  page: ${error}`));
   await page.goto(url);
@@ -46,7 +49,7 @@ async function rest(page) {
   return (await lines(page)).filter(line => line.startsWith('end'));
 }
 
-async function through(browser, url, seed, save) {
+async function through(browser, url, seed, save, metal) {
   let page = await opened(browser, url);
   try {
     await command(page, `clear; guest_stream ${seed} 4 250`);
@@ -64,7 +67,7 @@ async function through(browser, url, seed, save) {
       size = await page.evaluate(() => globalThis.vmiaLastSaved.size);
       on = await rest(page);
       await page.close();
-      page = await opened(browser, url);
+      page = await opened(browser, url, metal);
       await page.setInputFiles('#loadFile', file);
       await page.waitForFunction(() => globalThis.vmiaLoaded, null, {timeout: 120000});
       const loaded = await page.evaluate(() => globalThis.vmiaLoaded);
@@ -85,12 +88,13 @@ for (const isolated of [true, false]) {
   try {
     for (let seed = 1; seed <= Number(seeds); ++seed) {
       try {
-        const whole = await through(browser, url, seed, false), saved = await through(browser, url, seed, true);
+        const metal = gpu === 'webgl2' && seed % 2 === 0;
+        const whole = await through(browser, url, seed, false), saved = await through(browser, url, seed, true, metal);
         const textures = whole.lines.filter(line => /^(half|end) \d/.test(line)).flatMap(line => line.split(' ').slice(2));
         const good = whole.lines.length === 15 && whole.lines.join() === saved.lines.join() &&
           whole.lines.slice(10).join() === saved.on.join() && new Set(textures).size > 16;
         failed += !good;
-        console.log(`gpu restore: ${name}, seed ${seed}: ${good ? 'ok' : 'WRONG'} (${new Set(textures).size} contents, ` +
+        console.log(`gpu restore: ${name}, seed ${seed}${metal ? ', on to a Mac\'s limits' : ''}: ${good ? 'ok' : 'WRONG'} (${new Set(textures).size} contents, ` +
           `${(saved.size / 1048576).toFixed(1)} MiB)`);
         if (!good) whole.lines.forEach((line, i) => {
           if (line !== saved.lines[i]) console.log(`  - ${line}\n  + ${saved.lines[i]} (restored)`);

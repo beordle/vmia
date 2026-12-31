@@ -125,7 +125,7 @@ static const uint32_t es30_bc[VIRGL_CAPS_WORDS] = {
     [172] = 0x80, // copies between a buffer and a texture both ways
     [190] = 0x41800000, 32, 1, // anisotropy of 16, samplers, multisampled: none but nothing
     [208] = 16384, 16384, // uniforms of the vertex and fragment shaders, bytes
-    [343] = 65536, // a uniform block
+    [343] = 16384, // a uniform block: ES 3.0's least, and all that ANGLE has over Metal (every browser of a Mac)
 };
 
 // The same without desktops' formats and with phones' limits. A guest's GL is 2.1 on it.
