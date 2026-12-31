@@ -3442,7 +3442,7 @@ typedef struct {
     WorkerProcess *inproc[SNAPSHOT_SESSION_LIMIT];
     KernelTask inproc_ctrl[SNAPSHOT_SESSION_LIMIT];
     unsigned inproc_count;
-    int same_cpu;
+    int same_cpu, mappable;
 } LinuxSessionSaveCtx;
 
 static int linux_extra_save_cb(void *host, SnapshotWriter *out) {
@@ -3538,7 +3538,7 @@ static int linux_capture_process(LinuxSessionSaveCtx *ctx, unsigned index, Snaps
         .description_key = role == SNAPSHOT_STANDALONE ? NULL : linux_description_key,
         .extra_save = (role != SNAPSHOT_SESSION_PEER && worker.gui) ? linux_extra_save_cb : NULL,
         .personality = &kernel_darwin_snapshot,
-        .compress_blocks = 1};
+        .compress_blocks = !ctx->mappable, .mappable = ctx->mappable};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, emit, context);
     int err = kernel_snapshot_capture(ctrl, &save, &writer);
@@ -3562,6 +3562,10 @@ static int linux_emit_snapshot(LinuxSessionSaveCtx *ctx, const uint32_t *pids, u
                                char *message, size_t capacity) {
     if (count == 1)
         return linux_capture_process(ctx, 0, SNAPSHOT_STANDALONE, emit, context, message, capacity);
+    if (ctx->mappable) {
+        snprintf(message, capacity, "a mappable snapshot is of one process, and the instance has %u", count);
+        return -LINUX_ENOTSUP;
+    }
     const KernelSnapshotSessionSaveOps ops = {.capture_member = linux_capture_member_cb};
     return kernel_snapshot_session_save(emit, context, pids, count, &ops, ctx, message, capacity);
 }
@@ -3627,8 +3631,13 @@ static void start_linux_peer_checkpoint_watcher(WorkerProcess *self) {
 
 // ControlHost.take: stops the process (and any peer host processes via KernelSnapshotCoord) and
 // writes its standalone or SNAPSHOT_SESSION image through `emit`.
-static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
-                         void *context, char *message, size_t capacity) {
+static int capture_instance(void *host, int same_cpu, int mappable,
+                            int (*emit)(void *context, const void *data, size_t size), void *context, char *message,
+                            size_t capacity) {
+    if (mappable && (wasm32_guest_is_active() || worker.multi)) {
+        snprintf(message, capacity, "a mappable snapshot is of a process in a host process of its own");
+        return -LINUX_ENOTSUP;
+    }
     if (wasm32_guest_is_active()) {
         return wasm32_guest_take_snapshot(emit, context, message, capacity);
     }
@@ -3709,12 +3718,23 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
             ctx->control_task = control_task;
             ctx->inst = inst;
             ctx->same_cpu = same_cpu;
+            ctx->mappable = mappable;
             error = linux_emit_snapshot(ctx, pids, count, emit, context, message, capacity);
             free(ctx);
         }
     }
     if (error && multi) posix_snapshot_leader_abort(inst, count);
     return error;
+}
+
+static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
+                         void *context, char *message, size_t capacity) {
+    return capture_instance(host, same_cpu, 0, emit, context, message, capacity);
+}
+
+static int take_mappable_snapshot(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
+                                  void *context, char *message, size_t capacity) {
+    return capture_instance(host, same_cpu, 1, emit, context, message, capacity);
 }
 
 // ControlHost.resume: lets the stopped process(es) go on, or ends them once published.
@@ -3846,7 +3866,8 @@ static void *control_main(void *argument) {
     WorkerProcess *self = argument;
     int pair = self->control;
     kernel_current = &self->control_task; // what the waits it makes let go of (HostThread.wait_signal)
-    const ControlHost host = {take_snapshot, resume_snapshot, stop_first, other_command, self, exec_command, keep_on_stop};
+    const ControlHost host = {take_snapshot, resume_snapshot, stop_first, other_command, self, exec_command, keep_on_stop,
+                              take_mappable_snapshot};
     for (;;) {
         PosixControlCommand command; // the client's connection, which a guest's fork meanwhile must not keep
         char line[CONTROL_LINE_BYTES];
@@ -3886,7 +3907,8 @@ static void *control_client_main(void *argument) {
     ControlClient client = *(ControlClient *)argument;
     free(argument);
     WorkerProcess *self = client.process;
-    const ControlHost host = {take_snapshot, resume_snapshot, stop_instance, other_command, self, exec_command, keep_on_stop};
+    const ControlHost host = {take_snapshot, resume_snapshot, stop_instance, other_command, self, exec_command, keep_on_stop,
+                              take_mappable_snapshot};
     struct timeval patience = {.tv_sec = 30}, forever = {0};
     setsockopt(client.client, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
     ControlStream stream = posix_control_stream(&client.client);
@@ -4215,7 +4237,10 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
                                &self->lazy_host, 0);
             restore.lazy = &self->lazy;
         }
+        const MmSource pages = {.host_file = fd, .length = (uint64_t)status.st_size};
+        restore.pages_file = &pages;
         error = kernel_snapshot_restore(&restore, data, (size_t)status.st_size);
+        restore.pages_file = NULL;
     }
     if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, background_fetch))
         error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,

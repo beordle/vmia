@@ -279,6 +279,7 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 # Snapshots, FUSE and AF_UNIX sockets in the guest.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot.c" -o "$out/snapshot"
 "${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot_memory.c" -o "$out/snapshot_memory"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rights.c" -o "$out/rights"
@@ -3054,6 +3055,37 @@ for program in snapshot snapshot_dynamic; do
         failed="$failed $test_name-continued"
     fi
 done
+# A snapshot whose restores map its file (--mappable): twice from one file, which stays as it was; and
+# one of an instance started so, whose memory is still in that file.
+test_name=shadow-snapshot-mappable
+snapshot_options=--mappable
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot_memory"
+if selected "$test_name"; then
+    cp "$out/$test_name.snap" "$out/$test_name-before.snap"
+    for again in 1 2; do
+        expect "$test_name" 0 timeout 30 $restore --root / "$out/$test_name.snap"
+        expect_line "$test_name" stdout done
+        if grep FAILED "$out/$test_name.out"; then failed="$failed $test_name-memory-$again"; fi
+    done
+    cmp "$out/$test_name.snap" "$out/$test_name-before.snap" || failed="$failed $test_name-file"
+fi
+test_name=shadow-snapshot-mappable-again
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot_memory" twice
+if selected "$test_name"; then
+    $restore --name "$test_name" --root / "$out/$test_name.snap" >"$out/$test_name-second.out" 2>&1 </dev/null &
+    guest=$!
+    for options in --mappable ''; do
+        # shellcheck disable=SC2086 # options without spaces
+        wait_line "$out/$test_name-second.out" again &&
+            expect "$test_name" 0 timeout 30 "$vmia" snapshot $options "$test_name" "$out/$test_name-second.snap"
+        expect "$test_name" 0 timeout 30 $restore --root / "$out/$test_name-second.snap"
+        expect_line "$test_name" stdout done
+        if grep FAILED "$out/$test_name.out"; then failed="$failed $test_name-memory"; fi
+    done
+    kill -9 "$guest" 2>/dev/null || :
+    wait "$guest" 2>/dev/null || :
+fi
+snapshot_options=
 # The same, kicked between its attach to the engine and the restore of its registers, as a busy host
 # now and then delivers the SIGWINCH a restored terminal sends (vmia restore of the browser page's
 # Save, check H): it once ended the worker with SIGSEGV before the guest ran.

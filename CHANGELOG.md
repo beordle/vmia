@@ -16,6 +16,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- `vmia snapshot --mappable NAME FILE` writes a snapshot to start many instances from: `vmia restore`
+  maps its memory instead of reading it, and the instances share what they do not write. Instances
+  started from one file repeat the random state the program held
+  (`runtime/refactor/11-snapshot.md`).
 - arm64 and arm64e macOS programs, command-line and graphical, on Linux x86-64 hosts, as on Linux
   AArch64 ones: their code is translated, and their Metal drawing goes through the host's Vulkan (a
   hardware driver or Mesa's Lavapipe; its shader compiler needs the host's libLLVM). The files of
