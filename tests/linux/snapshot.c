@@ -684,6 +684,40 @@ static int locks_held(const char *path, const char *name, pid_t holder) {
     return 0;
 }
 
+// A file mapped shared and writable the way SQLite maps its -shm: under a lock the process keeps, with the
+// descriptor open. After the restore the mapping is the same file's again, in both directions, the lock is held,
+// and the file has the numbers it had, by which SQLite knows it.
+static int mapped_rw(const char *path, const char *go) {
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || ftruncate(fd, 3 * 4096)) return fail("cannot create the file to map");
+    if (set_lock(fd, F_SETLK, F_RDLCK, 128, 1)) return fail("cannot lock the mapped file");
+    char *page = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 4096);
+    if (page == MAP_FAILED) return fail("cannot map the file shared");
+    strcpy(page, "before");
+    struct stat was, now, named;
+    if (fstat(fd, &was)) return fail("cannot stat the mapped file");
+    dprintf(1, "ready\n");
+    while (access(go, F_OK)) pause_ms(10);
+    char text[8] = "";
+    if (strcmp(page, "before")) return fail("the mapping lost what was written to it");
+    if (fstat(fd, &now) || stat(path, &named) || now.st_ino != was.st_ino || now.st_dev != was.st_dev ||
+        named.st_ino != was.st_ino || named.st_dev != was.st_dev)
+        return fail("the mapped file is another by its numbers");
+    strcpy(page + 4096, "mapped");
+    if (pread(fd, text, 7, 2 * 4096) != 7 || strcmp(text, "mapped")) return fail("a write to the mapping missed the file");
+    if (pwrite(fd, "file", 5, 4096) != 5 || strcmp(page, "file")) return fail("a write to the file missed the mapping");
+    pid_t child = fork();
+    if (child < 0) return fail("cannot fork");
+    if (!child) {
+        int other = open(path, O_RDWR);
+        _exit(other < 0 || set_lock(other, F_SETLK, F_WRLCK, 128, 1) == 0 || (errno != EAGAIN && errno != EACCES));
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || status) return fail("the lock on the mapped file was not kept");
+    dprintf(1, "PASSED\n");
+    return 0;
+}
+
 // Advisory locks across the snapshot: the restore takes each again (refactor/11-snapshot.md,
 // "文件锁").
 static int locks(const char *directory, const char *go) {
@@ -1047,6 +1081,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "names")) return names(atoi(argv[2]));
     if (argc == 3 && !strcmp(argv[1], "mapped")) return mapped(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "mapped-ro")) return mapped_ro(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "mapped-rw")) return mapped_rw(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "shm")) return shm(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "sysv")) return sysv(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "locks")) return locks(argv[2], argv[3]);
@@ -1061,7 +1096,7 @@ int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "listing")) return listing(argv[2], atoi(argv[3]), argv[4]);
     if (argc == 3 && !strcmp(argv[1], "protnone")) return protnone(argv[2]);
     dprintf(2, "usage: snapshot counter N | snapshot lazy-readers | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"
-               " snapshot mapped FILE | snapshot shm GO_FILE | snapshot pipe-capacity GO_FILE SIZE |"
+               " snapshot mapped FILE | snapshot mapped-rw FILE GO_FILE | snapshot shm GO_FILE | snapshot pipe-capacity GO_FILE SIZE |"
                " snapshot pipe-slots GO_FILE\n");
     return 2;
 }

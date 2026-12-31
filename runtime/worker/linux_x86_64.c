@@ -348,7 +348,7 @@ typedef struct WorkerProcess {
     // thread's exit call gave it, unless an end with a status was asked for (kernel_process_ending).
     int ended;
     int exit_code;
-    LinuxSnapshotMapping *snapshot_mappings; // read-only shared host file mappings by object id
+    LinuxSnapshotMapping *snapshot_mappings; // shared mappings of host files by object id
 } WorkerProcess;
 
 // The guest process whose memory `process` runs in: its own, or a vfork child's parent's, which the
@@ -616,7 +616,7 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
     if (source.host_file < 0) return -LINUX_ENODEV;
     int64_t address = mm_map_backing(&call, args, &source);
     if (address >= 0 && !shared && host_backed) mapped_code(self, host, (uint64_t)address, args);
-    if (address >= 0 && shared && host_backed && source.shared_no_write && self->space.memory.objects)
+    if (address >= 0 && shared && host_backed && self->space.memory.objects)
         remember_snapshot_mapping(self, file, kernel_object_lookup(self->space.memory.objects, &source.object));
     return address;
 }
@@ -3542,26 +3542,13 @@ static int linux_restore_devices(WorkerProcess *self, KernelSnapshotRestore *res
     return err;
 }
 
-static int linux_mapped_file(void *host, const GuestRegion *region, char *path, size_t cap, KernelStat *status) {
-    WorkerProcess *self = host;
-    if (!(region->permissions & GUEST_SHARED_NO_WRITE) || (region->permissions & GUEST_WRITE)) return -LINUX_ENOTSUP;
+static int linux_mapped_file(void *host, const GuestRegion *region, char *path, size_t cap) {
+    const WorkerProcess *self = host;
     const LinuxSnapshotMapping *mapping = self->snapshot_mappings;
     while (mapping && !kernel_object_same(mapping->object, region->object)) mapping = mapping->next;
     if (!mapping) return -LINUX_ENOTSUP;
     size_t length = strlen(mapping->path) + 1;
     if (length > cap) return -LINUX_ENAMETOOLONG;
-    GuestFileDescription *description;
-    int error = kernel_files_open(&self->kernel_files, mapping->path, KOPEN_RDONLY | KOPEN_NONBLOCK, &description);
-    if (error) return error;
-    const GuestFdResource *file = guest_file_resource(description);
-    KernelObjectKey key;
-    error = self->space.memory.objects ? kernel_object_key(self->space.memory.objects, region->object, &key)
-                                       : -LINUX_ENOTSUP;
-    if (!error) error = file->ops->stat ? file->ops->stat(file->metadata, status) : -LINUX_ENOTSUP;
-    guest_file_release(description);
-    if (error) return error;
-    if (key.kind != KERNEL_OBJECT_HOST_FILE || key.key[0] != status->dev || key.key[1] != status->ino)
-        return -LINUX_ESTALE;
     memcpy(path, mapping->path, length);
     return 0;
 }

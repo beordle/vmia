@@ -321,8 +321,8 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
 
 - Process creation is the slowest thing the runtime does (fork about 10×, fork+exec about 20×
   native on Linux); shell-heavy workloads show it.
-- A snapshot is refused while the instance has a FUSE mount, a shared mapping of a host file (a
-  glibc program may map its gconv cache so: under `--root /` on such a host), an AF_UNIX socket it
+- A snapshot is refused while the instance has a FUSE mount, on Windows a shared mapping of a host
+  file (Linux and macOS save it by path, and a restore wants the file unchanged), an AF_UNIX socket it
   cannot carry (descriptors in flight in it, connections not yet accepted) or a file of the GPU's
   drivers open or mapped shared (a private mapping, as `dlopen` leaves, is saved as memory), and of a guest that sees the host's own CPU (`--cpu host`) unless
   `vmia snapshot --same-cpu`. Pseudo-terminals are saved with their line state (`run -t`, the
