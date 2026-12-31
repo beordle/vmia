@@ -423,6 +423,7 @@ export class Vmia {
     }};
     if (vmia.#memory) imports.env = {memory: vmia.#memory};
     const gpuWake = () => {
+      if (vmia.#over) return; // the workers were stopped wherever they were, with locks they had
       vmia.#exports?.vmia_gpu_wake?.();
       vmia.#poke();
     };
@@ -480,6 +481,7 @@ export class Vmia {
   #snapshotRead = null; // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
   #snapshotEmit = null; // (chunk: Uint8Array) => void
   #asyncSnapshot = null; // cooperative async range cache for pages without COOP/COEP / SharedArrayBuffer
+  #over = false; // the instance ended: nothing calls into it from a timer
   #capture = null; // keep the guest between slices while Web Crypto prepares a snapshot
   #snapshotError = ''; // why the last snapshot() gave null (snapshotError)
   #activeSteps = 0; // count of runnable CPU slices (next === 0n), for host idle/active detection
@@ -3149,6 +3151,7 @@ export class Vmia {
       return options.blob ? new Blob([snap]) : snap;
     }
     while (this.#capture) await this.#capture;
+    this.#exports.vmia_snapshot_hold(1); // what the GPU is asked after this would be in the one and not in the other
     this.#capture = (async () => {
       await this.#prepareImageDigest(name);
       if (this.#output.gl?.prepareSnapshot) await this.#output.gl.prepareSnapshot();
@@ -3157,6 +3160,7 @@ export class Vmia {
       await this.#capture;
       return options.blob ? this.snapshotBlob() : this.snapshot();
     } finally {
+      this.#exports.vmia_snapshot_hold(0);
       this.#capture = null;
     }
   }
@@ -4449,6 +4453,7 @@ export class Vmia {
       this.#jitRecording = undefined;
       this.#jitCache = undefined;
       this.#stopReadAhead();
+      this.#over = true;
       if (this.#workers.length > 0 || this.#spawner) await this.#stopMtWorkers();
       // The kernel's state is dropped with the instance, open files and all; what they kept outside is not.
       this.#swap?.end();

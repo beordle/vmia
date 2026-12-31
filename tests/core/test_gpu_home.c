@@ -53,6 +53,12 @@ static int submit(void *ctx, uint32_t context, const void *commands, uint32_t si
     last_fence = fence;
     return 0;
 }
+static int transfer(void *ctx, uint32_t context, uint32_t resource, int to_host, uint32_t level, const HostGpuBox *box,
+                    uint64_t offset, uint32_t stride, uint32_t layer_stride) {
+    (void)ctx, (void)context, (void)to_host, (void)level, (void)box, (void)offset, (void)stride, (void)layer_stride;
+    note("t%u%.0u ", resource, 0);
+    return 0;
+}
 static uint64_t retired(void *ctx) {
     (void)ctx;
     CHECK(home_thread);
@@ -70,7 +76,7 @@ static void then_note(void *of) { note("T%u%.0u ", *(unsigned *)of, 0); }
 static const HostGpu recorder = {
     .context_create = context_create, .context_destroy = context_destroy, .resource_create = resource_create,
     .resource_destroy = resource_destroy, .context_attach = context_attach, .context_detach = context_detach,
-    .submit = submit, .retired = retired,
+    .transfer = transfer, .submit = submit, .retired = retired,
 };
 static const HostGpuHomeThread thread = {
     .at_home = at_home, .wanted = wanted, .retired = fence_retired, .context = &last_fence,
@@ -104,17 +110,20 @@ static void test_order(void) {
     home_thread = 1;
     host_gpu_home_settle(home);
     CHECK_EQ(strcmp(asked, "C1 R3:64 A1:3 S8:7 S200000:9 S0:0 a1:3 r3 T5 R3:65 "), 0);
-    CHECK_EQ(atomic_load(&retired_count), 3);
+    CHECK_EQ(atomic_load(&retired_count), 1); // of three submissions at once
     home_thread = 0;
     CHECK_EQ(gpu->retired(gpu->ctx), 3);
 
-    // At home a call is made at once, after what waits.
+    // At home it waits for the turn too: who asks is within a system call. What has an answer comes after it.
     asked[0] = 0;
     CHECK_EQ(gpu->submit(gpu->ctx, 1, commands, 4, 4), 0);
     home_thread = 1;
     CHECK_EQ(gpu->submit(gpu->ctx, 1, commands, 5, 5), 0);
-    gpu->after(gpu->ctx, then_note, &done);
-    CHECK_EQ(strcmp(asked, "S4:9 S5:9 T5 "), 0);
+    CHECK_EQ(host_gpu_home_after(home, then_note, &done), 0);
+    CHECK_EQ(asked[0], 0);
+    CHECK_EQ(gpu->retired(gpu->ctx), 3);
+    CHECK_EQ(gpu->transfer(gpu->ctx, 1, 3, 1, 0, &(HostGpuBox){0}, 0, 0, 0), 0);
+    CHECK_EQ(strcmp(asked, "S4:9 S5:9 T5 t3 "), 0);
     CHECK_EQ(gpu->retired(gpu->ctx), 5);
 
     // One that failed holds nobody, but not before what came ahead of it is done.
@@ -140,8 +149,10 @@ static void test_order(void) {
         CHECK_EQ(gpu->submit(gpu->ctx, 1, commands, 4, 8 + (uint64_t)i), 0);
     CHECK(host_gpu_home_full(home));
     home_thread = 1;
-    host_gpu_home_settle(home);
+    CHECK_EQ(gpu->submit(gpu->ctx, 1, commands, 4, 9000), 0); // carries out the others itself
     CHECK(!host_gpu_home_full(home));
+    host_gpu_home_settle(home);
+    CHECK_EQ(gpu->retired(gpu->ctx), 9000);
 
     // What waits when the GPU goes is carried out first.
     asked[0] = 0;

@@ -16,6 +16,7 @@ GL_IMPORT(vmia_context_destroy) void gl_context_destroy(uint32_t context);
 GL_IMPORT(vmia_make_current) int gl_make_current(uint32_t context);
 // Nonzero while an asynchronous backend (WebGPU mapAsync) has a pending readback.
 GL_IMPORT(vmia_gpu_async_pending) int gl_async_pending(void);
+GL_IMPORT(vmia_gpu_fences_done) uint32_t gl_fences_done(void);
 GL_IMPORT(vmia_gpu_export_rb) void gl_export_rb(uint32_t rb, uint32_t res_id);
 GL_IMPORT(vmia_gpu_export_texture) void gl_export_texture(uint32_t texture, uint32_t res_id);
 GL_IMPORT(vmia_gpu_snapshot_supported) int gl_snapshot_supported(void);
@@ -85,6 +86,8 @@ static int write_depth(void *ctx, uint32_t texture, uint32_t level, uint32_t lay
     return gl_texture_write_depth(texture, level, layer, bytes, (uint32_t)size);
 }
 
+static uint32_t fences_done(void *ctx) { return (void)ctx, gl_fences_done(); }
+
 const HostGlContexts *wasm_gl_contexts(void) {
     static const HostGlContexts contexts = {
         .create = context_create,
@@ -94,6 +97,7 @@ const HostGlContexts *wasm_gl_contexts(void) {
         .buffer_memory = buffer_memory,
         .read_texture = read_texture,
         .write_depth = write_depth,
+        .fences_done = fences_done,
     };
     return &contexts;
 }

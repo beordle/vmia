@@ -27,7 +27,7 @@ struct HostVk {
     uint32_t backing_count;
     VkContext *contexts;
     uint32_t context_count;
-    uint64_t last_fence;
+    HostGpuFences fences;
 };
 
 static uint32_t r32(const unsigned char *p) {
@@ -445,9 +445,10 @@ static int vk_submit(void *ctx, uint32_t context, const void *commands, uint32_t
     HostVk *vk = ctx;
     VkContext *vc = find_context(vk, context);
     if (!vc) {
-        if (vk->has_fallback && vk->fallback.submit)
-            return vk->fallback.submit(vk->fallback.ctx, context, commands, size, fence);
-        return -LINUX_EINVAL;
+        if (!vk->has_fallback || !vk->fallback.submit) return -LINUX_EINVAL;
+        int error = vk->fallback.submit(vk->fallback.ctx, context, commands, size, fence);
+        if (!error) vk->fences.other = fence;
+        return error;
     }
     const unsigned char *p = commands;
     uint32_t off = 0;
@@ -459,19 +460,16 @@ static int vk_submit(void *ctx, uint32_t context, const void *commands, uint32_t
         if (err) return err;
         off += (total + 3u) & ~3u;
     }
-    if (fence > vk->last_fence) vk->last_fence = fence;
+    vk->fences.own = fence;
     return 0;
 }
 
 static uint64_t vk_retired(void *ctx) {
     HostVk *vk = ctx;
-    int pending = vk->api.async_pending && vk->api.async_pending(vk->api.ctx);
-    uint64_t r = pending ? (vk->last_fence > 0 ? vk->last_fence - 1 : 0) : vk->last_fence;
-    if (!pending && vk->has_fallback && vk->fallback.retired) {
-        uint64_t fr = vk->fallback.retired(vk->fallback.ctx);
-        if (fr > r) r = fr;
-    }
-    return r;
+    uint64_t own = vk->fences.own;
+    if (own > 0 && vk->api.async_pending && vk->api.async_pending(vk->api.ctx)) --own;
+    return host_gpu_fences_retired(&vk->fences, own,
+                              vk->has_fallback && vk->fallback.retired ? vk->fallback.retired(vk->fallback.ctx) : 0);
 }
 
 // The images of the fallback's resources. What Vulkan's commands name is their backing alone.

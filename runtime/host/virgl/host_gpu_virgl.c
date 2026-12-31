@@ -27,6 +27,7 @@ static struct {
     const HostGlContexts *gl;
     // Fences: virglrenderer's are 32 bits, the device's 64; the highest one made, and retired.
     uint64_t made, retired;
+    uint32_t done; // of GL's, when last polled
     struct Blob *blobs;
     HostGpu gpu;
     int started;
@@ -231,7 +232,10 @@ static int submit(void *ctx, uint32_t context, const void *commands, uint32_t si
 
 static uint64_t retired(void *ctx) {
     (void)ctx;
-    virgl_renderer_poll();
+    if (state.retired == state.made) return state.retired;
+    uint32_t done = state.gl->fences_done ? state.gl->fences_done(state.gl->ctx) : state.done + 1;
+    if (done != state.done) virgl_renderer_poll();
+    state.done = done;
     return state.retired;
 }
 
@@ -272,6 +276,7 @@ const HostGpu *host_gpu_virgl_start(const HostGlContexts *gl, char *why, unsigne
     }
     state.gl = gl;
     state.made = state.retired = 0;
+    state.done = 0;
     virgl_set_log_callback(log_message, NULL, NULL);
     int error = virgl_renderer_init(&state, VIRGL_RENDERER_USE_GLES, &callbacks);
     if (error) {

@@ -25,7 +25,7 @@ const GL = {
   INVALID_ENUM: 0x0500, INVALID_OPERATION: 0x0502, NO_ERROR: 0,
   VENDOR: 0x1f00, RENDERER: 0x1f01, VERSION: 0x1f02, EXTENSIONS: 0x1f03, SHADING_LANGUAGE_VERSION: 0x8b8c,
   NUM_EXTENSIONS: 0x821d, MAJOR_VERSION: 0x821b, MINOR_VERSION: 0x821c, CONTEXT_FLAGS: 0x821e,
-  ALREADY_SIGNALED: 0x911a, SIGNALED: 0x9119, SYNC_STATUS: 0x9114,
+  ALREADY_SIGNALED: 0x911a, TIMEOUT_EXPIRED: 0x911b,
   ACTIVE_UNIFORM_BLOCKS: 0x8a36,
   INFO_LOG_LENGTH: 0x8b84, SHADER_SOURCE_LENGTH: 0x8b88,
   DEPTH_CLAMP: 0x864f, MAX_DUAL_SOURCE_DRAW_BUFFERS: 0x88fc,
@@ -56,6 +56,49 @@ const EXTENSIONS = {
   EXT_polygon_offset_clamp: 'GL_EXT_polygon_offset_clamp',
   OES_draw_buffers_indexed: 'GL_OES_draw_buffers_indexed',
 };
+
+// WebGL's fences. The GPU's process says that one is done, and the page sees it when its event loop
+// turns; so while any is not, a timer looks, and calls `wake` when the first of them is. In the order made,
+// as GL does its commands: one done, all before it are.
+export class Fences {
+  #gl; #wake; #waiting = []; #timer = null;
+  constructor(gl, wake) { this.#gl = gl; this.#wake = wake; }
+  finished = 0; // how many are done, let go of or not
+
+  make() {
+    const gl = this.#gl, fence = {sync: gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0), done: false};
+    this.#waiting.push(fence);
+    this.#look();
+    return fence;
+  }
+
+  // A lost context does nothing more, and makes no fence: there is nothing to wait for.
+  done(fence) {
+    const gl = this.#gl;
+    if (!fence || fence.done) return true;
+    if (fence.sync && !gl.isContextLost() && gl.getSyncParameter(fence.sync, gl.SYNC_STATUS) === gl.UNSIGNALED) return false;
+    ++this.finished;
+    this.drop(fence);
+    return true;
+  }
+
+  drop(fence) {
+    if (!fence) return;
+    fence.done = true;
+    if (fence.sync) this.#gl.deleteSync(fence.sync);
+    fence.sync = null;
+  }
+
+  #look() {
+    this.#timer ??= setTimeout(() => {
+      this.#timer = null;
+      const count = this.#waiting.length;
+      while (this.#waiting.length && this.done(this.#waiting[0])) this.#waiting.shift();
+      if (this.#waiting.length) this.#look();
+      if (this.#waiting.length < count) this.#wake();
+    }, 1);
+  }
+}
 
 // GL's names of one kind of object, and the WebGL object of each. 0 is none.
 class Names {
@@ -153,6 +196,7 @@ export class WebGL2Gl {
   // Whether there is a WebGL2 to render on.
   get available() { return !!this.#gl; }
 
+  #fences = null;
   #exportRaw = null;
   #exportOut = null;
 
@@ -223,8 +267,10 @@ export class WebGL2Gl {
   }
 
   // The module "gl": `memory()` is the module's memory, once it is instantiated.
-  imports(memory) {
+  // `wake` is called when the GPU has done what a fence stands for (glFenceSync).
+  imports(memory, wake) {
     this.#memory = memory;
+    this.#fences = new Fences(this.#gl, wake);
     const commands = this.#commands();
     return new Proxy(commands, {
       get: (target, name) => target[name] ?? ((...args) => this.#unsupported(name, args)),
@@ -322,10 +368,10 @@ export class WebGL2Gl {
   #bound(binding) { return !!this.#gl.getParameter(binding); }
 
   #fail(error) { if (!this.#error) this.#error = error; }
-  // Takes WebGL's pending error into ours, so that a query of our own cannot lose it.
+  // Takes WebGL's pending errors into ours, the first of them, so that a query of our own cannot lose it.
   #keepError() {
-    const error = this.#gl.getError();
-    if (error) this.#fail(error);
+    let error; // WebGL keeps one of each kind; a lost context's is given once
+    while ((error = this.#gl.getError())) this.#fail(error);
   }
   #unsupported(name, args) {
     if (!this.#reported.has(name)) {
@@ -1054,6 +1100,7 @@ export class WebGL2Gl {
       vmia_context_destroy: id => this.#contextDestroy(id),
       vmia_make_current: id => this.#makeCurrent(id),
       vmia_gpu_async_pending: () => 0,
+      vmia_gpu_fences_done: () => this.#fences.finished,
       vmia_gpu_export_rb: (rbId, resId) => { this.#exported.set(resId, ['renderbuffer', rbId]); },
       vmia_gpu_export_texture: (texture, resId) => {
         if (texture) this.#exported.set(resId, ['texture', texture]);
@@ -1587,9 +1634,11 @@ export class WebGL2Gl {
       glEndTransformFeedback: () => gl.endTransformFeedback(),
       glPauseTransformFeedback: () => gl.pauseTransformFeedback(),
       glResumeTransformFeedback: () => gl.resumeTransformFeedback(),
-      glFenceSync: () => N.sync.add(true),
-      glDeleteSync: sync => { N.sync.remove(sync); },
-      glClientWaitSync: () => GL.ALREADY_SIGNALED,
+      glFenceSync: () => N.sync.add(this.#fences.make()),
+      glDeleteSync: sync => { this.#fences.drop(object('sync', sync)); N.sync.remove(sync); },
+      // Nothing waits in a worker whose event loop has to turn for a fence to be done: who asks again
+      // when the fences' turn wakes it gets the answer.
+      glClientWaitSync: sync => this.#fences.done(object('sync', sync)) ? GL.ALREADY_SIGNALED : GL.TIMEOUT_EXPIRED,
       glWaitSync: () => {},
     };
   }

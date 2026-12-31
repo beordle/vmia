@@ -1464,6 +1464,7 @@ export class WebGPUGl {
       vmia_context_destroy: () => {},
       vmia_make_current: () => 0,
       vmia_gpu_async_pending: () => (this.#pendingReads > 0 ? 1 : 0),
+      vmia_gpu_fences_done: () => 0, // it has no fences: virglrenderer does not run on it
       vmia_string: (name, index, at, capacity) => {
         const text = this.#glString(name, index);
         if (text === null) return -1;

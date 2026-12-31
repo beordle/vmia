@@ -79,7 +79,56 @@ static void push_cmd(CmdBuf *cb, uint32_t op, const void *payload, size_t plen) 
     cb->len += total;
 }
 
+// A backend whose submissions take time.
+typedef struct { uint64_t given, done; } SlowGpu;
+static int slow_context(void *ctx, uint32_t context, uint32_t capset, const char *name) {
+    (void)ctx, (void)context, (void)capset, (void)name;
+    return 0;
+}
+static void slow_context_destroy(void *ctx, uint32_t context) { (void)ctx, (void)context; }
+static int slow_submit(void *ctx, uint32_t context, const void *commands, uint32_t size, uint64_t fence) {
+    (void)context, (void)commands, (void)size;
+    ((SlowGpu *)ctx)->given = fence;
+    return 0;
+}
+static uint64_t slow_retired(void *ctx) { return ((SlowGpu *)ctx)->done; }
+static int own_pending(void *ctx) { return *(const int *)ctx; }
+
+// The device's one row of fences, over contexts of two backends: done up to one is done in both.
+static void test_fences_of_two_backends(void) {
+    int pending = 0;
+    HostGlesApi api = {.ctx = &pending, .async_pending = own_pending};
+    SlowGpu slow = {0};
+    HostGpu other = {.ctx = &slow, .context_create = slow_context, .context_destroy = slow_context_destroy,
+                     .submit = slow_submit, .retired = slow_retired};
+    HostGles *gles = host_gles_new(&api, &other);
+    CHECK(gles != NULL);
+    const HostGpu *gpu = host_gles_gpu(gles);
+    CHECK_EQ(gpu->context_create(gpu->ctx, 1, HOST_GPU_CAPSET_GLES, "own"), 0);
+    CHECK_EQ(gpu->context_create(gpu->ctx, 2, 1, "other"), 0);
+    CHECK_EQ(gpu->retired(gpu->ctx), 0u);
+    CHECK_EQ(gpu->submit(gpu->ctx, 2, NULL, 0, 1), 0);
+    CHECK_EQ(gpu->submit(gpu->ctx, 1, NULL, 0, 2), 0);
+    CHECK_EQ(gpu->submit(gpu->ctx, 2, NULL, 0, 3), 0);
+    CHECK_EQ(gpu->retired(gpu->ctx), 0u); // 2 is done, 1 before it is not
+    slow.done = 1;
+    CHECK_EQ(gpu->retired(gpu->ctx), 1u);
+    slow.done = 3;
+    CHECK_EQ(gpu->retired(gpu->ctx), 3u);
+    CHECK_EQ(gpu->submit(gpu->ctx, 1, NULL, 0, 4), 0);
+    CHECK_EQ(gpu->submit(gpu->ctx, 2, NULL, 0, 5), 0);
+    slow.done = 5, pending = 1;
+    CHECK_EQ(gpu->retired(gpu->ctx), 3u); // 4 is this one's, and not done
+    pending = 0;
+    CHECK_EQ(gpu->retired(gpu->ctx), 5u);
+    CHECK_EQ(gpu->submit(gpu->ctx, 1, NULL, 0, 6), 0);
+    pending = 1;
+    CHECK_EQ(gpu->retired(gpu->ctx), 5u);
+    host_gles_free(gles);
+}
+
 int main(void) {
+    test_fences_of_two_backends();
     MockGl mock = {0};
     HostGlesApi api = {
         .ctx = &mock,

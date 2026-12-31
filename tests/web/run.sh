@@ -67,6 +67,8 @@ case ",$browsers," in
     *,chromium,*)
         python3 "$repo/website/build.py" "$out/website" || exit 1
         "$node" "$repo/tests/website/home.mjs" "$playwright" "$out/website" "$out/website-shots" || exit 1
+        # A fence is done when the GPU is, and says so (runtime/embed/web/gl.mjs, Fences).
+        "$node" "$repo/tests/web/gl_fences.mjs" "$playwright" || exit 1
         # What the page keeps of a WebGL2 context's state (runtime/embed/web/gl_state.mjs) is what the
         # context has: random commands on both, three sequences.
         for seed in 1 2 3; do
@@ -80,7 +82,7 @@ case ",$browsers," in
         # The same of virglrenderer's resources, through the C that a snapshot calls (runtime/host/virgl/virgl_contents.h).
         ZIG=$zig NODE=$node sh "$repo/tests/gpu/web.sh" "$out/gpu" "$playwright" || exit 1
         ;;
-    *) printf '%s\n' 'web: home, gl_state, gl_buffers, gl_contents, gpu: skipped: chromium not installed' ;;
+    *) printf '%s\n' 'web: home, gl_fences, gl_state, gl_buffers, gl_contents, gpu: skipped: chromium not installed' ;;
 esac
 
 root=${VMIA_TEST_ROOTFS:-}

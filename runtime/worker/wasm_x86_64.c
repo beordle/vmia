@@ -354,6 +354,12 @@ static struct {
     // --gui: how the display shows a window's texture, once the GPU has carried out what drew it.
     void (*present_gpu)(void *ctx, uint32_t win_id, uint32_t resource, int32_t width, int32_t height, int32_t scale,
                         int has_alpha);
+    void (*present_argb)(void *ctx, uint32_t win_id, const void *pixels, int32_t width, int32_t height, int32_t stride,
+                         int32_t scale, int has_alpha);
+    void (*present_argb_damage)(void *ctx, uint32_t win_id, const void *pixels, int32_t width, int32_t height,
+                                int32_t stride, int32_t scale, int has_alpha, int32_t x, int32_t y, int32_t dirty_width,
+                                int32_t dirty_height);
+    unsigned pictures_waiting; // in the GPU's queue (present_gpu)
     // The interpreted blocks of every process (one wasm thread runs them all: no lock). A block is
     // made from code bytes alone, so a process uses one another lifted (a forked shell, a program
     // that another process runs too) once its own code there is the same (IrCacheHost.owner).
@@ -367,6 +373,7 @@ static struct {
     KernelCond mt_start_cond;
     _Atomic int mt_ready;
     _Atomic int mt_pause_req;
+    int mt_pauses; // helpers_pause calls without their helpers_resume
     _Atomic int mt_active_helpers;
     uint32_t mt_worker_count;
     _Atomic uint32_t mt_aot_sync_gen;
@@ -5794,10 +5801,41 @@ static void mux_scale_changed(void *ctx, int32_t scale, int32_t w, int32_t h) {
     if (worker.x11_cb.on_scale_changed) worker.x11_cb.on_scale_changed(worker.x11_cb.ctx, scale, w, h);
 }
 
+// A window's picture: a resource as what was asked of the GPU before leaves it, so it waits its turn there.
+typedef struct {
+    void *ctx;
+    uint32_t window, resource;
+    int32_t width, height, scale;
+    int has_alpha;
+} GpuPicture;
+static void show_picture(void *of) {
+    GpuPicture *p = of;
+    --worker.pictures_waiting;
+    worker.present_gpu(p->ctx, p->window, p->resource, p->width, p->height, p->scale, p->has_alpha);
+    free(p);
+}
 static void present_gpu(void *ctx, uint32_t win_id, uint32_t resource, int32_t width, int32_t height, int32_t scale,
                         int has_alpha) {
-    if (worker.gpu_home) host_gpu_home_settle(worker.gpu_home);
-    worker.present_gpu(ctx, win_id, resource, width, height, scale, has_alpha);
+    GpuPicture *p = worker.gpu_home ? malloc(sizeof(*p)) : NULL; // without memory this picture is not shown
+    if (!p) return;
+    *p = (GpuPicture){ctx, win_id, resource, width, height, scale, has_alpha};
+    if (host_gpu_home_after(worker.gpu_home, show_picture, p)) free(p);
+    else ++worker.pictures_waiting;
+}
+// One whose pixels are the program's is shown at once, for they may change, after those that wait.
+static void show_waiting_pictures(void) {
+    if (worker.pictures_waiting) host_gpu_home_settle(worker.gpu_home);
+}
+static void present_argb(void *ctx, uint32_t win_id, const void *pixels, int32_t width, int32_t height, int32_t stride,
+                         int32_t scale, int has_alpha) {
+    show_waiting_pictures();
+    worker.present_argb(ctx, win_id, pixels, width, height, stride, scale, has_alpha);
+}
+static void present_argb_damage(void *ctx, uint32_t win_id, const void *pixels, int32_t width, int32_t height,
+                                int32_t stride, int32_t scale, int has_alpha, int32_t x, int32_t y, int32_t dirty_width,
+                                int32_t dirty_height) {
+    show_waiting_pictures();
+    worker.present_argb_damage(ctx, win_id, pixels, width, height, stride, scale, has_alpha, x, y, dirty_width, dirty_height);
 }
 
 static const char *start_display(WasmProcess *self, const char *gui) {
@@ -5807,7 +5845,11 @@ static const char *start_display(WasmProcess *self, const char *gui) {
     if (settings.display[0]) return "--gui: this host has only the embedder's display";
     HostDisplayHal hal = wasm_display_hal();
     worker.present_gpu = hal.win_present_gpu;
+    worker.present_argb = hal.win_present_argb;
+    worker.present_argb_damage = hal.win_present_argb_damage;
     hal.win_present_gpu = present_gpu;
+    hal.win_present_argb = present_argb;
+    hal.win_present_argb_damage = present_argb_damage;
     worker.display = display_gui_create(&settings, &worker.instance.instance, &self->kernel_files, &hal,
                                         debug_option("wayland") != NULL, why, sizeof(why));
     if (!worker.display) return why;
@@ -6259,6 +6301,36 @@ static void *snapshot_refused(const char *format, ...) {
 // Whether the snapshots taken from now on are increments (KernelSnapshotSave.incremental).
 WASM_EXPORT("vmia_snapshot_incremental") void vmia_snapshot_incremental(int on) { worker.snapshot_incremental = on != 0; }
 
+// Has the helper workers stop between two slices, so that nothing changes a process's memory, files or
+// tasks while they are saved. Of the first worker, and may nest.
+static void helpers_pause(void) {
+#ifdef __wasm_atomics__
+    if (worker.mt_pauses++) return;
+    atomic_store_explicit(&worker.mt_pause_req, 1, memory_order_release);
+    for (int spin = 0; spin < 2000; ++spin) {
+        int active = atomic_load_explicit(&worker.mt_active_helpers, memory_order_acquire);
+        if (active <= 0) break;
+        __builtin_wasm_memory_atomic_wait32((int *)&worker.mt_active_helpers, active, 1000000LL /* 1 ms */);
+    }
+#endif
+}
+static void helpers_resume(void) {
+#ifdef __wasm_atomics__
+    if (!--worker.mt_pauses) atomic_store_explicit(&worker.mt_pause_req, 0, memory_order_release);
+#endif
+}
+
+// `held`: the guest stands still from now to the call with 0, and the embedder's GPU has done all it was
+// asked: what the embedder keeps of it (vmia.mjs, snapshotAsync) and a snapshot taken meanwhile fit.
+WASM_EXPORT("vmia_snapshot_hold") void vmia_snapshot_hold(int32_t held) {
+    if (!held) {
+        helpers_resume();
+        return;
+    }
+    helpers_pause();
+    if (worker.gpu_home) host_gpu_home_settle(worker.gpu_home);
+}
+
 // The reason the last vmia_snapshot_take returned NULL, NUL-terminated in `out` (at most
 // `capacity` bytes): its length, 0 when it was taken.
 WASM_EXPORT("vmia_snapshot_error") uint32_t vmia_snapshot_error(char *out, uint32_t capacity) {
@@ -6273,16 +6345,7 @@ WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
     if (!worker.started || worker.finished || !worker.first)
         return snapshot_refused("the guest is not running");
 
-#ifdef __wasm_atomics__
-    // Quiesce all M:N helper workers before inspecting process memory/tasks so no thread mutates
-    // guest VMAs, fd tables, or task lists concurrently with kernel_snapshot_session_save().
-    atomic_store_explicit(&worker.mt_pause_req, 1, memory_order_release);
-    for (int spin = 0; spin < 2000; ++spin) {
-        int active = atomic_load_explicit(&worker.mt_active_helpers, memory_order_acquire);
-        if (active <= 0) break;
-        __builtin_wasm_memory_atomic_wait32((int *)&worker.mt_active_helpers, active, 1000000LL /* 1 ms */);
-    }
-#endif
+    helpers_pause();
 
     WasmSessionSaveCtx ctx = {0};
     uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
@@ -6294,18 +6357,14 @@ WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
     for (KernelProcess *kp = worker.inprocess.set.first; kp; kp = kp->set_next) {
         if (kp == &worker.first->process || !kp->tasks) continue;
         if (proc_count >= SNAPSHOT_SESSION_LIMIT) {
-#ifdef __wasm_atomics__
-            atomic_store_explicit(&worker.mt_pause_req, 0, memory_order_release);
-#endif
+            helpers_resume();
             return snapshot_refused("the instance has more than %u processes", (unsigned)SNAPSHOT_SESSION_LIMIT);
         }
         ctx.procs[proc_count] = process_of(kp);
         pids[proc_count++] = (uint32_t)kp->pid;
     }
     if (!proc_count) {
-#ifdef __wasm_atomics__
-        atomic_store_explicit(&worker.mt_pause_req, 0, memory_order_release);
-#endif
+        helpers_resume();
         return snapshot_refused("the guest has no live process");
     }
 
@@ -6317,9 +6376,7 @@ WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
     };
     int err = kernel_snapshot_session_save(snapshot_collect, &out_buf, pids, proc_count, &ops, &ctx,
                                            err_msg, sizeof(err_msg));
-#ifdef __wasm_atomics__
-    atomic_store_explicit(&worker.mt_pause_req, 0, memory_order_release);
-#endif
+    helpers_resume();
     if (err || !out_buf.data) {
         free(out_buf.data);
         if (err_msg[0]) return snapshot_refused("%s", err_msg);
@@ -6362,14 +6419,7 @@ static int wasm_snapshot_run_stream(int (*emit)(void *, const void *, size_t)) {
         snapshot_refused("the guest is not running");
         return -LINUX_EINVAL;
     }
-#ifdef __wasm_atomics__
-    atomic_store_explicit(&worker.mt_pause_req, 1, memory_order_release);
-    for (int spin = 0; spin < 2000; ++spin) {
-        int active = atomic_load_explicit(&worker.mt_active_helpers, memory_order_acquire);
-        if (active <= 0) break;
-        __builtin_wasm_memory_atomic_wait32((int *)&worker.mt_active_helpers, active, 1000000LL /* 1 ms */);
-    }
-#endif
+    helpers_pause();
     WasmSessionSaveCtx ctx = {0};
     uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
     unsigned proc_count = 0;
@@ -6380,9 +6430,7 @@ static int wasm_snapshot_run_stream(int (*emit)(void *, const void *, size_t)) {
     for (KernelProcess *kp = worker.inprocess.set.first; kp; kp = kp->set_next) {
         if (kp == &worker.first->process || !kp->tasks) continue;
         if (proc_count >= SNAPSHOT_SESSION_LIMIT) {
-#ifdef __wasm_atomics__
-            atomic_store_explicit(&worker.mt_pause_req, 0, memory_order_release);
-#endif
+            helpers_resume();
             snapshot_refused("the instance has more than %u processes", (unsigned)SNAPSHOT_SESSION_LIMIT);
             return -LINUX_ENOSPC;
         }
@@ -6390,9 +6438,7 @@ static int wasm_snapshot_run_stream(int (*emit)(void *, const void *, size_t)) {
         pids[proc_count++] = (uint32_t)kp->pid;
     }
     if (!proc_count) {
-#ifdef __wasm_atomics__
-        atomic_store_explicit(&worker.mt_pause_req, 0, memory_order_release);
-#endif
+        helpers_resume();
         snapshot_refused("the guest has no live process");
         return -LINUX_ESRCH;
     }
@@ -6411,9 +6457,7 @@ static int wasm_snapshot_run_stream(int (*emit)(void *, const void *, size_t)) {
                                            err_msg, sizeof(err_msg));
         wasm_snapshot_drop_import(UINT32_MAX);
     }
-#ifdef __wasm_atomics__
-    atomic_store_explicit(&worker.mt_pause_req, 0, memory_order_release);
-#endif
+    helpers_resume();
     if (err) {
         if (err_msg[0]) snapshot_refused("%s", err_msg);
         else snapshot_refused("the snapshot failed (Linux errno %d)", -err);
@@ -7289,8 +7333,8 @@ int64_t instance_step(int64_t budget_ns, int *status) {
         if (atomic_load_explicit(&aot.mt_want_loads, memory_order_acquire)) aot_drain_wanted_loads();
         mt_jit_sync_jumps();
         mt_jit_drain_requests();
-#ifdef __wasm_atomics__
         if (worker.gpu_home) host_gpu_home_settle(worker.gpu_home);
+#ifdef __wasm_atomics__
         if (wasm_net_has_relayed()) wasm_net_settle();
 #endif
         int64_t deadline = -1;

@@ -36,6 +36,9 @@ typedef struct {
     // Fills such a layer of a GL_DEPTH32F_STENCIL8 texture, for a GLES that takes no bytes of it: a float and
     // 32 bits with the stencil in the low 8, for each texel. NULL: glTexSubImage* does.
     int (*write_depth)(void *ctx, uint32_t texture, uint32_t level, uint32_t layer, const void *bytes, uint64_t size);
+    // How many fences (glFenceSync) are done so far, of all contexts: while it is the same, asking for
+    // each, which takes a change of context, finds nothing new. NULL: they are asked for every time.
+    uint32_t (*fences_done)(void *ctx);
 } HostGlContexts;
 
 // Starts virglrenderer on `gl`, which must stay valid until host_gpu_virgl_stop. Returns the GPU,

@@ -58,9 +58,8 @@ core 用 `host_memory_create` 建、映射在 worker 里的那一块；guest 的
 `host_memory_fetch`（guest 写过的要先回到 worker 的视图），传输后 `host_memory_publish`，和合成器读
 `wl_shm` 缓冲同一套一致性（`40-display.md`）。
 
-`VIRTGPU_WAIT` 比较资源最后一次提交的 fence 和 `retired()`。WebGL 的调用是同步的，问的时候已经都完成了；
-真异步的后端（Metal、D3D）以后要给"fence 完成"一个唤醒点，等待改成在它上面停下（park），现在是让出锁
-再问。
+`VIRTGPU_WAIT` 比较资源最后一次提交的 fence 和 `retired()`，没到就在设备的 `fence_waiters` 上停下（park，
+不占锁）；后端做完一个 fence 就调用 `kernel_gpu_fence_signal` 叫醒它们（第 3.2 节）。
 
 后端：
 
@@ -81,23 +80,62 @@ WebGL2 的上下文属于建它的那个 Web Worker，而 guest 的线程跑在�
 命令放进队列就返回，设备在另一头按顺序做。`host/common/gpu_home.h` 就是这个队列，夹在 core 的设备和后端之间，
 两边都不知道它：
 
-- **没有回答的要求**（提交、建和放掉资源、建和拆上下文、挂上和摘下资源）在别的 worker 上只排队，连同命令的
-  字节；0 号 worker 在两个时间片之间按顺序做完。提交会叫醒它，并让它正在跑的时间片提前结束。
+- **没有回答的要求**（提交、建和放掉资源、建和拆上下文、挂上和摘下资源）只排队，连同命令的字节；0 号 worker 在两个
+  时间片之间按顺序做完。提交会叫醒它，并让它正在跑的时间片提前结束。guest 的线程本来就在 0 号 worker 上时也一样：
+  它在系统调用里，拿着内核的锁，而 WebGL 的任何一条命令都可能因为命令缓冲满了停下几十毫秒。单 worker 的
+  `vmia.wasm` 走同一条路。
 - **有回答的**（`kernel_gpu_ioctl_answers`：能力、blob、传输）仍由那个线程到 0 号 worker 上去问，排在前面的先做完。
-- **fence**：做完一次提交就公布 `retired`，并叫醒停在 `VIRTGPU_WAIT` 里的线程（`kernel_gpu_fence_signal`）。
+- **fence**：渲染器说完成了才公布 `retired`（第 3.2 节），并叫醒停在 `VIRTGPU_WAIT` 里的线程（`kernel_gpu_fence_signal`）。
 - **内存**：放掉一个资源时，排在前面的提交还要读它的后备内存，所以 core 把内存交给 `after`，等渲染器放掉以后
   才释放。资源号可以马上重用，因为顺序不变。
 - **上限**：等着的提交到 64 个或 8 MB（`host_gpu_home_full`），再提交的线程自己到 0 号 worker 上去做，跑得快的
   程序就这样被拖住。
-- **看画面之前先做完**：窗口上屏（`win_present_gpu`）和快照保存 GPU 状态之前都先 `host_gpu_home_settle`。
+- **窗口上屏**（`win_present_gpu`）也排在队里（`host_gpu_home_after`）：显示的是前面的提交做完之后的样子。快照保存
+  GPU 状态之前先 `host_gpu_home_settle`。
+- **程序自己的像素**（`wl_shm`、X11）立刻上屏，因为程序随后就会改写；排着的 GPU 画面先显示完，同一个窗口的先后不会颠倒。
+- **页面存的 GL 状态**：`gl.mjs` 的 `prepareSnapshot` 是异步的，和随后的快照之间不能再有命令。`vmia_snapshot_hold` 让
+  别的 worker 停在两个时间片之间，并把排着的做完，到快照存好才放开。
 - **快照**：GLES 转发的状态由宿主存（显示的设备节）；virgl 的状态整个设备一起存（[63-gpu-snapshot.md](63-gpu-snapshot.md)）；
   Vulkan 上下文还存不了，快照说明原因地拒绝。
 
-与单 worker 的一处不同：排队的提交失败时 ioctl 已经返回 0，和 Linux 一样；它的 fence 照样完成，没有人会一直等。
+排队的提交失败时 ioctl 已经返回 0，和 Linux 一样；它的 fence 照样完成，没有人会一直等。
 
 数字见 [39-aot.md](39-aot.md) 第 10.21 节。`tests/core/test_gpu_home.c`（检查 B）：顺序、字节、fence、失败、上限，和一个
 提交、等待、放掉两万个资源的线程与 0 号线程并行（ThreadSanitizer 下也过）。没做：资源的内容仍可能被别的
 worker 上的 guest 在提交做完之前改写，这和真的设备一样，要由 guest 等 fence。
+
+### 3.2 fence 要等显卡真的画完（浏览器，已做）
+
+WebGL 的命令只是写进队列，由浏览器的 GPU 进程去做。`gl.mjs` 原来把 `glFenceSync` 当成立刻完成，于是没有人等
+显卡：Mesa 每次交换缓冲都等上一帧的 fence，合成器也按它放行，等的却是一个已经"完成"的 fence。GPU 慢的机器上
+活越积越多，最后全由下一个必须等答复的调用来等。那时是 virglrenderer 每 16384 条命令问一次的 `glGetError`：0 号
+worker 每秒停 0.35–0.52 秒，手里还拿着设备的锁，别的 worker 随后停在锁上，声音断，画面也停。
+
+- **真的 fence**：`gl.mjs` 的 `Fences`。`glFenceSync` 是 WebGL 的 `fenceSync`；`glClientWaitSync` 只看，不等
+  （WebGL 的 fence 在页面回到事件循环之后才会变成完成，原地等是等不到的）。有没完成的 fence 时，一个定时器去看，
+  完成了就走 WebGPU 已有的唤醒点（`vmia_gpu_wake`）。按做的顺序看，第一个没完成就不再往后看。上下文丢失时
+  当作完成：不会再有结果了，没有人应当一直等。
+- **不再问 `glGetError`**：它只为写一条 vmia 并不显示的警告（`vmia/units/vrend_decode.c`），浏览器的控制台有
+  同样的错误。
+- **两个后端共用一排 fence**：设备的 fence 只有一排，GLES 转发和 Vulkan 转发后面还有 virglrenderer，各做各的
+  上下文。`core/host_gpu.h` 的 `HostGpuFences`：一个后端还有没做完的，它做完的那个 fence 之上都不算数。原来取两边的较大
+  值，会把还没画完的当成完成；同步的后端看不出来。
+- **少换上下文**：virglrenderer 问 fence 要先换到自己的上下文，换一次要重发几十项状态。`HostGlContexts.fences_done`
+  说完成了几个 fence，没变就不问。
+- 读回（`glReadPixels`、`TRANSFER_FROM_HOST`）仍然要等 GPU 做完前面的，但现在前面最多只有程序自己允许的那几帧。
+
+一个 32 位的 Windows 游戏（Wine，Direct3D 8），4 核 Xeon 2.1 GHz、没有 GPU（SwiftShader）的机器上，画面开着，
+恢复后 30 到 160 秒：
+
+| | 原来 | 现在 |
+| --- | --- | --- |
+| 声音断开（各一次运行） | 13 次，其中 10 次 0.44–0.55 秒 | 3 次，在前后两秒里：实例里另一个进程的几个线程占满了 CPU |
+| 别的 worker 等内核锁超过 15 ms（12 秒内） | 只换掉假 fence 时 14 次，最长 52 ms | 0 次 |
+| 帧/秒（10 秒一次；原来 10 次，现在 5 次） | 12.4–16.3 | 14.6–16.6 |
+| 帧/秒，不让 WebGL 画（两轮交替，各 6 次 8 秒） | 46.1–49.2 | 48.2–53.6 |
+
+检查：`tests/web/gl_fences.mjs`（H，Chromium：没画完不算完成、问一次不等、完成时叫醒、放掉的不挡后面的、上下文丢失）
+和 `tests/core/test_host_gles.c`（B，两个后端的顺序）。
 
 ## 4. `mmap` 的偏移
 
@@ -135,12 +173,12 @@ WebGL2 的三个缺口怎么补（都在宿主的 GL 层，virglrenderer 不改�
 | core 的 virtio-gpu 设备 | 做了：`core/gpu/virtgpu.c`；`/dev/dri/renderD128` 和 `/sys` 的拓扑在实例有 GPU（`Instance.gpu`）时出现；ioctl 在 `core/fd/sys_file.c` 分发。`tests/core/test_virtgpu.c` 用记录调用的假后端测了上表每个 ioctl、`mmap` 的偏移、句柄和 PRIME 的生命周期（ASan 下也过）。fork：Linux 的 GEM 句柄属于打开文件描述，fork 后父子共用；只有 M:1 的宿主有 GPU，那里父子本来就共用描述（`tests/core/test_scope.c` 的豁免） |
 | wasm 后端（virglrenderer + WebGL2） | 做了（1.3.0，`third_party/virglrenderer/UPSTREAM.txt`），页面要用 WebGL2（`?gpu=webgl2`；WebGPU 上没有）。在 Chromium 里看过：`tests/web/gl_triangle.c` 的 7 个像素对；32 位的 Windows 游戏（Direct3D 8 → Wine 的 wined3d → winewayland → Alpine 的 Mesa virgl）颜色、方向对。检查里还没有它：测试用的根目录没有 Mesa（约 300 MB） |
 | GLSL ES 的版本 | WebGL2 只收 3.00。TGSI 译出来的本来就是；virglrenderer 的 blitter 固定写 3.10，由我们的编译单元（`vmia/units/vrend_blitter.c`）换成 3.00，着色器的正文不变 |
-| WebGL 的状态 | 做了：`embed/web/gl_state.mjs`。`getParameter`、`isEnabled`、`getError` 这类查询在 Chromium 里要等 GPU 进程答复，每次约 0.1 ms；切换 virglrenderer 的上下文要保存几十项状态，一帧切换许多次，等待占了页面 16–21% 的时间。状态只由我们的命令改变，所以在本进程记一份：查询读它，命令改它。记什么、怎么算出来，以真上下文为准：`tests/web/gl_state.mjs`（检查 H）在 Chromium 里对两边随机发命令，每几条比较全部项目。virglrenderer 每条命令后的 `glGetError` 只为写日志，每 16384 条问一次（`vmia/units/vrend_decode.c`），错误仍会报出，只是晚一点 |
+| WebGL 的状态 | 做了：`embed/web/gl_state.mjs`。`getParameter`、`isEnabled`、`getError` 这类查询在 Chromium 里要等 GPU 进程答复，每次约 0.1 ms；切换 virglrenderer 的上下文要保存几十项状态，一帧切换许多次，等待占了页面 16–21% 的时间。状态只由我们的命令改变，所以在本进程记一份：查询读它，命令改它。记什么、怎么算出来，以真上下文为准：`tests/web/gl_state.mjs`（检查 H）在 Chromium 里对两边随机发命令，每几条比较全部项目。virglrenderer 每条命令后的 `glGetError` 只为写一条不显示的警告，不问（第 3.2 节） |
 | WebGL 上下文的切换 | `embed/web/gl.mjs` 的 `#restore` 只发两个上下文状态里不同的项；线宽是按宽度记一次查询结果（设过的值 WebGL 会收窄，得问它），不再每次切换都问 |
 | 一直映射着的缓冲（`GL_ARB_buffer_storage`） | 做了（浏览器）。WebGL2 没有能映射的缓冲，所以宿主可映射的 blob（`VIRTGPU_BLOB_MEM_HOST3D`，`HostGpu.blob_create`）的字节就在模块的内存里，guest `mmap` 到的是同一处；`embed/web/gl_buffers.mjs` 在用到这个缓冲的命令之前，把写过的范围送进 WebGL 的缓冲。没有它时 wined3d 对每次 `Map` 都复制整个缓冲（512 KB）。`tests/web/gl_buffers.mjs`（检查 H）把它画的和手工填的缓冲画的逐像素比；ioctl 的规矩在 `tests/core/test_virtgpu.c`。代价：这些字节存两份。没做：带着这种 blob 拍快照后恢复它的内容（GPU 描述恢复后是已拔出的设备，同其他资源） |
 | 浏览器自己的合成 | 页面的画布由浏览器合成。Chromium 没有 GPU 合成时（`chrome://gpu` 的 `gpu_compositing: disabled_software`），每次上屏都要同步读回整个画布，登录画面从 24 帧/秒掉到 11.5。无 GPU 的机器上让 SwiftShader 也做合成：`--use-angle=vulkan --use-vulkan=swiftshader --enable-features=Vulkan --enable-unsafe-swiftshader --ignore-gpu-blocklist`。一帧里仍有约 5 次整屏复制（wine 的交换、画到 OffscreenCanvas、进屏幕的上下文、画屏幕、浏览器合成）；guest 的 GL 和页面的屏幕共用一个 WebGL2 上下文可以省两次，未做 |
 | fence | 设备是 0.0 版，没有 fence 描述符；Mesa 于是在提交之后建一个 8 字节的缓冲当 fence，等它不忙。它的 `array_size` 是 0：`RESOURCE_CREATE` 的尺寸合不合理由渲染器说，和 Linux 一样，core 不检查。core 原来拒绝 0，每个 fence 都没建成；Mesa 多数地方容忍，贴图上传超过 64 MB 的限流不容忍，解引用空指针，Wine 从那次 GL 调用里退出，Mesa 的 `TexMutex` 永远锁着，画面停住（`tests/core/test_virtgpu.c` 的 `test_fence_buffer`） |
-| 渲染器拒绝的命令 | 与 Linux 不同：Linux 的 `EXECBUFFER` 只报提交的错，执行的错留在宿主；这里渲染器的错误是 ioctl 的返回值（`guest/gles`、`guest/vulkan` 用它报错） |
+| 渲染器拒绝的命令 | 有队列的宿主（WebAssembly）和 Linux 一样：`EXECBUFFER` 只报提交的错，执行的错留在宿主。没有队列的后端仍把渲染器的错误当 ioctl 的返回值（`guest/gles`、`guest/vulkan` 用它报错） |
 | GLES API 转发 | 设计和路线：`42-gles.md` |
 | 合成器收 dmabuf（`zwp_linux_dmabuf_v1`），GPU 资源直接上屏 | 做了（浏览器）：`display/wayland.c` 按 DRM 的 fourcc 收缓冲，`win_present_gpu` 把资源的纹理交给页面画，不经过 guest 内存 |
 | 多进程宿主（Linux、macOS、Windows 的 worker）上 virtio-gpu 设备的归属：命令要到实例里唯一拿着 GPU 的那一方 | 未做；M:1 的 wasm 没有这个问题 |

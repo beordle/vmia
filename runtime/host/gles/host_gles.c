@@ -71,7 +71,7 @@ struct HostGles {
     size_t context_count, context_cap;
     GlesResource *resources;
     size_t resource_count, resource_cap;
-    uint64_t retired_fence;
+    HostGpuFences fences;
 };
 
 static GlesContext *find_context(HostGles *g, uint32_t id) {
@@ -891,7 +891,9 @@ static int gpu_submit(void *ctx, uint32_t context, const void *commands, uint32_
     if (!c) return -LINUX_EINVAL;
     if (!c->is_gles) {
         if (!g->has_fallback) return -LINUX_ENOTSUP;
-        return g->fallback.submit(g->fallback.ctx, context, commands, size, fence);
+        int error = g->fallback.submit(g->fallback.ctx, context, commands, size, fence);
+        if (!error) g->fences.other = fence;
+        return error;
     }
     if (c->gl_handle && g->api.make_current && g->api.make_current(g->api.ctx, c->gl_handle) != 0)
         return -LINUX_EIO;
@@ -909,19 +911,15 @@ static int gpu_submit(void *ctx, uint32_t context, const void *commands, uint32_
         if (err) return err;
         pos += cmd_len;
     }
-    if (fence > g->retired_fence) g->retired_fence = fence;
+    g->fences.own = fence;
     return 0;
 }
 
 static uint64_t gpu_retired(void *ctx) {
     HostGles *g = ctx;
-    uint64_t r = g->retired_fence;
-    if (r > 0 && g->api.async_pending && g->api.async_pending(g->api.ctx)) --r;
-    if (g->has_fallback) {
-        uint64_t fr = g->fallback.retired(g->fallback.ctx);
-        if (fr > r) r = fr;
-    }
-    return r;
+    uint64_t own = g->fences.own;
+    if (own > 0 && g->api.async_pending && g->api.async_pending(g->api.ctx)) --own;
+    return host_gpu_fences_retired(&g->fences, own, g->has_fallback ? g->fallback.retired(g->fallback.ctx) : 0);
 }
 
 // The images of the fallback's resources. What the forwarded commands name is their backing alone.

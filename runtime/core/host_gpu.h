@@ -123,4 +123,23 @@ typedef struct HostGpu {
     int (*context_failed)(void *ctx, uint32_t context);
 } HostGpu;
 
+// The device's fences where two backends share them, each with the submissions of its own contexts: a
+// backend that forwards commands of one kind (GLES, Vulkan) in front of one that draws the others
+// (virglrenderer). The device has one row of fences and asks for the highest below which all is done
+// (HostGpu.retired); a backend knows its own alone.
+typedef struct {
+    uint64_t own, other; // the last fence each was given
+    uint64_t retired;    // as last answered: it never goes back
+} HostGpuFences;
+
+// What is done of both, of what is done of each. While one has something to do, nothing above what it
+// has done counts: its next fence may be anywhere above.
+static inline uint64_t host_gpu_fences_retired(HostGpuFences *fences, uint64_t own_done, uint64_t other_done) {
+    uint64_t done = fences->own > fences->other ? fences->own : fences->other;
+    if (own_done < fences->own && own_done < done) done = own_done;
+    if (other_done < fences->other && other_done < done) done = other_done;
+    if (done > fences->retired) fences->retired = done;
+    return fences->retired;
+}
+
 #endif

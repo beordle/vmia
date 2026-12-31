@@ -95,13 +95,13 @@ fork：子进程不继承父进程的声音（宿主的连接、线程、锁是�
 | `vmia.wasm`、`vmia-mt.wasm`，Node，同一个 Wine 程序（手动） | 两条流各 1 秒，0 次断开，提前量没有增长 |
 | `vmia.wasm`，Node，`sound.c` 与快照（检查 V） | 通过 |
 | 页面，无头 Chromium，隔离与不隔离（检查 H） | 在扬声器前录：长度、音高正确，没有断开 |
+| 页面里的 32 位 Windows 游戏（Wine，`vmia-mt.wasm`，无头 Chromium，手动） | 恢复后 30 到 160 秒：断过 3 次，在实例里另一个进程占满 CPU 的前后两秒里，其余时候缓冲不低于 14 ms。之前每隔十几秒断半秒，原因在 GPU（`41-gpu.md` 第 3.2 节） |
 
 没有跑过：
 
 - 真声卡上的 Linux 播放（`audio_alsa.c` 只编译，开发机没有声卡），以及原生 `snd-dummy` 上的 `sound.c`；
 - macOS、iOS、Windows 上的播放：只编译；
-- Firefox、Safari、手机；浏览器页面里的 Wine（只在 Node 里跑过同一个模块）；
-- 网页里的游戏：它在 WebAssembly 上能否跟上实时没有测过，也没有理由认为能。
+- Firefox、Safari、手机；
 
 没有做：ALSA 录音设备（`/dev/dsp` 仍可录）、status/control 页的 mmap（给 `ENXIO`，alsa-lib 改用 `SYNC_PTR`）、
 混音器控件、暂停、MIDI 与 sequencer（`/dev/snd/seq`）、`/dev/dsp` 的快照、Linux AArch64 worker 的 `--audio`。

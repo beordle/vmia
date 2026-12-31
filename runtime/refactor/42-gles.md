@@ -190,7 +190,8 @@ Khronos 的 `gl.xml` 里有每个函数的签名和部分 `len` 属性。它没�
 - `host/gles/`：解码器、guest 名字表、回复 blob 的写入；只调用一张 GL 函数表，不知道宿主是谁。
 - wasm：GL 函数表就是 `host/wasm/gl.c` 的导入，落到 `gl.mjs`。`gl.mjs` 的虚拟上下文、名字表、扩展映射原样
   复用；它现在给 virglrenderer 报 "OpenGL ES 3.0"，转发路线也一样。
-- 一批命令在一次 `submit` 里解完，JS 调用是同步的，`retired()` 立刻等于最新 fence。
+- 一批命令在一次 `submit` 里解完，读回的结果已经在回复 blob 里，所以它自己的 fence 立刻完成；后面还有 virglrenderer
+  时，`retired()` 不越过它没画完的 fence（`core/host_gpu.h` 的 `HostGpuFences`，[41-gpu.md](41-gpu.md) 第 3.2 节）。
 - 原生宿主以后接 ANGLE（macOS：Metal；Windows：D3D11）或宿主 EGL，同一个解码器。
 
 ### 4.8 virgl 那条路的去留
