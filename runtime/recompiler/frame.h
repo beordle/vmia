@@ -57,6 +57,11 @@ typedef struct RcCell {
     // through such an address is what `keeps` already rests on (stack.h), and nobody passes one as
     // an argument; the code that runs does not rely on either here, the reading form does.
     uint8_t kept;
+    // A local of 8 bytes that is all a variable is, but for one thing: it lies where a callee the
+    // program has takes a word of the stack. The reading form, which writes that word at the call
+    // as an argument, holds it in a variable too; that the callee does not write its argument for
+    // the caller to load is what it rests on there. The code that runs does not.
+    uint8_t argument;
     // Nothing but where calls the function makes leave their return address: every store to it is
     // of a constant at the place the stack pointer has when a call leaves, and it is never loaded.
     uint8_t link;

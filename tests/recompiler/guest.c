@@ -261,6 +261,26 @@ NI u32 several(u32 n, ...) {
     return h;
 }
 
+// A result in two registers (16 bytes by value), the second of them read through a meeting of
+// paths in the caller; and a register of which a function writes one byte and reads that byte only
+// (the flag of both(), a `setcc`).
+typedef struct Pair {
+    u64 first, second;
+} Pair;
+NI Pair pair(u64 a, u64 b) {
+    Pair p = {a * 3 + b, 0};
+    if (a & 1) p.second = b ^ (a << 7);
+    return p;
+}
+NI void both(u8 *flag, u64 a, u64 b) { *flag = a < b; }
+NI u32 halves(u32 k, u32 s) {
+    Pair p = {k, s};
+    u8 flag;
+    if (k % 3) p = pair(k, s);
+    both(&flag, p.first, p.second);
+    return (u32)(p.first ^ (p.second >> 5)) + flag;
+}
+
 // A system call that writes where the function's own frame is: the system's name (uname).
 NI u32 named(u32 k) {
     char name[390];
@@ -275,6 +295,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         s = k < ROUNDS / 2 ? round_(buf, 65536, s) : round_(small, 2100 + k % 8 * 9, s);
         if (named(k) != k + 'L' * 3u + 'x') s++;
         s += several(1, k) + several(3, s, k, s >> 3) + several(6, k, s, k + 1, s + 1, k + 2, s + 2);
+        s ^= halves(k, s);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);

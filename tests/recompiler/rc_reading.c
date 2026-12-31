@@ -3,6 +3,7 @@
 
 #include "recompiler/reading.h"
 
+#include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,7 +13,7 @@ static RcEnv no_env;
 static uint64_t sp_entered, poison;
 static uint32_t sp_at;
 static int poisoned;
-static char first[96]; // the first thing read that nobody keeps
+static char first[160]; // the first thing read that nobody keeps
 static char vectors[64]; // a vector register read as a called function was entered with it: where, in words
 static void (*needed)(const char *what);
 static const RcReadingRun *functions;
@@ -42,11 +43,15 @@ static _Alignas(16) unsigned char stacks[DEPTHS][STACK_BYTES];
 static unsigned char fresh[DEPTHS + 2];
 static size_t placed; // how far below their usual place the stacks of called functions are
 void rc_reading_place(size_t lower) { placed = lower & ~(size_t)15; }
+static void *running[DEPTHS + 2]; // at each depth, the function running there
 static void *last; // the function entered last
 void *rc_reading_last(void) { return last; }
+// What a function gave beside its result, by the register's name, since the last function was entered.
+static struct { const char *name; uint64_t value; } gave[24];
 void __cyg_profile_func_enter(void *fn, void *site) {
+    gave[0].name = NULL;
     (void)site, last = fn;
-    if (++depth <= DEPTHS) fresh[depth] = 1;
+    if (++depth <= DEPTHS) fresh[depth] = 1, running[depth] = fn;
 }
 void __cyg_profile_func_exit(void *fn, void *site) { (void)fn, (void)site, depth--; }
 
@@ -74,7 +79,11 @@ const char *rc_reading_first(void) {
     return all;
 }
 static void nobodys(const char *what, const char *name, uint64_t n) {
-    if (!poisoned) name ? snprintf(first, sizeof first, "%s %s, %d deep", what, name, depth) : snprintf(first, sizeof first, "%s %#llx, %d deep", what, (unsigned long long)n, depth);
+    Dl_info in;
+    const char *by = depth >= 1 && depth <= DEPTHS && dladdr(running[depth], &in) && in.dli_sname ? in.dli_sname : "?";
+    if (!poisoned)
+        name ? snprintf(first, sizeof first, "%s %s, %d deep in %s", what, name, depth, by)
+             : snprintf(first, sizeof first, "%s %#llx, %d deep in %s", what, (unsigned long long)n, depth, by);
     poisoned = 1;
 }
 void rc_reading_stacks(uint64_t *from, uint64_t *to) {
@@ -117,6 +126,17 @@ uint64_t rc_left_u64(const char *name) {
     if (!strcmp(name, "rsp")) needed("where a call left the stack pointer");
     nobodys("as a call left it,", name, 0);
     return poison;
+}
+void rc_give_u64(const char *name, uint64_t value) {
+    size_t k = 0;
+    while (k < sizeof gave / sizeof *gave - 2 && gave[k].name && strcmp(gave[k].name, name)) k++;
+    if (!gave[k].name) gave[k + 1].name = NULL;
+    gave[k].name = name, gave[k].value = value;
+}
+uint64_t rc_given_u64(const char *name) {
+    for (size_t k = 0; k < sizeof gave / sizeof *gave && gave[k].name; ++k)
+        if (!strcmp(gave[k].name, name)) return gave[k].value;
+    return rc_left_u64(name); // nobody gave it
 }
 IrV128 rc_left_v128(const char *name) { return nobodys("as a call left it,", name, 0), (IrV128){poison, poison}; }
 

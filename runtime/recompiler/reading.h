@@ -48,6 +48,13 @@ uint64_t rc_left_u64(const char *name);
 IrV128 rc_left_v128(const char *name);
 #define rc_left(name) rc_left_u64(#name)
 #define rc_left_vector(name) rc_left_v128(#name)
+// What a function gives its caller beside its result, in a register: said by the function before
+// it returns (or by the one it left through, with a jump in place of a return), and read by the
+// caller right after the call. What was said before the called function was entered is not given.
+void rc_give_u64(const char *name, uint64_t value);
+uint64_t rc_given_u64(const char *name);
+#define rc_give(name, value) rc_give_u64(#name, value)
+#define rc_given(name) rc_given_u64(#name)
 
 // Leaving for code that is not a function of the program, by address: a call, and a jump (which
 // does not come back; its value is for `return`).

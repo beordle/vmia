@@ -1050,10 +1050,16 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
         // A function it called read a register as it was entered with it: again with another
         // value there, and what then differs, or fails, depends on what is not there.
         unsigned char *mine = malloc(total), result2[16] = {0};
+        char wrong1[sizeof sys_wrong];
         if (!mine) die("out of memory", total);
+        snprintf(wrong1, sizeof wrong1, "%s", broke == 3 ? sys_wrong : "");
         copy_out(mine, rg, n);
         copy_in(before, rg, n);
         int broke2 = read_run(r, &cpu0, ~RC_POISON, 0, result2), depends = broke || broke2 || memcmp(result, result2, r->bytes) != 0;
+        // Asking for the same wrong system call with either value is no dependence on the value:
+        // it is what the reading form does, and is held against it below.
+        int same_failure = broke == 3 && broke2 == 3 && !strcmp(wrong1, sys_wrong);
+        if (same_failure) depends = 0;
         const char *in = broke == 3 || broke2 == 3 ? "the system calls it makes"
                          : broke ? "whether it runs at all: with the one value it fails in the host"
                          : broke2 == 2 ? read_needs
@@ -1066,13 +1072,15 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
                 if (!(rg[i].at + o >= STACK && rg[i].at + o < dead) && q[o] != *(const unsigned char *)(uintptr_t)(rg[i].at + o)) depends = 1, stored = rg[i].at + o;
         free(mine);
         n_read_twice++;
+        if (same_failure) depends = 0;
         if (depends) broke = 2, read_needs = "a register nobody keeps: as a called function was entered with it, or as a call left it";
         Dl_info where = {0}, at = {0};
         const char *last_name = dladdr(rc_reading_last(), &where) && where.dli_sname ? where.dli_sname : "?";
         const char *failed_in = (broke || broke2 == 1) && dladdr(trial_pc, &at) && at.dli_sname ? at.dli_sname : "";
         if (depends && !read_gave_up[ri])
-            fprintf(stderr, "rc_guest: the reading form of %#" PRIx64 " depends on what nobody keeps (%s; last in %s; failed in %s; stored at %#" PRIx64 "): %s\n", r->entry, in, last_name,
-                    failed_in, stored, rc_reading_first());
+            fprintf(stderr, "rc_guest: the reading form of %#" PRIx64 " depends on what nobody keeps (%s%s%s%s%s; last in %s; failed in %s; stored at %#" PRIx64 "): %s\n", r->entry, in,
+                    broke == 3 ? ": with the one value, " : "", wrong1, broke2 == 3 ? ": with the other, " : "", broke2 == 3 ? sys_wrong : "", last_name, failed_in, stored,
+                    rc_reading_first());
     }
     const char *what = NULL;
     uint64_t where = 0, had = 0, wanted = 0; // the 8 bytes around the first difference

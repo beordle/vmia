@@ -95,6 +95,13 @@ typedef struct Ctx {
     // The reading form: by value, what is not written because nobody reads it; by slot, whether the
     // variable is read before the function assigns it.
     const uint8_t *unread, *entry_read;
+    // The reading form: of each value of the function, the bits somebody wants (rc_stack_wants), or NULL.
+    uint64_t *want;
+    // The reading form: of each value of the function, whether somebody reads it: a needed GET
+    // reads it, a block that leaves the function ends with it there, or it is one of the writers
+    // that meet in a value somebody reads. Or NULL.
+    uint8_t *value_read;
+    const char *body_text; // the reading form, while its head is written: the text of the function's body, or NULL
     uint8_t *named; // the reading form: by slot, then by held cell: the text names the variable the function starts with (a register as entered, a saved copy)
     // The reading form: a register's variables (webs_build). web[] of a writer: 0 the one the register is
     // entered with, else the variable; of each variable its structure or UINT32_MAX, its number in the
@@ -871,6 +878,35 @@ static void narrowed(const Ctx *c, IrValue v, IrType ty) {
 
 // The value of operation v as an expression; `top`: it is all of a statement's right side or a
 // condition, and needs no brackets.
+// The operand (0 or 1) of the OR or XOR k of the block that gives the result no bit anybody
+// wants, or -1: an AND with a constant none of whose bits is wanted of the result. A write of part
+// of a register is such an operation (`sete al`: what rax held, without its low byte, and the new
+// byte); where only the part written is read after, what the register held is not read at all,
+// which is also what stack.h says of it (the same wants, bits.h). The reading form writes the
+// other operand alone.
+static int idle_operand(const Ctx *c, uint32_t k) {
+    const IrOp *op = &c->b->ops[k];
+    if (!c->want || (op->op != IR_OR && op->op != IR_XOR) || !is_int((IrType)op->ty)) return -1;
+    uint64_t wanted = c->want[c->values->ssa.base[c->bi] + k];
+    const IrValue operands[2] = {op->a, op->b};
+    for (int n = 0; n < 2; ++n) {
+        if (operands[n] == IR_NONE || operands[n] >= k || operands[1 - n] == IR_NONE) continue;
+        const IrOp *x = &c->b->ops[operands[n]];
+        if (x->op != IR_AND || x->a == IR_NONE || x->b == IR_NONE) continue;
+        const IrOp *m = ir_is_plain_const(&c->b->ops[x->b]) ? &c->b->ops[x->b] : ir_is_plain_const(&c->b->ops[x->a]) ? &c->b->ops[x->a] : NULL;
+        if (m && !(m->imm & wanted)) return n;
+    }
+    return -1;
+}
+
+// The operands of operation k that the reading form writes.
+static void operands_written(const Ctx *c, uint32_t k, IrValue operands[3]) {
+    const IrOp *op = &c->b->ops[k];
+    operands[0] = op->a, operands[1] = op->b, operands[2] = op->c;
+    int idle = idle_operand(c, k);
+    if (idle >= 0) operands[idle] = IR_NONE;
+}
+
 static void expression(const Ctx *c, IrValue v, int top) {
     const IrOp *op = &c->b->ops[v];
     FILE *out = c->out;
@@ -924,6 +960,12 @@ static void expression(const Ctx *c, IrValue v, int top) {
     case IR_LTU: sign = "<"; break;
     case IR_LEU: sign = "<="; break;
     default: break;
+    }
+    if (idle_operand(c, v) >= 0) { // the other operand alone
+        IrValue other = idle_operand(c, v) ? op->a : op->b;
+        if (ty == IR_I64) expression(c, other, top);
+        else narrowed(c, other, ty);
+        return;
     }
     switch ((IrOpcode)op->op) {
     case IR_ZEXT: narrowed(c, op->a, sty); return;
@@ -989,7 +1031,8 @@ static void fold(const Ctx *c, uint8_t *folded, uint32_t *uses, uint32_t *user, 
     memset(uses, 0, n * sizeof *uses);
     memset(user, 0, n * sizeof *user); // of an operation: the last statement one of its users is written in
     for (uint32_t k = 0; k < n; ++k) {
-        const IrValue operands[3] = {b->ops[k].a, b->ops[k].b, b->ops[k].c};
+        IrValue operands[3];
+        operands_written(c, k, operands);
         for (int i = 0; live[k] && i < 3; ++i)
             if (operands[i] != IR_NONE && operands[i] < k) uses[operands[i]]++;
     }
@@ -1002,7 +1045,8 @@ static void fold(const Ctx *c, uint8_t *folded, uint32_t *uses, uint32_t *user, 
         IrType ty = (IrType)op->ty;
         root[k] = k;
         if (k + 1 < n && live[k + 1]) { // the roots of everything after k are known
-            const IrValue operands[3] = {b->ops[k + 1].a, b->ops[k + 1].b, b->ops[k + 1].c};
+            IrValue operands[3];
+            operands_written(c, k + 1, operands);
             for (int i = 0; i < 3; ++i)
                 if (operands[i] != IR_NONE && operands[i] <= k && user[operands[i]] < root[k + 1]) user[operands[i]] = root[k + 1];
         }
@@ -1027,7 +1071,12 @@ static void fold(const Ctx *c, uint8_t *folded, uint32_t *uses, uint32_t *user, 
                 const IrOp *o = &b->ops[j];
                 if (!live[j]) continue;
                 if (o->op == IR_CALL || o->op == IR_CALL_IF || o->op == IR_LOAD_STATE || o->op == IR_STORE_STATE) moves = 0;
-                if (o->op == IR_PUT && slot_local(c, o) == slot) moves = 0;
+                // A write of the register stops the read, but where the text gives what is written
+                // another name than what was read (another variable of the register: Ctx.web).
+                if (o->op == IR_PUT && slot_local(c, o) == slot) {
+                    RcValue base = c->values->ssa.base[c->bi], was = c->values->ssa.reach[base + k];
+                    if (!(c->reading && c->web && was != RC_NO_VALUE && c->web[was] != c->web[base + j])) moves = 0;
+                }
             }
             if (!moves) continue;
         } else if (op->op == IR_LOAD && c->reading) {
@@ -1754,6 +1803,7 @@ static void reading_call_by_address(const Ctx *c, IrValue target, int never) {
 
 // A call of the program's function at `target`, or of code that is none: `x = f_...(a, b)`.
 static void reading_return(const Ctx *c);
+static int gives_all(const Ctx *c, const RcFuncStack *own, const RcFuncStack *its);
 // `never`: the call does not return, so nothing is read of what it left.
 static void reading_call(const Ctx *c, uint64_t target, int tail, int never) {
     FILE *out = c->out;
@@ -1768,7 +1818,7 @@ static void reading_call(const Ctx *c, uint64_t target, int tail, int never) {
     const Slot *into = r == UINT32_MAX ? NULL : slot_at(c, r);
     int typed = 0;
     // A jump there in place of a return: the function's result is the callee's when both have one.
-    int returns = tail && r != UINT32_MAX && result_of(c, c->own) != UINT32_MAX;
+    int returns = tail && r != UINT32_MAX && result_of(c, c->own) != UINT32_MAX && gives_all(c, c->own, fs);
     if (returns) {
         uint32_t own = result_layout(c->stack, c->types, c->records, c->fi), its = result_layout(c->stack, c->types, c->records, fi);
         fputs("return ", out);
@@ -1829,6 +1879,40 @@ static void reading_call(const Ctx *c, uint64_t target, int tail, int never) {
 // read afterwards and that is neither kept by it (the variable it was) nor its result `result`
 // (the call's own statement gives that). The stack pointer after a callee that returns with it
 // moved by a known distance is that; anything else is what the callee left there, `rc_left`.
+// Ctx.value_read, or NULL without memory.
+static uint8_t *values_read(const Ctx *c) {
+    const RcSsa *ssa = &c->values->ssa;
+    RcValue nops = ssa->base[c->f->nblocks];
+    size_t n = c->values->slots.n;
+    uint8_t *read = calloc(nops + ssa->ndefs + 1, 1);
+    if (!read) return NULL;
+    for (RcValue x = 0; x < nops; ++x)
+        if (ssa->reach[x] != RC_NO_VALUE && ssa->live[x]) read[ssa->reach[x]] = 1;
+    size_t site = 0;
+    for (uint32_t i = 0; i < c->f->nblocks; ++i) { // what a leave is handed: by the rule of reading_live
+        RcLeave leave;
+        if (!rc_stack_leave(c->stack, c->fi, i, &site, &leave)) continue;
+        const RcFuncStack *to = leave.callee != RC_NO_FUNC ? &c->stack->funcs[leave.callee] : NULL;
+        for (size_t q = 0; q < n; ++q) {
+            const RcSlot *s = &c->values->slots.slots[q];
+            RcValue w = c->own->pre[(size_t)i * n + q];
+            int may = to && s->bytes == 8 && !s->v128 && (rc_stack_bit(to->maybe, s->offset) || (to->rest && rc_stack_bit(to->rest, s->offset)));
+            if (w != RC_NO_VALUE && (rc_stack_hands(c->stack, &leave, s) || may)) read[w] = 1;
+        }
+    }
+    for (int more = 1; more;) { // the writers that meet in a value somebody reads
+        more = 0;
+        for (size_t k = 0; k < ssa->ndefs; ++k) {
+            const RcDef *d = &ssa->defs[k];
+            if (d->kind != RC_DEF_PHI || !read[nops + k]) continue;
+            for (uint32_t i = 0; i < d->nargs; ++i) {
+                RcValue arg = ssa->phi_args[d->args + i];
+                if (arg != RC_NO_VALUE && !read[arg]) read[arg] = 1, more = 1;
+            }
+        }
+    }
+    return read;
+}
 static void reading_left(const Ctx *c, uint32_t result) {
     const RcSsa *ssa = &c->values->ssa;
     RcValue nops = ssa->base[c->f->nblocks];
@@ -1854,8 +1938,7 @@ static void reading_left(const Ctx *c, uint32_t result) {
         // entered) is said here only where this very value is read (a GET reads it, or a block ends
         // with it there): saying it after every call it is not read after says nothing. One that
         // only ever holds what calls left is said after each of them. (Where such a value is
-        // needed only through a meeting of paths it is not said, and the variable has no value on
-        // that path: 63-recompiler.md, section 0.57.)
+        // read only through a meeting of paths it is said too: value_read.)
         size_t own = 0;
         for (RcValue x = 0; x < nops + ssa->ndefs && !own; ++x) {
             if (c->web[x] != web) continue;
@@ -1864,15 +1947,7 @@ static void reading_left(const Ctx *c, uint32_t result) {
             else if (ssa->defs[x - nops].kind == RC_DEF_AFTER)
                 own += ssa->defs[x - nops].after != RC_AFTER_CALL && ssa->defs[x - nops].after != RC_AFTER_SYSCALL;
         }
-        int read = !own;
-        for (RcValue x = 0; !read && x < nops; ++x) read = ssa->reach[x] == w && ssa->live[x];
-        for (uint32_t i = 0; !read && i < c->f->nblocks; ++i) {
-            const IrTerm *t = &c->f->blocks[i]->term;
-            int leaves = t->kind == IR_TERM_JUMP_IND || t->kind == IR_TERM_SYSCALL || t->hint == IR_HINT_CALL ||
-                         (t->kind == IR_TERM_JUMP && !rc_func_block(c->f, t->pc));
-            read = leaves && c->own->pre[(size_t)i * n + d->slot] == w;
-        }
-        if (!read) continue;
+        if (own && !(c->value_read && c->value_read[w])) continue;
         uint32_t layout = var_layout(c, w);
         fputs("\n    ", c->out); // a line of its own: one that nobody reads goes (tidy.h)
         var_target(c, s, w);
@@ -1883,7 +1958,9 @@ static void reading_left(const Ctx *c, uint32_t result) {
             continue;
         }
         if (layout != UINT32_MAX) fprintf(c->out, "S%" PRIu32 "(", layout);
-        fprintf(c->out, "rc_left%s(%s)", reg->v128 ? "_vector" : "", register_name(c, reg->offset));
+        // What the callee gives beside its result is what it said it gives (reading_gives).
+        int given = leave.call && leave.callee != RC_NO_FUNC && !reg->v128 && rc_stack_bit(c->stack->funcs[leave.callee].gives, reg->offset);
+        fprintf(c->out, "rc_%s%s(%s)", given ? "given" : "left", reg->v128 ? "_vector" : "", register_name(c, reg->offset));
         fputs(layout != UINT32_MAX ? ");" : ";", c->out);
     }
 }
@@ -1939,9 +2016,33 @@ static uint32_t reading_syscall(const Ctx *c) {
 }
 
 // `return` with the function's result.
+// What the function gives beside its result (C returns one value): said before the return, each
+// by its register's name, and read by name where the call returned (reading_left). Not vectors.
+// (What is given is what was said since the function was entered: reading.h.)
+static void reading_gives(const Ctx *c) {
+    uint32_t r = result_of(c, c->own);
+    for (uint32_t o = r == UINT32_MAX ? r : next_register(c, c->own->gives, r + 8); o != UINT32_MAX; o = next_register(c, c->own->gives, o + 8)) {
+        const Slot *s = slot_at(c, o);
+        // One the function has no variable for it does not write: it is given by whom the function
+        // left through (a jump in place of a return), who said so itself.
+        if (vector_at(c->stack, o) || !s) continue;
+        fprintf(c->out, "rc_give(%s, ", register_name(c, o));
+        var_number(c, s, end_of(c, s));
+        fputs("); ", c->out);
+    }
+}
+// Whether everything function `own` gives beside its result the function `its` gives too: a jump
+// to `its` in place of a return can then be written as returning its result.
+static int gives_all(const Ctx *c, const RcFuncStack *own, const RcFuncStack *its) {
+    uint32_t r = result_of(c, own);
+    for (uint32_t o = r == UINT32_MAX ? r : next_register(c, own->gives, r + 8); o != UINT32_MAX; o = next_register(c, own->gives, o + 8))
+        if (!vector_at(c->stack, o) && !rc_stack_bit(its->gives, o)) return 0;
+    return 1;
+}
 static void reading_return(const Ctx *c) {
     uint32_t r = result_of(c, c->own);
     const Slot *s = r == UINT32_MAX ? NULL : slot_at(c, r);
+    reading_gives(c);
     if (r == UINT32_MAX) fputs("return;", c->out);
     else if (s) {
         uint32_t gives = result_layout(c->stack, c->types, c->records, c->fi);
@@ -1986,7 +2087,7 @@ static void go(const Ctx *c, uint64_t pc, unsigned hint) {
 // left for there.
 // The cells this copy of the function holds in variables, in the frame's order.
 static int usable(const Ctx *c, const RcCell *cell) {
-    return (cell->variable && (cell->kind == RC_CELL_SAVED || c->cells)) || (cell->kept && c->framed);
+    return (cell->variable && (cell->kind == RC_CELL_SAVED || c->cells)) || ((cell->kept || cell->argument) && c->framed);
 }
 
 static const RcCell *variable(const Ctx *c, unsigned n) {
@@ -2909,7 +3010,11 @@ static void reading_block(Ctx *c, size_t i, uint8_t *live, uint8_t *used, uint8_
             break;
         default: // a value of its operands
             if (!used[k] && !marked) gone = 1;
-            else if (!frame_at(c, k, &at)) used_by(used, op->a, k), used_by(used, op->b, k), used_by(used, op->c, k);
+            else if (!frame_at(c, k, &at)) {
+                IrValue operands[3];
+                operands_written(c, k, operands);
+                used_by(used, operands[0], k), used_by(used, operands[1], k), used_by(used, operands[2], k);
+            }
         }
         if (gone && unread) unread[v] = 1;
     }
@@ -3021,6 +3126,13 @@ static void reading_head(const Ctx *c, unsigned nheld) {
     cells_declare(c, nheld);
     for (size_t i = 0; c->framed && i < c->frames->funcs[c->fi].nobjects; ++i) {
         const RcObject *o = &c->frames->funcs[c->fi].objects[i];
+        if (o->scalar && o->bytes == 8 && local_word(c, o->at) >= 0 && c->body_text) { // held in a variable here (frame.h: `argument`)
+            char name[32];
+            int n = snprintf(name, sizeof name, "frame_%" PRId64, -o->at);
+            const char *at = c->body_text;
+            while ((at = strstr(at, name)) != NULL && at[n] >= '0' && at[n] <= '9') at += n;
+            if (!at) continue; // and the text does not name where it is
+        }
         if (o->scalar) fprintf(out, "    uint%u_t frame_%" PRId64 ";\n", 8 * o->bytes, -o->at);
         else if (o->element > 1) fprintf(out, "    uint%u_t frame_%" PRId64 "[%" PRIu32 "];\n", 8 * o->element, -o->at, o->bytes / o->element);
         else if (o->record) {
@@ -3209,6 +3321,8 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
         if (c.reading && c.values && c.own && !c.unread) {
             size_t nvalues = 0;
             for (size_t i = 0; i < f->nblocks; ++i) nvalues = c.values->ssa.base[i] + f->blocks[i]->nops > nvalues ? c.values->ssa.base[i] + f->blocks[i]->nops : nvalues;
+            if (!c.want && (c.want = calloc(c.values->ssa.base[f->nblocks] + c.values->ssa.ndefs + 1, sizeof *c.want)) != NULL) rc_stack_wants(c.stack, c.fi, c.want);
+            if (!c.value_read) c.value_read = values_read(&c);
             uint8_t *room = calloc(nvalues + c.nslots + f->nblocks + 1, 1);
             if (room && !reading_live(&c, nheld, room, room + nvalues, room + nvalues + c.nslots))
                 c.unread = room, c.entry_read = room + nvalues, c.call_result = room + nvalues + c.nslots;
@@ -3309,7 +3423,9 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
                     if (c.named[c.nslots + n] && variable(&c, n)->kind != RC_CELL_LOCAL)
                         for (size_t i = 0; i < c.nslots; ++i)
                             if (c.slots[i].name == saved_name(&c, variable(&c, n)->saved)) c.named[i] = 1;
+                c.body_text = text;
                 reading_head(&c, nheld);
+                c.body_text = NULL;
                 free(c.named), c.named = NULL;
                 webs_declare(&c);
                 if (text) fputs(text, out);
@@ -3337,6 +3453,8 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
     free(pre.text);
     free(folded);
     free(room);
+    free(c.want);
+    free(c.value_read);
     rc_structure_destroy(&structure);
     rc_slots_destroy(&slots);
     e->entries[e->nentries++] = f->entry;
