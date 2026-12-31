@@ -89,15 +89,21 @@ typedef struct GuestPaged {
     // No chunk from this one on has ever had a slot: where whoever goes through the tables (theirs to
     // find what is mapped, a translator's to find the longest run) may stop.
     uint64_t used;
-    // How often guest_paged_own has moved a chunk of the window, or of one behind high_paged, to a
-    // copy of its own: host addresses read from the tables before are not where the guest's memory
-    // is any more. Whoever keeps such addresses (an interpreter's or a translator's TLB) keeps this
-    // number with them. What else moves a chunk comes with a change of the mappings.
+    // How often host addresses read from the tables have stopped being where the guest's memory is:
+    // guest_paged_own moved a chunk of the window, or of one behind high_paged, to a copy of its own,
+    // or (guest_paged_changed) the mappings changed. Whoever keeps such addresses (an interpreter's or
+    // a translator's TLB) keeps this number with them.
     _Atomic uint64_t moves;
     GuestPagedApart *apart;  // its pages apart (guest_paged_apart.h): NULL where it has none
     // Optional fallback for 47-bit high addresses >= view.size (e.g. WasmSpace 64 MiB bands).
     struct GuestPaged *(*high_paged)(struct GuestPaged *window, uint64_t guest, uint64_t *base);
 } GuestPaged;
+
+// The mappings of the window, or of one behind high_paged, have changed: said by who changes them, once
+// they have.
+static inline void guest_paged_changed(GuestPaged *window) {
+    atomic_fetch_add_explicit(&window->moves, 1, memory_order_release);
+}
 
 // The bytes of the tables of a paged window of `size` bytes of guest address space (a multiple of
 // 2^shift, which is at least a page and at most 32 of them): what guest_paged_init takes.

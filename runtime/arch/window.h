@@ -200,13 +200,15 @@ typedef struct GuestWindowExtent {
 } GuestWindowExtent;
 
 // The host address of page number `page`, whose bytes are in its chunk's slot and which allows `need`
-// as it is; else 0.
+// as it is; else 0. What the page allows is read before the slot: a thread that makes the chunk the
+// window's own (guest_paged_own) sets the slot, then lets the page be written.
 static inline uintptr_t guest_window_paged_page(const GuestWindow *window, uint64_t page, unsigned need) {
     unsigned test = need | GUEST_WINDOW_PAGE_LAZY | GUEST_WINDOW_PAGE_APART |
                     (need & GUEST_WINDOW_PAGE_WRITE ? GUEST_WINDOW_PAGE_COPY : 0);
     unsigned shift = window->shift - GUEST_WINDOW_PAGE_SHIFT;
+    if ((__atomic_load_n(&window->pages[page], __ATOMIC_ACQUIRE) & test) != need) return 0;
     uintptr_t slot = window->slot[page >> shift];
-    if (!slot || (window->pages[page] & test) != need) return 0;
+    if (!slot) return 0;
     return slot + ((uintptr_t)(page & ((UINT64_C(1) << shift) - 1)) << GUEST_WINDOW_PAGE_SHIFT);
 }
 
@@ -229,12 +231,24 @@ static inline int guest_window_paged_extent(const GuestWindow *window, uint64_t 
     uint64_t end = low, pages = window->size >> GUEST_WINDOW_PAGE_SHIFT;
     uintptr_t host = guest_window_paged_page(window, low, need);
     if (!host) return 0;
-    while (++end < pages && (end <= last || (end << GUEST_WINDOW_PAGE_SHIFT) - guest < reach))
-        if (guest_window_paged_page(window, end, need) != host + (uintptr_t)(end - low) * PAGE) break;
+    // A chunk with an entry in its table allows it in all of its pages: one step.
+    const uintptr_t *whole = need & GUEST_WINDOW_PAGE_WRITE ? window->store : window->load;
+    unsigned shift = window->shift - GUEST_WINDOW_PAGE_SHIFT;
+    uint64_t chunk = UINT64_C(1) << shift;
+    ++end;
+    while (end < pages && (end <= last || (end << GUEST_WINDOW_PAGE_SHIFT) - guest < reach)) {
+        uintptr_t next = host + (uintptr_t)(end - low) * PAGE;
+        if (!(end & (chunk - 1)) && whole[end >> shift] == next) end += chunk;
+        else if (guest_window_paged_page(window, end, need) == next) ++end;
+        else break;
+    }
     if (end <= last) return 0;
-    while (low && guest - (low << GUEST_WINDOW_PAGE_SHIFT) < reach && host > PAGE &&
-           guest_window_paged_page(window, low - 1, need) == host - PAGE)
-        --low, host -= PAGE;
+    while (low && guest - (low << GUEST_WINDOW_PAGE_SHIFT) < reach && host > PAGE) {
+        if (!(low & (chunk - 1)) && host > chunk * PAGE && whole[(low - 1) >> shift] == host - chunk * PAGE)
+            low -= chunk, host -= chunk * PAGE;
+        else if (guest_window_paged_page(window, low - 1, need) == host - PAGE) --low, host -= PAGE;
+        else break;
+    }
     *out = (GuestWindowExtent){low << GUEST_WINDOW_PAGE_SHIFT, (end - low) << GUEST_WINDOW_PAGE_SHIFT, host};
     return 1;
 }

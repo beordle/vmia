@@ -562,10 +562,9 @@ uint32_t vmia_jit_path_stats(uint32_t field) {
 }
 
 WASM_EXPORT("vmia_jit_set_codegen")
-void vmia_jit_set_codegen(uint32_t access_template, uint32_t edge_regs) {
+void vmia_jit_set_codegen(uint32_t edge_regs) {
     uint32_t *flags = &worker.live_gcache.wasm_flags;
-    *flags &= ~(uint32_t)(IR_WASM_F_ACCESS_TEMPLATE | IR_WASM_F_EDGE_REGS);
-    if (access_template) *flags |= IR_WASM_F_ACCESS_TEMPLATE;
+    *flags &= ~(uint32_t)IR_WASM_F_EDGE_REGS;
     if (edge_regs) *flags |= IR_WASM_F_EDGE_REGS;
 }
 
@@ -2840,12 +2839,14 @@ static int aot_run(WasmThread *t, uint32_t function, uint64_t pc_delta, int fuel
         aot_call_import(function, &t->aot_ctx, burst);
         space_mm_unlock(&t->task, mm_g);
         int used = burst - t->aot_ctx.fuel;
+        ir_wasm_ran(&t->aot_ctx, (uint32_t)used);
         *ran += used;
         atomic_fetch_add_explicit(&aot.blocks, (uint64_t)used, memory_order_relaxed);
         fuel -= used;
 #else
         aot_call_import(function, &t->aot_ctx, fuel);
         int used = fuel - t->aot_ctx.fuel;
+        ir_wasm_ran(&t->aot_ctx, (uint32_t)used);
         *ran += used;
         atomic_fetch_add_explicit(&aot.blocks, (uint64_t)used, memory_order_relaxed);
         fuel = t->aot_ctx.fuel;
@@ -3176,6 +3177,7 @@ WASM_EXPORT("vmia_jit_replay") int vmia_jit_replay(const JitReceipt *m, uint32_t
 // again before they run (arch/ir/ir_cache.h). What was derived from the bytes of a range stays:
 // core names the range when they change (invalidate).
 static void mappings_changed(WasmProcess *self) {
+    guest_paged_changed(&self->space.paged); // for a thread that runs now: its code looks at `moves`
     atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
 }
 
@@ -3794,6 +3796,7 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
     aot_running = NULL;
     aot_running_thread = NULL;
     int used = fuel - t->aot_ctx.fuel;
+    ir_wasm_ran(&t->aot_ctx, (uint32_t)used);
     *ran = used > 0 ? used : 1;
     atomic_fetch_add_explicit(&aot.blocks, (uint64_t)*ran, memory_order_relaxed);
     IrExit exit;
@@ -5289,7 +5292,7 @@ static int fork_quiesce(KernelTask *task) {
 
 static void fork_resume(KernelTask *task) {
     WasmThread *t = thread_of(task);
-    atomic_fetch_add_explicit(&t->process->generation, 1, memory_order_release);
+    mappings_changed(t->process);
     if (t->quiescing) wasm_quiesce_end(&t->process->quiesce);
     t->quiescing = 0;
 }

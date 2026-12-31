@@ -208,7 +208,7 @@ if [ "$mt" -eq 1 ]; then
     printf '%s\n' "$out_mt" | grep -q '^AARCH64_WASM_MT_OK ncpu=[2-9].* sum=400000 threads=4$'
 
     echo "=== [3/3] AArch64-on-Wasm-MT: threads that map, protect and unmap memory ==="
-    for args in "3 1" "4 0" "3 2" "3 3"; do
+    for args in "3 1" "4 0" "3 2" "3 3" "1 4" "3 4"; do
         set -- $args
         out_churn=$(node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm" --image test="$tmp/test.pack" run --root test /bin/mm_churn "$1" "$2")
         echo "$out_churn"
