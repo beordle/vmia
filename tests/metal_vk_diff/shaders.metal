@@ -47297,3 +47297,90 @@ fragment float4 fs_w140_revz_shadow_greater(W128VOut in [[stage_in]], depth2d<fl
     float vis = shadow.sample_compare(s, uv, 0.50f);
     return float4(vis * 0.85f + 0.10f, 0.20f + vis * 0.65f, 0.75f - vis * 0.50f, 1.0f);
 }
+
+
+// ==================== Wave 141 (P5 #19): MRT MSAA Resolve, resolveLevel/Slice, baseVertex/Instance, Dynamic Offset ====================
+struct W141Mrt2Out {
+    float4 c0 [[color(0)]];
+    float4 c1 [[color(1)]];
+};
+
+fragment W141Mrt2Out fs_w141_mrt2_msaa(W128VOut in [[stage_in]]) {
+    W141Mrt2Out o;
+    o.c0 = float4(in.col, 1.0f);
+    o.c1 = float4(1.0f - in.col.r, in.col.b, in.col.g, 1.0f);
+    return o;
+}
+
+fragment float4 fs_w141_split2(W128VOut in [[stage_in]],
+                               texture2d<float> t0 [[texture(0)]],
+                               texture2d<float> t1 [[texture(1)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    return (in.col.x < 0.5f) ? t0.sample(s, in.col.xy) : t1.sample(s, in.col.xy);
+}
+
+fragment float4 fs_w141_sample_mip1(W128VOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest, mip_filter::nearest);
+    return float4(t.sample(s, in.col.xy, level(1.0f)).rgb, 1.0f);
+}
+
+fragment float4 fs_w141_sample_2da3(W128VOut in [[stage_in]], texture2d_array<float> ta [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    uint slice = min(uint(in.col.x * 3.0f), 2u);
+    float2 uv = float2(fract(in.col.x * 3.0f), in.col.y);
+    return float4(ta.sample(s, uv, slice).rgb, 1.0f);
+}
+
+fragment float4 fs_w141_read_ms_and_res(W128VOut in [[stage_in]],
+                                        texture2d_ms<float> ms [[texture(0)]],
+                                        texture2d<float> res [[texture(1)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    uint2 p = uint2(min(uint(in.col.x * 64.0f), 63u), min(uint(in.col.y * 64.0f), 63u));
+    uint ns = ms.get_num_samples();
+    if (in.col.x < 0.5f) {
+        float4 avg = float4(0.0f);
+        for (uint i = 0u; i < ns; ++i) avg += ms.read(p, i);
+        avg /= float(max(ns, 1u));
+        return float4(avg.rgb, 1.0f);
+    }
+    return float4(res.sample(s, in.col.xy).rgb, 1.0f);
+}
+
+vertex W128VOut vs_w141_base_v_i(device const float4 *pos [[buffer(0)]],
+                                 uint vid [[vertex_id]],
+                                 uint iid [[instance_id]],
+                                 uint bv [[base_vertex]],
+                                 uint bi [[base_instance]]) {
+    W128VOut o;
+    uint local_i = iid - bi;
+    float4 p = pos[vid];
+    o.pos = float4(p.x + (float(local_i) - 1.0f) * 0.625f, p.y, 0.0f, 1.0f);
+    o.col = float3(float(bv) / 8.0f, float(bi) / 4.0f, float(local_i + 1u) / 3.0f);
+    return o;
+}
+
+kernel void cs_w141_buf_off(device const uint *in_u32 [[buffer(0)]],
+                            device uint *out_u32 [[buffer(1)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid < 4u) {
+        out_u32[gid] = in_u32[gid] ^ 0x5A5Au;
+    }
+}
+
+fragment float4 fs_w141_addr_modes(W128VOut in [[stage_in]],
+                                   texture2d<float> t [[texture(0)]],
+                                   sampler s0 [[sampler(0)]],
+                                   sampler s1 [[sampler(1)]],
+                                   sampler s2 [[sampler(2)]]) {
+    float2 uv = in.col.xy;
+    if (uv.x < 0.333f) {
+        float2 su = float2(uv.x * 3.0f, uv.y) * 3.0f - 1.5f;
+        return float4(t.sample(s0, su).rgb, 1.0f);
+    } else if (uv.x < 0.666f) {
+        float2 su = float2((uv.x - 0.333f) * 3.0f, uv.y) * 3.0f - 1.5f;
+        return float4(t.sample(s1, su).rgb, 1.0f);
+    } else {
+        float2 su = float2((uv.x - 0.666f) * 3.0f, uv.y) * 3.0f - 1.5f;
+        return float4(t.sample(s2, su).rgb, 1.0f);
+    }
+}

@@ -6784,6 +6784,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         VkGpuTexture *cur_rt = NULL;
     VkGpuTexture *cur_dt = NULL;
         VkGpuTexture *cur_resolve_rt = NULL;
+        VkGpuTexture *cur_resolve_rts[8] = {0};
+        uint32_t cur_resolve_lvs[8] = {0};
+        uint32_t cur_resolve_slices[8] = {0};
         VkGpuTexture *readback_rts[8] = {0};
         uint32_t readback_rt_n = 0;
         VkGpuTexture *cur_rts[8] = {0};
@@ -6918,6 +6921,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     uint32_t natt = 0;
                     uint32_t rcnt = rp.color_count < 8u ? rp.color_count : 8u;
                     uint32_t rp_lvs[8] = {0};
+                    uint32_t res_lvs[8] = {0};
+                    uint32_t res_slices[8] = {0};
                     uint32_t resolve_mask = 0u;
                     if (rp_layer_total == 0u && rp.render_target_array_length > 1u && rp.render_target_array_length <= 256u) {
                         rp_layer_loop_p = p;
@@ -6999,9 +7004,19 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         if (t->sample_count > 1u && rp.colors[ci].resolve_texture &&
                             (eff_color_store[ci] == 2u || eff_color_store[ci] == 3u)) {
                             VkGpuTexture *rtgt = (VkGpuTexture *)kernel_gpu_lookup(gctx, rp.colors[ci].resolve_texture, VMIA_GPU_OBJ_TEXTURE);
-                            if (rtgt && rtgt->view && rtgt->sample_count == 1u && rtgt->width == tw && rtgt->height == th) {
-                                res_rts[natt] = rtgt;
-                                resolve_mask |= (1u << natt);
+                            if (rtgt && rtgt->view && rtgt->sample_count == 1u) {
+                                uint32_t rlv = rp.colors[ci].resolve_level;
+                                uint32_t rsl = rp.colors[ci].resolve_slice;
+                                uint32_t rw = (rtgt->width >> rlv) ? (rtgt->width >> rlv) : 1u;
+                                uint32_t rh = (rtgt->height >> rlv) ? (rtgt->height >> rlv) : 1u;
+                                uint32_t max_mips = rtgt->mip_levels ? rtgt->mip_levels : 1u;
+                                uint32_t max_lays = rtgt->array_layers ? rtgt->array_layers : 1u;
+                                if (rw == tw && rh == th && rlv < max_mips && rsl < max_lays) {
+                                    res_rts[natt] = rtgt;
+                                    res_lvs[natt] = rlv;
+                                    res_slices[natt] = rsl;
+                                    resolve_mask |= (1u << natt);
+                                }
                             }
                         }
                         rts[natt] = t;
@@ -7098,14 +7113,23 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     }
                     for (uint32_t ci = 0; ci < natt; ++ci) {
                         if ((resolve_mask & (1u << ci)) && res_rts[ci]) {
-                            VkImageView rv = res_rts[ci]->mip_views[0] ? res_rts[ci]->mip_views[0] : res_rts[ci]->view;
-                            if (rv == res_rts[ci]->view && res_rts[ci]->has_non_ident_swiz && c->create_img_view) {
+                            uint32_t rlv = res_lvs[ci];
+                            uint32_t rsl = res_slices[ci];
+                            VkImageView rv = (rlv == 0u && rsl == 0u && res_rts[ci]->mip_views[0])
+                                                 ? res_rts[ci]->mip_views[0]
+                                                 : res_rts[ci]->view;
+                            int need_custom_rv = (rlv > 0u || rsl > 0u ||
+                                                  (res_rts[ci]->array_layers > 1u) ||
+                                                  (res_rts[ci]->mip_levels > 1u && rv == res_rts[ci]->view) ||
+                                                  (rv == res_rts[ci]->view && res_rts[ci]->has_non_ident_swiz));
+                            if (need_custom_rv && c->create_img_view) {
                                 VkImageViewCreateInfo rvci = {
                                     .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                                     .image = res_rts[ci]->img,
                                     .viewType = 1u,
                                     .format = res_rts[ci]->vk_format ? res_rts[ci]->vk_format : VK_FORMAT_B8G8R8A8_UNORM,
-                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u},
+                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,
+                                                         rlv, 1u, rsl, 1u},
                                 };
                                 VkImageView nrv = 0;
                                 if (c->create_img_view(c->device, &rvci, NULL, &nrv) == VK_SUCCESS && nrv) {
@@ -7409,10 +7433,17 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             desc_dirty[VMIA_VK_SET_FRAGMENT] = 1;
                             pc_dirty = 1;
                             cur_rt = rt;
-                            cur_resolve_rt = (rp.colors[0].resolve_texture)
-                                                 ? (VkGpuTexture *)kernel_gpu_lookup(gctx, rp.colors[0].resolve_texture,
-                                                                                     VMIA_GPU_OBJ_TEXTURE)
-                                                 : NULL;
+                            for (uint32_t ci = 0; ci < 8u; ++ci) {
+                                cur_resolve_rts[ci] = (ci < natt && (resolve_mask & (1u << ci))) ? res_rts[ci] : NULL;
+                                cur_resolve_lvs[ci] = (ci < natt) ? res_lvs[ci] : 0u;
+                                cur_resolve_slices[ci] = (ci < natt) ? res_slices[ci] : 0u;
+                            }
+                            cur_resolve_rt = cur_resolve_rts[0]
+                                                 ? cur_resolve_rts[0]
+                                                 : ((rp.colors[0].resolve_texture)
+                                                        ? (VkGpuTexture *)kernel_gpu_lookup(gctx, rp.colors[0].resolve_texture,
+                                                                                            VMIA_GPU_OBJ_TEXTURE)
+                                                        : NULL);
                             if (g_vk_trace >= 2 && trace_rt_n < 8u) {
                                 for (uint32_t ci = 0; ci < natt && trace_rt_n < 8u; ++ci) {
                                     int dup = 0;
@@ -9134,26 +9165,33 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 cur_vis_buf = NULL;
                 occ_count = 0;
                 if (cur_rt && cur_rt->img && cur_rt->sample_count > 1u) {
-                    vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                    if (cur_resolve_rt && cur_resolve_rt->img && cur_resolve_rt != cur_rt) {
-                        if (cur_resolve_rt->host_pixels && !cur_resolve_rt->skip_readback &&
-                            vk_ensure_readback_buf(c, cur_resolve_rt) && c->cmd_copy_img_to_buf) {
-                            vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                            VkBufferImageCopy rbic = {
-                                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                .imageExtent = {cur_resolve_rt->width, cur_resolve_rt->height, 1},
-                            };
-                            c->cmd_copy_img_to_buf(cb, cur_resolve_rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                                   cur_resolve_rt->readback_buf, 1, &rbic);
-                            if (cur_resolve_rt->host_pixels && cur_resolve_rt->readback_mem) {
-                                int dup = 0;
-                                for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
-                                    if (readback_rts[ri] == cur_resolve_rt) dup = 1;
-                                if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = cur_resolve_rt;
-                            }
+                    for (uint32_t ci = 0; ci < cur_natt && ci < 8u; ++ci) {
+                        if (cur_rts[ci] && cur_rts[ci]->img) {
+                            vk_transition_image(c, cb, cur_rts[ci], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                         }
-                        vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                        cur_resolve_rt->rt_initialized = 1;
+                        VkGpuTexture *rrt = cur_resolve_rts[ci];
+                        if (rrt && rrt->img && rrt != cur_rts[ci]) {
+                            if (cur_resolve_lvs[ci] == 0u && cur_resolve_slices[ci] == 0u &&
+                                rrt->host_pixels && !rrt->skip_readback &&
+                                vk_ensure_readback_buf(c, rrt) && c->cmd_copy_img_to_buf) {
+                                vk_transition_image(c, cb, rrt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                                VkBufferImageCopy rbic = {
+                                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                    .imageExtent = {rrt->width, rrt->height, 1},
+                                };
+                                c->cmd_copy_img_to_buf(cb, rrt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                       rrt->readback_buf, 1, &rbic);
+                                if (rrt->host_pixels && rrt->readback_mem) {
+                                    int dup = 0;
+                                    for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
+                                        if (readback_rts[ri] == rrt) dup = 1;
+                                    if (!dup && readback_rt_n < 8u) readback_rts[readback_rt_n++] = rrt;
+                                }
+                            }
+                            vk_transition_image(c, cb, rrt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                            rrt->rt_initialized = 1;
+                        }
+                        cur_resolve_rts[ci] = NULL;
                     }
                 } else if (cur_rt && cur_rt->img &&
                            ((cur_rt->host_pixels && !cur_rt->skip_readback) || g_vk_trace >= 2) &&
@@ -9223,7 +9261,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 }
                 cur_resolve_rt = NULL;
                 for (uint32_t ci = 1u; ci < cur_natt; ++ci) {
-                    if (cur_rts[ci] && cur_rts[ci]->img) {
+                    if (cur_rts[ci] && cur_rts[ci]->img && cur_rts[ci]->sample_count <= 1u) {
                         if (cur_rts[ci]->host_pixels && vk_ensure_readback_buf(c, cur_rts[ci]) &&
                             c->cmd_copy_img_to_buf && !vk_is_planar_mtl_format(cur_rts[ci]->pixel_format)) {
                             vk_transition_image(c, cb, cur_rts[ci], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
