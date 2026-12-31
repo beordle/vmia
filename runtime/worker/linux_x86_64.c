@@ -177,6 +177,7 @@
 #include "core/mm/mm.h"
 #include "../core/net/dns.h"
 #include "../core/net/egress.h"
+#include "core/snapshot/preflight.h"
 #include "core/snapshot/snapshot.h"
 #include "core/net/socket.h"
 #include "core/fd/sys_file.h"
@@ -348,7 +349,7 @@ typedef struct WorkerProcess {
     // thread's exit call gave it, unless an end with a status was asked for (kernel_process_ending).
     int ended;
     int exit_code;
-    LinuxSnapshotMapping *snapshot_mappings; // read-only shared host file mappings by object id
+    LinuxSnapshotMapping *snapshot_mappings; // shared mappings of host files by object id
 } WorkerProcess;
 
 // The guest process whose memory `process` runs in: its own, or a vfork child's parent's, which the
@@ -617,7 +618,7 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
     if (error) return error;
     int64_t address = mm_map_backing(&call, args, &source);
     if (address >= 0 && !shared && host_backed) mapped_code(self, host, (uint64_t)address, args);
-    if (address >= 0 && shared && host_backed && source.shared_no_write && self->space.memory.objects)
+    if (address >= 0 && shared && host_backed && self->space.memory.objects)
         remember_snapshot_mapping(self, file, kernel_object_lookup(self->space.memory.objects, &source.object));
     return address;
 }
@@ -1455,6 +1456,33 @@ static void caller_nofile(uint64_t out[2]) {
     out[0] = files.rlim_cur == RLIM_INFINITY || files.rlim_cur > out[1] ? out[1] : files.rlim_cur;
 }
 
+// The template that the snapshot being restored has of the cloudfs volume at `guest`: a new session's
+// first contents. `identity` is what KernelFsOps.snapshot recorded. Ends the instance when there is none.
+static void cloudfs_template(const RunSpec *spec, const char *guest, char *identity, size_t capacity) {
+    char message[KERNEL_PATH_MAX + 128];
+    SnapshotSource source;
+    PosixSnapshotFileSource file;
+    if (worker.restore_fd < 0 || posix_snapshot_source_file_init(&source, &file, worker.restore_fd)) {
+        snprintf(message, sizeof(message), "cannot read the snapshot %s, which has the first contents of %s", spec->restore, guest);
+        fail(message);
+    }
+    SnapshotInventory *inventory = snapshot_inventory(&source);
+    if (!inventory) {
+        snprintf(message, sizeof(message), "%s is no snapshot this vmia can read", spec->restore);
+        fail(message);
+    }
+    const SnapshotMount *mount = NULL;
+    for (unsigned i = 0; i < inventory->count && !mount; ++i)
+        if (!strcmp(inventory->mounts[i].prefix, guest) && !strcmp(inventory->mounts[i].fs.kind, "cloudfs"))
+            mount = &inventory->mounts[i];
+    if (!mount || strlen(mount->fs.identity) >= capacity) {
+        snprintf(message, sizeof(message), "the snapshot is of no instance with a cloudfs= volume at %s", guest);
+        fail_setting("-v", message);
+    }
+    strcpy(identity, mount->fs.identity);
+    snapshot_inventory_free(inventory);
+}
+
 // Opens the sessions of the cloudfs= mounts, before the broker's process and the guest's part.
 static void open_cloudfs(const RunSpec *spec) {
     worker.volumes = spec->mount_count ? calloc(spec->mount_count, sizeof(*worker.volumes)) : NULL;
@@ -1464,8 +1492,10 @@ static void open_cloudfs(const RunSpec *spec) {
         // Its commits are made in the broker's process, which a window's instance does not have.
         if (worker.multi) fail_setting("-v", "cloudfs= does not go with --debug window");
         char message[PATH_MAX + 128];
-        worker.volumes[i].cloudfs = linux_cloudfs_open(spec->mounts[i].host, spec->mounts[i].guest, spec->mounts[i].cloudfs, NULL, message,
-                                                         sizeof(message));
+        char base[sizeof(((KernelFsSnapshot *)0)->identity)];
+        if (spec->restore) cloudfs_template(spec, spec->mounts[i].guest, base, sizeof(base));
+        worker.volumes[i].cloudfs = linux_cloudfs_open(spec->mounts[i].host, spec->mounts[i].guest, spec->mounts[i].cloudfs,
+                                                       spec->restore ? base : NULL, message, sizeof(message));
         if (!worker.volumes[i].cloudfs) fail_setting("-v", message);
     }
 }
@@ -3544,26 +3574,13 @@ static int linux_restore_devices(WorkerProcess *self, KernelSnapshotRestore *res
     return err;
 }
 
-static int linux_mapped_file(void *host, const GuestRegion *region, char *path, size_t cap, KernelStat *status) {
-    WorkerProcess *self = host;
-    if (!(region->permissions & GUEST_SHARED_NO_WRITE) || (region->permissions & GUEST_WRITE)) return -LINUX_ENOTSUP;
+static int linux_mapped_file(void *host, const GuestRegion *region, char *path, size_t cap) {
+    const WorkerProcess *self = host;
     const LinuxSnapshotMapping *mapping = self->snapshot_mappings;
     while (mapping && !kernel_object_same(mapping->object, region->object)) mapping = mapping->next;
     if (!mapping) return -LINUX_ENOTSUP;
     size_t length = strlen(mapping->path) + 1;
     if (length > cap) return -LINUX_ENAMETOOLONG;
-    GuestFileDescription *description;
-    int error = kernel_files_open(&self->kernel_files, mapping->path, KOPEN_RDONLY | KOPEN_NONBLOCK, &description);
-    if (error) return error;
-    const GuestFdResource *file = guest_file_resource(description);
-    KernelObjectKey key;
-    error = self->space.memory.objects ? kernel_object_key(self->space.memory.objects, region->object, &key)
-                                       : -LINUX_ENOTSUP;
-    if (!error) error = file->ops->stat ? file->ops->stat(file->metadata, status) : -LINUX_ENOTSUP;
-    guest_file_release(description);
-    if (error) return error;
-    if (key.kind != KERNEL_OBJECT_HOST_FILE || key.key[0] != status->dev || key.key[1] != status->ino)
-        return -LINUX_ESTALE;
     memcpy(path, mapping->path, length);
     return 0;
 }
@@ -3572,6 +3589,9 @@ static int64_t linux_mapped_file_handle(const GuestFdResource *file, KernelObjec
     const GuestFdResource *host = guest_resource_host_file(file);
     int fd = host_file_fd(host);
     if (fd < 0) return -LINUX_ENODEV;
+    int flags = fcntl(fd, F_GETFL);
+    int error = flags < 0 ? -linux_errno_from_posix(errno) : host_file_prepare_mapping(host, (flags & O_ACCMODE) == O_RDWR);
+    if (error) return error;
     remember_snapshot_mapping(worker.restoring_process, file, object);
     return fd;
 }
@@ -3684,6 +3704,20 @@ static void start_linux_peer_checkpoint_watcher(WorkerProcess *self) {
 
 // ControlHost.take: stops the process (and any peer host processes via KernelSnapshotCoord) and
 // writes its standalone or SNAPSHOT_SESSION image through `emit`.
+// Keeps what the files of every cloudfs= volume are now, as the memory about to be saved knows them: every
+// guest thread of the instance is stopped. The snapshot's mount records name what was kept.
+static int save_cloudfs(char *message, size_t capacity) {
+    for (size_t i = 0; i < worker.spec->mount_count; ++i) {
+        LinuxCloudfs *volume = worker.volumes[i].cloudfs;
+        char why[256] = "";
+        int error = volume ? linux_cloudfs_template(volume, why, sizeof(why)) : 0;
+        if (!error) continue;
+        snprintf(message, capacity, "cannot keep the files at %s: %s", worker.spec->mounts[i].guest, why);
+        return error;
+    }
+    return 0;
+}
+
 static int capture_instance(void *host, int same_cpu, int mappable,
                             int (*emit)(void *context, const void *data, size_t size), void *context, char *message,
                             size_t capacity) {
@@ -3756,7 +3790,11 @@ static int capture_instance(void *host, int same_cpu, int mappable,
     int multi = count > 1 && coord && inst->fetch_handle;
     int error = 0;
     if (multi) {
-        error = posix_snapshot_leader_prepare(inst, same_cpu, pids, count, message, capacity);
+        error = posix_snapshot_leader_freeze(inst, same_cpu, pids, count, message, capacity);
+    }
+    if (!error) error = save_cloudfs(message, capacity);
+    if (multi) {
+        if (!error) error = posix_snapshot_leader_capture(inst, message, capacity);
         // The freeze barrier may have admitted new children or removed exited peers.
         count = coord->member_count;
         for (unsigned i = 0; i < count; ++i) pids[i] = (uint32_t)coord->members[i].pid;
@@ -4911,15 +4949,15 @@ int instance_run(const RunSpec *spec) {
         }
     }
     take_name();
+    if (!spec->handoff && restore && !snapshot_is_http(spec->restore) && !snapshot_is_tcp(spec->restore)) {
+        worker.restore_fd = open(spec->restore, O_RDONLY | O_CLOEXEC); // restore_snapshot says when it failed
+        worker.restore_errno = worker.restore_fd < 0 ? errno : 0;
+    }
     open_cloudfs(spec);
     open_instance(self);
     // Initialise the empty process table and broker before the standby
     // announces PINNED. No snapshot is opened or guest started here.
     if (waiting_for_cut) open_handoff(spec);
-    if (!spec->handoff && restore && !snapshot_is_http(spec->restore) && !snapshot_is_tcp(spec->restore)) {
-        worker.restore_fd = open(spec->restore, O_RDONLY | O_CLOEXEC); // restore_snapshot says when it failed
-        worker.restore_errno = worker.restore_fd < 0 ? errno : 0;
-    }
     linux_cross_engine_capture_build();
     // The file --debug gui-dump-png names, opened before the sandbox, which grants no such path.
     FILE *gui_dump = spec->gui && debug_option("gui-dump-png") ? fopen(debug_option("gui-dump-png"), "wb") : NULL;

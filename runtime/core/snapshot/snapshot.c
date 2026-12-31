@@ -1093,11 +1093,16 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, S
     return error;
 }
 
+// How many bytes of a file of `size` bytes the `length` from `offset` on hold.
+static uint64_t mapped_file_length(uint64_t size, uint64_t offset, uint64_t length) {
+    if (offset >= size) return 0;
+    return length < size - offset ? length : size - offset;
+}
+
 static int mapped_file_digest(const GuestFdResource *file, uint64_t size, uint64_t offset, uint64_t length,
                               unsigned char digest[SHA256_DIGEST_BYTES]) {
     if (!file->ops->pread) return -LINUX_ENOTSUP;
-    if (offset < size && length > size - offset) length = size - offset;
-    if (offset >= size) length = 0;
+    length = mapped_file_length(size, offset, length);
     Sha256 hash;
     sha256_init(&hash);
     unsigned char buffer[16384];
@@ -1241,6 +1246,45 @@ static void memory_plan_destroy(MemoryPlan *plan) {
     plan->item_count = plan->item_capacity = 0;
 }
 
+// The file at `path` that `region` maps shared: that it is still the one mapped, what stat says of it, and
+// the digest of what the region shows of it. The file is not opened: closing it again would drop the
+// record locks the process holds on it, as any close does (fcntl_locking(2)), and SQLite holds one on
+// each -shm it maps. The mapping is a view of the file, so its bytes are read there.
+static int mapped_file_verify(const KernelSnapshotSave *save, GuestRegion region, const char *path, KernelStat *file,
+                              unsigned char digest[SHA256_DIGEST_BYTES]) {
+    const MmSpace *space = save->memory;
+    const GuestMemory *memory = space->memory;
+    char name[KERNEL_PATH_MAX];
+    snprintf(name, sizeof(name), "%s", path);
+    KernelObjectKey key;
+    int error = memory->objects ? kernel_object_key(memory->objects, region.object, &key) : -LINUX_ENOTSUP;
+    if (!error) error = kernel_files_stat_named(save->files, KERNEL_AT_FDCWD, name, 0, file, NULL, NULL, 0);
+    if (error) return error;
+    if ((file->mode & STAT_TYPE) != 0100000 || file->size < 0 || key.kind != KERNEL_OBJECT_HOST_FILE ||
+        key.key[0] != file->dev || key.key[1] != file->ino)
+        return -LINUX_ESTALE;
+    uint64_t length = mapped_file_length((uint64_t)file->size, region.offset, region.size);
+    unsigned access = region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
+    int opened = length && !(access & GUEST_READ) && !memory->paged;
+    if (opened && (error = space->host->protect(space, region.start.value, region.size, access | GUEST_READ))) return error;
+    Sha256 hash;
+    sha256_init(&hash);
+    for (uint64_t done = 0; done < length; done += memory->page_size) {
+        const void *page = guest_memory_data(memory, region.start.value + done);
+        if (!page) {
+            error = -LINUX_EFAULT;
+            break;
+        }
+        sha256_update(&hash, page, length - done < memory->page_size ? (size_t)(length - done) : memory->page_size);
+    }
+    sha256_final(&hash, digest);
+    if (opened) {
+        int restored = space->host->protect(space, region.start.value, region.size, access);
+        if (!error) error = restored;
+    }
+    return error;
+}
+
 // Classifies and splits all guest memory regions once so put_memory_regions() and
 // put_memory_pages() operate on the exact same PlannedRegion list.
 static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
@@ -1336,7 +1380,7 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
                              (unsigned long long)region.start.value);
         }
         if (external) {
-            int err = save->mapped_file(save->host, &region, path, sizeof(path), &file);
+            int err = save->mapped_file(save->host, &region, path, sizeof(path));
             if (err) {
                 if (loose) external = false;
                 else if (err == -LINUX_ENOTSUP && !(region.permissions & GUEST_SHARED_NO_WRITE))
@@ -1348,16 +1392,7 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
             }
         }
         if (external) {
-            GuestFileDescription *mapping;
-            int err = kernel_files_open(save->files, path, KOPEN_RDONLY | KOPEN_NONBLOCK, &mapping);
-            if (err) return FAIL(save, err, "cannot reopen mapped file %s", path);
-            KernelStat current;
-            const GuestFdResource *resource = guest_file_resource(mapping);
-            if (!resource->ops->stat || resource->ops->stat(resource->metadata, &current) ||
-                (current.mode & STAT_TYPE) != 0100000 || current.dev != file.dev || current.ino != file.ino ||
-                current.size < 0 || current.size != file.size) err = -LINUX_ESTALE;
-            else err = mapped_file_digest(resource, (uint64_t)file.size, region.offset, region.size, digest);
-            guest_file_release(mapping);
+            int err = mapped_file_verify(save, region, path, &file, digest);
             if (err) return FAIL(save, err, "cannot verify mapped file %s", path);
             PlannedRegion item = {.region = region, .kind = REGION_PATH_FILE, .stack = (uint8_t)stack, .file = file};
             memcpy(item.digest, digest, sizeof(digest));

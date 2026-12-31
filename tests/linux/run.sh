@@ -1153,7 +1153,7 @@ expect shadow-cache-stopped 0 env VMIA_HOME="$cache_home" $cached --debug shadow
 # An instance whose processes all sleep wakes no thread of vmia (tests/linux/idle_quiet.sh).
 expect shadow-idle-quiet 0 sh "$here/idle_quiet.sh" "$vmia" "$out"
 # A volume that cloudfs keeps outlives its instance, however that ends (tests/linux/cloudfs.sh).
-for case in restore kill large takeover outage servers moved apart ahead resize template; do
+for case in restore kill large takeover outage servers moved apart ahead resize template snapshot; do
     expect shadow-cloudfs-$case 0 timeout 120 sh "$here/cloudfs.sh" "$vmia" "$out/cloudfs" "$out" $case
 done
 if unshare -rm true 2>/dev/null; then
@@ -3566,14 +3566,28 @@ expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
 expect_line "$test_name" stdout 'child 7'
 expect_line "$test_name" stdout PASSED
 done
-# What a snapshot cannot hold is refused, and the guest goes on: a shared file mapping, and the
-# host's own CPU unless the snapshot may restore only on this CPU.
+# What a snapshot cannot hold is refused, and the guest goes on: the host's own CPU, unless the
+# snapshot may restore only on this CPU.
 test_name=snapshot-host-cpu
 snapshot_run "$test_name" 'count 5' --cpu host --root / "$out/snapshot" counter 60
 expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: the guest sees the host.s own CPU: .*'
+# A writable shared mapping of a host file, with the locks a program holds on it, as SQLite's -shm is: the
+# file is mapped again and is the same file to the guest; one that changed since is refused, and so is
+# another file in its place.
 test_name=snapshot-shared-file
-snapshot_run "$test_name" 'count 5' --cpu x86-64-v2 --root / "$out/snapshot" mapped "$out/$test_name.map"
-expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: a shared file mapping at 0x[0-9a-f]*: only shared mappings of tmpfs files are saved'
+rm -f "$out/$test_name.go" "$out/$test_name.map"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" mapped-rw "$out/$test_name.map" "$out/$test_name.go"
+if selected "$test_name"; then
+    cp -p "$out/$test_name.map" "$out/$test_name.kept"
+    touch "$out/$test_name.go"
+fi
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout PASSED
+expect "$test_name-stale" 125 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name-stale" stderr 'vmia: cannot restore .*: mapped file .* changed since capture'
+if selected "$test_name"; then mv "$out/$test_name.kept" "$out/$test_name.map"; fi
+expect "$test_name-other" 125 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name-other" stderr 'vmia: cannot restore .*: mapped file .* changed since capture'
 # A read-only shared mapping of a host file opened O_RDONLY (such as glibc's gconv-modules.cache)
 # is saved by path + offset + identity + SHA-256, restored as read-only shared, and refused if changed.
 test_name=snapshot-shared-file-ro
@@ -3832,8 +3846,7 @@ expect_line shadow-inprocess-window-named stdout '0'
 # A snapshot of an instance that holds one guest process in its one host process goes on in a new
 # instance (without a window); one that holds more is saved as a session, as snapshot-processes is
 # without a window (refactor/11-snapshot.md, "会话快照模型"): a shell and the child it waits for go
-# on together. The root is the test rootfs: under --root / a glibc sleep maps its gconv cache shared,
-# which a snapshot refuses (snapshot-shared-file; 90-known-defects.md).
+# on together. The root is the test rootfs.
 test_name=shadow-inprocess-window-snapshot
 snapshot_run "$test_name" 'count 10' --debug window=chunked --cpu x86-64-v2 --root / "$out/snapshot" counter 60
 expect shadow-inprocess-window-snapshot 0 $restore --root / "$out/shadow-inprocess-window-snapshot.snap"

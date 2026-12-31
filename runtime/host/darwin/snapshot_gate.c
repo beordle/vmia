@@ -269,7 +269,8 @@ static void take(int same_cpu) {
     int error = 0;
 
     if (multi) {
-        error = posix_snapshot_leader_prepare(inst, same_cpu, pids, count, err_msg, sizeof(err_msg));
+        error = posix_snapshot_leader_freeze(inst, same_cpu, pids, count, err_msg, sizeof(err_msg));
+        if (!error) error = posix_snapshot_leader_capture(inst, err_msg, sizeof(err_msg));
         if (!error) {
             count = coord->member_count;
             for (unsigned i = 0; i < count; ++i) pids[i] = (uint32_t)coord->members[i].pid;

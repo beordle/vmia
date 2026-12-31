@@ -23,6 +23,8 @@
 #   s3        as large and servers, with a real object store and only the metadata proxy of those servers
 #             (cloudfs_s3.py says how it is named), or with VMIA_TEST_VERSITYGW, a program that is one
 #             (versitygw.sh makes it), started here. Neither: skipped, with status 77
+#   snapshot  sessions begin where a snapshot's guest was: its memory, open files, shared mapping and lock with
+#             the files of that moment; and the restores and snapshots that are refused
 #   template  sessions begin as what another was at one moment, and neither sees what the other does; a file keeps its
 #             inode number in them and wherever a session goes on
 #   moved     as takeover, from the other machine; and as outage, with servers that refuse everything
@@ -400,6 +402,60 @@ template)
     rm -rf "$store/work"
     run numbers 2>"$servers/refused" || status=$?
     [ $status != 0 ] || fail "a session began as a template that is not there"
+    [ ! -s "$servers/err" ] || fail "$(cat "$servers/err")"
+    ;;
+snapshot)
+    # Sessions begin where a snapshot's guest was: memory and files are of one moment, on either machine.
+    servers
+    limit=
+    image=$store.snap
+    name=cloudfs-snapshot-$$
+    start held
+    wait_for "$store.out" ready
+    "$vmia" snapshot "$name" "$image" || fail "no snapshot"
+    kill -0 $instance || fail "$(cat "$store.err")"
+    sleep 0.3 # the guest goes on, and what it writes is not the snapshot's
+    kill_all
+    restore() { "$vmia" restore --root / "$@" "$image"; }
+    for number in 2 3; do
+        sed -i "s/^session .*/session s-$number/" "$store/remote" "$store.b/remote"
+        rm -rf "$store/work" "$store.b/work"
+        restored=$(restore -v "$store:/mnt:cloudfs=256M") || fail "session s-$number did not begin"
+        [ "${restored%% *}" = restored ] || fail "$restored"
+        left=$(elsewhere run held-after)
+        [ "${left#left }" = "${restored#restored }" ] || fail "$restored, then $left"
+    done
+    refused() { # text option...: a restore that must not start, and says why
+        text=$1
+        shift
+        status=0
+        restore "$@" >"$servers/refused" 2>&1 || status=$?
+        [ $status = 125 ] && grep -q "$text" "$servers/refused" || fail "status $status: $(cat "$servers/refused")"
+    }
+    refused 'files of its own already' -v "$store:/mnt:cloudfs=256M"
+    sed -i 's/^session .*/session s-4/' "$store/remote"
+    rm -rf "$store/work"
+    refused 'no instance with a cloudfs= volume at /tmp' -v "$store:/tmp:cloudfs=256M"
+    refused 'needs a file system of kind cloudfs at /mnt'
+    # Of an instance of two processes, both of which are stopped before the files are kept.
+    sed -i 's/^session .*/session s-5/' "$store/remote"
+    "$vmia" run --name "$name" --root / --debug cloudfs-interval=100 -v "$store:/mnt:cloudfs=256M" \
+        /bin/sh -c '"$0" held /mnt && echo both' "$guest" >"$store.out" 2>"$store.err" &
+    instance=$!
+    wait_for "$store.out" ready
+    "$vmia" snapshot --exit "$name" "$image" || fail "no snapshot of two processes"
+    wait $instance || true
+    sed -i 's/^session .*/session s-6/' "$store/remote"
+    rm -rf "$store/work"
+    restored=$(restore -v "$store:/mnt:cloudfs=256M") || fail "two processes did not begin"
+    [ "$(echo "$restored" | tail -1)" = both ] || fail "$restored"
+    # A session that is kept in a directory has nowhere to put a template.
+    rm -rf "$store"
+    start held
+    wait_for "$store.out" ready
+    ! "$vmia" snapshot "$name" "$image.no" 2>"$servers/refused" || fail "a snapshot without a template"
+    grep -q 'cannot keep the files at /mnt' "$servers/refused" || fail "$(cat "$servers/refused")"
+    kill_all
     [ ! -s "$servers/err" ] || fail "$(cat "$servers/err")"
     ;;
 *) fail "no such case" ;;

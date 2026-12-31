@@ -1313,7 +1313,7 @@ static void remember_snapshot_mapping(const GuestFdResource *file, KernelObjectI
     snapshot_mappings = mapping;
 }
 
-static int checkpoint_mapped_file(void *host, const GuestRegion *region, char *path, size_t cap, KernelStat *status) {
+static int checkpoint_mapped_file(void *host, const GuestRegion *region, char *path, size_t cap) {
     (void)host;
     const SnapshotMapping *mapping = snapshot_mappings;
     while (mapping && !kernel_object_same(mapping->object, region->object)) mapping = mapping->next;
@@ -1323,17 +1323,6 @@ static int checkpoint_mapped_file(void *host, const GuestRegion *region, char *p
     if (!(region->permissions & GUEST_SHARED_NO_WRITE) &&
         msync((void *)(uintptr_t)region->start.value, region->size, MS_SYNC))
         return -darwin_linux_errno(errno);
-    GuestFileDescription *description;
-    int error = kernel_files_open(&current()->kernel_files, mapping->path, KOPEN_RDONLY | KOPEN_NONBLOCK, &description);
-    if (error) return error;
-    const GuestFdResource *file = guest_file_resource(description);
-    KernelObjectKey key;
-    error = kernel_object_key(current()->memory->objects, region->object, &key);
-    if (!error) error = file->ops->stat ? file->ops->stat(file->metadata, status) : -LINUX_ENOTSUP;
-    guest_file_release(description);
-    if (error) return error;
-    if (key.kind != KERNEL_OBJECT_HOST_FILE || key.key[0] != status->dev || key.key[1] != status->ino)
-        return -LINUX_ESTALE;
     memcpy(path, mapping->path, length);
     return 0;
 }

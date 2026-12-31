@@ -19,6 +19,12 @@ The first public development line. Everything below is new to users of this repo
 - `vmia snapshot --mappable NAME FILE` writes a snapshot to start many instances from: `vmia restore`
   maps its memory instead of reading it, and the instances share what they do not write
   (`runtime/refactor/11-snapshot.md`).
+- `vmia snapshot` of an instance with `cloudfs=` volumes whose STORE names servers (`STORE/remote`) keeps
+  their files of that moment in the object store, and `vmia restore -v STORE:GUEST:cloudfs=SIZE` starts a
+  new session from memory and files alike (`runtime/refactor/63-cloudfs.md`, section 11).
+- On Linux, a snapshot holds a program's writable shared mappings of host files, such as those of an
+  open SQLite database in WAL mode, and a restore maps the files again when they have not changed
+  (`runtime/refactor/11-snapshot.md`).
 - On Linux, instances of one program run the translated code kept from an earlier run from its one
   file, instead of each holding a copy, and instances restored from one snapshot file do too
   (`runtime/refactor/27-shared-translations.md`, section 17).
