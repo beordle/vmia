@@ -59,7 +59,7 @@ objects_init "$runtime"
 # GLES test backend.
 paths() { grep . | LC_ALL=C sort -u | tr '\n' ' '; }
 core_sources=$(find "$runtime/core" "$runtime/abi" -type f -name '*.c' ! -path '*/abi/darwin/*' | paths)
-host_sources=$(runtime_sources "$runtime" host-linux archive fetch fetch-linux host-gles-core | tr ' ' '\n' |
+host_sources=$(runtime_sources "$runtime" host-linux cloudfs archive fetch fetch-linux host-gles-core | tr ' ' '\n' |
     grep -v "^$runtime/core/" | paths)
 darwin_sources=$(find "$runtime/personality/darwin" "$runtime/abi/darwin" -type f -name '*.c' | paths)
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces

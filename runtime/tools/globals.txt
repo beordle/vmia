@@ -88,6 +88,7 @@ host/linux/broker.c stop_written instance  what the first process had written of
 host/linux/broker.c stop_host host  how the in-process broker stops its host process as a job
 host/linux/broker.c watch host  this process's connection to the instance's broker
 host/linux/cloudfs_commit.c volume_count instance  how many of volumes there are
+host/linux/cloudfs_commit.c end_the_instance instance  what linux_cloudfs_start was given
 host/linux/cloudfs_commit.c volumes instance  the cloudfs volumes that the broker commits, opened before its first guest process
 host/linux/cloudfs_mount.c lower host  dir_fs's operations as cloudfs wraps them, filled in once
 host/linux/cloudfs_mount.c operations host  the file system's operations, hostfs's with cloudfs's own, filled in once
@@ -114,6 +115,7 @@ host/linux/zygote.c start host  the zygote's start of a worker
 host/linux/zygote.c clients host  the zygote's exec clients, each waiting for the end of the process it started
 host/linux/zygote.c worker_end host  the zygote's pipe ends
 host/linux/zygote.c zygote_end host  the zygote's pipe ends
+host/posix/cloudfs_servers.c requests host  lets one request of this process to the servers go at a time
 host/posix/control.c held_commands host  the commands of the control channel this host process carries out, whose descriptors a fork's child closes
 host/posix/control.c held_lock host  guards held_commands and their descriptors, across a fork
 host/posix/control.c held_once host  starts held_commands' fork handlers

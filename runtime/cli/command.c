@@ -17,6 +17,7 @@ const char vmia_usage[] =
     "       vmia stop NAME...\n"
     "       vmia rm [-f] NAME...\n"
     "       vmia snapshot [--exit | --hold [--defer-sync]] [--same-cpu] [--mappable] NAME FILE\n"
+    "       vmia volume NAME [GUEST SIZE]   what its cloudfs volumes take here; at most SIZE from now on\n"
     "       vmia preflight [--root DIR_OR_PACK[:MODE]] [-v HOST:GUEST[:MODE]]... FILE\n"
     "       vmia restore [OPTIONS] [--remap /GUEST]... [--yes] FILE|URL   (without --root: the pack it names)\n"
     "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
@@ -26,7 +27,7 @@ const char vmia_usage[] =
     "       vmia images | commit | device ...\n"
     "\n"
     "Options of run and shell (restore takes those that describe the host, not the program):\n"
-    "  --name NAME                 the name exec, snapshot and stop find the instance by\n"
+    "  --name NAME                 the name exec, volume, snapshot and stop find the instance by\n"
     "  -i, -t, -d, --rm            standard input, a terminal, in the background, remove when it ends\n"
     "  --tty-size COLUMNSxROWS     the size of the terminal -t gives, where vmia makes it (the browser's)\n"
     "  --standby SHA256|-          wait for a grant, with - read the digest after pinning the pack\n"
@@ -570,6 +571,20 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
         command->force = found & 1;
         if (at == argc) return wrong(&report, "%s needs an instance's name", word);
         return take_rest(&report, argc, argv, at, &command->names);
+    }
+    if (!strcmp(word, "volume")) {
+        command->kind = VMIA_VOLUME;
+        if (take_flags(&report, word, (const char *[]){NULL}, argc, argv, &at, &found)) return -1;
+        if (argc - at != 1 && argc - at != 3)
+            return wrong(&report, "volume needs an instance's name, and to set a limit a guest path and a size");
+        if (argc - at == 3) {
+            command->volume = argv[at + 1];
+            if (*command->volume != '/' || strchr(command->volume, '\n'))
+                return wrong(&report, "volume: %s is not an absolute guest path", command->volume);
+            if (!(command->limit = take_size(argv[at + 2], strlen(argv[at + 2]))))
+                return wrong(&report, "volume: %s is not a size, as 512M or 2G", argv[at + 2]);
+        }
+        return run_strings_add(&command->names, argv[at]) ? no_memory(&report) : 0;
     }
     if (!strcmp(word, "snapshot-darwin")) {
         command->kind = VMIA_SNAPSHOT;

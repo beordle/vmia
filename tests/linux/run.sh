@@ -1153,9 +1153,20 @@ expect shadow-cache-stopped 0 env VMIA_HOME="$cache_home" $cached --debug shadow
 # An instance whose processes all sleep wakes no thread of vmia (tests/linux/idle_quiet.sh).
 expect shadow-idle-quiet 0 sh "$here/idle_quiet.sh" "$vmia" "$out"
 # A volume that cloudfs keeps outlives its instance, however that ends (tests/linux/cloudfs.sh).
-for case in restore kill takeover outage; do
+for case in restore kill large takeover outage servers moved apart resize template; do
     expect shadow-cloudfs-$case 0 timeout 120 sh "$here/cloudfs.sh" "$vmia" "$out/cloudfs" "$out" $case
 done
+if unshare -rm true 2>/dev/null; then
+    expect shadow-cloudfs-full 0 timeout 120 sh "$here/cloudfs.sh" "$vmia" "$out/cloudfs" "$out" full
+else
+    printf 'shadow-cloudfs-full: skipped (this user may not mount)\n'
+fi
+# With an object store nobody here wrote, when there is one (tests/linux/versitygw.sh makes one).
+if [ -n "${VMIA_TEST_S3_URL:-}${VMIA_TEST_VERSITYGW:-}" ]; then
+    expect shadow-cloudfs-s3 0 timeout 300 sh "$here/cloudfs.sh" "$vmia" "$out/cloudfs" "$out" s3
+else
+    printf 'shadow-cloudfs-s3: skipped (no VMIA_TEST_VERSITYGW or VMIA_TEST_S3_URL)\n'
+fi
 # Instances at once keep theirs each: the file is one of them, whole. Which of the three find a file
 # depends on how they interleave (one that starts after another has kept its own takes that one,
 # design section 4.2), so each writes its own log; none of them may find a file that is not whole,
