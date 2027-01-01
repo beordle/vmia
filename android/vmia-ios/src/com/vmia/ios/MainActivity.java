@@ -471,9 +471,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
 
         try {
-            vmiaProcess = pb.start();
+            // Bind fresh AHB display socket and remove stale control socket BEFORE spawning libvmia.so
+            // so the guest never races into an orphaned ahb.sock from a prior force-stopped run.
+            new File(runDir, "ios").delete();
+            File ahbSock = new File(runDir, "ahb.sock");
+            ahbSock.delete();
             running = true;
-            startAhbServer(new File(runDir, "ahb.sock"));
+            startAhbServer(ahbSock);
+            vmiaProcess = pb.start();
             frameCount = 0;
             lastFrameMtime = 0;
             lastFrameSize = 0;
