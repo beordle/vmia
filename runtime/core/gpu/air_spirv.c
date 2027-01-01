@@ -3037,6 +3037,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     uint32_t tex_3d_uint_mask = 0u;
     uint32_t tex_3d_sint_mask = 0u;
     uint32_t tex_ms_mask = 0u;
+    uint32_t tex_ms_uint_mask = 0u;
+    uint32_t tex_ms_sint_mask = 0u;
     uint16_t argbuf_slot_mask = 0u;
     if (mod->argbuf_field_count > 0u) {
         for (uint32_t bi = 0; bi < mod->binding_count; ++bi) {
@@ -3222,6 +3224,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             int is_3d = (strncmp(cn, "air.sample_texture_3d", 21) == 0 ||
                          strstr(cn, "texture_3d") != NULL);
             int is_ms = (strstr(cn, "texture_2d_ms") != NULL || strstr(cn, "depth_2d_ms") != NULL);
+            int is_ms_u = (strncmp(cn, "air.read_texture_2d_ms.u.", 25) == 0);
+            int is_ms_s = (strncmp(cn, "air.read_texture_2d_ms.s.", 25) == 0);
             int is_f = (!is_2da && !is_cube && !is_cube_arr && !is_3d && !is_ms &&
                         (strncmp(cn, "air.sample_texture_2d", 21) == 0 ||
                          strncmp(cn, "air.calculate_", 14) == 0 ||
@@ -3264,6 +3268,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         if (is_3d_u) tex_3d_uint_mask |= bit;
                         if (is_3d_s) tex_3d_sint_mask |= bit;
                         if (is_ms) tex_ms_mask |= bit;
+                        if (is_ms_u) tex_ms_uint_mask |= bit;
+                        if (is_ms_s) tex_ms_sint_mask |= bit;
                         matched_tex = 1;
                         break;
                     }
@@ -3292,6 +3298,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         tex_3d_uint_mask &= tex_3d_mask;
         tex_3d_sint_mask &= (tex_3d_mask & ~tex_3d_uint_mask);
         tex_ms_mask &= (tex_slot_mask & ~(tex_cube_mask | tex_cube_arr_mask | tex_2da_mask | tex_3d_mask));
+        tex_ms_uint_mask &= tex_ms_mask;
+        tex_ms_sint_mask &= (tex_ms_mask & ~tex_ms_uint_mask);
         tex_sint_mask &= (tex_slot_mask & ~(tex_float_mask | tex_cube_mask | tex_cube_arr_mask | tex_2da_mask | tex_3d_mask | tex_ms_mask));
         tex_uint_mask &= (tex_slot_mask & ~(tex_float_mask | tex_sint_mask | tex_cube_mask | tex_cube_arr_mask | tex_2da_mask | tex_3d_mask | tex_ms_mask));
     }
@@ -3437,6 +3445,10 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     uint32_t id_ptr_img_3d_s = tex_3d_sint_mask ? next_id++ : 0;
     uint32_t id_img_ms_ty = tex_ms_mask ? next_id++ : 0;
     uint32_t id_ptr_img_ms = tex_ms_mask ? next_id++ : 0;
+    uint32_t id_img_ms_u_ty = tex_ms_uint_mask ? next_id++ : 0;
+    uint32_t id_ptr_img_ms_u = tex_ms_uint_mask ? next_id++ : 0;
+    uint32_t id_img_ms_s_ty = tex_ms_sint_mask ? next_id++ : 0;
+    uint32_t id_ptr_img_ms_s = tex_ms_sint_mask ? next_id++ : 0;
     uint32_t id_smp_ty = has_tex ? next_id++ : 0;
     uint32_t id_simg_ty = has_tex ? next_id++ : 0;
     uint32_t id_ptr_img = has_tex ? next_id++ : 0;
@@ -3547,8 +3559,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     uint32_t id_ptr_stimg_2da_u = stimg_2da_uint_mask ? next_id++ : 0;
     uint32_t id_stimg_2da_s_ty = stimg_2da_sint_mask ? next_id++ : 0;
     uint32_t id_ptr_stimg_2da_s = stimg_2da_sint_mask ? next_id++ : 0;
-    if (!id_uvec4 && (tex_2da_uint_mask || tex_3d_uint_mask || stimg_2d_uint_mask || stimg_2da_uint_mask || stimg_3d_uint_mask)) id_uvec4 = next_id++;
-    if (!id_ivec4 && (tex_2da_sint_mask || tex_3d_sint_mask || stimg_2d_sint_mask || stimg_2da_sint_mask || stimg_3d_sint_mask)) id_ivec4 = next_id++;
+    if (!id_uvec4 && (tex_2da_uint_mask || tex_3d_uint_mask || tex_ms_uint_mask || stimg_2d_uint_mask || stimg_2da_uint_mask || stimg_3d_uint_mask)) id_uvec4 = next_id++;
+    if (!id_ivec4 && (tex_2da_sint_mask || tex_3d_sint_mask || tex_ms_sint_mask || stimg_2d_sint_mask || stimg_2da_sint_mask || stimg_3d_sint_mask)) id_ivec4 = next_id++;
     uint32_t id_uvec2 = (has_tex || has_stimg) ? next_id++ : 0;
     if (!id_uvec3 && (tex_2da_mask || tex_3d_mask || tex_cube_arr_mask || stimg_3d_mask || stimg_2da_mask)) id_uvec3 = next_id++;
     uint32_t id_ivec3 = 0u;
@@ -11725,11 +11737,15 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     // air.read_depth_2d_ms(tex, smp, i32 depth_mode, v2i32 coord, i32 sample_id, i32)
                     int is_depth_ms = (cname && strncmp(cname, "air.read_depth_2d_ms", 20) == 0);
                     uint32_t img_var = 0u;
+                    int ms_int_mode = 0; // 0=float, 1=uint, 2=sint
                     if (ins->op_count >= 1) {
                         const SpvVal *tv = READ_V(ins->ops[0], tv0);
                         if (tv && tv->kind == SPV_VAL_TEX && tv->res_slot >= 0 && tv->res_slot < 16 &&
-                            (tex_ms_mask & (1u << tv->res_slot)) && id_var_img_slots[tv->res_slot])
+                            (tex_ms_mask & (1u << tv->res_slot)) && id_var_img_slots[tv->res_slot]) {
                             img_var = id_var_img_slots[tv->res_slot];
+                            if ((tex_ms_uint_mask & (1u << tv->res_slot)) && id_img_ms_u_ty) ms_int_mode = 1;
+                            else if ((tex_ms_sint_mask & (1u << tv->res_slot)) && id_img_ms_s_ty) ms_int_mode = 2;
+                        }
                     }
                     uint32_t res = id_c_vec4_zero;
                     if (img_var) {
@@ -11749,12 +11765,24 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         }
                         uint32_t smp_id = spv_as_u32(&ctx, smp_id_v, id_c_u32_zero);
                         uint32_t ld_img = next_id++, uv_u2 = next_id++;
-                        res = next_id++;
-                        spv_op(&body, SPV_OP_LOAD, 4); spv_push(&body, id_img_ms_ty); spv_push(&body, ld_img); spv_push(&body, img_var);
+                        uint32_t ms_ty = (ms_int_mode == 1) ? id_img_ms_u_ty : ((ms_int_mode == 2) ? id_img_ms_s_ty : id_img_ms_ty);
+                        spv_op(&body, SPV_OP_LOAD, 4); spv_push(&body, ms_ty); spv_push(&body, ld_img); spv_push(&body, img_var);
                         spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 5); spv_push(&body, id_uvec2); spv_push(&body, uv_u2); spv_push(&body, cx); spv_push(&body, cy);
-                        spv_op(&body, SPV_OP_IMAGE_FETCH, 7);
-                        spv_push(&body, id_vec4); spv_push(&body, res); spv_push(&body, ld_img); spv_push(&body, uv_u2);
-                        spv_push(&body, 0x40u /* ImageOperand Sample */); spv_push(&body, smp_id);
+                        if (ms_int_mode != 0) {
+                            uint32_t ires = next_id++;
+                            res = next_id++;
+                            spv_op(&body, SPV_OP_IMAGE_FETCH, 7);
+                            spv_push(&body, (ms_int_mode == 1) ? id_uvec4 : id_ivec4); spv_push(&body, ires);
+                            spv_push(&body, ld_img); spv_push(&body, uv_u2);
+                            spv_push(&body, 0x40u /* ImageOperand Sample */); spv_push(&body, smp_id);
+                            spv_op(&body, SPV_OP_BITCAST, 4);
+                            spv_push(&body, id_vec4); spv_push(&body, res); spv_push(&body, ires);
+                        } else {
+                            res = next_id++;
+                            spv_op(&body, SPV_OP_IMAGE_FETCH, 7);
+                            spv_push(&body, id_vec4); spv_push(&body, res); spv_push(&body, ld_img); spv_push(&body, uv_u2);
+                            spv_push(&body, 0x40u /* ImageOperand Sample */); spv_push(&body, smp_id);
+                        }
                     }
                     if (is_depth_ms) {
                         uint32_t d0 = next_id++;
@@ -15348,6 +15376,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             else if (tex_3d_uint_mask & (1u << img_slot)) { ity = id_img_3d_u_ty; is_3comp = 1; }
                             else if (tex_3d_sint_mask & (1u << img_slot)) { ity = id_img_3d_s_ty; is_3comp = 1; }
                             else if (tex_3d_mask & (1u << img_slot)) { ity = id_img_3d_ty; is_3comp = 1; }
+                            else if (tex_ms_uint_mask & (1u << img_slot)) { ity = id_img_ms_u_ty; is_ms = 1; }
+                            else if (tex_ms_sint_mask & (1u << img_slot)) { ity = id_img_ms_s_ty; is_ms = 1; }
                             else if (tex_ms_mask & (1u << img_slot)) { ity = id_img_ms_ty; is_ms = 1; }
                             else if (tex_sint_mask & (1u << img_slot)) ity = id_iimg_ty;
                             else if (tex_uint_mask & (1u << img_slot)) ity = id_uimg_ty;
@@ -17871,6 +17901,22 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             spv_op(&spv, SPV_OP_TYPE_POINTER, 4);
             spv_push(&spv, id_ptr_img_ms); spv_push(&spv, SPV_SC_UNIFORM_CONSTANT); spv_push(&spv, id_img_ms_ty);
         }
+        if (tex_ms_uint_mask) {
+            spv_op(&spv, SPV_OP_TYPE_IMAGE, 9);
+            spv_push(&spv, id_img_ms_u_ty); spv_push(&spv, id_u32);
+            spv_push(&spv, 1u); // Dim 2D
+            spv_push(&spv, 0u); spv_push(&spv, 0u); spv_push(&spv, 1u /* MS=1 */); spv_push(&spv, 1u); spv_push(&spv, 0u);
+            spv_op(&spv, SPV_OP_TYPE_POINTER, 4);
+            spv_push(&spv, id_ptr_img_ms_u); spv_push(&spv, SPV_SC_UNIFORM_CONSTANT); spv_push(&spv, id_img_ms_u_ty);
+        }
+        if (tex_ms_sint_mask) {
+            spv_op(&spv, SPV_OP_TYPE_IMAGE, 9);
+            spv_push(&spv, id_img_ms_s_ty); spv_push(&spv, id_i32);
+            spv_push(&spv, 1u); // Dim 2D
+            spv_push(&spv, 0u); spv_push(&spv, 0u); spv_push(&spv, 1u /* MS=1 */); spv_push(&spv, 1u); spv_push(&spv, 0u);
+            spv_op(&spv, SPV_OP_TYPE_POINTER, 4);
+            spv_push(&spv, id_ptr_img_ms_s); spv_push(&spv, SPV_SC_UNIFORM_CONSTANT); spv_push(&spv, id_img_ms_s_ty);
+        }
     }
     if (has_stimg) {
         spv_op(&spv, SPV_OP_TYPE_IMAGE, 9);
@@ -18361,6 +18407,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 else if (tex_3d_uint_mask & (1u << s)) pty = id_ptr_img_3d_u;
                 else if (tex_3d_sint_mask & (1u << s)) pty = id_ptr_img_3d_s;
                 else if (tex_3d_mask & (1u << s)) pty = id_ptr_img_3d;
+                else if (tex_ms_uint_mask & (1u << s)) pty = id_ptr_img_ms_u;
+                else if (tex_ms_sint_mask & (1u << s)) pty = id_ptr_img_ms_s;
                 else if (tex_ms_mask & (1u << s)) pty = id_ptr_img_ms;
                 else if (tex_sint_mask & (1u << s)) pty = id_ptr_iimg;
                 else if (tex_uint_mask & (1u << s)) pty = id_ptr_uimg;
