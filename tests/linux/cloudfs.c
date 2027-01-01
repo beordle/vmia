@@ -15,10 +15,12 @@
 //   cloudfs held DIR     holds files, a shared mapping and a lock on it as an open SQLite database does, and changes
 //                        them until it runs from a snapshot; then checks that they and its memory are of one moment
 //   cloudfs held-after DIR  that the files are as the restored one left them
+//   cloudfs threads DIR  threads that make and cut files by path, beside others that change open files and descriptors
 //   cloudfs begun DIR    that the files are as in that template, and changes one; begun-again: that they are as then
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -399,6 +401,49 @@ static _Noreturn void own(void) {
     }
 }
 
+// A thread that makes or cuts a file holds the volume as it opens it; one that changes an open file waits for the volume
+// inside a system call that holds the process's descriptors, and one that changes those wants them to itself. They may
+// not wait for each other in a ring.
+enum { THREADS_EACH = 2, THREADS_TIMES = 1000 };
+
+static void *by_path(void *name) {
+    for (int i = 0; i < THREADS_TIMES; ++i) {
+        int fd = open(name, O_WRONLY | O_CREAT | (i % 2 ? O_TRUNC : O_EXCL), 0644);
+        CHECK(fd >= 0 && write(fd, "text", 4) == 4 && !close(fd));
+        if (i % 2) CHECK(!unlink(name));
+    }
+    return NULL;
+}
+
+static void *by_descriptor(void *name) {
+    int fd = open(name, O_RDWR | O_CREAT, 0644);
+    CHECK(fd >= 0);
+    for (int i = 0; i < THREADS_TIMES; ++i) CHECK(!fchown(fd, getuid(), getgid()) && !ftruncate(fd, i % 3 * 5000));
+    CHECK(!close(fd));
+    return NULL;
+}
+
+static void *descriptors(void *name) {
+    (void)name;
+    for (int i = 0; i < THREADS_TIMES; ++i) {
+        int fd = dup(0);
+        CHECK(fd >= 0 && !close(fd));
+    }
+    return NULL;
+}
+
+static void threads(void) {
+    void *(*const kinds[])(void *) = {by_path, by_descriptor, descriptors};
+    enum { KINDS = sizeof(kinds) / sizeof(*kinds), COUNT = KINDS * THREADS_EACH };
+    pthread_t thread[COUNT];
+    char name[COUNT][16];
+    for (int i = 0; i < COUNT; ++i) {
+        snprintf(name[i], sizeof(name[i]), "thread-%d", i);
+        CHECK(!pthread_create(&thread[i], NULL, kinds[i % KINDS], name[i]));
+    }
+    for (int i = 0; i < COUNT; ++i) CHECK(!pthread_join(thread[i], NULL));
+}
+
 // Every name, with the numbers that stat, fstat and the listing give its file.
 static int by_text(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
@@ -561,6 +606,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "churned")) churn(0);
     else if (!strcmp(argv[1], "own")) own();
     else if (!strcmp(argv[1], "numbers")) numbers();
+    else if (!strcmp(argv[1], "threads")) threads();
     else if (!strcmp(argv[1], "template")) template();
     else if (!strcmp(argv[1], "held")) held();
     else if (!strcmp(argv[1], "held-after")) held_after();

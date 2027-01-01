@@ -50,6 +50,19 @@ void cloudfs_lock(LinuxCloudfs *volume) {
 
 void cloudfs_unlock(LinuxCloudfs *volume) { kernel_ptable_unlock_member_word(&volume->shared->lock); }
 
+// The volume's lock is inside the process's: a system call that holds those waits for it (guard_begin). So what sleeps
+// without the process's locks, and takes them again, does neither while it holds the volume's. The opens below it are
+// such a sleep for dir_fs, which cannot tell that they find no FIFO: they make a new file, or cut one that is regular.
+static void unlock_before_sleep(void *context) {
+    const KernelBlockHooks *locks = ((LinuxCloudfs *)context)->process_locks;
+    if (!kernel_ptable_holds_member_word()) locks->unlock_before_sleep(locks->ctx);
+}
+
+static void lock_after_sleep(void *context) {
+    const KernelBlockHooks *locks = ((LinuxCloudfs *)context)->process_locks;
+    if (!kernel_ptable_holds_member_word()) locks->lock_after_sleep(locks->ctx);
+}
+
 // ---- Changes ---------------------------------------------------------------------------------------
 
 // With the lock held: logs `change`, and starts the interval at whose end it is committed.
@@ -753,7 +766,9 @@ void *linux_cloudfs_fs(LinuxCloudfs *volume) { return &volume->directory; }
 int linux_cloudfs_mount(LinuxCloudfs *volume, KernelProcessTable *processes, const KernelBlockHooks *block) {
     fill_tables();
     volume->processes = processes;
-    int error = dir_fs_init(&volume->directory, volume->live, block);
+    volume->process_locks = block;
+    volume->block = (KernelBlockHooks){unlock_before_sleep, lock_after_sleep, volume};
+    int error = dir_fs_init(&volume->directory, volume->live, &volume->block);
     if (error) return error;
     volume->directory.cache = KERNEL_FS_CACHE_TRUST; // the committer changes no name
     volume->guard = (HostFileGuard){.context = volume, .begin = guard_begin, .end = guard_end, .begin_read = guard_begin_read,

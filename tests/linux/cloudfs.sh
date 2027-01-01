@@ -8,6 +8,7 @@
 #             alone gives back is one moment, with every synced write
 #   large     files larger than the volume's limit: no more than it is on the disk, and every byte is there,
 #             also after kill -9 at any time
+#   threads   threads of one process that change the volume in every way at once all get on
 #   full      the host's disk is smaller than the volume's limit and fills up: what is uploaded makes room, and every
 #             byte is there. Skipped, with status 77, where this user may not mount a small one
 #   takeover  an instance that opens the session ends the one that has it
@@ -92,6 +93,9 @@ restore)
     run left
     rm -rf "$store/work"
     run left
+    ;;
+threads)
+    timeout 60 "$vmia" run --root / -v "$store:/mnt:cloudfs=64M" "$guest" threads /mnt || fail "status $?: 124 is a standstill"
     ;;
 kill)
     for round in 1 2 3 4 5 6; do

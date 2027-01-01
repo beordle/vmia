@@ -107,6 +107,9 @@ struct LinuxCloudfs {
     uint64_t number_base;
     KernelProcessTable *processes;
     HostFileGuard guard;
+    // The process's locks, and what its directory and files have in place of them (cloudfs_mount.c).
+    const KernelBlockHooks *process_locks;
+    KernelBlockHooks block;
     struct CloudfsCommitter *committer; // the broker's alone
 };
 
