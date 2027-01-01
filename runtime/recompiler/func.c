@@ -176,6 +176,7 @@ int rc_func_build(RcFunc *f, const IrGuest *guest, uint64_t entry, const RcSourc
     memset(f, 0, sizeof *f);
     f->guest = guest;
     f->entry = entry;
+    f->guessed = source->guessed && source->guessed(source->ctx, entry);
     if (push(&w, RC_EDGE_JUMP, entry, 0)) failed = 1;
     while (!failed && w.n) {
         uint64_t pc = w.at[--w.n].pc;

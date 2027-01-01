@@ -211,7 +211,8 @@ __asm__(".text\n.globl handed_on\nhanded_on:\n sub $8, %rsp\n mov $3, %edx\n cal
         ".globl loops_back\nloops_back:\n push %rbp\n mov %rsp, %rbp\n mov %rdi, %rax\n test %rdi, %rdi\n je 1f\n pop %rbp\n ret\n"
         "1:\n call never_back\n pop %rbp\n jmp loops_back\n"
         ".globl kept_over\nkept_over:\n push %rbx\n sub $16, %rsp\n lea 8(%rsp), %rbx\n mov %rdi, (%rbx)\n mov %rbx, %rdi\n"
-        " call handed_read\n mov %rax, %rbx\n mov %rax, %rdi\n call jumped_to\n add %rbx, %rax\n add $16, %rsp\n pop %rbx\n ret\n");
+        " call handed_read\n mov %rax, %rbx\n mov %rax, %rdi\n call jumped_to\n add %rbx, %rax\n add $16, %rsp\n pop %rbx\n ret\n"
+        ".section .rodata\n.balign 8\n.quad in_data\n.text\n");
 
 NI u32 relink(u32 s) {
     Link *p = 0;
@@ -456,6 +457,23 @@ NI u32 named(u32 k) {
     return k + (u32)name[0] * 3 + (u32)name[4];
 }
 
+// Functions no run calls (recompiler/entries.h), one for each thing that shows them: `untouched` is
+// in the unwind table only and calls `by_call`, which ends with a jump back to `by_jump`; `in_data`'s
+// address is in the data only, `in_code`'s in the code of that one, which calls `by_guess`. None but the
+// first has unwind tables.
+u64 by_call(u64 v);
+__attribute__((used, noinline)) u32 untouched(u32 a) { return (u32)by_call(a) * 11 + 5; }
+__asm__(".text\n.globl by_jump\nby_jump:\n lea 9(%rdi), %rax\n ret\n int3\n int3\n"
+        ".globl in_code\nin_code:\n lea 1(%rdi,%rdi), %rax\n ret\n int3\n"
+        ".globl by_call\nby_call:\n add $4, %rdi\n jmp by_jump\n int3\n"
+        ".globl by_guess\nby_guess:\n lea 6(%rdi), %rax\n ret\n int3\n"
+        ".globl in_data\nin_data:\n push %rbx\n lea in_code(%rip), %rbx\n call by_guess\n mov %rax, %rdi\n call *%rbx\n pop %rbx\n ret\n");
+// And a switch of which the run takes one way: the other cases, whose addresses are in the data and
+// which nobody was seen to reach, are its blocks and no functions.
+u64 chooses(u64 v);
+__asm__(".text\n.globl chooses\nchooses:\n cmp $3, %rdi\n ja 9f\n jmp *chosen(,%rdi,8)\n1: lea 2(%rdi), %rax\n ret\n2: lea 3(%rdi), %rax\n jmp 9f\n"
+        "3: imul $5, %rdi, %rax\n ret\n9: xor %eax, %eax\n ret\n.section .rodata\n.balign 8\nchosen: .quad 1b, 2b, 3b, 2b\n.text\n");
+
 __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
     u32 s = 1;
     for (u32 k = 0; k < ROUNDS; k++) {
@@ -475,6 +493,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         s += (u32)ones_after(s >> 3);
         s += (u32)byte_after(s >> 5) + (u32)half_after(s >> 9 & 0xffff);
         s += telling(s, s >> 7) + counting(s >> 2);
+        s += (u32)chooses(k >> 30);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);

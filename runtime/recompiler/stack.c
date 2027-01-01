@@ -1210,19 +1210,35 @@ int rc_stack_build(RcStack *s, const RcValues *v, const RcSource *run) {
     // First with nothing taken of unknown callees; then with what the functions with a known result do.
     s->guess = not_sp;
     program(s);
-    // The stack pointer: what they all move it by. A register: kept by an unknown callee when
+    // The stack pointer: what nine in ten move it by, as with the registers (one function written in
+    // assembly that leaves it elsewhere is no other convention). What is only guessed to be a function
+    // has no say in either.
+    // A register: kept by an unknown callee when
     // nine in ten of the functions that write it keep it all the same (one that jumps out of its
     // callers, or is written in assembly, keeps less than the program's convention has). A
     // function that never writes a register says nothing of it: that it comes back unchanged is
     // no sign that anybody takes care to keep it.
-    RcSp agreed = unseen;
+    RcSp agreed = not_sp;
+    size_t known = 0, alike = 0;
+    for (size_t i = 0, lead = 0; i < p->nfuncs; ++i) { // the one that more than half have, if any does
+        const RcSp *r = &s->funcs[i].returns;
+        if (r->kind != RC_SP_PLUS || p->funcs[i]->guessed) continue;
+        known++;
+        if (!lead) agreed = *r, lead = 1;
+        else if (r->base == agreed.base && r->plus == agreed.plus) lead++;
+        else lead--;
+    }
+    for (size_t i = 0; i < p->nfuncs; ++i) {
+        const RcSp *r = &s->funcs[i].returns;
+        alike += !p->funcs[i]->guessed && r->kind == RC_SP_PLUS && r->base == agreed.base && r->plus == agreed.plus;
+    }
+    if (alike * 10 < known * 9) agreed = not_sp;
     size_t bits = s->words * 64;
     uint32_t *votes = calloc(2 * bits, sizeof *votes), *writes = votes ? votes + bits : NULL;
     uint64_t *written = calloc(s->words, sizeof *written);
     if (!votes || !written) return free(votes), free(written), rc_stack_destroy(s), -1;
     for (size_t i = 0; i < p->nfuncs; ++i) {
-        if (s->funcs[i].returns.kind != RC_SP_PLUS) continue;
-        agreed = meet(agreed, s->funcs[i].returns);
+        if (s->funcs[i].returns.kind != RC_SP_PLUS || p->funcs[i]->guessed) continue;
         const RcFunc *f = p->funcs[i];
         memset(written, 0, s->words * sizeof *written);
         for (size_t k = 0; k < f->nblocks; ++k)

@@ -40,6 +40,8 @@
 #include "arch/x86_64/cpu_state.h"
 #include "arch/x86_64/lift.h"
 #include "arch/x86_64/sse.h"
+#include "recompiler/entries.h"
+#include "recompiler/unwind.h"
 #include "recompiler/globals.h"
 #include "recompiler/records.h"
 #include "recompiler/skips.h"
@@ -206,6 +208,10 @@ static Seen jumps; // of a block's indirect jump that is neither a call nor a re
 static Seen calls; // of its indirect call
 static Seen syscalls; // of a block that ends in a system call: the numbers it asked for
 static uint64_t image0, image1; // the file's addresses
+// The program as loaded, before it ran: its segments' bytes, and where its unwind tables' header is.
+static struct { uint64_t at, size; unsigned char *bytes; } loaded[32];
+static size_t nloaded;
+static uint64_t unwind_header;
 static uint32_t *times;         // by address: calls that entered there
 static Seen flows; // of every block: where it went, with the jump's hint in the top bits
 #define FLOW_HINT 62
@@ -1326,10 +1332,17 @@ static void load(const char *path, int argc, char **argv) {
         die("the guest's addresses are taken", lo);
     for (int i = 0; i < h.e_phnum; ++i) {
         const Elf64_Phdr *p = &ph[i];
+        if (p->p_type == PT_GNU_EH_FRAME) unwind_header = p->p_vaddr;
         if (p->p_type != PT_LOAD) continue;
         if (fseek(elf, (long)p->p_offset, SEEK_SET) ||
             fread((void *)(uintptr_t)p->p_vaddr, 1, p->p_filesz, elf) != p->p_filesz)
             die("the file is short", p->p_offset);
+        if (!(p->p_flags & PF_X) && p->p_filesz) {
+            unsigned char *bytes = malloc(p->p_filesz);
+            if (!bytes) die("out of memory", p->p_filesz);
+            memcpy(bytes, (const void *)(uintptr_t)p->p_vaddr, p->p_filesz);
+            loaded[nloaded].at = p->p_vaddr, loaded[nloaded].size = p->p_filesz, loaded[nloaded++].bytes = bytes;
+        }
         if (p->p_flags & PF_X) text0 = p->p_vaddr, text1 = p->p_vaddr + p->p_memsz;
         if (p->p_flags & PF_W) data0 = p->p_vaddr, data1 = p->p_vaddr + p->p_memsz;
     }
@@ -1707,6 +1720,55 @@ static int by_u64(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
+static size_t loaded_read(void *ctx, uint64_t addr, unsigned char *buf, size_t n) {
+    (void)ctx;
+    for (size_t i = 0; i < nloaded; ++i) {
+        if (addr < loaded[i].at || addr - loaded[i].at >= loaded[i].size) continue;
+        uint64_t o = addr - loaded[i].at;
+        if (n > loaded[i].size - o) n = (size_t)(loaded[i].size - o);
+        memcpy(buf, loaded[i].bytes + o, n);
+        return n;
+    }
+    return 0;
+}
+
+// The functions of the program: those the run called, and those its code, its data and its own
+// tables show (entries.h).
+static RcEntries found;
+static uint8_t fact_found(void *ctx, uint64_t entry) {
+    (void)ctx;
+    return rc_entries_how(&found, entry);
+}
+static int fact_guessed(void *ctx, uint64_t entry) {
+    uint8_t how = fact_found(ctx, entry);
+    return how && RC_FOUND_GUESS(how);
+}
+static void find_functions(const RcSource *source, const uint64_t *ran, size_t nran) {
+    const RcRange code = {text0, text1};
+    RcRange data[32], *extents = NULL;
+    size_t nextents = 0;
+    for (size_t i = 0; i < nloaded; ++i) {
+        data[i] = (RcRange){loaded[i].at, loaded[i].at + loaded[i].size};
+        if (unwind_header >= data[i].from && unwind_header < data[i].to &&
+            rc_unwind_extents(loaded[i].bytes, loaded[i].size, loaded[i].at, unwind_header, &extents, &nextents))
+            die("out of memory", 0);
+    }
+    const RcWhere where = {.code = &code, .ncode = 1, .data = data, .ndata = nloaded, .read = loaded_read, .extents = extents, .nextents = nextents};
+    if (rc_entries_find(&found, &x86_ir_guest, source, &where, ran, nran, 4096)) die("out of memory", 0);
+    free(extents);
+    size_t by[7] = {0};
+    for (size_t i = 0; i < found.n; ++i)
+        for (int k = 0; k < 7; ++k)
+            if (found.at[i].how >> k & 1) {
+                by[k]++;
+                break;
+            }
+    fprintf(stderr,
+            "rc_guest: found %zu functions in %u rounds: %zu a run called, %zu more the unwind table says (of its %zu), %zu more a call, %zu"
+            " more a jump of another; guessed: %zu by their address in the code, %zu in the data, %zu because a guess calls them\n",
+            found.n, found.rounds, by[0], by[1], nextents, by[2], by[3], by[4], by[5], by[6]);
+}
+
 static void emit_functions(const char *dir) {
     const RcRange image = {image0, image1};
     RcSource source = {.lift = lift, .jump_targets = jump_targets, .call_targets = call_targets, .image = &image, .images = 1};
@@ -1717,7 +1779,13 @@ static void emit_functions(const char *dir) {
     if (!entries) die("out of memory", 0);
     for (uint64_t pc = text0; pc < text1; ++pc)
         if (called[pc - text0]) entries[nentries++] = pc;
-    if (rc_program_build(&p, &x86_ir_guest, entries, nentries, &source, 1u << 20, 4096)) die("out of memory", 0);
+    find_functions(&source, entries, nentries);
+    source.guessed = fact_guessed;
+    free(entries);
+    entries = malloc((found.n + 1) * sizeof *entries);
+    if (!entries) die("out of memory", 0);
+    for (size_t i = 0; i < found.n; ++i) entries[i] = found.at[i].at;
+    if (rc_program_build(&p, &x86_ir_guest, entries, found.n, &source, 1u << 20, 4096)) die("out of memory", 0);
     free(entries);
 
     // The program against the run: every step the run took is in it, and its components are in order.
@@ -1788,7 +1856,7 @@ static void emit_functions(const char *dir) {
     snprintf(name, sizeof name, "%s/program.txt", dir);
     FILE *text = fopen(name, "w");
     if (!text) die("cannot write the program", 0);
-    RcFacts facts = {NULL, fact_read, fact_times, fact_syscalls};
+    RcFacts facts = {NULL, fact_read, fact_times, fact_syscalls, fact_found};
     rc_program_print(&p, &facts, text);
     if (fclose(text)) die("cannot write the program", 0);
 

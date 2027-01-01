@@ -101,6 +101,8 @@ typedef struct RcFacts {
     uint64_t (*times_called)(void *ctx, uint64_t entry);
     // The numbers of the system calls the block at pc made.
     size_t (*syscalls)(void *ctx, uint64_t pc, const uint64_t **numbers);
+    // What says that there is a function at `entry` (entries.h, RC_FOUND_*).
+    uint8_t (*found)(void *ctx, uint64_t entry);
 } RcFacts;
 
 // The program as text: a function a paragraph: its callers and callees, its summary, and of the

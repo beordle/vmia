@@ -58,6 +58,9 @@ typedef struct RcSource {
     // None: nobody says.
     const struct RcRange { uint64_t from, to; } *image;
     size_t images;
+    // Whether it is only a guess that there is a function at `entry` (entries.h). It is built and
+    // written like any other, but is no evidence of how the program's functions behave. NULL: none is.
+    int (*guessed)(void *ctx, uint64_t entry);
 } RcSource;
 typedef struct RcRange RcRange;
 #define RC_ON_MEMORY (UINT32_MAX - 1)
@@ -96,6 +99,7 @@ typedef struct RcFunc {
     uint64_t entry;
     IrBlock **blocks; // sorted by pc; blocks[i]->pc are distinct
     size_t nblocks, cap;
+    int guessed;      // RcSource.guessed
     int truncated;    // max_blocks was reached: edges to blocks that are not here leave the function
     // The control flow between the blocks: edges sorted by `from` (out[i] to out[i + 1] are block
     // i's), and the same edges by `to` (in[i] to in[i + 1] index into by_to).

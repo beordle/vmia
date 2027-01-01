@@ -1,5 +1,7 @@
 #include "program.h"
 
+#include "entries.h"
+
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
@@ -404,6 +406,7 @@ void rc_program_print(const RcProgram *p, const RcFacts *facts, FILE *out) {
         const RcSummary *s = &p->summary[i];
         fprintf(out, "function %" PRIx64 ": component %" PRIu32 ", %zu blocks, %zu edges, %zu calls%s\n", f->entry, p->scc[i],
                 f->nblocks, f->nedges, f->ncalls, f->open ? ", open" : "");
+        if (facts && facts->found) fprintf(out, "  found by: %s\n", rc_found_by(facts->found(facts->ctx, f->entry)));
         if (facts && facts->times_called) fprintf(out, "  called in the runs: %" PRIu64 " times\n", facts->times_called(facts->ctx, f->entry));
         if (callers_of && callers) {
             fputs("  called by:", out);

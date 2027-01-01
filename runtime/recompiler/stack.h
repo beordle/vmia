@@ -20,8 +20,8 @@
 //     the frame's cells that are followed (they hold saved registers in a program that keeps its
 //     conventions; a local whose address was given away is written so);
 //   - an indirect call, and a call of code that is no function of the program, moves the stack
-//     pointer by what every function of the program with a known result moves it by, and keeps
-//     the registers nine in ten of those keep; so does a function whose own result is unknown
+//     pointer by what nine in ten functions of the program with a known result move it by, and
+//     keeps the registers nine in ten of those keep (guessed functions, RcFunc.guessed, aside); so does a function whose own result is unknown
 //     (`guessed` counts such calls).
 
 #include "values.h"
