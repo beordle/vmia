@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -1646,6 +1647,10 @@ typedef struct {
     char file[2 * CACHE_NAME_BYTES + 2];       // its name in the directory: the build's, "-", name
     char temporary[2 * CACHE_NAME_BYTES + 32]; // the one it writes, "" when none is open
     uint64_t room;                             // the budget its writer was told (ROOM), 0 before
+    int found;                                 // OPEN found a file: the one with these numbers
+    dev_t device;
+    ino_t inode;
+    int claimed, claim; // CLAIM was granted; the file found, locked until it is replaced (-1: none was)
 } BrokerCacheFile;
 
 static struct {
@@ -1699,6 +1704,35 @@ static int cache_name_valid(const char *name, size_t length) {
     return 1;
 }
 
+// CLAIM: the lock (flock) on the file OPEN found is the right to put another in its place. It is the
+// file's, not the name's, so who comes once it was replaced sees that by the name. Where none was
+// found there is nothing to lock: each of several first instances may write one, until one is there.
+static int cache_claim(int directory, BrokerCacheFile *file) {
+    if (file->claimed) return 0;
+    int fd = openat(directory, file->file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC), error = 0;
+    struct stat status;
+    if (fd < 0) {
+        if (errno != ENOENT) return -errno; // gone, with the directory's budget: as if none was found
+    } else if (flock(fd, LOCK_EX | LOCK_NB) && errno == EWOULDBLOCK) {
+        error = -EBUSY;
+    } else if (!file->found || fstatat(directory, file->file, &status, AT_SYMLINK_NOFOLLOW) ||
+               status.st_dev != file->device || status.st_ino != file->inode) {
+        error = -ESTALE; // looked at with the lock held: who had it before may have replaced the file
+    }
+    if (error) {
+        close(fd);
+        return error;
+    }
+    file->claimed = 1;
+    file->claim = fd;
+    return 0;
+}
+
+static void cache_unclaim(BrokerCacheFile *file) {
+    if (file->claimed && file->claim >= 0) close(file->claim);
+    file->claimed = 0;
+}
+
 // One step of LinuxBrokerCache for the instance's first process: 0 (with a descriptor in *out for
 // OPEN and WRITE), or a negative errno.
 static int cache_serve(LinuxBrokerCache step, uint32_t which, const char *name, size_t length, int *out,
@@ -1731,7 +1765,16 @@ static int cache_serve(LinuxBrokerCache step, uint32_t which, const char *name, 
     switch (step) {
     case LINUX_BROKER_CACHE_OPEN:
         *out = openat(directory, file->file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (*out < 0) error = -errno;
+        if (*out < 0) {
+            error = -errno;
+        } else {
+            struct stat status;
+            file->found = !fstat(*out, &status);
+            if (file->found) {
+                file->device = status.st_dev;
+                file->inode = status.st_ino;
+            }
+        }
         break;
     case LINUX_BROKER_CACHE_TAKEN:
         // Taken now: the least recently taken go first (posix_cache_directory_trim).
@@ -1740,6 +1783,9 @@ static int cache_serve(LinuxBrokerCache step, uint32_t which, const char *name, 
     case LINUX_BROKER_CACHE_REFUSED:
         // Not one this build can take: it never will.
         if (unlinkat(directory, file->file, 0)) error = -errno;
+        break;
+    case LINUX_BROKER_CACHE_CLAIM:
+        error = cache_claim(directory, file);
         break;
     case LINUX_BROKER_CACHE_WRITE:
         if (file->temporary[0]) unlinkat(directory, file->temporary, 0);
@@ -1768,6 +1814,7 @@ static int cache_serve(LinuxBrokerCache step, uint32_t which, const char *name, 
         if (!error && posix_cache_directory_trim(directory, file->file, file->room ? file->room : cache.budget,
                                                  cache.build))
             error = -EFBIG;
+        cache_unclaim(file);
         break;
     case LINUX_BROKER_CACHE_ROOM:
         // What the directory may take once the file to be written has replaced this instance's.
@@ -1781,6 +1828,7 @@ static int cache_serve(LinuxBrokerCache step, uint32_t which, const char *name, 
         if (file->temporary[0]) unlinkat(directory, file->temporary, 0);
         file->temporary[0] = 0;
         if (step == LINUX_BROKER_CACHE_DROP) unlinkat(directory, file->file, 0);
+        cache_unclaim(file);
         break;
     default:
         error = -EINVAL;

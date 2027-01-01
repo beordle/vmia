@@ -26,6 +26,9 @@ The first public development line. Everything below is new to users of this repo
   opened its cloudfs session, and `not-started` (Linux hosts; `runtime/refactor/31-cli.md`, section 5.4).
 - An instance that is started while the servers of its cloudfs session are away waits for them, instead of ending
   after a few seconds; `vmia volume` and `vmia stop` reach it meanwhile.
+- On Linux, instances of one program settle on less memory of their own: what an instance adds to the kept
+  translations' code goes into their file for the next ones too, where every instance added it again in a copy
+  of its own (`runtime/refactor/30-persistent-translations.md`, section 4.1).
 - On Linux, a snapshot holds a program's writable shared mappings of host files, such as those of an
   open SQLite database in WAL mode, and a restore maps the files again when they have not changed
   (`runtime/refactor/11-snapshot.md`).

@@ -113,15 +113,33 @@ long shadow_cache_load(const ShadowCacheBanks *banks, ShadowCacheRead read, void
     return entries;
 }
 
-ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, long loaded, uint64_t limit, ShadowCacheWrite write,
+// The instance's processes share these banks: no other made them, and some process attached to them.
+static int banks_shared(const ShadowCacheBanks *banks) {
+    const ShadowShareArea *area = banks->area;
+    return area->format == SHADOW_SHARE_FORMAT && area->base == banks->base && area->bank_count == banks->count;
+}
+
+int shadow_cache_outgrown(const ShadowCacheBanks *banks, long loaded, uint64_t changed) {
+    const ShadowShareArea *area = banks->area;
+    int outgrown = 0;
+    banks->lock();
+    if (banks_shared(banks)) {
+        uint64_t code = 0;
+        for (uint32_t i = 0; i < area->bank_count; ++i) code += bank_code_bytes(area->banks[i].code);
+        outgrown = (long)area->entry_count >= loaded + SHADOW_CACHE_GROWTH + loaded / 16 ||
+                   (changed >= SHADOW_CACHE_CHANGED && changed >= code / 32);
+    }
+    banks->unlock();
+    return outgrown;
+}
+
+ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, uint64_t limit, ShadowCacheWrite write,
                              void *context) {
     ShadowShareArea *area = banks->area;
-    ShadowCacheSaved result = SHADOW_CACHE_UNCHANGED;
+    ShadowCacheSaved result = SHADOW_CACHE_FAILED;
     unsigned char *index = NULL;
     banks->lock();
-    if (area->format != SHADOW_SHARE_FORMAT || area->base != banks->base || area->bank_count != banks->count ||
-        (long)area->entry_count < loaded + SHADOW_CACHE_GROWTH + loaded / 16)
-        goto done;
+    if (!banks_shared(banks)) goto done;
     ShadowCacheHeader header = {.magic = SHADOW_CACHE_MAGIC, .format = SHADOW_CACHE_FORMAT, .bank_count = area->bank_count,
                              .base = banks->position_independent ? 0 : (uint64_t)banks->base, .area_bytes = sizeof(ShadowShareArea),
                              .entry_bytes = sizeof(ShadowShareEntry), .region_bytes = sizeof(ShadowShareRegionKey)};
@@ -145,7 +163,6 @@ ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, long loaded, u
     header.index_bytes = shadow_share_export(area, NULL, 0);
     uint64_t index_end = sizeof(header) + header.index_bytes;
     header.total_bytes = page_up(index_end) + padded_code;
-    result = SHADOW_CACHE_FAILED;
     if (!(index = malloc(header.index_bytes)) || shadow_share_export(area, index, header.index_bytes) != header.index_bytes ||
         write(context, &header, sizeof(header)) || write(context, index, header.index_bytes) ||
         write_pad(write, context, page_up(index_end) - index_end))

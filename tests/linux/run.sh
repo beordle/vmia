@@ -273,6 +273,7 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=3 "$here/dlopen.c" -o "$out/libdlopen3.so"
 # Translations the instance's processes share, and two libraries of the same size to load in either
 # order (runtime/refactor/27-shared-translations.md).
+"${CC:-cc}" -O1 "$here/cache_links.c" -o "$out/cache_links"
 "${CC:-cc}" -O1 -pthread "$here/share.c" -o "$out/share" -ldl
 "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=1 "$here/share.c" -o "$out/libshare_a.so"
 "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=2 "$here/share.c" -o "$out/libshare_b.so"
@@ -1183,6 +1184,28 @@ expect_line shadow-cache-concurrent stdout 'value 2'
     share_check shadow-cache-concurrent "the file is whole" \
         '! cat "$out"/shadow-cache-concurrent.each.*.err | grep -q "^vmia-x86-shadow: -1 kept translations taken" &&
          [ "$(cache_taken shadow-cache-concurrent)" -ge 500 ]'
+# What an instance changes of kept code is its own copy, so a file is written again for that alone
+# (runtime/engine/shadow/share_cache.h, shadow_cache_outgrown): the run after the first translates next
+# to nothing but links a branch of each of the program's functions (cache_links.c), and the run after
+# that finds them linked. Of three that take the first file at once, one writes the next.
+rm -rf "$cache_home"
+cache_links="env VMIA_HOME=$cache_home $cached --debug shadow-trace --debug shadow-stats --root / $out/cache_links"
+cache_linked() { sed -n 's/^vmia-x86-shadow: stats //p' "$out/$1.err" | tail -n 1 | tr ' ' '\n' | sed -n 's/^direct_patches=//p'; }
+expect shadow-cache-links-cold 0 $cache_links 1
+expect shadow-cache-links 0 sh -c '
+    each=$1; shift
+    for i in 1 2 3; do "$@" >"$each.$i.out" 2>"$each.$i.err" & done; wait
+    cat "$each".[123].out
+    echo saved $(cat "$each".[123].err | grep -c "translations kept in .*: saved")' \
+    - "$out/shadow-cache-links.each" $cache_links 0
+expect shadow-cache-linked 0 $cache_links 0
+expect_line shadow-cache-linked stdout 'ran 8000'
+if [ "$sharing" = 1 ]; then
+    expect_line shadow-cache-links stdout 'saved 1'
+    share_check shadow-cache-linked "the run after takes the links too" \
+        '[ "$(cache_linked shadow-cache-linked)" -le 100 ] &&
+         grep -q "translations kept in .*: nothing new" "$out/shadow-cache-linked.err"'
+fi
 # The directory is held to a budget (runtime/core/util/cache_budget.h): when a new file takes it over,
 # the least recently taken go, and a file alone larger than the budget is not kept. Here a fixed one
 # (--debug translation-cache-limit) a byte short of the first two files: the third evicts the first.

@@ -3554,10 +3554,9 @@ static ShadowCacheBanks darwin_cache_banks(void *area, void (*lock)(void), void 
 static void darwin_shared_cache_keep(void) {
     if (shared_cache_write_fd < 0 || !shared_banks.base || !shared_engine_banks.area) return;
     const ShadowShareArea *area = shared_engine_banks.area;
-    if (area->format != SHADOW_SHARE_FORMAT || area->base != shared_banks.base ||
-        area->bank_count != shared_banks.count ||
-        (long)area->entry_count < shared_cache_loaded + SHADOW_CACHE_GROWTH + shared_cache_loaded / 16)
-        return;
+    // The AArch64 engine changes none of the code it takes from a file.
+    ShadowCacheBanks cb = darwin_cache_banks(shared_engine_banks.area, shared_lock, shared_unlock);
+    if (!shadow_cache_outgrown(&cb, shared_cache_loaded, 0)) return;
     // Serialize writes across forked workers using per-process POSIX record locks (fcntl F_SETLKW):
     // flock(2) is per open file description, which is shared across fork() and does not serialize workers.
     struct flock wlock = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0};
@@ -3596,14 +3595,10 @@ static void darwin_shared_cache_keep(void) {
         (void)fcntl(shared_cache_write_fd, F_SETLK, &wunlock);
         return;
     }
-    ShadowCacheBanks cb = darwin_cache_banks(shared_engine_banks.area, shared_lock, shared_unlock);
-    ShadowCacheSaved saved =
-        shadow_cache_save(&cb, shared_cache_loaded, cache_limit, darwin_cache_write, &shared_cache_write_fd);
-    if (saved == SHADOW_CACHE_SAVED) {
+    if (shadow_cache_save(&cb, cache_limit, darwin_cache_write, &shared_cache_write_fd) == SHADOW_CACHE_SAVED)
         shared_cache_loaded = (long)area->entry_count;
-    } else if (saved != SHADOW_CACHE_UNCHANGED) {
+    else
         ftruncate(shared_cache_write_fd, 0);
-    }
     (void)fcntl(shared_cache_write_fd, F_SETLK, &wunlock);
 }
 
