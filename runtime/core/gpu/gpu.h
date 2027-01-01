@@ -863,6 +863,7 @@ typedef struct {
     uint32_t member_count;  // number of VmiaGpuReflMember immediately following
     uint32_t _pad;
     char name[64];
+    char struct_name[64];   // C++/MSL struct type name (e.g. "coreimage::Destination")
 } VmiaGpuReflArg;
 
 typedef struct KernelGpuBackend {
