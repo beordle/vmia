@@ -49053,3 +49053,222 @@ fragment float4 fs_w156_vis_s(VOut in [[stage_in]], texture2d<int> t [[texture(0
     int4 v = t.read(p);
     return float4(saturate(float(v.x + 128) / 255.0f), saturate(float(v.y + 128) / 255.0f), saturate(float(v.z + 128) / 255.0f), 1.0f);
 }
+
+// =========================================================================
+// Wave 157 (+2,000 tests): AAA 3D BRDFs, SDF Raymarching/Volumetrics, POM/SSAO/VSM/HDR & Compiler Control-Flow/Derivatives
+// =========================================================================
+struct W157BrdfU { uint mode; float rough; float param1; float param2; float3 ldir; float pad; };
+fragment float4 fs_w157_brdf(VOut in [[stage_in]], constant W157BrdfU &u [[buffer(0)]]) {
+    float2 p = in.uv * 2.0f - 1.0f;
+    float r2 = dot(p, p);
+    float3 N = normalize(float3(p.x * 0.7f, p.y * 0.7f, sqrt(max(1.0f - min(r2 * 0.49f, 0.99f), 0.01f))));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+    float3 L = normalize(u.ldir);
+    float3 H = normalize(L + V);
+    float ndl = max(dot(N, L), 0.001f);
+    float ndv = max(dot(N, V), 0.001f);
+    float ndh = max(dot(N, H), 0.001f);
+    float vdh = max(dot(V, H), 0.001f);
+    float3 base = float3(0.75f, 0.28f, 0.22f);
+    float3 col = float3(0.0f);
+    if (u.mode == 0u) {
+        // Clearcoat dual-lobe GGX
+        float a2 = pow(max(u.rough, 0.08f), 4.0f);
+        float d = a2 / (3.14159f * pow(ndh * ndh * (a2 - 1.0f) + 1.0f, 2.0f));
+        float f = 0.04f + 0.96f * pow(1.0f - vdh, 5.0f);
+        float ca2 = pow(max(u.param2, 0.06f), 4.0f);
+        float cd = ca2 / (3.14159f * pow(ndh * ndh * (ca2 - 1.0f) + 1.0f, 2.0f));
+        col = base * ndl * (1.0f - f) + float3(d * f * 0.35f + cd * u.param1 * 0.25f);
+    } else if (u.mode == 1u) {
+        // Anisotropic GGX
+        float3 T = normalize(cross(float3(0.0f, 1.0f, 0.0f), N) + float3(0.001f, 0.0f, 0.0f));
+        float3 B = cross(N, T);
+        float ax = max(u.rough * (1.0f + u.param1), 0.08f);
+        float ay = max(u.rough * (1.0f - u.param1), 0.08f);
+        float th = dot(T, H) / ax;
+        float bh = dot(B, H) / ay;
+        float denom = th * th + bh * bh + ndh * ndh;
+        float d = 1.0f / (3.14159f * ax * ay * denom * denom);
+        col = base * 0.3f * ndl + float3(0.85f, 0.78f, 0.65f) * min(d * 0.25f, 2.0f) * ndl;
+    } else if (u.mode == 2u) {
+        // Charlie Sheen + Subsurface Wrap Lighting
+        float invR = 1.0f / max(u.rough, 0.1f);
+        float sin2h = max(1.0f - ndh * ndh, 0.001f);
+        float sheen = (2.0f + invR) * pow(sin2h, invR * 0.5f) / 6.28318f;
+        float wrap = saturate((dot(N, L) + u.param1) / (1.0f + u.param1));
+        float rim = pow(1.0f - ndv, 3.0f) * u.param2;
+        col = base * wrap + float3(0.95f, 0.45f, 0.35f) * rim + float3(0.9f, 0.85f, 0.95f) * min(sheen, 1.5f) * 0.35f;
+    } else {
+        // Thin-Film Iridescence
+        float opd = 2.0f * u.param1 * ndv;
+        float3 phase = float3(0.0f, 2.094f, 4.188f) + opd * 6.28318f;
+        float3 irid = 0.5f + 0.5f * cos(phase);
+        float fres = 0.04f + 0.96f * pow(1.0f - ndv, 5.0f);
+        col = mix(base * ndl, irid * (0.4f + 0.6f * ndl), saturate(fres * u.param2 + 0.25f));
+    }
+    return float4(saturate(col), 1.0f);
+}
+
+static inline float w157_smin(float a, float b, float k) {
+    float h = clamp(0.5f + 0.5f * (b - a) / k, 0.0f, 1.0f);
+    return mix(b, a, h) - k * h * (1.0f - h);
+}
+static inline float w157_sdf_scene(float3 p, float morph, float csgMode) {
+    float s = length(p - float3(-0.25f, 0.0f, 0.0f)) - (0.55f + 0.1f * morph);
+    float3 q = abs(p - float3(0.25f, 0.0f, 0.0f)) - float3(0.42f);
+    float b = length(max(q, 0.0f)) + min(max(q.x, max(q.y, q.z)), 0.0f);
+    if (csgMode < 0.5f) return w157_smin(s, b, 0.25f);
+    if (csgMode < 1.5f) return max(s, -b);
+    return max(s, b);
+}
+
+struct W157SdfU { uint mode; float morph; float csg; float density; float3 ldir; float g; };
+fragment float4 fs_w157_sdf(VOut in [[stage_in]], constant W157SdfU &u [[buffer(0)]]) {
+    float2 uv = in.uv * 2.0f - 1.0f;
+    float3 ro = float3(0.0f, 0.0f, 2.2f);
+    float3 rd = normalize(float3(uv * 0.75f, -1.0f));
+    if (u.mode == 2u) {
+        // Volumetric Ray-Box + Beer-Lambert + Henyey-Greenstein
+        float3 bmin = float3(-0.7f), bmax = float3(0.7f);
+        float3 invD = 1.0f / (rd + float3(1e-5f));
+        float3 t0 = (bmin - ro) * invD, t1 = (bmax - ro) * invD;
+        float tNear = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
+        float tFar  = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+        if (tFar <= max(tNear, 0.0f)) return float4(0.06f, 0.08f, 0.14f, 1.0f);
+        float dist = tFar - max(tNear, 0.0f);
+        float trans = exp(-dist * u.density);
+        float cosT = dot(rd, normalize(u.ldir));
+        float g2 = u.g * u.g;
+        float hg = (1.0f - g2) / (4.0f * 3.14159f * pow(max(1.0f + g2 - 2.0f * u.g * cosT, 0.05f), 1.5f));
+        float3 col = mix(float3(0.85f, 0.55f, 0.35f) * saturate(hg * 2.5f + 0.25f), float3(0.06f, 0.08f, 0.14f), trans);
+        return float4(saturate(col), 1.0f);
+    }
+    float t = 0.0f;
+    bool hit = false;
+    for (int i = 0; i < 20; ++i) {
+        float d = w157_sdf_scene(ro + rd * t, u.morph, u.csg);
+        if (d < 0.01f) { hit = true; break; }
+        t += d;
+        if (t > 5.0f) break;
+    }
+    if (!hit) return float4(0.08f, 0.12f, 0.20f, 1.0f);
+    float3 p = ro + rd * t;
+    float e = 0.01f;
+    float3 n = normalize(float3(
+        w157_sdf_scene(p + float3(e,0,0), u.morph, u.csg) - w157_sdf_scene(p - float3(e,0,0), u.morph, u.csg),
+        w157_sdf_scene(p + float3(0,e,0), u.morph, u.csg) - w157_sdf_scene(p - float3(0,e,0), u.morph, u.csg),
+        w157_sdf_scene(p + float3(0,0,e), u.morph, u.csg) - w157_sdf_scene(p - float3(0,0,e), u.morph, u.csg)
+    ));
+    float ndl = max(dot(n, normalize(u.ldir)), 0.0f);
+    float ao = 1.0f;
+    if (u.mode == 1u) {
+        float occ = 0.0f;
+        for (int j = 1; j <= 4; ++j) {
+            float hr = 0.08f * float(j);
+            occ += max(hr - w157_sdf_scene(p + n * hr, u.morph, u.csg), 0.0f);
+        }
+        ao = saturate(1.0f - occ * 2.0f);
+    }
+    return float4(saturate((n * 0.5f + 0.5f) * (0.25f + 0.75f * ndl) * ao), 1.0f);
+}
+
+struct W157FxU { uint mode; float p0; float p1; float p2; };
+fragment float4 fs_w157_fx(VOut in [[stage_in]], constant W157FxU &u [[buffer(0)]]) {
+    float2 uv = in.uv;
+    if (u.mode == 0u) {
+        // Parallax Occlusion Mapping (8-step steep raymarch + linear contact refinement)
+        float3 vdir = normalize(float3(u.p0, u.p1, 0.85f));
+        float2 dUV = vdir.xy / max(vdir.z, 0.2f) * u.p2 / 8.0f;
+        float2 cur = uv;
+        float layerD = 0.0f;
+        float prevDiff = 0.5f;
+        for (int i = 0; i < 8; ++i) {
+            float h = 0.5f + 0.25f * sin(cur.x * 12.56f) * cos(cur.y * 12.56f);
+            float diff = h - layerD;
+            if (diff <= 0.0f) {
+                float w = saturate(prevDiff / max(prevDiff - diff, 1e-4f));
+                layerD = (layerD - 0.125f) + w * 0.125f;
+                cur += dUV * (1.0f - w);
+                break;
+            }
+            prevDiff = diff;
+            cur -= dUV; layerD += 0.125f;
+        }
+        return float4(saturate(cur.x), saturate(cur.y), saturate(layerD), 1.0f);
+    } else if (u.mode == 1u) {
+        // SSAO 8-tap hemisphere occlusion with smooth depth range-check
+        float centerD = 0.4f + 0.3f * sin(uv.x * 6.28f) * sin(uv.y * 6.28f);
+        float occ = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            float ang = float(i) * 0.785398f + u.p0;
+            float2 suv = uv + float2(cos(ang), sin(ang)) * u.p1;
+            float sd = 0.4f + 0.3f * sin(suv.x * 6.28f) * sin(suv.y * 6.28f);
+            occ += 0.125f * smoothstep(u.p2 - 0.02f, u.p2 + 0.02f, centerD - sd);
+        }
+        float v = saturate(1.0f - occ);
+        return float4(v, v * 0.9f, v * 0.8f, 1.0f);
+    } else if (u.mode == 2u) {
+        // Variance Shadow Map (VSM) Chebyshev upper bound
+        float m1 = 0.3f + 0.4f * uv.x;
+        float var = max(u.p1, 0.002f);
+        float d = u.p0 + 0.5f * uv.y;
+        float pMax = 1.0f;
+        if (d > m1) {
+            float diff = d - m1;
+            pMax = var / (var + diff * diff);
+            pMax = saturate((pMax - u.p2) / max(1.0f - u.p2, 0.05f));
+        }
+        return float4(pMax, pMax * 0.85f, 0.2f + 0.6f * pMax, 1.0f);
+    } else {
+        // HDR Tone Mapping (ACES / Reinhard / Uncharted2 / AgX-approx) + Exposure
+        float3 hdr = float3(uv.x * 3.5f + 0.2f, uv.y * 3.0f + 0.15f, (uv.x + uv.y) * 1.5f) * u.p0;
+        uint tm = uint(u.p1) & 3u;
+        float3 ldr;
+        if (tm == 0u) { // ACES Filmic
+            ldr = saturate((hdr * (2.51f * hdr + 0.03f)) / (hdr * (2.43f * hdr + 0.59f) + 0.14f));
+        } else if (tm == 1u) { // Extended Reinhard
+            float wp2 = max(u.p2 * u.p2, 1.0f);
+            ldr = (hdr * (1.0f + hdr / wp2)) / (1.0f + hdr);
+        } else if (tm == 2u) { // Uncharted2 curve
+            float3 x = hdr * 2.0f;
+            ldr = ((x * (0.15f * x + 0.05f) + 0.004f) / (x * (0.15f * x + 0.50f) + 0.06f)) - 0.02f / 0.30f;
+        } else { // Lottes
+            ldr = hdr / (hdr + float3(0.5f + u.p2 * 0.2f));
+        }
+        return float4(pow(saturate(ldr), float3(1.0f / 2.2f)), 1.0f);
+    }
+}
+
+struct W157CtrlU { uint mode; uint iter; float p0; float p1; };
+fragment float4 fs_w157_ctrl(VOut in [[stage_in]], constant W157CtrlU &u [[buffer(0)]]) {
+    if (u.mode == 0u) {
+        // Screen-space derivatives: dfdx, dfdy, fwidth
+        float v = sin(in.uv.x * u.p0) * cos(in.uv.y * u.p1);
+        float dx = abs(dfdx(v)) * 2.5f;
+        float dy = abs(dfdy(v)) * 2.5f;
+        float fw = fwidth(v) * 2.0f;
+        return float4(saturate(dx), saturate(dy), saturate(fw), 1.0f);
+    } else if (u.mode == 1u) {
+        // Deep nested loops + switch + dynamic local array indexing
+        float arr[8];
+        for (int i = 0; i < 8; ++i) arr[i] = fract(in.uv.x * float(i + 1) + in.uv.y * 0.5f + u.p0);
+        float acc = 0.0f;
+        for (uint k = 0u; k < (u.iter & 7u) + 2u; ++k) {
+            uint idx = (k + uint(in.uv.x * 4.0f)) & 7u;
+            switch ((k + u.iter) & 3u) {
+                case 0u: acc += arr[idx] * 0.25f; break;
+                case 1u: acc = mix(acc, arr[idx], 0.35f); break;
+                case 2u: if (arr[idx] > 0.5f) { acc += 0.12f; continue; } acc += 0.04f; break;
+                default: acc += arr[(idx + 3u) & 7u] * 0.18f; break;
+            }
+            if (acc > 1.8f) break;
+        }
+        return float4(saturate(acc * 0.5f), saturate(arr[u.iter & 7u]), saturate(1.0f - acc * 0.3f), 1.0f);
+    } else {
+        // discard_fragment() stipple / radial cutout
+        float2 c = in.uv - float2(0.5f);
+        float d = length(c);
+        if (d > u.p0 && d < u.p1) discard_fragment();
+        return float4(saturate(in.uv.x + u.p0 * 0.4f), saturate(in.uv.y + u.p1 * 0.3f), 0.7f, 1.0f);
+    }
+}

@@ -20600,6 +20600,26 @@
       "stage": "frag",
       "words": 736
     },
+    "fs_w157_brdf": {
+      "sha256": "2eea511f94853b8c267fe3ac2ade83075b78151f99ef49a0f912bed9932e034e",
+      "stage": "frag",
+      "words": 2908
+    },
+    "fs_w157_ctrl": {
+      "sha256": "37a7a80f09123711eeaab7a25463ea0ade702edde20df9fe4073b06afea66720",
+      "stage": "frag",
+      "words": 2473
+    },
+    "fs_w157_fx": {
+      "sha256": "33e833226048296848150d3cba20af531f26cd796eb92ba38876170f13250d20",
+      "stage": "frag",
+      "words": 3845
+    },
+    "fs_w157_sdf": {
+      "sha256": "0aa248150372931ebc7976ac7ab6b0178f1dab6ee8e14469b6357ea1acc426b3",
+      "stage": "frag",
+      "words": 3004
+    },
     "fs_w95_sample2d": {
       "sha256": "38cd53c1d7fd4a7f34df16c417ec4c2009a3062b9ce7c8e227cf594b1cd1d0ed",
       "stage": "frag",
