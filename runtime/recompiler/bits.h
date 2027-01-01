@@ -24,7 +24,9 @@
 
 // bits[v] of each value v of s (operations, then definitions): on entry the wants of the edges, on
 // return every want.
-void rc_bits_run(const RcSsa *s, uint64_t *bits);
+// `aside` (or NULL): by operation, the stores that want nothing of the value stored here: whoever
+// knows who reads it there says what of it is wanted.
+void rc_bits_run(const RcSsa *s, uint64_t *bits, const uint8_t *aside);
 
 // What the operation k of block b wants of its operand n (0, 1, 2: a, b, c) when `wanted` of its
 // own value are wanted. `slots` tells a PUT of a register from one of other bytes of the state.

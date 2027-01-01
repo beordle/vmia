@@ -504,6 +504,18 @@ __attribute__((noinline)) static u32 through_jumps(u32 k) { // 0
 }
 __attribute__((noinline)) static u32 through_pointer(u32 k) { return (u32)jumps_by_address(k, 7) - (u32)by_pointer(k, 7); } // 0
 
+// What a call leaves in rcx, a byte of it written by the function (`sete cl`), the whole of it kept in
+// the frame and a byte read again; and handed to one that reads the byte. The rest is nobody's: the
+// callee gives rax alone, and the function takes rdi alone.
+u64 leaves_rest(u64 a), byte_of_rest(u64 a), keeps_rest(u64 a);
+__asm__(".text\n.globl leaves_rest\nleaves_rest:\n lea 5(%rdi), %rax\n imul $0x01010101, %rdi, %rcx\n ret\n"
+        ".globl byte_of_rest\nbyte_of_rest:\n movzbl %cl, %eax\n add %rdi, %rax\n ret\n"
+        ".globl keeps_rest\nkeeps_rest:\n push %rbp\n mov %rsp, %rbp\n push %rbx\n sub $24, %rsp\n mov %rdi, %rbx\n"
+        " call leaves_rest\n test $1, %al\n sete %cl\n mov %ecx, -20(%rbp)\n mov %rbx, %rdi\n call leaves_rest\n"
+        " cmpb $0, -20(%rbp)\n setne %cl\n mov %rax, %rdi\n call byte_of_rest\n"
+        " add $24, %rsp\n pop %rbx\n pop %rbp\n ret\n");
+__attribute__((noinline)) static u32 through_rest(u32 k) { return (u32)keeps_rest(k) - (k + 5 + (k & 1)); } // 0
+
 __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
     u32 s = 1;
     for (u32 k = 0; k < ROUNDS; k++) {
@@ -524,7 +536,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         s += (u32)byte_after(s >> 5) + (u32)half_after(s >> 9 & 0xffff);
         s += telling(s, s >> 7) + counting(s >> 2);
         s += (u32)chooses(k >> 30) + (u32)chooses_unchecked(k >> 30) - 6;
-        s += through_jumps(k) + through_pointer(k);
+        s += through_jumps(k) + through_pointer(k) + through_rest(k);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);

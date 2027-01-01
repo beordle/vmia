@@ -4,25 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "recompiler/bits.h"
 
 void rc_types_destroy(RcTypes *t) {
-    for (size_t i = 0; t->funcs && i < t->s->v->p->nfuncs; ++i) free(t->funcs[i].want), free(t->funcs[i].address), free(t->funcs[i].is_signed), free(t->funcs[i].never);
+    for (size_t i = 0; t->funcs && i < t->s->v->p->nfuncs; ++i) free(t->funcs[i].address), free(t->funcs[i].is_signed), free(t->funcs[i].never);
     free(t->funcs);
     *t = (RcTypes){0};
-}
-
-static uint64_t hand(void *ctx, size_t fi, const RcLeave *leave, const RcSlot *slot) {
-    const RcTypes *t = ctx;
-    if (slot->bytes != 8 || slot->v128) return ~UINT64_C(0);
-    if (leave->unknown) { // somebody unknown reads what the program's functions pass each other, and nothing else
-        for (size_t at = 0; at < t->s->passing; ++at)
-            if (t->s->order[at] == slot->offset) return ~UINT64_C(0);
-        return 0;
-    }
-    if (leave->callers) return slot->offset == t->result ? t->funcs[fi].gives_want : ~UINT64_C(0);
-    if (leave->callee == RC_NO_FUNC || !rc_stack_bit(t->s->funcs[leave->callee].takes, slot->offset)) return ~UINT64_C(0);
-    return t->funcs[leave->callee].want[slot->offset / 8];
 }
 
 // The value of block `block`'s operand v, or RC_NO_VALUE.
@@ -39,7 +25,7 @@ static int mark(uint8_t *flags, RcValue v) {
 static int counts(const IrOp *op) { return op->op == IR_ZEXT || op->op == IR_SEXT || op->op == IR_SHL || op->op == IR_MUL; }
 
 // One function, given what the others are said to be so far. 1 when what it says changed.
-static int function(RcTypes *t, size_t fi, uint64_t *bits, uint8_t *address, uint8_t *sign) {
+static int function(RcTypes *t, size_t fi, uint8_t *address, uint8_t *sign) {
     const RcStack *s = t->s;
     const RcProgram *p = s->v->p;
     const RcFuncValues *fv = &s->v->funcs[fi];
@@ -50,14 +36,9 @@ static int function(RcTypes *t, size_t fi, uint64_t *bits, uint8_t *address, uin
     uint32_t nops = ssa->base[f->nblocks], nslots = (uint32_t)fv->slots.n;
     size_t nvalues = nops + ssa->ndefs;
     int changed = 0;
-    if (st->slot == UINT32_MAX || ssa->failed) { // not followed: everything is read
-        for (size_t r = 0; r < t->nreg; ++r) changed |= ft->want[r] != ~UINT64_C(0), ft->want[r] = ~UINT64_C(0);
-        return changed;
-    }
-    memset(bits, 0, nvalues * sizeof *bits);
+    if (st->slot == UINT32_MAX || ssa->failed) return 0; // not followed
     memset(address, 0, nvalues);
     memset(sign, 0, nvalues);
-    rc_stack_wants_by(s, fi, bits, hand, t);
     // Seeds: the address of an access; what a sign extension extends; what a leave hands to
     // somebody who uses it as an address.
     for (size_t i = 0; i < f->nblocks; ++i) {
@@ -188,7 +169,6 @@ static int function(RcTypes *t, size_t fi, uint64_t *bits, uint8_t *address, uin
         if (slot->bytes != 8 || slot->v128 || !slot->local) continue;
         size_t r = slot->offset / 8;
         if (def->kind == RC_DEF_ENTRY) {
-            if ((ft->want[r] | bits[v]) != ft->want[r]) ft->want[r] |= bits[v], changed = 1;
             if (address[v] && ft->never[r]) ft->never[r] = 2; // and the code uses it as one
             if (address[v] && !ft->address[r] && !ft->never[r]) ft->address[r] = 1, changed = 1;
         }
@@ -200,7 +180,6 @@ static int function(RcTypes *t, size_t fi, uint64_t *bits, uint8_t *address, uin
                 uint32_t callee = rc_program_func(p, call->indirect ? call->seen[k] : call->target);
                 if (callee == RC_NO_FUNC) continue;
                 RcFuncTypes *ct = &t->funcs[callee];
-                if ((ct->gives_want | bits[v]) != ct->gives_want) ct->gives_want |= bits[v], changed = 1;
                 if (address[v] && ct->gives_never) ct->gives_never = 2;
                 if (address[v] && !ct->gives_address && !ct->gives_never) ct->gives_address = 1, changed = 1;
             }
@@ -213,7 +192,6 @@ static int function(RcTypes *t, size_t fi, uint64_t *bits, uint8_t *address, uin
         uint32_t callee = rc_program_func(p, term->pc);
         if (callee == RC_NO_FUNC) continue;
         RcFuncTypes *ct = &t->funcs[callee];
-        if ((ct->gives_want | ft->gives_want) != ct->gives_want) ct->gives_want |= ft->gives_want, changed = 1;
         if (ft->gives_address && !ct->gives_address && !ct->gives_never) ct->gives_address = 1, changed = 1;
     }
     return changed;
@@ -228,11 +206,10 @@ int rc_types_build(RcTypes *t, const RcStack *s, const RcSource *source) {
     for (size_t i = 0; i < p->nfuncs; ++i) {
         RcFuncTypes *ft = &t->funcs[i];
         const RcSsa *ssa = &s->v->funcs[i].ssa;
-        ft->want = calloc(t->nreg, sizeof *ft->want);
         ft->address = calloc(t->nreg, 1);
         ft->is_signed = calloc(t->nreg, 1);
         ft->never = calloc(t->nreg, 1);
-        if (!ft->want || !ft->address || !ft->is_signed || !ft->never) return rc_types_destroy(t), -1;
+        if (!ft->address || !ft->is_signed || !ft->never) return rc_types_destroy(t), -1;
         if (!ssa->failed && ssa->base && ssa->base[p->funcs[i]->nblocks] + ssa->ndefs > most) most = ssa->base[p->funcs[i]->nblocks] + ssa->ndefs;
         for (uint32_t o = 0; o / 8 < t->nreg && t->result == UINT32_MAX; o += 8)
             if (rc_stack_bit(s->funcs[i].gives, o)) t->result = o;
@@ -252,22 +229,19 @@ int rc_types_build(RcTypes *t, const RcStack *s, const RcSource *source) {
         }
     }
     for (size_t i = 0; i < p->nfuncs; ++i) {
-        if (!t->funcs[i].called) t->funcs[i].gives_want = ~UINT64_C(0);
         t->funcs[i].gives_narrow = 1;
         if (!source || !source->not_address) continue;
         for (uint32_t o = 0; o / 8 < t->nreg; o += 8)
             if (rc_stack_bit(s->funcs[i].takes, o)) t->funcs[i].never[o / 8] = (uint8_t)(source->not_address(source->ctx, p->funcs[i]->entry, o, 0) != 0);
         if (t->result != UINT32_MAX) t->funcs[i].gives_never = (uint8_t)(source->not_address(source->ctx, p->funcs[i]->entry, t->result, 1) != 0);
     }
-    uint64_t *bits = malloc(most * sizeof *bits);
     uint8_t *address = malloc(most), *sign = malloc(most);
-    if (!bits || !address || !sign) return free(bits), free(address), free(sign), rc_types_destroy(t), -1;
+    if (!address || !sign) return free(address), free(sign), rc_types_destroy(t), -1;
     for (int changed = 1; changed;) {
         changed = 0;
         t->rounds++;
-        for (size_t k = 0; k < p->nfuncs; ++k) changed |= function(t, p->order[k], bits, address, sign);
+        for (size_t k = 0; k < p->nfuncs; ++k) changed |= function(t, p->order[k], address, sign);
     }
-    free(bits);
     free(address);
     free(sign);
     return 0;
@@ -282,12 +256,14 @@ static RcType type_of(uint64_t want, int address, int is_signed) {
 
 RcType rc_types_takes(const RcTypes *t, size_t fi, uint32_t offset) {
     const RcFuncTypes *ft = &t->funcs[fi];
-    return type_of(ft->want[offset / 8], ft->address[offset / 8], ft->is_signed[offset / 8]);
+    return type_of(t->s->funcs[fi].takes_bits[offset / 8], ft->address[offset / 8], ft->is_signed[offset / 8]);
 }
 
 RcType rc_types_gives(const RcTypes *t, size_t fi) {
     const RcFuncTypes *ft = &t->funcs[fi];
-    return type_of(ft->gives_narrow ? ft->gives_want & UINT32_MAX : ft->gives_want, ft->gives_address, 0);
+    // (A function nobody of the program is seen to call has callers that read all.)
+    uint64_t want = ft->called && t->result != UINT32_MAX ? t->s->funcs[fi].gives_bits[t->result / 8] : ~UINT64_C(0);
+    return type_of(ft->gives_narrow ? want & UINT32_MAX : want, ft->gives_address, 0);
 }
 
 const char *rc_type_name(RcType ty) {

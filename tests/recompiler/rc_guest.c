@@ -108,9 +108,12 @@ static uint64_t n_elided, n_elided_seen;
 // memory that then differed between two poisons (what nobody is said to read) and were not compared.
 static uint64_t n_poisoned_runs, n_poison_bytes;
 static uint64_t poison_now = RC_POISON;
-static struct { uint64_t addr, value; } *elided;
+static struct {
+    uint64_t addr;
+    unsigned char value, other; // the byte it would have stored, and with the other poison
+} *elided;
 static uint32_t *elided_used, n_elided_used; // the entries in use: a trial clears and reads only these
-static int elided_on, elided_full;
+static int elided_on, elided_full; // elided_on: 2 in the run with the other poison
 
 static void elided_store(RcEnv *env, uint64_t addr, uint64_t value, unsigned bytes) {
     (void)env;
@@ -125,7 +128,9 @@ static void elided_store(RcEnv *env, uint64_t addr, uint64_t value, unsigned byt
             return;
         }
         if (!elided[i].addr) elided_used[n_elided_used++] = i;
-        elided[i].addr = at, elided[i].value = (value >> (8 * b)) & 0xff;
+        unsigned char byte = (unsigned char)(value >> (8 * b));
+        if (elided_on != 2) elided[i].value = byte;
+        elided[i].addr = at, elided[i].other = byte;
     }
 }
 static uint32_t *owner;    // by address: 1 + the emitted function a block there belongs to
@@ -645,6 +650,7 @@ static int trial(const RcEmitted *f, const X86CpuState *cpu0, uint64_t limit, Ir
         pages_restore();
         cpu = *cpu0;
         poison_now = ~RC_POISON;
+        elided_on = 2;
         trial_armed = 1;
         if (sigsetjmp(trial_out, 1)) {
             depends = 1;
@@ -653,6 +659,7 @@ static int trial(const RcEmitted *f, const X86CpuState *cpu0, uint64_t limit, Ir
             run_compiled(f, &env2, limit, TRIAL_CALLS);
         }
         trial_armed = 0;
+        elided_on = 0;
         setitimer(ITIMER_REAL, &off, NULL);
         poison_now = RC_POISON;
         cpu2 = cpu;
@@ -716,8 +723,11 @@ static int trial(const RcEmitted *f, const X86CpuState *cpu0, uint64_t limit, Ir
             const unsigned char *theirs = (const unsigned char *)(uintptr_t)addr;
             unsigned char *ours = after.bytes + i * PAGE_BYTES + addr % PAGE_BYTES;
             int was = *ours != *theirs && *theirs == (unsigned char)elided[k].value;
-            if (was) *ours = *theirs;
-            n_elided_seen += (uint64_t)was;
+            // What it would have stored is in part what nobody is said to read, as what a store that
+            // was made has of it (the two poisons, above).
+            int nobodys = *ours != *theirs && !was && elided[k].value != elided[k].other;
+            if (was || nobodys) *ours = *theirs;
+            n_elided_seen += (uint64_t)was, n_poison_bytes += (uint64_t)nobodys;
         }
         if (elided_full) what = "the stores it did not make: too many to hold";
         for (size_t i = 0; i < after.n && !what; ++i) {

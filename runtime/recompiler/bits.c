@@ -62,7 +62,7 @@ uint64_t rc_bits_wants(const RcSlots *slots, const IrBlock *b, const IrOp *op, i
     }
 }
 
-void rc_bits_run(const RcSsa *s, uint64_t *bits) {
+void rc_bits_run(const RcSsa *s, uint64_t *bits, const uint8_t *aside) {
     const RcFunc *f = s->f;
     uint32_t nops = s->base[f->nblocks];
     for (int changed = 1; changed;) {
@@ -91,7 +91,7 @@ void rc_bits_run(const RcSsa *s, uint64_t *bits) {
                 }
                 const IrValue operands[3] = {op->a, op->b, op->c};
                 for (int n = 0; n < 3; ++n) {
-                    if (operands[n] == IR_NONE) continue;
+                    if (operands[n] == IR_NONE || (n == 1 && aside && aside[v])) continue;
                     RcValue w = s->base[i] + operands[n];
                     uint64_t want = rc_bits_wants(s->slots, b, op, n, bits[v]);
                     if ((bits[w] | want) != bits[w]) bits[w] |= want, changed = 1;

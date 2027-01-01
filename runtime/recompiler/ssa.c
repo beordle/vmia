@@ -434,7 +434,8 @@ int rc_ssa_reads_outside(const RcSsa *s, const uint64_t *bits, uint64_t *entry, 
             uint64_t made = rc_slot_made_by(&s->slots->slots[d->slot], f->blocks[d->block], &f->blocks[d->block]->ops[d->op]);
             if (made && bits[nops + (size_t)(d - s->defs)] & RC_VECTOR_BYTES & ~made) see(&q, s->before[d - s->defs]);
         }
-        for (uint32_t a = 0; d->kind == RC_DEF_PHI && a < d->nargs; ++a) see(&q, s->phi_args[d->args + a]);
+        for (uint32_t a = 0; d->kind == RC_DEF_PHI && a < d->nargs; ++a)
+            if (s->phi_args[d->args + a] != RC_NO_VALUE && counts(&q, s->phi_args[d->args + a])) see(&q, s->phi_args[d->args + a]);
     }
     free(q.seen);
     free(q.work);
