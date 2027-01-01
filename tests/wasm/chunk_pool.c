@@ -120,8 +120,8 @@ static int filled(uintptr_t chunk) {
     return 1;
 }
 
-static uint64_t stats(unsigned which) { // vmia_memory_stats': 0 all, 2 free, 6 waiting
-    uint64_t out[7];
+static uint64_t stats(unsigned which) { // vmia_memory_stats': 0 all, 2 free, 6 waiting; the last, 7, untaken pages
+    uint64_t out[8];
     vmia_memory_stats(out);
     return out[which];
 }
@@ -213,10 +213,49 @@ static void check_forked(void) {
     guest_paged_clear(&child);
     guest_paged_destroy(&child);
 
-    // `window` holds it alone now: replaced as any other.
+    // `window` holds it alone once the child's hold is over with the slice: replaced as any other.
+    wasm_slice_end(HELPER);
+    wasm_memory_take_back();
+    wasm_slice_begin(HELPER);
     guest_paged_protect(&window, at(FORKED), WASM_CHUNK_BYTES, READ);
     assert(window.slot[FORKED] == window.slot[FIRST]);
     check_waits_for_helper(kept);
+}
+
+// A first write moves a chunk that a fork shares, beside a slice that reads it for the same window: the
+// other window does not have it alone before that slice is over, and so never writes it in place.
+static void check_left(void) {
+    static GuestPaged child;
+    void *tables = calloc(1, guest_paged_table_bytes(WASM_CHUNK_SHIFT, at(WINDOW)));
+    assert(tables);
+    for (int early = 0; early < 2; ++early) { // whether the child writes while the slice runs
+        guest_paged_init(&child, &host, WASM_CHUNK_SHIFT, at(WINDOW), tables);
+        guest_paged_unmap(&window, at(FORKED), WASM_CHUNK_BYTES);
+        assert(!guest_paged_map(&window, at(FORKED), WASM_CHUNK_BYTES, RW));
+        assert(guest_paged_own(&window, at(FORKED), WASM_CHUNK_BYTES) == WASM_CHUNK_BYTES);
+        uintptr_t kept = window.slot[FORKED];
+        fill(kept, 0, WASM_CHUNK_BYTES);
+        assert(!guest_paged_map(&child, at(FORKED), WASM_CHUNK_BYTES, RW));
+        assert(!guest_paged_fork(&child, &window, at(FORKED), WASM_CHUNK_BYTES) && child.slot[FORKED] == kept);
+        wasm_slice_begin(HELPER); // has `kept` from `window`
+        assert(guest_paged_own(&window, at(FORKED), WASM_CHUNK_BYTES) == WASM_CHUNK_BYTES && window.slot[FORKED] != kept);
+        wasm_memory_take_back();
+        assert(host.shared(host.context, kept));
+        if (early) {
+            assert(guest_paged_own(&child, at(FORKED), WASM_CHUNK_BYTES) == WASM_CHUNK_BYTES && child.slot[FORKED] != kept);
+            memset((void *)child.slot[FORKED], 0xee, WASM_CHUNK_BYTES);
+            wasm_memory_take_back();
+            assert(filled(kept) && holders[number(kept)] == 2); // the two windows that left it
+        }
+        wasm_slice_end(HELPER);
+        wasm_memory_take_back(); // the child's hold came after the window's: it may take a round more
+        wasm_memory_take_back();
+        assert(holders[number(kept)] == !early && !left_count);
+        if (!early) assert(guest_paged_own(&child, at(FORKED), WASM_CHUNK_BYTES) == WASM_CHUNK_BYTES && child.slot[FORKED] == kept);
+        guest_paged_clear(&child);
+        guest_paged_destroy(&child);
+    }
+    free(tables);
 }
 
 // MANY chunks replaced in each round, beside a slice that is over by the next.
@@ -243,6 +282,9 @@ static void check_many(void) {
         assert(stats(0) == total);
     }
     guest_paged_clear(&window);
+    wasm_memory_take_back(); // what the first writes left
+    wasm_memory_take_back();
+    assert(!left_count);
     assert(stats(0) == stats(2) + 1); // the chunk of zeroes is the pool's own
     guest_paged_destroy(&window);
 }
@@ -251,6 +293,7 @@ int main(void) {
     check_grace();
     check_replaced();
     check_forked();
+    check_left();
     check_many();
     puts("chunk_pool: ok");
     return 0;

@@ -583,28 +583,7 @@ void nommu_space_set_compat32(NommuSpace *space, GuestMachine compat32) {
     space->high = compat32 == GUEST_AARCH32 && wide > GUEST_AARCH32_TASK_SIZE ? GUEST_AARCH32_TASK_SIZE : wide;
 }
 
-int nommu_space_find_high_band(const NommuSpace *space, uint64_t guest, uint64_t *base,
-                               const uintptr_t **load, const uintptr_t **store) {
-    if (!space || !space->config || guest < space->config->low_bytes) return 0;
-    const GuestPagedBand *band = guest_paged_bands_find(&space->bands, guest);
-    if (!band) return 0;
-    if (base) *base = guest_paged_band_base(&space->bands, band);
-    if (load) *load = band->paged.view.load;
-    if (store) *store = band->paged.view.store;
-    return 1;
-}
-
 size_t nommu_space_high_band_count(const NommuSpace *space) { return space ? guest_paged_bands_count(&space->bands) : 0; }
-
-int nommu_space_high_band_at(const NommuSpace *space, size_t index, uint64_t *base,
-                             const uintptr_t **load, const uintptr_t **store) {
-    const GuestPagedBand *band = space ? guest_paged_bands_at(&space->bands, index) : NULL;
-    if (!band) return 0;
-    if (base) *base = guest_paged_band_base(&space->bands, band);
-    if (load) *load = band->paged.view.load;
-    if (store) *store = band->paged.view.store;
-    return 1;
-}
 
 GuestPaged *nommu_space_high_paged_at(NommuSpace *space, size_t index, uint64_t *base) {
     GuestPagedBand *band = space ? guest_paged_bands_at(&space->bands, index) : NULL;

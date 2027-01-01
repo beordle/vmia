@@ -100,7 +100,7 @@ static void dirty(void *context, uintptr_t at, size_t size) {
     ro_evict(chunk);
 }
 
-static GuestPagedHost host = {0, copy, hold, give, shared, clear, dirty, NULL, NULL};
+static GuestPagedHost host = {0, copy, hold, give, shared, clear, dirty, NULL, NULL, NULL};
 
 static int all_zero(const unsigned char *bytes, size_t size) {
     for (size_t i = 0; i < size; ++i)

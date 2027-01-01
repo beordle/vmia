@@ -681,7 +681,7 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
    - 宿主能不能运行某种 guest，只看它的页能否拼成 guest 的页（`guest_abi_check_host_page`：宿主页整除 guest 页，每个 guest 页由整数个宿主页组成，一起映射、取消和改权限）。所以快照能去的地方由 guest 决定：aarch64 guest（16K）在 4K 和 16K 的宿主上都能恢复；x86-64 guest（4K）在 16K 宿主（Apple Silicon）上不行。
    - 将来跨指令集翻译要在 16K 宿主上运行 x86-64 guest，必须在软件里给出 4 KiB 的语义（一个宿主页里权限不同的几个 guest 页由翻译器处理），而不是改 guest 的页大小。
    - 将来某个后端（例如虚拟化后端）能给同一指令集另一种页大小时，那是另一种 guest ABI：页大小照样写进 HEADER，恢复它的宿主给不出就拒绝。任何构建都不许在恢复时悄悄换页大小。
-6. **测试。** check_build 的 R 项运行[旧格式拒绝测试](#旧格式拒绝测试)。跨版本的文件记录：`tests/linux/run.sh` 的 `shadow-snapshot-listing` 在包根下把一个读到中途（24 项）的 overlay 目录拍下、恢复、读完，每个名字恰好一次；设了 `VMIA_PREVIOUS`（一个旧构建的 `vmia`；要同一快照格式的，格式 3 现在还没有）时，`shadow-snapshot-listing-previous-{2,24,60}` 用它拍、用本构建恢复（2 和读完时接着读完，24 时拒绝），`shadow-snapshot-listing-to-previous` 反过来（旧构建拒绝）；没设时说跳过。`tests/core/test_overlayfs.c` 的 `test_position_of_entry` 核对序号换 cookie 的正好与拒绝。
+6. **测试。** check_build 的 R 项运行[旧格式拒绝测试](#旧格式拒绝测试)。读到中途的目录：`tests/linux/run.sh` 的 `shadow-snapshot-listing` 在包根下把一个读到中途（24 项）的 overlay 目录拍下、恢复、读完，每个名字恰好一次。`tests/core/test_overlayfs.c` 的 `test_position_of_entry` 核对序号换 cookie 的正好与拒绝。
 
 改一节的格式时：在 `core/snapshot/snapshot.c` 的 `sections[]` 里升它的版本，读者保留旧版本的分支，`tests/core` 里加旧形式的读取测试，并为退役流版本添加合成的拒绝测试。改一种文件记录时同样升 `KernelSnapshotFileKind.version`。改容器（节头、池、冷页表）的布局时升 `SNAPSHOT_FORMAT`。
 

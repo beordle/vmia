@@ -1,6 +1,7 @@
 #include "worker/wasm_cross.h"
 #include "worker/nommu_program.h"
 #include "worker/wasm_aot_rt.h"
+#include "worker/wasm_burst.h"
 #include "worker/wasm_fast_path.h"
 
 #include "core/event/park.h"
@@ -131,13 +132,14 @@ uint64_t wasm_cross_fast_syscall(WasmCross *a, struct KernelTask *task, struct G
     (void)files;
 #endif
     if (!wasm_aot_fast_syscall_ok_aarch64(nr, call.args[1], call.args[3], rootfs_fd)) return 0;
+    if (!wasm_burst_syscall_ok(task, GUEST_AARCH64, nr)) return 0;
     GuestSyscallResult result = linux_aarch64_syscall(task, &call);
     if ((lazy_pending && *lazy_pending) || result.exited || result.value == KERNEL_PARK) {
-        if (!result.exited && result.value != KERNEL_PARK) kernel_lock_release(task);
+        // Made again once its page has come (`lazy_pending`).
+        if (!result.exited && result.value != KERNEL_PARK) (void)wasm_burst_syscall_end(task, nr, result.value);
         return 0;
     }
-    if (kernel_syscall_exit(task, nr, result.value)) atomic_store(kicked, 1);
-    kernel_lock_release(task);
+    if (wasm_burst_syscall_end(task, nr, result.value)) atomic_store(kicked, 1);
     a->guest->call_returned(a->cpu, (uint64_t)result.value, next_pc);
     return 1;
 }

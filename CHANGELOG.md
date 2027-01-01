@@ -105,9 +105,6 @@ The first public development line. Everything below is new to users of this repo
   (`runtime/refactor/39-aot.md`, section 10.20).
 - On WebAssembly, an access of x86-64 code that runs into a page it may not use reports that page's address
   (`si_addr`), as Linux does, and not where the access began.
-- Threads of a WebAssembly instance share its one host thread as Linux's scheduler shares a CPU: each works
-  3 ms at a time instead of about 20 µs, one that was waited for runs at once, and one that only waits for
-  another in a loop lets it run first (`runtime/refactor/36-scheduler.md`, section 3).
 - Shared memory on WebAssembly (`MAP_SHARED` files and memfds, the GPU's buffers) is read and written as
   fast as private memory again (`runtime/refactor/34-wasm.md`, section 4).
 - OpenGL buffers that stay mapped while they are drawn from (`GL_ARB_buffer_storage`) work through the
@@ -409,9 +406,15 @@ The first public development line. Everything below is new to users of this repo
   compressed in groups of 256 KiB, and what else it holds is compressed too. Files that older versions took no
   longer restore ("unsupported snapshot format"): take them again (`runtime/refactor/43-lazy-snapshot-cos.md`,
   section 5.3).
+- In WebAssembly and on macOS's hypervisor engine, a thread that waits for input is answered sooner
+  beside threads that compute: threads take turns by the CPU time they have used, 3 ms at a time, and one
+  that only waits for another in a loop lets it run first (`runtime/refactor/36-scheduler.md`, section 3).
 - The browser page shows its first prompt sooner: the root file system comes compressed (3.5 MB in place
   of 8.0 for Alpine's), and the code made ahead of time comes while the shell already runs. On an
   emulated 50 Mbit/s connection in headless Chromium the first visit's prompt took 1.7 s in place of 3.0.
+- In WebAssembly, translated code finds memory whose pages differ in what they allow as whole runs of
+  pages: programs whose data, heap and stack are small, such as `awk` and `sh`, run faster
+  (`runtime/refactor/39-aot.md`, section 10.24).
 - In WebAssembly, starting a program and leaving one no longer goes through the whole address space:
   a shell script that runs small commands is about 2.5 times faster. Programs that map and unmap memory
   all the time are faster too (`awk` with an array by about 14%).
@@ -577,6 +580,15 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- `vmia-mt.wasm` and `vmia-aarch64-mt.wasm`: a thread could read old contents of memory that another
+  thread had just given back, remapped or written for the first time, or, after a fork, bytes the child had
+  written. On AArch64 a program that starts and ends many processes could also lose one of them and end
+  early (`runtime/refactor/34-wasm.md`, sections 4.0.1 and 4.0.2).
+- `vmia-mt.wasm` and `vmia-aarch64-mt.wasm`: a program with several threads, or with a running interval timer,
+  could hang or stop the whole instance as it ended (`runtime/refactor/36-scheduler.md`).
+- In the WebAssembly modules, a program whose hot code was compiled a part at a time could go on running
+  between those parts, slower than it had to; they are now put together (`runtime/refactor/39-aot.md`,
+  section 10.25).
 - The Node Wisp relay ended with an error when a client it had refused, or was about to, reset the
   connection; and it kept a refused connection's socket for as long as it ran.
 - The browser page could stop for half a minute, or for good, while it restored a snapshot lazily: the
@@ -620,6 +632,12 @@ The first public development line. Everything below is new to users of this repo
   ends with a segmentation fault at random when another of its threads maps or unmaps memory. A selector
   byte that is neither ALLOW nor BLOCK now ends the program with SIGSYS, as on Linux, and `prctl` takes and
   refuses the same ranges and selector addresses as Linux.
+- On Linux hosts, `vmia` says what to raise when the host refuses an instance another thread or process:
+  the limits of the container or service, of the user and of the machine. It said only "Resource
+  temporarily unavailable" when it could not start, and nothing when a program inside met the limit.
+- Threads of one program that open, create and list files under the same directories at once no longer
+  get `ENOMEM` or `ENOTDIR` now and then, nor a directory that was just made reported missing
+  (`runtime/refactor/18-path-resolution.md`, section 3).
 - On x86-64 Linux hosts a program whose threads signal one another no longer hangs now and then at
   100 % of a CPU: an interruption that came late could make every later wait of a thread start again
   for ever (`runtime/refactor/05-engine.md`).

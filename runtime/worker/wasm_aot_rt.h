@@ -4,7 +4,7 @@
 // Shared WebAssembly AOT runtime engine for all guest architectures (x86-64, AArch64, ...):
 //   - Direct-mapped jump cache (WasmAotJumps) with zero-overhead inline lookup
 //   - IrWasmContext preparation + Contiguous RW Arena direct-map scanning
-//   - Unified vmia_aot_access handler (lazy paging, COW split, 4 KiB page TLB, 64 MiB high bands)
+//   - Unified vmia_aot_access handler (lazy paging, COW split, runs of pages, 64 MiB high bands)
 //   - Online dynamic Wasm JIT (BFS hot-block discovery, per-block optimization, Super-Module merging)
 //
 // All hot-path helpers are static inline; architecture-specific callbacks (WasmAotLiftOps) are
@@ -66,6 +66,8 @@ enum {
     WASM_AOT_SUPER_TRIGGER = 8,
     WASM_AOT_SUPER_MAX_BLOCKS = 1024,
     WASM_AOT_CROSS_TRIGGER = 512,
+    WASM_AOT_JOIN_BURSTS = 16, // bursts that end in another module than they began in (wasm_aot_crossed)
+    WASM_AOT_JOIN_DOUBLINGS = 12,
     WASM_AOT_SLICE_BLOCKS = 65536,
     WASM_AOT_GLOBAL_MAX_MODS = 128,
 };
@@ -168,6 +170,8 @@ typedef struct WasmAotLiveState {
     uint32_t super_stride;
     uint32_t cross_exits;
     uint32_t cross_stride;
+    uint32_t supers; // how often its modules were put together
+    uint32_t apart;  // since then: bursts that ended in another module than they began in
     _Atomic uint32_t interpreted; // only tracked until the steady-state compilation threshold
     uint32_t pending_count;
     uint64_t pending_pcs[WASM_AOT_BATCH_SEEDS];
@@ -230,6 +234,7 @@ typedef struct WasmAotLiveCode {
     uint64_t bytes, peak, budget;
     uint64_t wanted; // what a module needed that had no room (wasm_aot_live_room), or 0: worker 0's
     uint64_t made, collected, evicted, reclaims; // modules made, let go of unnamed, evicted named
+    uint64_t bursts, apart; // of its code on worker 0, and those that ended in another module than they began in
     void (*released)(uint32_t base, uint32_t functions); // the worker's records of those slots
     uint64_t stamps; // the last one given (WasmAotLiveMod.stamp)
     // How often the code of a guarded block was found changed, by its pc (a collision counts for
@@ -460,14 +465,15 @@ void wasm_aot_jumps_destroy(WasmAotJumps *j);
 // execve holds for writing while it changes the regions (refactor/34-wasm.md, section 4.0.1). In
 // vmia-mt.wasm another worker runs the process's other threads meanwhile. Waited for: a writer
 // holds it only for its system call and never waits for another worker then. Takes nothing where
-// a system call of this worker's holds `mm` already, or a hold of this worker's holds this lock.
+// a system call or a burst of guest code (worker/wasm_burst.h) of this worker's holds `mm` already,
+// or a hold of this worker's holds this lock.
 // What to give wasm_memory_release (NULL: nothing taken).
 void *wasm_memory_hold(struct KernelProcess *process);
 void wasm_memory_release(void *held);
 
 // A process's threads in guest code, and a fork that keeps them out of it (refactor/34-wasm.md,
 // section 4.0.1). A thread's translations of guest addresses (the interpreter's TLB, the AOT
-// context's arena, TLB and caches) are checked against the process's generation only as it enters
+// context's runs of pages) are checked against the process's generation only as it enters
 // guest code: a fork that shares chunks copy-on-write makes them stale, so it waits until no other
 // thread of the process runs guest code (wasm_quiesce_begin), keeps them out while it copies, and
 // bumps the generation before it lets them in again (wasm_quiesce_end), which they read after they
@@ -512,12 +518,12 @@ void wasm_aot_jumps_forget_ahead(WasmAotJumps *j);
 void wasm_aot_global_destroy(WasmAotGlobalCache *gc);
 void wasm_aot_global_preload(WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops);
 
-// The window and the page translations depend only on the address space.
+// The window and the runs of pages depend only on the address space.
 // A jump table switch or resize does not invalidate them.
 void wasm_aot_ctx_prepare(IrWasmContext *ctx, const WasmSpace *space, uint32_t page_gen);
 
 // Shared slow-path access handler for vmia_aot_access: optional lazy snapshot paging,
-// and what it finds goes into the context's page table. It never moves the
+// and what it finds goes into the context's runs of pages (ir_wasm_run). It never moves the
 // guest's memory: a write that needs a chunk made the process's own first is left to the interpreter
 // (0, as a fault), since the code that asks keeps addresses it read before in its locals and globals,
 // which only its end drops.
@@ -527,8 +533,7 @@ uint32_t wasm_aot_access_common(IrWasmContext *wasm, const WasmSpace *space, uin
 // made without leaving the module): the context's page addresses may be of memory that has moved. What
 // the code itself keeps across such a call is only of chunks it may write in place, which do not move.
 static inline void wasm_aot_ctx_forget_pages(IrWasmContext *ctx) {
-    ir_wasm_tlb_clear(ctx);
-    memset(ctx->extent, 0, sizeof ctx->extent);
+    ir_wasm_forget(ctx);
 }
 
 // Before a context prepared earlier is run with again: what the memory did not allow then, it may now
@@ -544,6 +549,17 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
                                const WasmAotLiftOps *ops, WasmAotHitTable *hits, uint64_t serial,
                                uint64_t seed_pc, int force, int awaited, uint64_t *total_modules,
                                uint64_t *total_compiled);
+
+// Whether the modules of `jumps` are to be put together (wasm_aot_live_consolidate), as the program
+// goes back and forth between them: for a burst that began in `function` and left with `fuel` to go
+// on at `pc`. One with fuel left has left to go into another module (IR_WASM_F_CROSS_TAIL not set).
+// With tail calls between modules nothing leaves for that, and nothing would say so: there a burst
+// that ran out of fuel is a sample of where the program is, at its beginning and at its end. Each time
+// they are put together twice as many samples are wanted the next time: a module of all its blocks takes
+// far longer to make than a burst runs, and a program may keep making new code hot. Asked on worker 0,
+// which makes the modules.
+int wasm_aot_crossed(WasmAotLiveState *st, WasmAotGlobalCache *gcache, const WasmAotJumps *jumps,
+                     uint32_t function, uint64_t pc, int32_t fuel);
 
 // Consolidates all hot blocks in `jumps` into one single Super-Module for zero cross-module exits.
 void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAotGlobalCache *gcache, void *ctx,

@@ -32,10 +32,8 @@
 //     guest_paged_band_base, once, as the base of what it found.
 //   - A band that goes is kept, its tables zero (guest_paged.h), for the next band to take: what
 //     read its tables a moment before reads zeroes there, and goes the slow way, until the next band
-//     takes it. A thread that reaches the old band's addresses after that, through a cache of bands
-//     filled before (translated code's, arch/ir/wasm.h IrWasmBand, refreshed when the mappings
-//     change), reaches the new band's memory: only a guest that uses memory while another of its
-//     threads unmaps it does, as with the chunks a translated code's TLB keeps.
+//     takes it. A thread that found the old band and reads its tables after that reaches the new
+//     band's memory: only a guest that uses memory while another of its threads unmaps it does.
 
 #include "core/mm/guest_paged.h"
 

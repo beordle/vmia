@@ -11,6 +11,7 @@
 #include "personality/darwin/state.h"
 #include "core/task/seccomp.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -365,7 +366,7 @@ static int pool_capture(void *host, unsigned index, uint32_t pid, SnapshotMember
 static int pool_keep(void *context, const void *data, uint32_t size) {
     PoolHost *self = context;
     if (self->full && self->parts == self->full) return -LINUX_ENOSPC;
-    CHECK(self->parts < 160);
+    assert(self->parts < 160);
     self->part[self->parts] = malloc(size);
     memcpy(self->part[self->parts], data, size);
     self->size[self->parts++] = size;

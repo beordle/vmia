@@ -11,9 +11,9 @@
 #include "core/host_sync.h"
 #include "core/linux_errno.h"
 #include "host/nommu/chunk_runs.h"
-#include "host/nommu/linear_memory.h"
 #include "host/nommu/memory_object.h"
 #include "host/wasm/home.h"
+#include "host/wasm/linear_memory.h"
 #include "host/wasm/slices.h"
 
 #include <stddef.h>
@@ -59,6 +59,14 @@ static size_t free_first, free_count;
 static size_t replaced_count; // that wait
 #ifdef __wasm_atomics__
 static WasmGrace replaced = {.loose = 1};
+// The chunks a window left by a first write while slices ran that may still read them for it
+// (leave_chunk): held on for each such window. One is in this list once, and in no other, being held;
+// what an object lent may be in it too.
+static WasmGrace left = {.loose = 1};
+static struct {
+    uint32_t holds, first; // all of them; and those there were when it was put in the list
+} left_of[MEMORY_CHUNKS];
+static size_t left_count; // the holds of all
 #endif
 static KernelMutex pool_lock; // all of these, object_runs and pooled_tables
 
@@ -89,8 +97,8 @@ static uintptr_t fresh_chunk_locked(void) {
         int count = 1;
         unsigned char *fresh = (unsigned char *)chunk_runs_take(&object_runs, 1); // what an object left first
         if (fresh) dirty[number((uintptr_t)fresh)] = (uint16_t)((1u << PAGES) - 1);
-        else fresh = wasm_linear_grow((size_t)GROW_CHUNKS * WASM_CHUNK_BYTES), count = GROW_CHUNKS;
-        if (!fresh) fresh = wasm_linear_grow(WASM_CHUNK_BYTES), count = 1;
+        else fresh = wasm_linear_fresh((size_t)GROW_CHUNKS * WASM_CHUNK_BYTES), count = GROW_CHUNKS;
+        if (!fresh) fresh = wasm_linear_fresh(WASM_CHUNK_BYTES), count = 1;
         if (!fresh) return 0;
         stat_total_chunks += (uint64_t)count;
         for (int i = 0; i < count; ++i) {
@@ -119,7 +127,7 @@ void *wasm_object_bytes(size_t size) {
     void *bytes = (void *)chunk_runs_take(&object_runs, size >> WASM_CHUNK_SHIFT);
     kernel_mutex_unlock(&pool_lock);
     if (bytes) return memset(bytes, 0, size);
-    return wasm_linear_grow(size); // zeroes, which nothing has touched
+    return wasm_linear_fresh(size); // zeroes, which nothing has touched
 }
 
 void wasm_object_bytes_free(void *bytes, size_t size) {
@@ -290,8 +298,44 @@ uint64_t wasm_memory_dedup_gen(void) {
     return __atomic_load_n(&stat_dedup_gen, __ATOMIC_ACQUIRE);
 }
 
+#ifdef __wasm_atomics__
+static void leave_chunk(void *context, uintptr_t chunk) {
+    enum { MANY = 64 }; // 4 MiB
+    (void)context;
+    size_t n = number(chunk);
+    kernel_mutex_lock(&pool_lock);
+    if (!left_of[n].holds++) {
+        left_of[n].first = 1;
+        chunk_next[n] = (uint16_t)wasm_grace_put(&left, n);
+    }
+    int many = ++left_count % MANY == 0;
+    kernel_mutex_unlock(&pool_lock);
+    if (many) wasm_home_wanted();
+}
+
+// Gives up the holds that waited long enough. Those a chunk in the list was left with after it was put
+// there may not have: it goes in again with them.
+static void give_left(void) {
+    if (!wasm_grace_waits(&left)) return;
+    kernel_mutex_lock(&pool_lock);
+    size_t first = wasm_grace_take(&left);
+    kernel_mutex_unlock(&pool_lock);
+    for (size_t n = first, after; n; n = after) {
+        kernel_mutex_lock(&pool_lock);
+        after = chunk_next[n];
+        uint32_t over = left_of[n].first;
+        left_count -= over;
+        left_of[n].first = left_of[n].holds -= over;
+        if (left_of[n].holds) chunk_next[n] = (uint16_t)wasm_grace_put(&left, n);
+        kernel_mutex_unlock(&pool_lock);
+        while (over--) give_chunk(NULL, (uintptr_t)n << WASM_CHUNK_SHIFT);
+    }
+}
+#endif
+
 void wasm_memory_take_back(void) {
 #ifdef __wasm_atomics__
+    give_left();
     if (!wasm_grace_waits(&replaced)) return;
     kernel_mutex_lock(&pool_lock);
     for (size_t n, after; (n = wasm_grace_take(&replaced));)
@@ -370,6 +414,9 @@ static int zero_chunk(void) {
             chunks = (GuestPagedHost){.zero = zero, .copy = copy_chunk, .hold = hold_chunk, .give = give_chunk,
                                       .shared = shared_chunk, .clear = clear_range, .dirty = dirty_range,
                                       .dedup_ro = dedup_ro_chunk};
+#ifdef __wasm_atomics__
+            chunks.leave = leave_chunk;
+#endif
         }
     }
     kernel_mutex_unlock(&pool_lock);
@@ -390,14 +437,14 @@ static void *wasm_alloc_tables(size_t bytes) {
         memset(tables, 0, sizeof(PooledTables));
         return tables;
     }
-    void *fresh = wasm_linear_grow(bytes);
+    void *fresh = wasm_linear_fresh(bytes);
     if (fresh) __atomic_fetch_add(&stat_table_bytes, (uint64_t)bytes, __ATOMIC_RELAXED);
     return fresh;
 }
 
 // Of the pool, for the embedder: how many chunks linear memory gave, how many of them a window holds,
 // are free, wait (replaced_chunk); how many were replaced by an equal one so far, how many equal ones
-// can be found; the bytes of the windows' tables.
+// can be found; the bytes of the windows' tables; those the memory was made with that nobody took yet.
 WASM_EXPORT("vmia_memory_stats") void vmia_memory_stats(uint64_t *out) {
     kernel_mutex_lock(&pool_lock);
     out[0] = stat_total_chunks;
@@ -410,6 +457,7 @@ WASM_EXPORT("vmia_memory_stats") void vmia_memory_stats(uint64_t *out) {
     kernel_mutex_unlock(&ro_lock);
     out[3] = __atomic_load_n(&stat_dedup_hits, __ATOMIC_RELAXED);
     out[5] = __atomic_load_n(&stat_table_bytes, __ATOMIC_RELAXED);
+    out[7] = wasm_linear_untaken();
 }
 
 static void wasm_free_tables(void *tables, size_t bytes) {

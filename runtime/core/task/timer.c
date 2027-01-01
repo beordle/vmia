@@ -752,6 +752,12 @@ void kernel_timers_end(KernelProcess *process, KernelTask *waiter) {
     } else {
         kernel_mutex_unlock(&timers->lock);
     }
+    if (timers->sched) {
+        // Another worker may be in timers_due, and wait there for the locks `waiter` holds.
+        kernel_block_begin(waiter);
+        kernel_sched_timer_end(timers->sched, &timers->due);
+        kernel_block_end(waiter);
+    }
     process->timers = NULL;
     destroy(timers);
 }

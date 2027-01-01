@@ -60,7 +60,7 @@ function rangeOf(path) {
   };
 }
 
-if (!isMainThread && !workerData.handle) { // a helper of the instance `guest` makes
+if (!isMainThread && !workerData?.handle) { // a helper of the instance `guest` makes
   const range = rangeOf(process.env.VMIA_TEST_PACK);
   const sleep = new Int32Array(new SharedArrayBuffer(4));
   serve((from, to) => {

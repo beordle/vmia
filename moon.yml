@@ -400,6 +400,12 @@ tasks:
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
       - 'tests/wasm/replaced_chunks.c'
+      - 'tests/wasm/killed_threads.c'
+      - 'tests/wasm/aot_threads.c'
+      - 'tests/wasm/nommu_mmap_test.c'
+      - 'tests/linux/{membarrier,proc_peers,thread_signals}.c'
+      - 'tests/web/wl_window.c'
+      - 'tests/matrix/pty_migrate_test.c'
       - 'runtime/guest/gles/**/*'
 
   prepare-rootfs-x86_64:
@@ -414,6 +420,12 @@ tasks:
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
       - 'tests/wasm/replaced_chunks.c'
+      - 'tests/wasm/killed_threads.c'
+      - 'tests/wasm/aot_threads.c'
+      - 'tests/wasm/nommu_mmap_test.c'
+      - 'tests/linux/{membarrier,proc_peers,thread_signals}.c'
+      - 'tests/web/wl_window.c'
+      - 'tests/matrix/pty_migrate_test.c'
       - 'runtime/guest/gles/**/*'
 
   pack-rootfs-aarch64:
@@ -427,6 +439,7 @@ tasks:
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
       - 'tests/wasm/replaced_chunks.c'
+      - 'tests/wasm/killed_threads.c'
       - 'tests/wasm/aot_threads.c'
       - 'tests/linux/{membarrier,proc_peers,thread_signals}.c'
       - 'runtime/tools/pack_rootfs.py'
@@ -442,6 +455,7 @@ tasks:
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
       - 'tests/wasm/replaced_chunks.c'
+      - 'tests/wasm/killed_threads.c'
       - 'tests/wasm/aot_threads.c'
       - 'tests/linux/{membarrier,proc_peers,thread_signals}.c'
       - 'runtime/tools/pack_rootfs.py'
@@ -1078,9 +1092,8 @@ tasks:
       - 'runtime/core/task/**/*'
       - 'runtime/host/nommu/**/*'
       - 'runtime/host/wasm/**/*'
-      - 'runtime/worker/wasm_x86_64.c'
-      - 'runtime/embed/js/vmia.mjs'
-      - 'runtime/embed/js/node.mjs'
+      - 'runtime/worker/wasm_*'
+      - 'runtime/embed/js/*.mjs'
       - 'tests/matrix/threads_test.c'
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
@@ -1123,6 +1136,38 @@ tasks:
       OUT6="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 3 3)"
       echo "$OUT6"
       test "$OUT6" = 'MM_CHURN_OK 3'
+      # Memory given back by one thread and handed to another that makes no system call.
+      OUT9="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 3 4)"
+      echo "$OUT9"
+      test "$OUT9" = 'MM_CHURN_OK 3'
+      # The same within one loop, whose code knows from round to round where the memory is.
+      OUT10="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 3 5)"
+      echo "$OUT10"
+      test "$OUT10" = 'MM_CHURN_OK 3'
+      # A first write of memory that others read, seen by who saw what was written after it.
+      OUT11="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 2 6)"
+      echo "$OUT11"
+      test "$OUT11" = 'MM_CHURN_OK 2'
+      # Beside a fork's child, whose bytes none of them may read (section 4.0.2): three at once, for more
+      # threads than processors.
+      BESIDE="$VMIA_MOON_OUT/mm-churn-beside-child"
+      for n in 1 2 3; do
+        node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 4 7 >"$BESIDE.$n" 2>&1 &
+      done
+      wait
+      cat "$BESIDE".?
+      test "$(cat "$BESIDE".? | grep -c '^MM_CHURN_OK 4$')" = 3
+      # Processes that end while other workers are still busy with them, four instances at once and each
+      # three times (tests/wasm/killed_threads.c): what a use of a freed process does shows in half the runs.
+      ENDS="$VMIA_MOON_OUT/killed-threads"
+      for n in 1 2 3 4; do
+        for again in 1 2 3; do
+          timeout 60 node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/killed_threads 60 4 || echo "status $?"
+        done >"$ENDS.$n" 2>&1 &
+      done
+      wait
+      cat "$ENDS".?
+      test "$(cat "$ENDS".? | grep -c '^KILLED_THREADS_OK 60$')" = 12
       # A process with 1800 MiB written and a second thread spawns and forks: the fork shares what it
       # wrote, it copies nothing (section 4.0.1; a copy left no memory for the instance, status 125).
       OUT7="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/spawn_big 1800 3)"
@@ -1161,17 +1206,13 @@ tasks:
       - 'runtime/core/host.h'
       - 'runtime/host/wasm/**/*'
       - 'runtime/host/nommu/**/*'
-      - 'runtime/worker/wasm_x86_64.c'
-      - 'runtime/worker/wasm_aot_rt.*'
-      - 'runtime/embed/js/vmia.mjs'
-      - 'runtime/embed/js/mt_worker.mjs'
-      - 'runtime/embed/js/blocks.mjs'
-      - 'runtime/embed/js/ranges.mjs'
-      - 'runtime/embed/js/node.mjs'
+      - 'runtime/worker/wasm_*'
+      - 'runtime/embed/js/*.mjs'
       - 'tests/matrix/threads_test.c'
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
       - 'tests/wasm/replaced_chunks.c'
+      - 'tests/wasm/killed_threads.c'
       - 'tests/wasm/chunk_pool.{c,sh}'
       - 'tests/wasm/range_blocks.mjs'
       - 'tests/wasm/replaced_chunks.mjs'
@@ -1189,12 +1230,14 @@ tasks:
     inputs:
       - 'runtime/arch/aarch64/**/*'
       - 'runtime/arch/ir/**/*'
-      - 'runtime/worker/wasm_aarch64.c'
-      - 'runtime/worker/wasm_aot_rt.*'
-      - 'runtime/worker/wasm_fast_path.*'
-      - 'runtime/embed/js/vmia.mjs'
-      - 'runtime/embed/js/node.mjs'
+      - 'runtime/worker/wasm_*'
+      - 'runtime/embed/js/*.mjs'
       - 'tests/wasm/run_aarch64.sh'
+      - 'tests/linux/loop_memory.c'
+      - 'tests/matrix/mm_churn.c'
+      - 'tests/matrix/spawn_big.c'
+      - 'tests/wasm/replaced_chunks.c'
+      - 'tests/wasm/killed_threads.c'
 
   live-wasm-aarch64-mt-node:
     script: |
@@ -1205,23 +1248,19 @@ tasks:
     inputs:
       - 'runtime/arch/aarch64/**/*'
       - 'runtime/arch/ir/**/*'
-      - 'runtime/worker/wasm_aarch64.c'
-      - 'runtime/worker/wasm_aot_rt.*'
-      - 'runtime/worker/wasm_fast_path.*'
+      - 'runtime/worker/wasm_*'
       - 'runtime/core/mm/**/*'
       - 'runtime/core/syscall.c'
       - 'runtime/core/host.h'
       - 'runtime/host/nommu/**/*'
       - 'runtime/host/wasm/**/*'
-      - 'runtime/embed/js/vmia.mjs'
-      - 'runtime/embed/js/mt_worker.mjs'
-      - 'runtime/embed/js/blocks.mjs'
-      - 'runtime/embed/js/ranges.mjs'
-      - 'runtime/embed/js/node.mjs'
+      - 'runtime/embed/js/*.mjs'
       - 'tests/wasm/run_aarch64.sh'
+      - 'tests/linux/loop_memory.c'
       - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/spawn_big.c'
       - 'tests/wasm/replaced_chunks.c'
+      - 'tests/wasm/killed_threads.c'
       - 'tests/wasm/replaced_chunks.mjs'
 
   live-wasm-mixed-node:
@@ -1236,13 +1275,9 @@ tasks:
       - 'runtime/arch/aarch64/**/*'
       - 'runtime/arch/x86_64/**/*'
       - 'runtime/arch/ir/**/*'
-      - 'runtime/worker/wasm_aarch64.c'
-      - 'runtime/worker/wasm_x86_64.c'
-      - 'runtime/worker/wasm_aot_rt.*'
-      - 'runtime/worker/wasm_fast_path.*'
+      - 'runtime/worker/wasm_*'
       - 'runtime/third_party/zstd/**/*'
-      - 'runtime/embed/js/vmia.mjs'
-      - 'runtime/embed/js/node.mjs'
+      - 'runtime/embed/js/*.mjs'
       - 'tests/wasm/mixed_guest.c'
       - 'tests/wasm/run_mixed.sh'
 

@@ -23,8 +23,23 @@ void ir_interp_destroy(IrInterp *in) {
 #define IR_NOINLINE
 #endif
 
+// Whether the TLB may keep the host address of `addr` for later accesses of the same burst: not where
+// another thread's first write moves the chunk meanwhile, since what that thread wrote would never be
+// seen at the old address (window.h). In a build without threads there is no other.
+static int paged_stays(const GuestWindow *w, uint64_t addr) {
+#ifdef __wasm_atomics__
+    w = guest_window_paged_of(w, &addr);
+    return w && addr < w->size && !guest_window_paged_moves(w, addr >> w->shift);
+#else
+    (void)w, (void)addr;
+    return 1;
+#endif
+}
+
 static IR_NOINLINE void *paged_tlb_fill(IrInterp *in, const GuestWindow *w, uint64_t addr, unsigned size,
                                         unsigned need) {
+    // Before the address is looked up: a chunk that stays now does so for the rest of the burst.
+    const int stays = (need & GUEST_WINDOW_PAGE_WRITE) || paged_stays(w, addr);
     uintptr_t host = 0;
     const uintptr_t *table = (need & GUEST_WINDOW_PAGE_WRITE) ? w->store : w->load;
     uint64_t mask = (UINT64_C(1) << w->shift) - 1;
@@ -33,7 +48,7 @@ static IR_NOINLINE void *paged_tlb_fill(IrInterp *in, const GuestWindow *w, uint
         if (slot && (addr & mask) <= mask + 1 - size) host = slot + (uintptr_t)(addr & mask);
     }
     if (!host) host = guest_window_paged_access(w, addr, size, need);
-    if (host && (addr & 0xfffu) <= 4096u - size) {
+    if (host && stays && (addr & 0xfffu) <= 4096u - size) {
         IrInterpTlb *t = &in->tlb[(addr >> 12) & (IR_INTERP_TLB - 1)];
         uint64_t page = addr & ~UINT64_C(0xfff);
         uintptr_t delta = host - (uintptr_t)addr;

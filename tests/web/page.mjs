@@ -415,6 +415,7 @@ async function desktop(browser, url, kind) {
         got = await pixel(page, x, y);
         if (near(got, want)) return ok(`${name}: ${what}`);
       }
+      await page.screenshot({path: join(out, `${prefix()}${name.replaceAll(' ', '-')}-failed.png`)}); // as it is now: a later step draws again
       failed(`${name}: ${what}`, `the window's middle is ${got}, want ${want}`);
     };
     await colour(BLUE, 'window drawn');
@@ -597,6 +598,7 @@ async function screenLost(browser, url, kind) {
         got = await pixel(page, x, y);
         if (near(got, want)) return ok(`${name}: ${what}`);
       }
+      await page.screenshot({path: join(out, `${prefix()}${name.replaceAll(' ', '-')}-failed.png`)}); // as it is now: a later step draws again
       failed(`${name}: ${what}`, `the window's middle is ${got}, want ${want}`);
     };
     await colour(BLUE, 'window drawn');

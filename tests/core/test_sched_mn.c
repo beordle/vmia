@@ -358,7 +358,53 @@ static void *kicker_main(void *arg) {
     return NULL;
 }
 
+// A timer goes away while another worker is in its `fire` (a guest process that ends beside its
+// ITIMER_REAL): kernel_sched_timer_end returns once that is over, though `fire` added the timer again.
+typedef struct {
+    KernelSchedTimer timer;
+    KernelSched *sched;
+    _Atomic int begun, over;
+} SlowTimer;
+
+static void fire_slowly(KernelSchedTimer *timer) {
+    SlowTimer *slow = (SlowTimer *)timer;
+    atomic_store(&slow->begun, 1);
+    usleep(20000);
+    kernel_sched_timer_add(slow->sched, timer, kernel_clock_monotonic_ns() + INT64_C(1000) * MS, fire_slowly);
+    atomic_store(&slow->over, 1);
+}
+
+static void *step_once(void *sched) {
+    int64_t deadline = -1;
+    kernel_sched_step_worker(sched, 1, &deadline);
+    return NULL;
+}
+
+static int check_timer_end(void) {
+    static KernelSched sched;
+    static KernelSchedThread thread;
+    static KernelTask task;
+    task.process = fresh_process();
+    kernel_sched_init(&sched, NULL, NULL, NULL);
+    SlowTimer slow = {.sched = &sched};
+    // A thread that no worker of this check may run, so that the scheduler has one.
+    kernel_sched_add(&sched, &thread, &task);
+    kernel_sched_pin(&thread, 2);
+    kernel_sched_timer_add(&sched, &slow.timer, 0, fire_slowly);
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, step_once, &sched)) return 0;
+    while (!atomic_load(&slow.begun)) usleep(100);
+    kernel_sched_timer_end(&sched, &slow.timer);
+    int over = atomic_load(&slow.over) && !slow.timer.queued;
+    pthread_join(worker, NULL);
+    return over;
+}
+
 int main(void) {
+    if (!check_timer_end()) {
+        fprintf(stderr, "a timer was let go of while a worker was in it\n");
+        return 1;
+    }
     if (!check_cpu_budget() || !check_direct()) {
         fprintf(stderr, "CPU budget or directed wake contract failed\n");
         return 1;

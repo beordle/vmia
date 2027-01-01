@@ -344,6 +344,8 @@ for name in fsgsbase proc_peers thread_signals; do
 done
 # Code made hot without end, as a JIT makes it (tests/wasm/jit_churn.c; refactor/39-aot.md, section 10.14).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/jit_churn.c" -o "$out/written/jit_churn"
+# Code that becomes hot a part at a time (tests/wasm/jit_joins.c; refactor/39-aot.md, section 10.25).
+"$zig" cc -target x86_64-linux-musl -O2 -static -Wall -Wextra -Werror "$repo/tests/wasm/jit_joins.c" -o "$out/written/jit_joins"
 # Read-only chunks replaced by equal ones while others read them (tests/wasm/replaced_chunks.c).
 "$zig" cc -target x86_64-linux-musl -O2 -static -Wall -Wextra -Werror "$repo/tests/wasm/replaced_chunks.c" \
     -o "$out/written/replaced_chunks"
@@ -384,6 +386,13 @@ else
     churn_want=-
 fi
 bounded "$script_limit" jit_churn.mjs "$node" "$repo/tests/wasm/jit_churn.mjs" "$out/vmia.wasm" "$pack" "$churn_want"
+# Hot code made a part at a time is put together: likewise.
+if bounded "$native_limit" 'native jit_joins' "$out/written/jit_joins" >"$out/want-joins" 2>/dev/null; then
+    joins_want=$out/want-joins
+else
+    joins_want=-
+fi
+bounded "$script_limit" jit_joins.mjs "$node" "$repo/tests/wasm/jit_joins.mjs" "$out/vmia.wasm" "$pack" "$joins_want"
 # Each program runs natively first, the oracle: what vmia.wasm must print. One that does not run
 # natively here is skipped, by its own name and with why (its status and last line; written_check);
 # the others run all the same. One that does not end fails (bounded).
@@ -452,6 +461,7 @@ written_native "$out/want-loops" "$out/written/loop_memory"
 written_native "$out/want-rep" "$out/written/rep_strings"
 written_native "$out/want-calls" "$out/written/fast_calls"
 printf 'fsgsbase ok\n' >"$out/want-bases" # what a kernel that allows them prints
+: >"$out/want-bases.ran"                    # the oracle is that line, whatever this host's kernel allows
 written_native "$out/want-peers" "$out/written/proc_peers"
 written_native "$out/want-signals" "$out/written/thread_signals"
 written_native "$out/want-reservation" "$out/written/big_reservation"

@@ -13,7 +13,7 @@ export function refreshed(memory, end = Infinity) {
   return memory;
 }
 
-// The module's own memory. It counts its pages as they come (host/nommu/linear_memory.h), so once
+// The module's own memory. It counts its pages as they come (host/wasm/linear_memory.h), so once
 // counted(address) has said where, now() asks the engine only after the memory has grown; until then
 // it asks every time.
 export class ModuleMemory {

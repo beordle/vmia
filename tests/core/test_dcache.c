@@ -31,14 +31,32 @@ static TestInstance test; // the process, of an instance whose journal is `journ
 
 static void host_path(char *out, size_t cap, const char *inside) { snprintf(out, cap, "%s%s", host_root, inside); }
 
+// The root's operations, with `meanwhile` run once in the middle of the next lookup of
+// `meanwhile_name`, after the file system answered: what another thread does before the walk goes on.
+static KernelFsOps root_ops;
+static void (*meanwhile)(void);
+static const char *meanwhile_name;
+
+static int hooked_lookup(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    int error = dir_fs_ops.lookup(fs, dir, name, out, child);
+    if (meanwhile && !strcmp(name, meanwhile_name)) {
+        void (*run)(void) = meanwhile;
+        meanwhile = NULL;
+        run();
+    }
+    return error;
+}
+
 static void setup(int policy) {
     guest_calls_init();
+    root_ops = dir_fs_ops;
+    root_ops.lookup = hooked_lookup;
     char template[] = "/tmp/dcache.XXXXXX";
     CHECK(mkdtemp(template) != NULL);
     snprintf(host_root, sizeof(host_root), "%s", template);
     CHECK_EQ(dir_fs_init(&root_fs, host_root, NULL), 0);
     root_fs.cache = policy;
-    CHECK(kernel_files_mount(&files, "/", &dir_fs_ops, &root_fs, dir_fs_root(&root_fs), 0) != NULL);
+    CHECK(kernel_files_mount(&files, "/", &root_ops, &root_fs, dir_fs_root(&root_fs), 0) != NULL);
     CHECK_EQ(kernel_tmpfs_init(&tmp_fs), 0);
     // The journal lives in memory a forked child shares, as KernelInstanceShared does.
     journal = mmap(NULL, sizeof(*journal), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -281,6 +299,39 @@ typedef struct {
     int shared_listed, failures;
 } Walker;
 
+static int64_t meanwhile_result;
+static void drop_race_dir(void) { kernel_dcache_flush(journal); }
+// Makes the name, and resolves another path: that reads the report from the journal, which will not
+// tell of the name again.
+static void make_race_directory(void) {
+    LinuxStatX86_64 status;
+    meanwhile_result = make_dir("/race/late", 0755);
+    CHECK_EQ(stat_path("/race/f", &status), 0);
+}
+
+// What another thread changes between a lookup's answer and what the walk does with it.
+static void test_changes_during_lookup(void) {
+    LinuxStatX86_64 status;
+    CHECK_EQ(make_dir("/race", 0755), 0);
+    CHECK_EQ(make_file("/race/f"), 0);
+    // The entry the walk found leaves the cache while the walk looks its directory up again for a
+    // node: a stat of the directory itself keeps no node.
+    kernel_dcache_flush(journal);
+    CHECK_EQ(stat_path("/race", &status), 0);
+    meanwhile = drop_race_dir;
+    meanwhile_name = "race";
+    CHECK_EQ(stat_path("/race/f", &status), 0);
+    CHECK(!meanwhile);
+    // A directory made after the file system said there is none: that answer is not kept.
+    meanwhile = make_race_directory;
+    meanwhile_name = "late";
+    CHECK_EQ(stat_path("/race/late/x", &status), -LINUX_ENOENT);
+    CHECK(!meanwhile);
+    CHECK_EQ(meanwhile_result, 0);
+    CHECK_EQ(make_file("/race/late/x"), 0);
+    CHECK_EQ(stat_path("/race/late/x", &status), 0);
+}
+
 static int64_t shared_dir;
 static int walkers_done; // atomic
 
@@ -415,6 +466,7 @@ int main(int argc, char **argv) {
     test_mounts();
     test_other_process();
     test_external(KERNEL_FS_CACHE_TRUST);
+    test_changes_during_lookup();
     test_threads();
     int status;
     CHECK_EQ(waitpid(child, &status, 0), child);

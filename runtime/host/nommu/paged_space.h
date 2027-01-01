@@ -59,11 +59,7 @@ void nommu_space_destroy(NommuSpace *space);
 MmSpace nommu_space_view(NommuSpace *space);
 int64_t nommu_space_map_stack(NommuSpace *space, uint64_t size);
 int64_t nommu_space_reserve(NommuSpace *space, uint64_t size);
-int nommu_space_find_high_band(const NommuSpace *space, uint64_t guest, uint64_t *base,
-                               const uintptr_t **load, const uintptr_t **store);
 size_t nommu_space_high_band_count(const NommuSpace *space);
-int nommu_space_high_band_at(const NommuSpace *space, size_t index, uint64_t *base,
-                             const uintptr_t **load, const uintptr_t **store);
 GuestPaged *nommu_space_high_paged_at(NommuSpace *space, size_t index, uint64_t *base);
 
 #endif

@@ -2,8 +2,8 @@
 // Shares the same WebAssembly.Module and SharedArrayBuffer-backed WebAssembly.Memory as Worker 0,
 // initializes its own C stack (__stack_pointer) and TLS (__wasm_init_tls), maintains its own
 // per-worker AOT WebAssembly.Table + WebAssembly.Instance(aotModule) (sharing V8/JSC compiled
-// machine code while isolating per-worker G_RAS / G_STK / G_TLS globals), and pulls guest threads
-// from core/sched/sched.h in parallel via vmia_mt_worker_step(workerId).
+// machine code; a module's globals, its stack of return addresses among them, are each worker's
+// own), and pulls guest threads from core/sched/sched.h in parallel via vmia_mt_worker_step(workerId).
 
 import {audioImports} from './audio.mjs';
 import {RangeBlocks, rangeReader} from './blocks.mjs';
@@ -210,6 +210,7 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
     }
     const swapped = nativeWasmSwapSyscall(exports, swap, proc, entry.memory, nrN, b0, b1, b2, b3);
     if (swapped !== null) return swapped;
+    exports.vmia_native_wasm_mirror_enter(proc); // as mirrorEnter
     if (nrN === 64) syncGuestRange(proc, entry.memory, Number(b1), Number(b2), true); // write
     else if (nrN === 98) syncGuestRange(proc, entry.memory, Number(b0), 4, true);     // futex
     else if (nrN === 115) syncGuestRange(proc, entry.memory, Number(b0), 16, true);   // clock_nanosleep
@@ -218,6 +219,7 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
     if (nrN === 63 && ret > 0n) syncGuestRange(proc, entry.memory, Number(b1), Number(ret), false); // read
     else if (nrN === 113 && ret === 0n) syncGuestRange(proc, entry.memory, Number(b1), 16, false);  // clock_gettime
     else if (nrN === 278 && ret > 0n) syncGuestRange(proc, entry.memory, Number(b0), Number(ret), false); // getrandom
+    exports.vmia_native_wasm_mirror_leave(proc);
     if (action === 1 && cur && cur.asyncBase && entry.instrumented) {
       cur.parked = true;
       const gdv = new DataView(entry.memory.buffer);

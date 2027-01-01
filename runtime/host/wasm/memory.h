@@ -26,8 +26,8 @@ uint64_t wasm_memory_dedup_gen(void);
 void wasm_memory_take_back(void);
 
 int wasm_space_init(WasmSpace *space, size_t page_size);
-// How often memory of `space` has moved without a change of its mappings: a chunk made its own
-// (GuestPaged.moves), or two of the same bytes made one. A thread that keeps host addresses of the
+// How often memory of `space` has moved: a chunk made its own or its mappings changed
+// (GuestPaged.moves), or two chunks of the same bytes made one. A thread that keeps host addresses of the
 // space keeps this with them, and drops them when it is another: it only goes up.
 static inline uint64_t wasm_space_moves(const WasmSpace *space) {
     return atomic_load_explicit(&space->paged.moves, memory_order_acquire) + wasm_memory_dedup_gen();
@@ -38,13 +38,5 @@ static inline void wasm_space_destroy(WasmSpace *space) { nommu_space_destroy(sp
 static inline MmSpace wasm_space_view(WasmSpace *space) { return nommu_space_view(space); }
 static inline int64_t wasm_space_map_stack(WasmSpace *space, uint64_t size) { return nommu_space_map_stack(space, size); }
 static inline int64_t wasm_space_reserve(WasmSpace *space, uint64_t size) { return nommu_space_reserve(space, size); }
-static inline int wasm_space_find_high_band(const WasmSpace *space, uint64_t guest, uint64_t *base,
-                                            const uintptr_t **load, const uintptr_t **store) {
-    return nommu_space_find_high_band(space, guest, base, load, store);
-}
-static inline int wasm_space_high_band_at(const WasmSpace *space, size_t index, uint64_t *base,
-                                          const uintptr_t **load, const uintptr_t **store) {
-    return nommu_space_high_band_at(space, index, base, load, store);
-}
 
 #endif

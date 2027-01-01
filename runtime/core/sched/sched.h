@@ -100,6 +100,7 @@ typedef struct KernelSchedTimer {
     void (*fire)(struct KernelSchedTimer *timer);
     struct KernelSchedTimer *next;
     int queued;
+    unsigned firing; // calls of `fire` under way, which other workers may make
 } KernelSchedTimer;
 
 // A word watch: fire(watch) runs between two slices once *word is no longer `seen`, and the watch
@@ -279,6 +280,10 @@ void kernel_sched_kick(KernelSched *sched, const struct KernelProcess *process);
 void kernel_sched_timer_add(KernelSched *sched, KernelSchedTimer *timer, int64_t deadline_ns,
                             void (*fire)(KernelSchedTimer *timer));
 void kernel_sched_timer_cancel(KernelSched *sched, KernelSchedTimer *timer);
+
+// Before `timer` is freed: takes it off the queue, and waits until no other worker is in its `fire`.
+// The caller holds no lock that `fire` takes, and is not called by it.
+void kernel_sched_timer_end(KernelSched *sched, KernelSchedTimer *timer);
 
 // Adds `watch` (or moves it) to fire once *word is no longer `seen`, which may be at once; cancels it.
 void kernel_sched_watch_add(KernelSched *sched, KernelSchedWatch *watch, _Atomic uint32_t *word, uint32_t seen,

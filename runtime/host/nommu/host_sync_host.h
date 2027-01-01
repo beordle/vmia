@@ -9,6 +9,7 @@
 //   - With __wasm_atomics__ (vmia-mt.wasm, M:N, SharedArrayBuffer): multiple Web Workers / Node
 //     worker_threads share linear memory and synchronize via memory.atomic.wait32 / notify.
 
+#include <stdatomic.h>
 #include <stdint.h>
 
 // Stops the instance: a lock was found held, or a wait that cannot happen under M:1 happened.
@@ -17,9 +18,11 @@ _Noreturn void host_wasm_sync_broken_at(const char *what, const char *held_file,
                                         const char *at_file, int at_line);
 void host_wasm_set_online_cpus(int cpus);
 
-#ifdef __wasm_atomics__
-#include <stdatomic.h>
+// How many pages the module's memory has grown to at least, whichever thread grew it, 0 before: raised
+// before the new memory is used (host/wasm/linear_memory.c).
+extern _Atomic uint32_t host_wasm_pages;
 
+#ifdef __wasm_atomics__
 typedef struct {
     _Atomic uint32_t word; // 0 = unlocked, 1 = locked (no waiters), 2 = locked (with waiters)
 } KernelMutex;
@@ -39,22 +42,40 @@ enum {
     WASM_RWLOCK_SLEEPERS = 1u << 31,
 };
 
+// Another thread grows the shared memory, and V8 tells this one at its next stack check. Until then
+// memory.fill and memory.copy, waits and notifies, and in code its first compiler made every atomic
+// access compare with the size from before, and trap at an address in the new part; an ordinary load or
+// store does not. An address made on another thread comes here through a lock: whoever takes one learns
+// the size first. Growing by nothing asks for it (embed/js/shared_memory.mjs does the same).
+static inline void host_wasm_see_memory(void) {
+    if (__builtin_expect(atomic_load_explicit(&host_wasm_pages, memory_order_acquire) >
+                             (uint32_t)__builtin_wasm_memory_size(0), 0))
+        (void)__builtin_wasm_memory_grow(0, 0);
+}
+
 static inline void kernel_mutex_init(KernelMutex *m) { atomic_init(&m->word, 0); }
 static inline void kernel_mutex_destroy(KernelMutex *m) { (void)m; }
 
 static inline int kernel_mutex_trylock(KernelMutex *m) {
     uint32_t expected = 0;
-    return atomic_compare_exchange_strong_explicit(&m->word, &expected, 1, memory_order_acquire, memory_order_relaxed);
+    if (!atomic_compare_exchange_strong_explicit(&m->word, &expected, 1, memory_order_acquire, memory_order_relaxed))
+        return 0;
+    host_wasm_see_memory();
+    return 1;
 }
 
 static inline void kernel_mutex_lock(KernelMutex *m) {
     uint32_t c = 0;
-    if (atomic_compare_exchange_strong_explicit(&m->word, &c, 1, memory_order_acquire, memory_order_relaxed)) return;
+    if (atomic_compare_exchange_strong_explicit(&m->word, &c, 1, memory_order_acquire, memory_order_relaxed)) {
+        host_wasm_see_memory();
+        return;
+    }
     do {
         if (c == 2 || atomic_compare_exchange_strong_explicit(&m->word, &c, 2, memory_order_relaxed, memory_order_relaxed))
             __builtin_wasm_memory_atomic_wait32((int *)&m->word, 2, -1);
         c = 0;
     } while (!atomic_compare_exchange_strong_explicit(&m->word, &c, 2, memory_order_acquire, memory_order_relaxed));
+    host_wasm_see_memory();
 }
 
 static inline void kernel_mutex_unlock(KernelMutex *m) {
@@ -71,8 +92,10 @@ static inline int kernel_rwlock_try_read_lock(KernelRwLock *l) {
     uint32_t cur = atomic_load_explicit(&l->word, memory_order_relaxed);
     for (;;) {
         if (cur & (WASM_RWLOCK_WRITER | WASM_RWLOCK_WAITING)) return 0;
-        if (atomic_compare_exchange_weak_explicit(&l->word, &cur, cur + 1, memory_order_acquire, memory_order_relaxed))
+        if (atomic_compare_exchange_weak_explicit(&l->word, &cur, cur + 1, memory_order_acquire, memory_order_relaxed)) {
+            host_wasm_see_memory();
             return 1;
+        }
     }
 }
 
@@ -80,8 +103,10 @@ static inline void kernel_rwlock_read_lock(KernelRwLock *l) {
     for (;;) {
         uint32_t cur = atomic_load_explicit(&l->word, memory_order_relaxed);
         if (!(cur & (WASM_RWLOCK_WRITER | WASM_RWLOCK_WAITING))) {
-            if (atomic_compare_exchange_weak_explicit(&l->word, &cur, cur + 1, memory_order_acquire, memory_order_relaxed))
+            if (atomic_compare_exchange_weak_explicit(&l->word, &cur, cur + 1, memory_order_acquire, memory_order_relaxed)) {
+                host_wasm_see_memory();
                 return;
+            }
             continue;
         }
         if (!(cur & WASM_RWLOCK_SLEEPERS)) {
@@ -114,8 +139,10 @@ static inline void kernel_rwlock_write_lock(KernelRwLock *l) {
         uint32_t cur = atomic_load_explicit(&l->word, memory_order_relaxed);
         if (!(cur & (WASM_RWLOCK_WRITER | WASM_RWLOCK_READERS))) {
             uint32_t next = (cur & ~WASM_RWLOCK_WAITING) | WASM_RWLOCK_WRITER;
-            if (atomic_compare_exchange_weak_explicit(&l->word, &cur, next, memory_order_acquire, memory_order_relaxed))
+            if (atomic_compare_exchange_weak_explicit(&l->word, &cur, next, memory_order_acquire, memory_order_relaxed)) {
+                host_wasm_see_memory();
                 return;
+            }
             continue;
         }
         uint32_t want = cur | WASM_RWLOCK_WAITING | WASM_RWLOCK_SLEEPERS;

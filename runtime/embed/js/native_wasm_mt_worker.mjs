@@ -5,7 +5,7 @@
 // SharedArrayBuffer memory and the guest's SharedArrayBuffer memory.
 
 import {endGuest, reasonOf} from './guest_exit.mjs';
-import {guestMirror, mirrorGrowth, mirrorSyscall} from './guest_mirror.mjs';
+import {guestMirror, mirrorEnter, mirrorGrowth, mirrorLeave, mirrorSyscall} from './guest_mirror.mjs';
 import {newGuestThread, workerPort} from './guest_thread.mjs';
 import {kernelStubs} from './kernel_stubs.mjs';
 import {handleSharedFutex} from './shared_futex.mjs';
@@ -106,11 +106,16 @@ async function runGuestThread(msg, postMsg) {
       return swapped;
     }
     mirrorGrowth(mirror);
+    mirrorEnter(mirror);
     mirrorSyscall(mirror, bNr, b0, b1, b2, b3, b4, b5, true);
     const ret = vx.vmia_native_wasm_syscall_on(proc, threadPtr, bNr, b0, b1, b2, b3, b4, b5, actionPtr);
     const act = vmiaView().getInt32(actionPtr, true);
-    if (act === 1) endGuest(new ThreadExit());
+    if (act === 1) {
+      mirrorLeave(mirror);
+      endGuest(new ThreadExit());
+    }
     mirrorSyscall(mirror, bNr, b0, b1, b2, b3, b4, b5, false, ret);
+    mirrorLeave(mirror);
     if (stw && asyncBase && Atomics.load(stw, 0) === 1) {
       triggerStwUnwind(ret);
       return 0n;

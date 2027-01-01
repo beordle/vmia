@@ -101,6 +101,7 @@ const char *kernel_gpu_op_name(uint32_t op) {
     case VMIA_GPU_OP_SET_VISIBLE_FUNC: return "SET_VISIBLE_FUNC";
     case VMIA_GPU_OP_CREATE_ICB: return "CREATE_ICB";
     case VMIA_GPU_OP_CREATE_STITCHED_LIBRARY: return "CREATE_STITCHED_LIB";
+    case VMIA_GPU_OP_GET_ARGBUF_LAYOUT: return "GET_ARGBUF_LAYOUT";
     default: return "UNKNOWN";
     }
 }
@@ -615,6 +616,24 @@ static int kernel_gpu_dispatch_inner(KernelGpuContext *ctx, uint32_t op,
             ftype = ctx->backend->get_function_type(ctx->backend_ctx, lib_obj, name);
         out_scalars[0] = ftype;
         *out_scalar_count = 1;
+        return 0;
+    }
+    case VMIA_GPU_OP_GET_ARGBUF_LAYOUT: {
+        // scalars: [fn_handle, buf_index], out_struct: VmiaGpuArgBufLayout
+        if (in_scalar_count < 2 || !out_struct || !out_struct_size || max_out_struct < sizeof(VmiaGpuArgBufLayout))
+            return -1;
+        void *fn_obj = kernel_gpu_lookup(ctx, (uint32_t)in_scalars[0], VMIA_GPU_OBJ_FUNCTION);
+        if (!fn_obj) return -1;
+        VmiaGpuArgBufLayout lay;
+        memset(&lay, 0, sizeof(lay));
+        if (ctx->backend && ctx->backend->function_get_argbuf_layout && ctx->backend_ctx) {
+            if (ctx->backend->function_get_argbuf_layout(ctx->backend_ctx, fn_obj, (uint32_t)in_scalars[1], &lay) != 0)
+                return -1;
+        } else {
+            return -1;
+        }
+        memcpy(out_struct, &lay, sizeof(lay));
+        *out_struct_size = sizeof(lay);
         return 0;
     }
     case VMIA_GPU_OP_CREATE_FUNCTION: {

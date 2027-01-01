@@ -25,6 +25,7 @@
 #include "core/task/task.h"
 #include "core/types.h"
 
+#include <assert.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -290,6 +291,7 @@ int virtgpu_handle_set(VirtgpuFile *file, uint32_t handle, VirtgpuResource *reso
     int error = numbers_room(&file->handles, &file->handle_count, handle, VIRTGPU_HANDLES_MAX);
     if (!error) error = numbers_room(&file->held, &file->held_count, resource->id, VIRTGPU_RESOURCES_MAX);
     if (error) return error;
+    assert(file->handles && file->held); // each has room for its entry, counted from 1
     file->handles[handle - 1] = resource->id;
     if (!file->held[resource->id - 1]++ && file->context)
         file->gpu->host.context_attach(file->gpu->host.ctx, file->context, resource->id);
@@ -344,6 +346,7 @@ static void ledger_unpin(void *ctx, uint32_t id) {
 static void ledger_viewed(void *ctx, uint32_t id, const uint32_t view[VIRGL_VIEW_WORDS]) {
     const VirtgpuFile *file = ctx;
     VirtgpuResource *resource = virtgpu_resource(file->gpu, id);
+    assert(resource); // the ledger names what it holds a reference of
     memcpy(resource->last_view, view, sizeof(resource->last_view));
     resource->viewer = file->context;
 }

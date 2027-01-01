@@ -34,6 +34,7 @@ static inline int pool_file_write(PoolFile *file, SnapshotPool *pool) {
 
 // `size` bytes, a group at a time from offset 0 on, and a reader of them. NULL when something fails.
 static inline SnapshotPoolReader *pool_file_of(PoolFile *file, const unsigned char *bytes, size_t size) {
+    *file = (PoolFile){0};
     SnapshotPool *pool = snapshot_pool_create(NULL);
     if (!pool) return NULL;
     for (size_t at = 0; at < size;) {

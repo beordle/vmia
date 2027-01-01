@@ -49,15 +49,16 @@
 #include "host/nommu/events.h"
 #include "host/nommu/guest_stdio.h"
 #include "host/nommu/host_system.h"
-#include "host/nommu/linear_memory.h"
 #include "host/nommu/mem_ops.h"
 #include "host/nommu/snapshot_lazy.h"
-#include "host/wasm/memory.h"
 #include "host/wasm/home.h"
-#include "host/wasm/slices.h"
+#include "host/wasm/linear_memory.h"
+#include "host/wasm/memory.h"
 #include "host/wasm/net_look.h"
+#include "host/wasm/slices.h"
 #include "worker/nommu_aarch64.h"
 #include "worker/wasm_aot_rt.h"
+#include "worker/wasm_burst.h"
 #include "worker/wasm_fast_path.h"
 
 #include <stdarg.h>
@@ -126,6 +127,7 @@ struct WasmA64Process {
     KernelProgram program;
     WasmA64Thread main_thread;
     unsigned live_threads;
+    unsigned pending_gone; // its threads that end or ended, and are not let go of yet (end_thread, let_go)
     int ended;
     int exit_code;
     _Atomic uint64_t generation;
@@ -167,7 +169,7 @@ static struct {
     _Atomic int home_wanted; // wasm_home_wanted: the slice the first worker runs ends soon
     _Atomic uint32_t mt_aot_sync_gen;
     WasmA64Process *first;
-    uint64_t processes_made;
+    _Atomic uint64_t processes_made; // for WasmA64Process.serial: several workers may fork at once
     WasmA64Thread *gone;
     _Atomic int finished;
     int status;
@@ -239,18 +241,29 @@ static void finish(int status) {
     }
 }
 
+// As worker/wasm_x86_64.c's: a thread whose slice another worker is still ending (the scheduler has it
+// until gone_done) stays on the list, and its process with it.
 static void let_go(void) {
     kernel_mutex_lock(&worker.gone_lock);
-    WasmA64Thread *list = worker.gone;
-    worker.gone = NULL;
+    WasmA64Thread *ready = NULL, *keep = NULL;
+    for (WasmA64Thread *t = worker.gone, *next; t; t = next) {
+        next = t->next_gone;
+        WasmA64Thread **list = atomic_load_explicit(&t->sched.gone_done, memory_order_acquire) ? &ready : &keep;
+        t->next_gone = *list;
+        *list = t;
+    }
+    worker.gone = keep;
     kernel_mutex_unlock(&worker.gone_lock);
-    while (list) {
-        WasmA64Thread *t = list;
-        list = t->next_gone;
+    while (ready) {
+        WasmA64Thread *t = ready;
+        ready = t->next_gone;
         WasmA64Process *self = t->process;
         ir_interp_destroy(&t->interp);
         kernel_task_release(&t->task);
-        int last = self->ended && !self->live_threads;
+        kernel_mutex_lock(&worker.gone_lock);
+        --self->pending_gone;
+        int last = self->ended && !self->live_threads && !self->pending_gone;
+        kernel_mutex_unlock(&worker.gone_lock);
         if (t != &self->main_thread) free(t);
         if (last && kernel_inprocess_ends_alone(&worker.inprocess, &self->process)) {
             KernelInprocessChild child = child_of(self);
@@ -288,9 +301,12 @@ static void forget_moved(WasmA64Thread *t) {
 
 // In-module zero-exit syscall fast path (Wasm FN_HELPER id=0x2000) for Linux AArch64.
 // Dispatches strictly non-blocking syscalls directly through core/'s linux_aarch64_syscall()
-// without exiting the Wasm module; x0 is at offset 0 so wasm.c reloads it in-place.
+// without exiting the Wasm module; x0 is at offset 0 so wasm.c reloads it in-place. Of them, within a
+// burst that holds the address space (vmia-mt.wasm), those that take no other lock (worker/wasm_burst.h).
 static uint64_t aot_fast_syscall(WasmA64Thread *t, uint64_t next_pc) {
     if (!t || wasm_host_kick_waits(&t->host) || t->task.exiting) return 0;
+    // Another thread's first write moved a chunk (forget_moved): the module leaves, and its next
+    // entry prepares the context anew.
     if (proc_ctx_gen(t->process) != t->aot_ctx_gen) return 0;
     uint64_t nr = t->s.x[8];
     if (atomic_load_explicit(&t->task.seccomp, memory_order_relaxed) != NULL) return 0;
@@ -315,17 +331,14 @@ static uint64_t aot_fast_syscall(WasmA64Thread *t, uint64_t next_pc) {
     }
 #endif
     if (!wasm_aot_fast_syscall_ok_aarch64(nr, t->s.x[1], t->s.x[3], rootfs_fd)) return 0;
+    if (!wasm_burst_syscall_ok(&t->task, GUEST_AARCH64, nr)) return 0;
     GuestSyscall call = {
         .number = nr,
         .args = {t->s.x[0], t->s.x[1], t->s.x[2], t->s.x[3], t->s.x[4], t->s.x[5]},
     };
     GuestSyscallResult result = linux_aarch64_syscall(&t->task, &call);
-    if (result.exited || result.value == KERNEL_PARK) {
-        if (!result.exited && result.value != KERNEL_PARK) kernel_lock_release(&t->task);
-        return 0;
-    }
-    if (kernel_syscall_exit(&t->task, nr, result.value)) atomic_store(&t->host.kicked, 1);
-    kernel_lock_release(&t->task);
+    if (result.exited || result.value == KERNEL_PARK) return 0;
+    if (wasm_burst_syscall_end(&t->task, nr, result.value)) atomic_store(&t->host.kicked, 1);
     t->s.x[0] = (uint64_t)result.value;
     t->s.pc = next_pc;
     return 1;
@@ -373,6 +386,7 @@ WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64
     return access;
 }
 
+// Within a burst (worker/wasm_burst.h): runs the block `fn` and what it goes on in.
 static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *exit_out) {
     WasmA64Process *self = t->process;
     uint64_t gen = proc_ctx_gen(self);
@@ -410,7 +424,8 @@ static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *ex
 
 // Every read here of what the address space maps, from guest code's way past its direct path,
 // the lift of its blocks and the code made of them, holds the address space as it is
-// (wasm_memory_hold): another worker may be changing it for another of the process's threads.
+// (wasm_memory_hold): another worker may be changing it for another of the process's threads. Within
+// a burst it is held already, and these take nothing.
 static size_t fetch_code(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
     void *held = wasm_memory_hold(&((WasmA64Process *)ctx)->process);
     size_t n = nommu_aarch64_read_code(&((WasmA64Process *)ctx)->space.memory, pc, out, max);
@@ -509,6 +524,11 @@ static KernelSliceEnd end_thread(WasmA64Thread *t, int status) {
     KernelTask *task = &t->task;
     WasmA64Process *self = t->process;
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
+    // Counted before it leaves live_threads, not once it is on worker.gone: the last thread, which may
+    // end on another worker in between, would find nobody else, and let_go free the process under this one.
+    kernel_mutex_lock(&worker.gone_lock);
+    ++self->pending_gone;
+    kernel_mutex_unlock(&worker.gone_lock);
     kernel_task_exit(task);
     if (self->live_threads == 1) {
         self->ended = 1;
@@ -532,9 +552,18 @@ static KernelSliceEnd end_thread(WasmA64Thread *t, int status) {
     return KERNEL_SLICE_GONE;
 }
 
+// Whether the call may have changed what the process's addresses are: brk, munmap, mremap, clone,
+// execve, mmap, mprotect, madvise, shmat and shmdt.
+static int call_moves_memory(uint64_t nr) {
+    return nr == 214 || nr == 215 || nr == 216 || nr == 220 || nr == 221 || nr == 222 || nr == 226 || nr == 233 ||
+           nr == 196 || nr == 197;
+}
+
 static int system_call(WasmA64Thread *t) {
     KernelTask *task = &t->task;
     GuestSyscallResult result = linux_aarch64_syscall(task, &t->call);
+    // While the call still holds the address space: a thread that has it next sees that it changed.
+    if (call_moves_memory(t->call.number)) mappings_changed(t->process);
     if (result.value == KERNEL_PARK && !result.exited) {
         t->parked = 1;
         return KERNEL_SLICE_PARKED;
@@ -604,23 +633,29 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
         }
         // In guest code until wasm_guest_leave (worker/wasm_x86_64.c's run_slice_on, fork_quiesce).
         wasm_guest_enter(&self->quiesce);
+        // The block is found, or lifted, in the burst that runs it (worker/wasm_burst.h): of the
+        // mappings as they are.
+        wasm_burst_begin(&t->task);
         uint64_t pc = t->s.pc;
         IrExit exit;
         int ran = 1;
         int kind = 0;
         uint32_t aot_fn = use_aot ? wasm_aot_jumps_lookup(&self->jumps, pc) : 0;
         if (aot_fn) {
-            kind = aot_run(t, aot_fn, slice_limit - blocks, &ran, &exit);
+            kind = aot_run(t, aot_fn, wasm_burst_fuel(slice_limit - blocks, WASM_BURST_BLOCKS), &ran, &exit);
+            const uint32_t spun = t->aot_ctx.spun;
+            if (t->aot_ctx.spun) {
+                t->aot_ctx.spun = 0;
+                kernel_sched_give_up(&t->sched);
+            }
             if (kind != -2) {
+                wasm_burst_end(&t->task);
                 worker.aot_ran += (uint64_t)ran;
                 blocks += ran - 1;
-                if (exit.kind == IR_EXIT_JUMP && t->aot_ctx.fuel > 0 && wasm_aot_jumps_lookup(&self->jumps, t->s.pc) != 0) {
-                    uint32_t cstride = self->aot_live.cross_stride ? self->aot_live.cross_stride : WASM_AOT_CROSS_TRIGGER;
-                    if (++self->aot_live.cross_exits >= cstride &&
-                        self->jumps.count <= WASM_AOT_SUPER_MAX_BLOCKS)
-                        wasm_aot_live_consolidate(&self->jumps, &self->aot_live, &worker.gcache, self, &a64_lift_ops,
-                                                  &worker.aot_modules);
-                }
+                if (exit.kind == IR_EXIT_JUMP && !spun &&
+                    wasm_aot_crossed(&self->aot_live, &worker.gcache, &self->jumps, aot_fn, t->s.pc, t->aot_ctx.fuel))
+                    wasm_aot_live_consolidate(&self->jumps, &self->aot_live, &worker.gcache, self, &a64_lift_ops,
+                                              &worker.aot_modules);
             } else {
                 // Slow-path fault (COW page split, cross-chunk access, or real fault):
                 // re-run from the faulting PC in the interpreter and refresh aot_ctx.
@@ -655,9 +690,11 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 if (ro) ir_interp_link(&t->interp, pc, code);
             }
             uint64_t path[WASM_AOT_CHAIN];
-            int budget = worker.aot_off ? (slice_limit - blocks) : WASM_AOT_CHAIN;
-            if (budget > slice_limit - blocks) budget = slice_limit - blocks;
+            // Short where the blocks it goes through are counted to be compiled (`path`).
+            int budget = wasm_burst_fuel(slice_limit - blocks, WASM_BURST_INTERPRETED);
+            if (use_aot && budget > WASM_AOT_CHAIN) budget = WASM_AOT_CHAIN;
             kind = ir_interp_exec_chain(&t->interp, code, &t->s, &memory, &exit, budget, &ran, use_aot ? path : NULL);
+            wasm_burst_end(&t->task);
             worker.interpreted += (uint64_t)(ran > 0 ? ran : 1);
             blocks += ran > 0 ? ran - 1 : 0;
             if (use_aot && !kind) {
@@ -676,11 +713,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
         if (kind == AARCH64_EXIT_SYSCALL) {
             save_regs(t);
             call_from_regs(t);
-            uint64_t nr = t->call.number;
             end = system_call(t);
-            // AArch64 mm/process syscalls: brk(214), munmap(215), mremap(216), clone(220), execve(221), mmap(222), mprotect(226), madvise(233)
-            if (nr == 214 || nr == 215 || nr == 216 || nr == 220 || nr == 221 || nr == 222 || nr == 226 || nr == 233)
-                mappings_changed(self);
         } else if (kind == AARCH64_EXIT_TRAP) {
             if (debug_option("unimpl")) {
                 fprintf(stderr, "vmia-aarch64: TRAP pid=%d sig=%llu code=%llu addr=%#llx pc=%#llx x30=%#llx sp=%#llx\n",
@@ -805,7 +838,7 @@ static WasmA64Process *make_process(void) {
         return NULL;
     }
     wasm_aot_jumps_attach(&self->jumps, &worker.gcache);
-    self->serial = ++worker.processes_made;
+    self->serial = atomic_fetch_add_explicit(&worker.processes_made, 1, memory_order_relaxed) + 1;
     self->space.memory.objects = worker.instance.instance.objects;
     exec_hooks_set(&self->space.memory, &exec_hooks, self);
     self->process.machine = GUEST_AARCH64;
@@ -988,7 +1021,7 @@ static int fork_quiesce(KernelTask *task) {
 
 static void fork_resume(KernelTask *task) {
     WasmA64Thread *t = thread_of(task);
-    atomic_fetch_add_explicit(&t->process->generation, 1, memory_order_release);
+    mappings_changed(t->process);
     if (t->quiescing) wasm_quiesce_end(&t->process->quiesce);
     t->quiescing = 0;
 }
@@ -1603,7 +1636,7 @@ int instance_start(const RunSpec *spec) {
     guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
 
-    worker.shared = wasm_linear_grow(sizeof(*worker.shared));
+    worker.shared = wasm_linear_fresh(sizeof(*worker.shared));
     if (!worker.shared) return fail("no memory for the instance");
     if (kernel_local_instance_init(&worker.instance, worker.shared, 1, &wasm_process_table_host, kernel_wake_host(),
                                    &worker.inprocess.set))
@@ -1700,7 +1733,7 @@ void vmia_mt_set_workers(uint32_t count) {
     host_wasm_set_online_cpus((int)count);
 }
 
-// Where the pages the memory has now are counted (host/nommu/linear_memory.h), for JavaScript's views of it.
+// Where the pages the memory has now are counted (host/wasm/linear_memory.h), for JavaScript's views of it.
 WASM_EXPORT("vmia_memory_pages_word")
 uint32_t vmia_memory_pages_word(void) { return (uint32_t)(uintptr_t)wasm_linear_pages(); }
 

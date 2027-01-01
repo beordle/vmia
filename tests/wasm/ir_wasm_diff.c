@@ -71,6 +71,7 @@ static int spread_write(void *w, uint64_t address, const void *in, size_t size) 
 }
 
 static unsigned spans_asked, spans_found; // IR_WASM_ACCESS_SPAN
+static unsigned runs_asked, runs_kept;    // accesses found in no run; those the next one is found by
 
 // The imports "vmia" "helper", "vmia" "op" and "vmia" "access", as the worker exports them.
 __attribute__((export_name("ir_wasm_diff_helper"))) uint64_t helper_import(uint32_t id, uint32_t state, uint64_t a,
@@ -91,8 +92,9 @@ __attribute__((export_name("ir_wasm_diff_access"))) uint32_t access_import(uint3
         ++spans_asked, spans_found += span != 0;
         return span;
     }
-    uint32_t host = ir_wasm_access(c, address, size);
-    if (host) ir_wasm_tlb_fill(c, address, host);
+    // An access of two chunks is one of the run they are in, or the interpreter's.
+    uint32_t host = ir_wasm_run(c, address, size);
+    ++runs_asked, runs_kept += address - c->run[0][ir_wasm_run_slot(address)].low < c->run[0][ir_wasm_run_slot(address)].limit;
     return host || !spread ? host : spread_access((const GuestWindow *)(uintptr_t)c->window, address, size);
 }
 // Where the blocks go in the table: the runner grows it by MAX_BLOCKS and says where.
@@ -482,8 +484,8 @@ static GuestWindow paged_window(unsigned char *window) {
 }
 
 // The pages of both windows for the next case: all readable and writable, or at times some that allow
-// less, in a chunk whose other pages the guest writes or not (guest_paged.h's settle): what the page
-// table may keep (ir_wasm_tlb_fill), and faults in the middle of a chunk.
+// less, in a chunk whose other pages the guest writes or not (guest_paged.h's settle): what a run may
+// hold (ir_wasm_run), and faults in the middle of a chunk.
 static void give_pages(int mixed) {
     enum { PAGES = WINDOW >> GUEST_WINDOW_PAGE_SHIFT, R = GUEST_WINDOW_PAGE_MAPPED | GUEST_WINDOW_PAGE_READ,
            RW = R | GUEST_WINDOW_PAGE_WRITE };
@@ -495,7 +497,7 @@ static void give_pages(int mixed) {
         ((uint8_t *)(uintptr_t)paged_a.pages)[i] = ((uint8_t *)(uintptr_t)paged_b.pages)[i] = (uint8_t)bits;
         all &= bits, any |= bits;
     }
-    memset(context->extent, 0, sizeof context->extent); // as wasm_aot_ctx_forget_pages does
+    ir_wasm_forget(context); // as wasm_aot_ctx_forget_pages does
     GuestWindow *const both[] = {&paged_a, &paged_b};
     for (unsigned i = 0; i < 2; ++i) {
         ((uintptr_t *)(uintptr_t)both[i]->load)[0] = all & GUEST_WINDOW_PAGE_READ ? both[i]->slot[0] : 0;
@@ -571,13 +573,15 @@ static void give_jumps(unsigned mode, uint32_t mask) {
     context->unnamed = 0;
 }
 
+static uint32_t moves; // of the window's memory
+
 static void run_wasm(const IrBlock *const *blocks, unsigned count, unsigned first, int fuel, unsigned char *state,
                      Outcome *out) {
     context->state = (uint32_t)(uintptr_t)state;
     context->window = (uint32_t)(uintptr_t)&paged_b;
-    ir_wasm_tlb_clear(context);
+    context->moves = (uint32_t)(uintptr_t)&moves;
     memset(&context->exit, 0xa5, sizeof context->exit);
-    // As a worker does before each run (worker/wasm_aot_rt.h).
+    // As a worker does before each run (worker/wasm_aot_rt.h); its runs and extents last, as the mappings do.
     memset(context->refused, 0, sizeof context->refused);
     uint32_t mask = apart ? apart_mask : JUMP_SLOTS - 1;
     for (unsigned mode = 0; mode < 2; ++mode)
@@ -918,7 +922,7 @@ static void random_window(void) {
 //   - concentrated 64-bit hot slots + 8/16/32-bit partial sub-register overlaps (hot_dirty)
 //   - 4-byte flag slots with deferred writes + branch exits (def_flush)
 //   - intra-loop IR_CALL / IR_CALL_IF helpers that mutate state
-//   - same-base multi-access stack/non-stack memory ops (G_STK_CHUNK + 3A Soft-TLB CSE)
+//   - same-base multi-access stack/non-stack memory ops (IrWasmContext.span, and a run kept in locals)
 //   - CALL/RET pairs + monomorphic IC targets (G_RAS + guarded OP_RETURN_CALL)
 //   - optimized blocks compared against unoptimized oracle
 
@@ -1769,6 +1773,30 @@ static GuestWindow spread_window(uint64_t size) {
                          .store = slot + 2 * chunks, .pages = pages};
 }
 
+// What a program's system calls do: pages of a few chunks are mapped, protected and unmapped, alike in
+// both windows, and what the context kept is forgotten: nobody changes the mappings while the code runs
+// (arch/ir/wasm.h, "How long a run holds"). What another thread does meanwhile is check_moving's.
+static void spread_remap(IrInterp *interp) {
+    enum { PAGES = WINDOW >> GUEST_WINDOW_PAGE_SHIFT };
+    static const uint8_t kinds[] = {READ_WRITE, READ_WRITE, READ_WRITE, READ_ONLY, 0, READ_WRITE | GUEST_WINDOW_PAGE_LAZY};
+    static const struct { uint8_t high; uint16_t chunk; } at[] = {{0, 7}, {0, 9}, {0, 1}, {1, 0}};
+    unsigned which = rn(sizeof at / sizeof at[0]), whole = rn(4) == 0;
+    uint8_t bits[PAGES], all = 0xff;
+    for (unsigned i = 0; i < PAGES; ++i) {
+        bits[i] = whole ? READ_WRITE : i && rn(4) ? bits[i - 1] : kinds[rn(sizeof kinds)];
+        all &= bits[i] & GUEST_WINDOW_PAGE_LAZY ? 0 : bits[i];
+    }
+    for (int b = 0; b < 2; ++b) {
+        GuestWindow *w = at[which].high ? (b ? &band_b : &band_a) : b ? &paged_b : &paged_a;
+        uint32_t chunk = at[which].chunk;
+        memcpy((uint8_t *)(uintptr_t)w->pages + (size_t)chunk * PAGES, bits, PAGES);
+        ((uintptr_t *)(uintptr_t)w->load)[chunk] = all & GUEST_WINDOW_PAGE_READ ? w->slot[chunk] : 0;
+        ((uintptr_t *)(uintptr_t)w->store)[chunk] = all & GUEST_WINDOW_PAGE_WRITE ? w->slot[chunk] : 0;
+    }
+    ir_interp_invalidate(interp);
+    ir_wasm_forget(context);
+}
+
 static void spread_start(void) {
     spread = 1, window_bytes = (size_t)SPREAD_CHUNKS * WINDOW;
     window_a = aligned_alloc(16, window_bytes), window_b = aligned_alloc(16, window_bytes);
@@ -2001,6 +2029,43 @@ static int check_loop_plans(IrBlock *b) {
     return 0;
 }
 
+// A few accesses off one register about where a run that the context has begins or ends, or any page
+// does: what the first may do says nothing of the others.
+static int check_edges(IrBlock *orig, IrBlock *opt, IrInterp *interp, unsigned char *state) {
+    const IrBlock *orig_list[] = {orig}, *opt_list[] = {opt};
+    uint64_t at = rn(2) ? (rn(2) ? 0x70000 : 0x90000) + ((uint64_t)rn(17) << GUEST_WINDOW_PAGE_SHIFT) : 0;
+    const IrWasmExtent *e = &context->extent[rn(sizeof context->extent / sizeof context->extent[0])];
+    if (!at) at = e->low + (rn(2) ? e->bytes : 0);
+    at += (uint64_t)((int64_t)rn(400) - 200);
+    memcpy(state + POINTERS, &at, 8);
+    uint64_t saved_rng = rng;
+    for (int k = 0; k < 2; ++k) {
+        IrBlock *b = k ? opt : orig;
+        rng = saved_rng;
+        ir_block_reset(b, 0x1000);
+        for (unsigned i = 0, n = 2 + rn(4); i < n; ++i) {
+            ir_begin_insn(b, 0x1000 + 4 * i);
+            static const int near[] = {8, 200, 0x1100, 0x7000};
+            int most = near[rn(4)];
+            IrType ty = types[rn(4)];
+            IrValue p = sum_of(b, ir_get(b, IR_I64, POINTERS), (uint64_t)((int64_t)rn(2 * (unsigned)most) - most));
+            if (rn(2)) {
+                IrValue v = ir_load(b, ty, p, 0);
+                ir_put(b, DATA + 8 * rn(4), ty == IR_I64 ? v : ir_conv(b, IR_ZEXT, IR_I64, v));
+            } else {
+                IrValue v = ir_get(b, IR_I64, DATA + 8 * rn(4));
+                ir_store(b, p, ty == IR_I64 ? v : ir_conv(b, IR_TRUNC, ty, v), 0);
+            }
+        }
+        ir_term_jump(b, OUTSIDE);
+    }
+    uint32_t flags = rn(2) ? IR_WASM_F_COMPACT : 0;
+    if (compare_at(orig_list, opt_list, 1, state, STATE, STATE, interp, 0, 100, flags, NULL)) return 1;
+    if (rn(4)) return 0;
+    spread_remap(interp); // and with the runs it found, of pages that have changed since
+    return compare_at(orig_list, opt_list, 1, state, STATE, STATE, interp, 0, 100, flags, NULL);
+}
+
 static int run_loop_cases(unsigned count) {
     guest = &small_guest;
     spread_start();
@@ -2044,6 +2109,7 @@ static int run_loop_cases(unsigned count) {
         uint32_t flags = (rn(2) ? IR_WASM_F_LOOP_CHECK : 0) | (rn(4) ? 0 : IR_WASM_F_PIC) |
                          (rn(3) ? 0 : IR_WASM_F_COMPACT);
         reentries = rn(4);
+        if (c && rn(4) == 0) spread_remap(&interp);
         uint32_t before = context->loop_count[IR_WASM_LOOP_ENTERED];
         // Now and then each fuel, so that it runs out everywhere.
         for (int fuel = c % 64 ? (int)(1 + rn(3000)) : 1; fuel; fuel = c % 64 || fuel == 64 ? 0 : fuel + 1)
@@ -2052,12 +2118,17 @@ static int run_loop_cases(unsigned count) {
                 return 1;
             }
         if (loop_half) half_entered += context->loop_count[IR_WASM_LOOP_ENTERED] - before;
+        if (check_edges(&orig[0], &opt[0], &interp, state)) {
+            fprintf(stderr, "edge case %u\n", c);
+            return 1;
+        }
     }
     const uint32_t *counted = context->loop_count;
     printf("  loops that look at no address: entered %u times, %u of 32-bit addresses, %u by an extent, %u at the end of the memory, %u not for want of it\n",
            counted[IR_WASM_LOOP_ENTERED], half_entered, counted[IR_WASM_LOOP_EXTENT], counted[IR_WASM_LOOP_SPENT], counted[IR_WASM_LOOP_REFUSED]);
+    printf("  %u accesses in no run that the code had, %u in one it has since\n", runs_asked, runs_kept);
     for (int i = 0; count >= 1000 && i < 4; ++i)
-        if (!counted[i] || !half_entered) {
+        if (!counted[i] || !half_entered || !runs_kept) {
             fprintf(stderr, "none of one kind: the cases do not test it\n");
             return 1;
         }
@@ -2840,6 +2911,274 @@ static int run_x86_cases(unsigned count, const char *path, int x87) {
     return 0;
 }
 
+// ---- Chunks that another thread moves (arch/ir/wasm.h, "How long a run holds") -------------------
+// With shared memory, another thread's first write of a chunk that is copied before it is written moves
+// the chunk while code of this one runs. A helper plays that thread, in the middle of a block or a loop.
+
+#ifdef __wasm_atomics__
+enum {
+    MOVED_CHUNK = 2,                 // guest chunks 2 and 3 are to be copied; 4 is there to be read alone, and stays:
+    MOVED_CHUNKS = 3,                // next to each other on the host too
+    PTR_P = 8, PTR_Q = 16, PTR_R = 24, PTR_SP = 32, PTR_FP = 40, SEEN = 48, LEFT = 80, MOVE_AT = 88,
+};
+#define MOVED_NEW (UINT64_C(1) << 40) // in a word the other thread wrote; one it did not is its address
+static unsigned char *moved_from, *moved_to; // MOVED_CHUNKS chunks each
+
+static void moved_pages(uint32_t chunk, uint8_t bits) {
+    memset((uint8_t *)(uintptr_t)paged_b.pages + ((size_t)chunk << (IR_WASM_CHUNK_SHIFT - GUEST_WINDOW_PAGE_SHIFT)), bits,
+           WINDOW >> GUEST_WINDOW_PAGE_SHIFT);
+}
+
+// As core/mm/guest_paged.c's own() and the write after it: the window names the new chunk, that is
+// counted, the pages may be written, and then the words of the chunk are.
+static void other_thread_writes(uint32_t chunk) {
+    unsigned char *to = moved_to + (size_t)(chunk - MOVED_CHUNK) * WINDOW;
+    memcpy(to, (const void *)paged_b.slot[chunk], WINDOW);
+    ((uintptr_t *)(uintptr_t)paged_b.slot)[chunk] = ((uintptr_t *)(uintptr_t)paged_b.load)[chunk] = (uintptr_t)to;
+    __atomic_fetch_add(&moves, 1, __ATOMIC_ACQ_REL);
+    moved_pages(chunk, READ_WRITE);
+    ((uintptr_t *)(uintptr_t)paged_b.store)[chunk] = (uintptr_t)to;
+    for (uint32_t i = 0; i < WINDOW; i += 8) {
+        uint64_t v = (((uint64_t)chunk << IR_WASM_CHUNK_SHIFT) + i) | MOVED_NEW;
+        memcpy(to + i, &v, sizeof v);
+    }
+}
+
+static uint64_t other_thread_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
+    (void)state, (void)c;
+    if (a == b) other_thread_writes(MOVED_CHUNK);
+    return 0;
+}
+static const IrHelper other_thread = {"other thread", other_thread_fn, 0, 1, 1};
+static const IrHelper *const moving_helpers[] = {NULL, &other_thread};
+static const IrGuest moving_guest = {
+    .name = "moving", .state_size = STATE, .pc_offset = 0, .scratch_offset = SCRATCH, .scratch_size = STATE - SCRATCH,
+    .flags_offset = 104, .flags_size = 24, .stack_offsets = {PTR_SP, PTR_FP}, .stack_offset_count = 2,
+    .helpers = moving_helpers, .helper_count = 2,
+};
+
+// The three chunks as they were, and nothing kept of them.
+static void moved_start(void) {
+    for (uint32_t c = 0; c < MOVED_CHUNKS; ++c) {
+        uintptr_t from = (uintptr_t)moved_from + (size_t)c * WINDOW;
+        ((uintptr_t *)(uintptr_t)paged_b.slot)[MOVED_CHUNK + c] = ((uintptr_t *)(uintptr_t)paged_b.load)[MOVED_CHUNK + c] = from;
+        ((uintptr_t *)(uintptr_t)paged_b.store)[MOVED_CHUNK + c] = 0;
+        moved_pages(MOVED_CHUNK + c, c < 2 ? READ_WRITE | GUEST_WINDOW_PAGE_COPY : READ_ONLY);
+    }
+    for (uint32_t i = 0; i < MOVED_CHUNKS * WINDOW; i += 8) {
+        uint64_t v = ((uint64_t)MOVED_CHUNK << IR_WASM_CHUNK_SHIFT) + i;
+        memcpy(moved_from + i, &v, sizeof v);
+    }
+    ir_wasm_forget(context);
+}
+
+static int moved_wrong(int right, const char *what, uint32_t flags) {
+    if (!right) fprintf(stderr, "a chunk that another thread moves: %s (module flags %#x)\n", what, flags);
+    return !right;
+}
+
+static uint64_t slot_of(const unsigned char *state, uint32_t at) {
+    uint64_t v;
+    memcpy(&v, state + at, sizeof v);
+    return v;
+}
+static void give_slot(unsigned char *state, uint32_t at, uint64_t v) { memcpy(state + at, &v, sizeof v); }
+
+// `b` in the table, for run_wasm.
+static int moved_module(const IrBlock *b, uint32_t flags) {
+    char why[200];
+    if (ir_check(b, why, sizeof why)) return moved_wrong(0, why, flags);
+    unsigned char *module = NULL;
+    size_t size = 0;
+    const char *no = NULL;
+    if (ir_wasm_module_flags(&b, 1, flags, &module, &size, &no)) return moved_wrong(0, no, flags);
+    int failed = instantiate(module, (uint32_t)size, table_base, 1);
+    free(module);
+    return moved_wrong(!failed, "the module does not compile", flags);
+}
+
+static void moved_call(IrBlock *b) {
+    ir_call(b, &other_thread, IR_I64, ir_get(b, IR_I64, LEFT), ir_get(b, IR_I64, MOVE_AT), ir_const(b, IR_I64, 0));
+}
+// An instruction that loads into SEEN's word `to`.
+static void moved_load(IrBlock *b, unsigned to, uint32_t pointer, uint64_t by) {
+    ir_begin_insn(b, b->pc + 4 * to);
+    ir_put(b, SEEN + 8 * to, ir_load(b, IR_I64, ir_bin(b, IR_ADD, ir_get(b, IR_I64, pointer), ir_const(b, IR_I64, by)), 0));
+}
+
+// What this thread knows of the chunk before the other one writes it (by the same register, the same
+// page by another one, the frame pointer), and a page of it that it knows nothing of.
+static int moved_in_block(IrBlock *b, uint32_t flags, int frame) {
+    const uint64_t at = (uint64_t)MOVED_CHUNK << IR_WASM_CHUNK_SHIFT;
+    const IrBlock *list[] = {b};
+    Outcome out;
+    unsigned char state[STATE] __attribute__((aligned(16))) = {0};
+    ir_block_reset(b, 0x1000);
+    b->compat = (uint8_t)frame;
+    if (frame) moved_load(b, 0, PTR_FP, (uint64_t)-8);
+    else moved_load(b, 0, PTR_P, 16);
+    moved_call(b);
+    if (frame) {
+        moved_load(b, 1, PTR_Q, 0);
+        moved_load(b, 2, PTR_FP, (uint64_t)-16);
+        moved_load(b, 3, PTR_FP, (uint64_t)-24);
+    } else {
+        moved_load(b, 1, PTR_Q, 0);
+        moved_load(b, 2, PTR_P, 8);
+        moved_load(b, 3, PTR_R, 0);
+    }
+    ir_term_jump(b, OUTSIDE);
+    if (moved_module(b, flags)) return 1;
+    moved_start();
+    give_slot(state, PTR_P, at + 0x100), give_slot(state, PTR_R, at + 0x200), give_slot(state, PTR_FP, at + 0x400);
+    give_slot(state, PTR_Q, at + 0x300), give_slot(state, MOVE_AT, 1);
+    int failed = 0;
+    for (unsigned i = 0; i < 3; ++i) { // the last time the other thread writes in between
+        if (i == 2) give_slot(state, PTR_Q, at + 0x5000), give_slot(state, LEFT, 1);
+        run_wasm(list, 1, 0, 1, state, &out);
+        failed |= moved_wrong(out.exit.kind == IR_EXIT_JUMP && out.exit.pc == OUTSIDE, "the block did not end", flags);
+        for (unsigned k = 0; k < 4 && i < 2; ++k)
+            failed |= moved_wrong(!(slot_of(state, SEEN + 8 * k) & MOVED_NEW), "new bytes before they were written", flags);
+    }
+    int first = (slot_of(state, SEEN + 8) & MOVED_NEW) != 0;
+    int then = (slot_of(state, SEEN + 16) & MOVED_NEW) && (slot_of(state, SEEN + 24) & MOVED_NEW);
+    failed |= moved_wrong(!first || then, frame ? "old bytes after new ones, by the frame pointer" : "old bytes after new ones in one block", flags);
+    // (The helper has returned: in this thread's order all of it is before the loads.)
+    return failed | moved_wrong(first && then, "old bytes after the other thread wrote", flags);
+}
+
+// A loop that looks at its address once for many rounds, the other thread writing half way.
+static int moved_in_loop(IrBlock *b, uint32_t flags) {
+    enum { MANY = 400 };
+    const uint64_t at = (uint64_t)MOVED_CHUNK << IR_WASM_CHUNK_SHIFT;
+    const IrBlock *list[] = {b};
+    Outcome out;
+    unsigned char state[STATE] __attribute__((aligned(16))) = {0};
+    ir_block_reset(b, 0x1000);
+    ir_begin_insn(b, 0x1000);
+    moved_call(b);
+    ir_begin_insn(b, 0x1004);
+    IrValue p = ir_get(b, IR_I64, PTR_P);
+    IrValue old = ir_bin(b, IR_SHR, ir_load(b, IR_I64, p, 0), ir_const(b, IR_I64, 40));
+    ir_put(b, SEEN, ir_bin(b, IR_ADD, ir_get(b, IR_I64, SEEN), old));
+    ir_put(b, PTR_P, ir_bin(b, IR_ADD, p, ir_const(b, IR_I64, 8)));
+    IrValue left = ir_bin(b, IR_SUB, ir_get(b, IR_I64, LEFT), ir_const(b, IR_I64, 1));
+    ir_put(b, LEFT, left);
+    ir_term_branch(b, ir_cmp(b, IR_NE, left, ir_const(b, IR_I64, 0)), 0x1000, OUTSIDE);
+    if (moved_module(b, flags)) return 1;
+    moved_start();
+    give_slot(state, PTR_P, at + 0x40), give_slot(state, LEFT, MANY), give_slot(state, MOVE_AT, MANY / 2);
+    run_wasm(list, 1, 0, 2 * MANY, state, &out);
+    int failed = moved_wrong(out.exit.kind == IR_EXIT_JUMP && out.exit.pc == OUTSIDE, "the loop did not end", flags);
+    return failed | moved_wrong(slot_of(state, SEEN) == MANY / 2, "a loop read old bytes after the other thread wrote", flags);
+}
+
+static int run_by_page(uint64_t at) {
+    const IrWasmRun *run = &context->run[0][ir_wasm_run_slot(at)];
+    return run->limit && at - run->low < run->limit;
+}
+
+// Reads of chunks nobody writes ask once for each chunk: later ones, and of other pages, are answered
+// within the module, by a run that says that it is of such a chunk and is not one by page.
+static int moved_reads(IrBlock *b, uint32_t flags) {
+    const uint64_t at = (uint64_t)MOVED_CHUNK << IR_WASM_CHUNK_SHIFT, stays = at + 2 * WINDOW;
+    const IrBlock *list[] = {b};
+    Outcome out;
+    unsigned char state[STATE] __attribute__((aligned(16))) = {0};
+    ir_block_reset(b, 0x1000);
+    moved_load(b, 0, PTR_P, 0), moved_load(b, 1, PTR_P, 0x2000), moved_load(b, 2, PTR_Q, 0), moved_load(b, 3, PTR_R, 0);
+    ir_term_jump(b, OUTSIDE);
+    if (moved_module(b, flags)) return 1;
+    moved_start();
+    int failed = 0;
+    unsigned asked = 0;
+    for (unsigned i = 0; i < 40; ++i) {
+        uint64_t in = (uint64_t)(i % 12) << GUEST_WINDOW_PAGE_SHIFT;
+        const uint64_t where[] = {at + in, at + in + 0x2000, at + WINDOW + in + 8 * i, i & 1 ? stays - 8 : at + WINDOW - 8};
+        give_slot(state, PTR_P, where[0]), give_slot(state, PTR_Q, where[2]), give_slot(state, PTR_R, where[3]);
+        if (i == 1) asked = runs_asked;
+        run_wasm(list, 1, 0, 1, state, &out);
+        for (unsigned k = 0; k < 4; ++k) {
+            failed |= moved_wrong(slot_of(state, SEEN + 8 * k) == where[k], "a read gives other bytes", flags);
+            failed |= moved_wrong(!run_by_page(where[k]), "a run by page is of it", flags);
+        }
+    }
+    failed |= moved_wrong(runs_asked == asked, "a read of it asks each time", flags);
+    const IrWasmRun *far = &context->far[0][ir_wasm_far_slot(at)];
+    failed |= moved_wrong((far->delta & IR_WASM_RUN_MOVES) && far->low == at && far->limit + IR_WASM_RUN_TAIL == 2 * WINDOW,
+                          "its run is not of it and the other one alone", flags);
+    // Written by this thread's own first write or the other's, it is as any other chunk is.
+    other_thread_writes(MOVED_CHUNK);
+    run_wasm(list, 1, 0, 1, state, &out);
+    run_wasm(list, 1, 0, 1, state, &out);
+    return failed | moved_wrong(run_by_page(slot_of(state, PTR_P)) && slot_of(state, SEEN) == (slot_of(state, PTR_P) | MOVED_NEW),
+                                "it has no run by page once it stays", flags);
+}
+
+// What the import answers: no span or extent of such a chunk, those beside it end where it begins, and
+// all of them are looked for anew once the count is another.
+static int moved_asked(void) {
+    enum { SPAN = (IR_WASM_SPAN_FRAME_READ + 1) << IR_WASM_ACCESS_SPAN_SHIFT };
+    const uint64_t at = (uint64_t)MOVED_CHUNK << IR_WASM_CHUNK_SHIFT, stays = at + 2 * WINDOW;
+    const uint32_t from = (uint32_t)(uintptr_t)moved_from, to = (uint32_t)(uintptr_t)moved_to;
+    moved_start();
+    int failed = moved_wrong(ir_wasm_run(context, at + 64, 8) == from + 64, "the import says it is elsewhere", 0);
+    failed |= moved_wrong(!ir_wasm_extent(context, at + 64, 8) && !ir_wasm_span(context, at + 64, 32 | SPAN), "an extent or a span is of it", 0);
+    failed |= moved_wrong(ir_wasm_extent(context, stays + 64, 8) == from + 2 * WINDOW + 64 && context->extent_behind == 64 &&
+                          context->extent_ahead == WINDOW - 64, "the extent beside it", 0);
+    failed |= moved_wrong(ir_wasm_span(context, stays + 64, 32 | SPAN) && ir_wasm_run(context, stays + 64, 8) &&
+                          run_by_page(stays + 64) && !(context->far[0][ir_wasm_far_slot(stays)].delta & IR_WASM_RUN_MOVES),
+                          "what stays has no span or run", 0);
+    for (int kind = 0; kind < 3; ++kind) { // the window says something else, and only the count tells
+        uint32_t now = to + (uint32_t)kind * WINDOW;
+        ((uintptr_t *)(uintptr_t)paged_b.slot)[MOVED_CHUNK + 2] = ((uintptr_t *)(uintptr_t)paged_b.load)[MOVED_CHUNK + 2] = now;
+        ++moves;
+        uint32_t said = kind == 0 ? ir_wasm_run(context, stays + 64, 8) : kind == 1 ? ir_wasm_extent(context, stays + 64, 8)
+                                                                               : ir_wasm_span(context, stays + 64, 32 | SPAN);
+        failed |= moved_wrong(said == now + 64, "a changed count was not noticed", 0);
+    }
+    // Read-only pages a fork shares, one of them still to be loaded, by whoever touches it first.
+    const uint8_t shared = READ_ONLY | GUEST_WINDOW_PAGE_COPY;
+    for (int lazy = 0; lazy < 2; ++lazy) {
+        moved_start();
+        moved_pages(MOVED_CHUNK + 2, shared);
+        if (lazy) {
+            ((uint8_t *)(uintptr_t)paged_b.pages)[((stays + WINDOW) >> GUEST_WINDOW_PAGE_SHIFT) - 1] = shared | GUEST_WINDOW_PAGE_LAZY;
+            ((uintptr_t *)(uintptr_t)paged_b.load)[MOVED_CHUNK + 2] = 0;
+        }
+        failed |= moved_wrong(!ir_wasm_extent(context, stays + 64, 8) == lazy, lazy ? "an extent of a chunk that a page's loading moves"
+                                                                                    : "no extent of shared read-only pages", 0);
+    }
+    return failed;
+}
+
+static int check_moving(void) {
+    static const uint32_t flags[] = {0, IR_WASM_F_COMPACT, IR_WASM_F_PIC, IR_WASM_F_AGGRESSIVE};
+    moved_from = aligned_alloc(WINDOW, MOVED_CHUNKS * WINDOW), moved_to = aligned_alloc(WINDOW, MOVED_CHUNKS * WINDOW);
+    if (!moved_from || !moved_to) return 1;
+    guest = &moving_guest;
+    IrBlock b;
+    ir_block_init(&b, &moving_guest);
+    context->window = (uint32_t)(uintptr_t)&paged_b, context->moves = (uint32_t)(uintptr_t)&moves;
+    int failed = moved_asked();
+    for (size_t i = 0; i < sizeof flags / sizeof flags[0]; ++i)
+        failed |= moved_in_block(&b, flags[i], 0) | moved_in_block(&b, flags[i], 1) | moved_in_loop(&b, flags[i]) |
+                  moved_reads(&b, flags[i]);
+    ir_block_destroy(&b);
+    for (uint32_t c = 0; c < MOVED_CHUNKS; ++c) { // the other cases' window has chunk 0 alone
+        ((uintptr_t *)(uintptr_t)paged_b.slot)[MOVED_CHUNK + c] = ((uintptr_t *)(uintptr_t)paged_b.load)[MOVED_CHUNK + c] = 0;
+        ((uintptr_t *)(uintptr_t)paged_b.store)[MOVED_CHUNK + c] = 0;
+        moved_pages(MOVED_CHUNK + c, 0);
+    }
+    ir_wasm_forget(context);
+    free(moved_from), free(moved_to);
+    if (!failed) printf("  chunks that another thread moves: in a block, by the frame pointer, in a loop; reads of them kept\n");
+    return failed;
+}
+#else
+static int check_moving(void) { return 0; } // one worker: nobody else writes while the code runs
+#endif
+
 // Regions of shapes that chance seldom makes: what a region leaves out for want of room. Letters are
 // blocks in the order of their addresses; one in `big` has as many operations as a region holds. `with_region`: blocks that must have one.
 static int region_shape(const char *const *jumps_of, const char *big, const char *with_region) {
@@ -2896,7 +3235,7 @@ int main(int argc, char **argv) {
     memset(context, 0, sizeof(*context));
     paged_a = paged_window(window_a);
     paged_b = paged_window(window_b);
-    int failed = !strcmp(argv[1], "ir") ? region_shapes() || run_ir_cases(count)
+    int failed = !strcmp(argv[1], "ir") ? region_shapes() || check_moving() || run_ir_cases(count)
                : !strcmp(argv[1], "cfg") ? run_cfg_cases(count)
                : !strcmp(argv[1], "loops") ? run_loop_cases(count)
                : !strcmp(argv[1], "flags") ? run_flags_cases(count)

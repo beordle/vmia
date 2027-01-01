@@ -468,6 +468,7 @@ static void check_failed_reads(void) {
     SnapshotPoolReader *reader = pool_file_of(&file, bytes, sizeof(bytes));
     CHECK(reader != NULL);
     snapshot_pool_release(reader);
+    reader = NULL;
     FailingSource failing = {.backing = file.file, .fail = 1};
     SnapshotSource source = {.size = file.file.size, .read = failing_read, .context = &failing};
     CHECK_EQ(snapshot_pool_open(&source, POOL_SECTION, file.size, &reader), -LINUX_EIO);

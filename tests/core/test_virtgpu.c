@@ -763,10 +763,10 @@ static int save_device(SnapshotBuffer *buf, char *message) {
 static int restore_device(const SnapshotBuffer *buf, char *message) {
     SnapshotReader stream, in;
     uint32_t type, flags;
-    int error = 0, more;
+    int error = 0;
     message[0] = 0;
     CHECK_EQ(snapshot_reader_init(&stream, buf->data, buf->size), 0);
-    while (!error && (more = snapshot_next(&stream, &type, &flags, &in)) > 0) {
+    while (!error && snapshot_next(&stream, &type, &flags, &in) > 0) {
         CHECK(type == SNAPSHOT_GPU || type == SNAPSHOT_GPU_DATA);
         CHECK(flags & SNAPSHOT_REQUIRED);
         error = type == SNAPSHOT_GPU ? kernel_virtgpu_restore_state(instance.gpu, &in, message, 256)

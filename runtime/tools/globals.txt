@@ -27,8 +27,10 @@ core/fd/files.c resolve_spares host  spare path resolutions, a cache
 core/fd/files.c threads host  which spare a thread starts at
 core/fd/owner.c owners host  a cache of owners' answers
 core/fs/dcache.c cache host  the path cache
+core/fs/dcache.c changing host  directory changes under way
 core/fs/dcache.c generation host  the path cache's generation
 core/fs/dcache.c stripes host  the path cache's locks
+core/fs/dcache.c wide_changes host  the path cache's count of changes
 core/fs/indexfs.c reported host  a diagnostic said once
 core/fs/overlayfs.c next_device host  device numbers this process hands out, unique in it
 core/fs/tmpfs.c next_device host  device numbers this process hands out, unique in it
@@ -101,6 +103,7 @@ host/linux/shadow_share.c shared host  the shared translation banks, which one e
 host/linux/signals.c host host  the worker's side of the host's signals (LinuxSignalsHost), which a signal handler, taking no context, reaches the guest through
 host/linux/signals.c host_system host  the host's tables (Host) the worker's processes share: one host process, one set of host primitives
 host/linux/signals.c known host  what the host kernel's membarrier can do, asked once
+host/linux/spawn_limit.c reported host  that this host process has said which limits refuse it threads
 host/linux/window_memory.c window_host host  what guest windows ask of this host (its page size, read once)
 host/linux/zygote.c start host  the zygote's start of a worker
 host/linux/zygote.c clients host  the zygote's exec clients, each waiting for the end of the process it started

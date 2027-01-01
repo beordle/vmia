@@ -71,6 +71,10 @@ typedef struct {
     // via `give`), or 0 to keep `chunk` (after optionally indexing `chunk` for future callers). The
     // peer's window does not hear of it: its pages' COPY bits may be missing while `shared` is true.
     uintptr_t (*dedup_ro)(void *context, uintptr_t chunk);
+    // Optional: as `give`, of a chunk the window had until guest_paged_own just now, by the write of one
+    // thread, while others may be reading it at its host address: the window holds it on until none can
+    // be. Until then no other window has it alone, so none writes it in place.
+    void (*leave)(void *context, uintptr_t chunk);
 } GuestPagedHost;
 
 typedef struct GuestPagedApart GuestPagedApart; // guest_paged_apart.c
@@ -91,10 +95,10 @@ typedef struct GuestPaged {
     // No chunk from this one on has ever had a slot: where whoever goes through the tables (theirs to
     // find what is mapped, a translator's to find the longest run) may stop.
     uint64_t used;
-    // How often guest_paged_own has moved a chunk of the window, or of one behind high_paged, to a
-    // copy of its own: host addresses read from the tables before are not where the guest's memory
-    // is any more. Whoever keeps such addresses (an interpreter's or a translator's TLB) keeps this
-    // number with them. What else moves a chunk comes with a change of the mappings.
+    // How often host addresses read from the tables have stopped being where the guest's memory is:
+    // guest_paged_own moved a chunk of the window, or of one behind high_paged, to a copy of its own.
+    // Whoever keeps such addresses (an interpreter's or a translator's TLB) keeps this number with them.
+    // Changes of the mappings are not counted: who makes them says so its own way.
     _Atomic uint64_t moves;
     GuestPagedApart *apart;  // its pages apart (guest_paged_apart.h): NULL where it has none
     // Optional fallback for 47-bit high addresses >= view.size (e.g. WasmSpace 64 MiB bands).

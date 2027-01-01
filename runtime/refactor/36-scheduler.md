@@ -95,6 +95,18 @@ worker 实现 `KernelSchedRun`：把一个线程跑一个时间片，按 1:1 线
 - **ptrace 停止**已拆成停前、停后两段（35 第 4 节）：停住的线程经 `kernel_signal_hold` 交回一个 `trace->wake` 上的字等待，调度器和别的停住的线程一样处理。
 - **Linux worker 的 `--debug` M:1 模式没有做**：它的引擎每个 guest 线程占一个宿主线程，`LinuxEngine.resume` 不返回，抢占靠宿主信号，TLS（FS 基址）按宿主线程设。要做 M:1，引擎要能"跑一个时间片后返回"、在一个宿主线程上换 guest 线程的引擎状态，clone 不开宿主线程，再加上窗口外就地等的地方会让整个进程卡住。这些正是 M2 的 wasm worker 要做的事，先在 Linux 引擎上做一遍不划算。
 
+### Linux 为什么仍是 1:1
+
+场景是一台机器上几千个空闲的实例。用 Codex 0.180.0 的空会话在 Linux x86-64 上测（2026-12-31）：
+
+- 每个实例约 37 个宿主线程，原生 Codex 是 25 个。一个睡着的线程占内核约 24 KB。换成 M:N，每个实例至多省约 2 MB，是它总内存（约 90 MB）的 2%。
+- 机器上多两万个睡着的线程，不改变 futex 唤醒的延迟（582 到 591 ns，没有它们时 583 ns）。
+- 先到的是宿主对线程数的限制，不是内存：`kernel.pid_max` 可能只有 32768，约 880 个实例。到了限制，guest 按 Linux 的语义得到 `EAGAIN`，vmia 在标准错误上说一次是哪些限制（`host/linux/spawn_limit.h`）。它不读这些限制的当前值：关进系统调用过滤器的 worker 不能打开文件，内核也不说是哪一个拒绝的，容器里还看不到上层 cgroup 的。它也不在启动时预估，因为限制由所有实例共用。
+
+另一个办法也量过，没有采用：futex 等待满 1 秒后，把分发栈里栈指针以下的页还给宿主（`MADV_DONTNEED`）。每个 Codex 实例少约 1 MB 匿名内存（48.8、48.0 MB 变成 47.7、47.0 MB），闲置线程的唤醒中位数从约 36 us 变成约 45 us，每次长等待还多醒一次。收益和 M:N 一样小，不值得多一条等待路径。
+
+什么时候重新考虑：一个实例有上千个线程，或者线程切换占了明显的 CPU。
+
 ### 同步等待与 HV 并发上限
 
 普通可重入的阻塞调用继续使用 park。已经向 FUSE 守护进程发布请求的同步调用保留当前 C 栈，在释放系统调用锁后通过 `kernel_sched_lend_worker` 让出执行名额。线程仍在 running_list 上，可以被 kick，冻结和退出也必须等它离开本次调用。同一时间片无论重试几次只让出一次。
@@ -151,3 +163,20 @@ Windows 和 macOS 的实现写了，没有编译以外的验证。
 `sched->wakeup` 上睡 50 微秒，有可跑的线程就提前醒。只有别的线程正在跑时才睡：没有人在干活，就没有可等的。单 worker 的
 宿主因此从不睡。`tests/core/test_sched_mn.c` 的 `check_rest`：旁边的线程干 100 毫秒的活时让出的次数有上限；没有人干活时
 一万次让出不睡。代价：等的事情发生后最多晚 50 微秒加上宿主的定时器误差才看到。
+
+## 一个线程、一个定时器何时可以释放（M:N，2026-12-31）
+
+- `end_thread` 在离开 `live_threads` **之前**就把自己记进 `pending_gone`（两个 WASM worker 都是）。原来是放开内核锁之后、
+  挂上 `worker.gone` 时才记：两步之间另一个 worker 上的最后一个线程结束，`let_go` 看见 `live_threads` 和 `pending_gone`
+  都是零，就把进程释放了，这个线程随后写已经释放的 `WasmProcess`。只有多线程的进程会遇到。
+- `fire_due_locked` 在锁外调用 `fire`，所以 `kernel_sched_timer_cancel` 返回时别的 worker 可能还在里面。要释放定时器的人用
+  `kernel_sched_timer_end`：它等 `KernelSchedTimer.firing` 归零。到期的定时器一个一个取、一个一个调用，不再先串成一条
+  链：出了队列的定时器随时可能被别的 worker 重新加入，链用的正是同一个 `next`。
+- 测试：`tests/core/test_sched_mn.c`（`check_timer_end`，确定性的），`tests/wasm/killed_threads.c`（概率性的：四种结束的方式，
+  带不带 `ITIMER_REAL`；修之前表现为挂住、trap 或「null function」），x86-64 和 AArch64 的多 worker 模块都跑。
+- 没做的：`fire_moved_locked`（盯着一个字的 watch）还是先串成链再在锁外调用，`kernel_sched_watch_cancel` 也不等。现在只有
+  整个实例共用的 relay 用它（`core/event/wake.c`），只有一个，随实例结束；每个进程各有一个时要照定时器的样子改。
+- 宿主的内存（`vmia-mt.wasm`，V8）：一个线程让共享内存长大以后，别的线程要到下一次栈检查才知道。在那之前，`memory.fill`、
+  `memory.copy`、`wait`、`notify` 和基线编译器的原子操作在新的那一段里 trap「memory access out of bounds」（在引擎外用 Node 22
+  复现，100 次里 98 到 100 次；普通读写没有事）。别的线程给的地址总是经过一把锁拿到的，所以拿到锁的人先看内存长了没有
+  （`host/nommu/host_sync_host.h`，`host_wasm_see_memory`）。在引擎里没有复现过：这是按 V8 的行为加的，不是某次崩溃查明的原因。

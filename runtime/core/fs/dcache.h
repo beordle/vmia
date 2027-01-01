@@ -90,16 +90,20 @@ void kernel_dcache_sync(KernelDcacheJournal *journal);
 // the directory), and dropped when it is stale.
 KernelDentry *kernel_dcache_find(const struct KernelMount *mount, KernelFsCachePolicy policy, KernelNodeId dir,
                                  KernelFsNode node, const char *name);
-// Records what lookup said of `name` in `dir`: `error` 0 with its stat and, for a directory, the
-// node (`child`, which the cache takes; has_child 0 without one), or -LINUX_ENOENT for a negative
-// entry. Returns the entry with a reference, or NULL when nothing was kept (the node is then
-// still the caller's).
+// How many changes that may touch `name` in `dir` this process has applied, its own and those the
+// journal brought. Read before a lookup asks the file system, for kernel_dcache_add.
+uint64_t kernel_dcache_changes(KernelNodeId dir, const char *name);
+// Records what lookup said of `name` in `dir`, unless a change came since `changes` was read (the
+// answer may be from before it, and the change will not be reported again): `error` 0 with its stat
+// and, for a directory, the node (`child`, which the cache takes; has_child 0 without one), or
+// -LINUX_ENOENT for a negative entry. Returns the entry with a reference, or NULL when nothing was
+// kept (the node is then still the caller's).
 KernelDentry *kernel_dcache_add(const struct KernelMount *mount, KernelFsCachePolicy policy, KernelNodeId dir,
-                                const char *name, int error, const KernelStat *status, KernelFsNode child,
-                                int has_child);
+                                const char *name, uint64_t changes, int error, const KernelStat *status,
+                                KernelFsNode child, int has_child);
 // Gives the directory node to an entry that has none (its node was let go to keep the number of
-// open nodes down); the cache takes it. Returns 0, or -1 when the entry had one already (the
-// caller still owns `child`).
+// open nodes down); the cache takes it. Returns 0, or -1 when the entry has one already
+// (kernel_dentry_node) or is in the cache no more (the caller still owns `child`).
 int kernel_dcache_set_node(KernelDentry *entry, KernelFsNode child);
 void kernel_dcache_hold(KernelDentry *entry);
 void kernel_dcache_put(KernelDentry *entry);
@@ -131,6 +135,13 @@ void kernel_dcache_changed_node(KernelDcacheJournal *journal, KernelNodeId dir);
 // since the node was last checked. Read after kernel_dcache_sync, it covers every change made
 // before that resolution began.
 uint64_t kernel_dcache_generation(void);
+// Around a change to what a directory is and its report (kernel_dcache_changed_node). Another thread
+// may see the change in the file system before the report moves the generation, and act on it; while
+// kernel_dcache_changing says one is under way, an unmoved generation says nothing. Read it before
+// the generation. Changes of this process only.
+void kernel_dcache_change_begin(void);
+void kernel_dcache_change_end(void);
+int kernel_dcache_changing(void);
 // Forgets everything (a restored process; a file system that goes away), and reports it in
 // `journal` when one is given.
 void kernel_dcache_flush(KernelDcacheJournal *journal);

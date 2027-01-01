@@ -325,7 +325,7 @@ static _Thread_local KernelRwLock *held_memory;
 
 void *wasm_memory_hold(struct KernelProcess *process) {
     if (!process) return NULL;
-    // A system call holds `mm` already, either way (or `files`, which stands in for its read side).
+    // A system call or a burst of guest code (worker/wasm_burst.h) holds `mm` already, either way.
     const KernelTask *task = kernel_current;
     if (task && (task->locks_held & KERNEL_HELD_MEMORY)) return NULL;
     KernelRwLock *lock = &(process->shared_locks ? process->shared_locks : &process->locks)->mm;
@@ -839,26 +839,25 @@ void wasm_aot_live_add(WasmAotGlobalCache *gc, uint32_t base, uint32_t functions
 }
 
 void wasm_aot_ctx_prepare(IrWasmContext *ctx, const WasmSpace *space, uint32_t page_gen) {
-    memset(ctx, 0, offsetof(IrWasmContext, tlb));
+    memset(ctx, 0, sizeof *ctx); // no run of pages is known
     ctx->window = (uint32_t)(uintptr_t)&space->paged.view;
     ctx->page_gen = page_gen;
-    wasm_aot_ctx_forget_pages(ctx);
-    memset(ctx->loop_count, 0, sizeof ctx->loop_count);
+    ctx->moves = (uint32_t)(uintptr_t)&space->paged.moves; // its low half
+    ctx->moves_seen = (uint32_t)atomic_load_explicit(&space->paged.moves, memory_order_acquire);
 }
 
 uint32_t wasm_aot_access_common(IrWasmContext *wasm, const WasmSpace *space, uint64_t address, uint32_t size) {
-    // The window's tables refuse a page still to come from a snapshot (GUEST_WINDOW_PAGE_LAZY), and an
-    // extent ends before one: only an access that they refuse has anything to wait for, and what lies
-    // around it is asked for by the accesses that go there.
+    // The window's tables refuse a page still to come from a snapshot (GUEST_WINDOW_PAGE_LAZY), and a
+    // run or an extent ends before one: only an access that they refuse has anything to wait for, and
+    // what lies around it is asked for by the accesses that go there.
     if (size & IR_WASM_ACCESS_EXTENT) return ir_wasm_extent(wasm, address, size);
-    int span = (size & IR_WASM_ACCESS_SPAN) != 0;
-    uint32_t host = span ? ir_wasm_span(wasm, address, size) : ir_wasm_access(wasm, address, size);
+    uint32_t (*look)(IrWasmContext *, uint64_t, uint32_t) = size & IR_WASM_ACCESS_SPAN ? ir_wasm_span : ir_wasm_run;
+    uint32_t host = look(wasm, address, size);
     if (!host && space && snapshot_lazy_active(space->memory.lazy)) {
         size_t bytes = size & (((uint32_t)1 << IR_WASM_ACCESS_SPAN_SHIFT) - 1);
         if (guest_memory_ready(&space->memory, address, bytes) < 0) return 0;
-        host = span ? ir_wasm_span(wasm, address, size) : ir_wasm_access(wasm, address, size);
+        host = look(wasm, address, size);
     }
-    if (host && !span) ir_wasm_tlb_fill(wasm, address, host);
     return host;
 }
 
@@ -1111,12 +1110,40 @@ static uint32_t publish_live(WasmAotGlobalCache *gc, void *ctx, const IrBlock *b
     return base;
 }
 
+// Whether functions `a` and `b` are of two modules of the live JIT.
+static int live_apart(WasmAotGlobalCache *gc, uint32_t a, uint32_t b) {
+    const WasmAotLiveCode *live = &gc->live;
+    uint32_t of_a = UINT32_MAX, of_b = UINT32_MAX;
+    live_lock(gc);
+    for (uint32_t i = live->count; i-- && (of_a == UINT32_MAX || of_b == UINT32_MAX);) {
+        if (a - live->mods[i].base < live->mods[i].count) of_a = i;
+        if (b - live->mods[i].base < live->mods[i].count) of_b = i;
+    }
+    live_unlock(gc);
+    return of_a != of_b && of_a != UINT32_MAX && of_b != UINT32_MAX;
+}
+
+int wasm_aot_crossed(WasmAotLiveState *st, WasmAotGlobalCache *gcache, const WasmAotJumps *jumps,
+                     uint32_t function, uint64_t pc, int32_t fuel) {
+    const uint32_t next = wasm_aot_jumps_lookup(jumps, pc);
+    if (gcache) ++gcache->live.bursts;
+    if (!next || wasm_aot_jumps_live(jumps) > WASM_AOT_SUPER_MAX_BLOCKS) return 0;
+    if (fuel > 0) return ++st->cross_exits >= (st->cross_stride ? st->cross_stride : WASM_AOT_CROSS_TRIGGER);
+    // Nothing has been made since they were put together: they are together.
+    if (st->modules == st->super_mods || !gcache || !live_apart(gcache, function, next)) return 0;
+    ++gcache->live.apart;
+    uint32_t doublings = st->supers < WASM_AOT_JOIN_DOUBLINGS ? st->supers : WASM_AOT_JOIN_DOUBLINGS;
+    return ++st->apart >= (uint32_t)WASM_AOT_JOIN_BURSTS << doublings;
+}
+
 void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAotGlobalCache *gcache, void *ctx,
                                const WasmAotLiftOps *ops, uint64_t *total_modules) {
     // Always advance backoff and reset counters even if consolidation is skipped or fails,
     // preventing repeated recompilation storms on large dynamic binaries.
     st->super_mods = st->modules;
     st->cross_exits = 0;
+    st->apart = 0;
+    ++st->supers;
     uint32_t next_s = st->super_stride ? st->super_stride * 2u : WASM_AOT_SUPER_TRIGGER * 2u;
     st->super_stride = next_s > 128u ? 128u : next_s;
     uint32_t next_c = st->cross_stride ? st->cross_stride * 2u : WASM_AOT_CROSS_TRIGGER * 2u;

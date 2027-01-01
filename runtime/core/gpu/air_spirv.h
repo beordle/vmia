@@ -174,6 +174,11 @@ typedef enum {
     AIR_BIND_BASE_VERTEX = 33,
     AIR_BIND_RENDER_TARGET_ARRAY_INDEX = 34,
     AIR_BIND_VIEWPORT_ARRAY_INDEX = 35,
+    AIR_BIND_AMP_ID = 36,
+    AIR_BIND_POSITION_IN_PATCH = 37,
+    AIR_BIND_PATCH_ID = 38,
+    AIR_BIND_BARYCENTRIC_COORD = 39,
+    AIR_BIND_PATCH_CP_INPUT = 39,
 } AirBindingKind;
 
 typedef struct {
@@ -189,6 +194,29 @@ typedef struct {
     uint8_t clip_count;      // array length for [[clip_distance]]
     char name[64];
 } AirBindingDesc;
+
+typedef enum {
+    AIR_ARG_CONST = 0,
+    AIR_ARG_BUFFER = 1,
+    AIR_ARG_TEXTURE = 2,
+    AIR_ARG_SAMPLER = 3,
+} AirArgFieldKind;
+
+typedef struct {
+    uint32_t buf_slot;      // parent [[buffer(N)]] slot of the air.indirect_buffer
+    uint32_t arg_index;     // entry function parameter index of the air.indirect_buffer
+    uint32_t field_id;      // Metal [[id(K)]] index
+    uint32_t byte_offset;   // byte offset inside the argument buffer struct
+    uint32_t byte_size;     // byte size of field
+    uint8_t kind;           // AirArgFieldKind
+    uint8_t is_cube;        // 1 if texturecube
+    uint8_t is_depth;       // 1 if depth texture
+    uint8_t is_storage;     // 1 if write/read_write texture
+    uint8_t is_array;       // 1 if texture2d_array / texturecube_array
+    uint8_t is_3d;          // 1 if texture3d
+    uint8_t is_uint;        // 1 if texture<uint>
+    uint8_t is_sint;        // 1 if texture<int>
+} AirArgBufField;
 
 typedef struct {
     uint32_t ssa_id;    // global SSA ID representing the function constant pointer
@@ -207,6 +235,8 @@ typedef struct {
     size_t inst_count;
     AirBindingDesc bindings[64];
     uint32_t binding_count;
+    AirArgBufField argbuf_fields[64];
+    uint32_t argbuf_field_count;
     AirFuncConstGlobal func_consts[128];
     uint32_t func_const_count;
     uint32_t inline_sampler_ssas[32]; // SSA IDs of constexpr @__air_sampler_state* globals
@@ -233,6 +263,11 @@ typedef struct {
     uint32_t air_intrinsic_count;
     uint32_t llvm_intrinsic_count;
     uint8_t early_fragment_tests;
+    uint8_t patch_type;              // 0 = none, 1 = triangle, 2 = quad (from !air.patch)
+    uint8_t patch_cp_count;          // control points per patch (from !air.patch_control_point)
+    uint8_t patch_cp_attr_count;     // number of [[stage_in]] patch_control_point<T> attributes
+    uint8_t patch_cp_attr_locs[16];  // ordered Metal [[attribute(loc)]] for patch_control_point<T> fields
+    uint8_t emit_bary_mask;          // VS only: bit 0 = persp Loc 14, bit 1 = nopersp Loc 15
 } AirBcModule;
 
 // Decode a single LLVM Bitcode module (raw BC\xc0\xde or 0x0B17C0DE wrapper).
@@ -324,12 +359,25 @@ typedef struct {
 } AirSpirvBinding;
 
 typedef struct {
+    uint8_t argbuf_buf_slot; // Metal [[buffer(N)]] slot holding the encoded argument buffer
+    uint8_t kind;            // AirArgFieldKind (0=CONST, 1=BUFFER, 2=TEXTURE, 3=SAMPLER)
+    uint8_t dst_slot;        // Allocated synthetic Vulkan descriptor slot in this stage
+    uint8_t is_storage;      // 1 if storage image (write/read_write)
+    uint32_t byte_offset;    // Byte offset inside the argument buffer
+    uint32_t field_id;       // Metal [[id(K)]] index
+    uint32_t byte_size;      // Byte size of field
+} AirSpirvArgBufEntry;
+
+typedef struct {
     uint32_t *words;
     size_t word_count;
     AirFuncType stage;
     char entry_name[128];
     AirSpirvBinding bindings[32];
     uint32_t binding_count;
+    AirSpirvArgBufEntry argbuf_entries[32];
+    uint32_t argbuf_entry_count;
+    uint32_t argbuf_encoded_len[16];
     uint32_t translated_insts;
     uint32_t lowered_intrinsics;
     uint32_t fallback_intrinsics;
@@ -341,6 +389,14 @@ typedef struct {
     uint8_t frag_color_out_mask;       // bit c (0..3) => fragment shader declares color output Location c
     uint8_t dref_sampler_mask;         // bit s (0..7) => sampler slot s is used with OpImage*Dref* depth compare
     uint8_t has_vp_idx_out;            // 1 => vertex shader writes [[viewport_array_index]]
+    uint8_t patch_type;                // 0 = none, 1 = triangle, 2 = quad
+    uint8_t patch_cp_count;            // control points per patch
+    uint8_t patch_cp_attr_count;       // number of [[stage_in]] patch_control_point<T> attributes
+    uint8_t patch_cp_attr_locs[16];    // Metal [[attribute(loc)]] for each field in order
+    uint8_t tile_imgblk_mask;          // bit c (0..3) => tile shader reads/writes imageblock [[color(c)]]
+    uint8_t comp_stage_in_count;       // number of compute [[stage_in]] attributes
+    uint8_t comp_stage_in_locs[16];    // Metal [[attribute(loc)]] for each compute [[stage_in]] param in order
+    uint8_t has_barycentric;           // FS only: bit 0 = persp, bit 1 = nopersp [[barycentric_coord]]
 } AirSpirvModule;
 
 // Pitfall 3: Unified varying location assignment shared by Route A and Route B.

@@ -4,13 +4,18 @@
 // follows a name left behind calls a function that is another's by then, or none.
 //
 // The several-worker half of worker/wasm_aot_rt.c on the machine that runs the test, on one thread:
-// nothing here waits.
+// nothing here waits, and no memory grows.
 #define __wasm_atomics__ 1
 static inline int no_wait(int *word, int seen, long long ns) { return (void)word, (void)seen, (void)ns, 0; }
 static inline int no_notify(int *word, unsigned count) { return (void)word, (void)count, 0; }
+static inline unsigned long no_memory(int which) { return (void)which, 0; }
+static inline unsigned long no_growth(int which, unsigned long pages) { return (void)which, (void)pages, 0; }
+#define __builtin_wasm_memory_size no_memory
+#define __builtin_wasm_memory_grow no_growth
 #define __builtin_wasm_memory_atomic_wait32 no_wait
 #define __builtin_wasm_memory_atomic_notify no_notify
 #include "worker/wasm_aot_rt.c"
+_Atomic uint32_t host_wasm_pages; // host/wasm/linear_memory.c's
 
 #include <assert.h>
 #include <stdio.h>

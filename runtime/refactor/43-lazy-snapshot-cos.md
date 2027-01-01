@@ -417,7 +417,7 @@ POSIX 填共享页要先开放那段地址再拷贝，别的线程能读到零�
 
 ## 8. 已知局限与待办（诚实评估）
 
-1. **47 位 AOT 内联双窗口快速路径已落地（`IR_WASM_ABI = 5`）**：
+1. **47 位 AOT 内联双窗口快速路径已落地（`IR_WASM_ABI = 5`；`bands` 后来换成了不分高低地址的按页连续内存段，39-aot.md 10.24 节）**：
    - 在 `IrWasmContext`（`arch/ir/wasm.h`）增加 `bands[2]`（两个 64 MiB 高地址段内联缓存，槽 0 存程序/数据段，槽 1 存栈/mmap 段），`arch/ir/wasm.c` 的 `host_address` 对 `>= 4 GiB` 地址优先内联命中 `bands[0..1]` 直接查 `GuestPaged` 页表，未命中或 COW/Lazy 时才走 `vmia_aot_access` 并自动回填缓存；
    - 实测 `tests/snapshot-lazy/test_wasm_aot_47bit.mjs`：2000 轮 Alpine `busybox sh` 算术循环命中 **11,340,833 个 AOT 块**（`1152.4ms -> 675.5ms`，`1.71×` 加速，与 32 位 `shloop` 跨模块跳转瓶颈一致），快照恢复后命中 **1,030,689 个 AOT 块**。
 2. **模块拆分粒度权衡**：每个 `.wasm` 实例都有页对齐原生代码开销、实例元数据和跨模块跳转惩罚（`return_call_indirect`）；不能按页拆，须保持 2048 块/模块或按热点粗粒度分桶。

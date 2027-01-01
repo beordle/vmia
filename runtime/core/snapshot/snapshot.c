@@ -1581,6 +1581,7 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
                     type ? type->name : "runtime", record.prefix);
     }
     const KernelFiles *files = save->files;
+    assert(files && files->fs); // a process that is saved has both
     KernelMountPeer peers[KERNEL_MOUNT_MAX];
     kernel_mount_space_peers(save->process->instance, files, peers);
     for (unsigned i = 0; i < files->fs->mount_count; ++i) {
@@ -2102,7 +2103,7 @@ typedef struct {
 static int section_next(const SnapshotSource *stream, uint64_t *position, uint32_t *type, uint32_t *flags, uint64_t *size) {
     unsigned char header[16];
     int error = stream->read(stream->context, *position, sizeof(header), header);
-    if (error) return error;
+    if (error) return error < 0 ? error : -LINUX_EIO; // more than 0 says that a section was read
     *type = (uint32_t)get_le(header, 4);
     *flags = (uint32_t)get_le(header + 4, 4);
     *size = get_le(header + 8, 8);
@@ -2254,7 +2255,7 @@ static uint64_t shared_run_end(const RestoreState *state, uint64_t end) {
         uint64_t payload = position;
         position += length;
         if (type == SNAPSHOT_PAGES || type == SNAPSHOT_PACK_PAGES) continue;
-        unsigned char fields[FIELDS];
+        unsigned char fields[FIELDS] = {0};
         if (type != SNAPSHOT_REGION || length != FIELDS || state->stream->read(state->stream->context, payload, FIELDS, fields)) break;
         SnapshotReader in = {.data = fields, .size = FIELDS};
         uint64_t start = snapshot_get_u64(&in), size = snapshot_get_u64(&in);
@@ -3653,7 +3654,7 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
     snapshot_source_window_init(&stream, &window, source, restore->head_read_cap ? restore->head_read_cap : 1 << 20,
                                 restore->head_read_cap ? 4096 : 1 << 20);
     RestoreState state = {.stream = &stream, .next = 16};
-    unsigned char head[16];
+    unsigned char head[16] = {0};
     SnapshotReader check;
     int error = stream.read(stream.context, 0, sizeof(head), head);
     if (error) {

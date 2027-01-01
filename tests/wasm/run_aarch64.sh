@@ -180,6 +180,8 @@ EOF
     -o "$tmp/root/bin/spawn_big"
 "$zig" cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror -pthread "$repo/tests/wasm/replaced_chunks.c" \
     -o "$tmp/root/bin/replaced_chunks"
+"$zig" cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror -pthread "$repo/tests/wasm/killed_threads.c" \
+    -o "$tmp/root/bin/killed_threads"
 "$zig" cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror "$repo/tests/linux/loop_memory.c" \
     -o "$tmp/root/bin/loop_memory"
 "$zig" cc -O2 -Wall -Wextra -Werror "$repo/tests/linux/loop_memory.c" -o "$tmp/loop_memory"
@@ -210,12 +212,32 @@ if [ "$mt" -eq 1 ]; then
     printf '%s\n' "$out_mt" | grep -q '^AARCH64_WASM_MT_OK ncpu=[2-9].* sum=400000 threads=4$'
 
     echo "=== [3/3] AArch64-on-Wasm-MT: threads that map, protect and unmap memory ==="
-    for args in "3 1" "4 0" "3 2" "3 3"; do
+    for args in "3 1" "4 0" "3 2" "3 3" "1 4" "3 4" "1 5" "3 5" "2 6"; do
         set -- $args
         out_churn=$(node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm" --image test="$tmp/test.pack" run --root test /bin/mm_churn "$1" "$2")
         echo "$out_churn"
         test "$out_churn" = "MM_CHURN_OK $1"
     done
+    # Three at once, for more threads than processors: what a thread reads through an address it has
+    # looked up is safe also when it is stopped in between.
+    for n in 1 2 3; do
+        node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm" --image test="$tmp/test.pack" run --root test /bin/mm_churn 4 7 \
+            >"$tmp/beside_child.$n" 2>&1 &
+    done
+    wait
+    cat "$tmp"/beside_child.?
+    test "$(cat "$tmp"/beside_child.? | grep -c '^MM_CHURN_OK 4$')" = 3
+    # Processes that end while other workers are busy with them, four instances at once and each three times: what a use of a
+    # freed process does shows in about half the runs.
+    for n in 1 2 3 4; do
+        for again in 1 2 3; do
+            timeout 60 node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm" --image test="$tmp/test.pack" \
+                run --root test /bin/killed_threads 60 4 || echo "status $?"
+        done >"$tmp/killed_threads.$n" 2>&1 &
+    done
+    wait
+    cat "$tmp"/killed_threads.?
+    test "$(cat "$tmp"/killed_threads.? | grep -c '^KILLED_THREADS_OK 60$')" = 12
     # 1800 MiB written and a second thread, then forks: shared, not copied (tests/matrix/spawn_big.c).
     out_big=$(node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm" --image test="$tmp/test.pack" run --root test /bin/spawn_big 1800 3 fork)
     echo "$out_big"

@@ -13,6 +13,11 @@ export function guestMirror(exports, kernelMemory, proc, guestMemory) {
   return {exports, kernelMemory, proc, guestMemory, mappedBytes: 0, sharedMaps: []};
 }
 
+// Around a system call of the guest, from before its bytes are copied in until after its results are
+// copied out, also while it is parked: between calls the kernel lets go of what the mirror took.
+export function mirrorEnter(mirror) { mirror.exports.vmia_native_wasm_mirror_enter(mirror.proc); }
+export function mirrorLeave(mirror) { mirror.exports.vmia_native_wasm_mirror_leave(mirror.proc); }
+
 // Tells the kernel of memory the guest grew since, on whichever thread: before a call that may write
 // to it. The mirror of a page takes no memory until a call touches it.
 export function mirrorGrowth(mirror) {

@@ -255,9 +255,21 @@ void kernel_sched_timer_add(KernelSched *sched, KernelSchedTimer *timer, int64_t
 
 static void check_wait_locked(KernelSched *sched, KernelSchedThread *thread);
 
-// Pops due timers under sched->lock, then fires them with the lock released.
+void kernel_sched_timer_end(KernelSched *sched, KernelSchedTimer *timer) {
+    kernel_mutex_lock(&sched->lock);
+    timer_cancel_locked(sched, timer);
+    while (timer->firing) {
+        kernel_mutex_unlock(&sched->lock);
+        host_thread_yield();
+        kernel_mutex_lock(&sched->lock);
+        timer_cancel_locked(sched, timer); // `fire` may have added it again
+    }
+    kernel_mutex_unlock(&sched->lock);
+}
+
+// Pops due timers under sched->lock and fires each with the lock released. One after another: a timer
+// that is off the queue may be added again by another worker at once, which needs its `next`.
 static void fire_due_locked(KernelSched *sched, int64_t now) {
-    KernelSchedTimer *due = NULL, *due_tail = NULL;
     while (sched->timers && sched->timers->deadline_ns <= now) {
         KernelSchedTimer *timer = sched->timers;
         sched->timers = timer->next;
@@ -271,19 +283,13 @@ static void fire_due_locked(KernelSched *sched, int64_t now) {
             check_wait_locked(sched, thread);
             continue;
         }
-        if (due_tail) due_tail->next = timer;
-        else due = timer;
-        due_tail = timer;
+        void (*fire)(KernelSchedTimer *) = timer->fire;
+        ++timer->firing;
+        kernel_mutex_unlock(&sched->lock);
+        fire(timer); // may add timers again
+        kernel_mutex_lock(&sched->lock);
+        --timer->firing; // kernel_sched_timer_end waits for this
     }
-    if (!due) return;
-    kernel_mutex_unlock(&sched->lock);
-    while (due) {
-        KernelSchedTimer *timer = due;
-        due = timer->next;
-        timer->next = NULL;
-        timer->fire(timer); // may add timers again
-    }
-    kernel_mutex_lock(&sched->lock);
 }
 
 // ---- Word watches ---------------------------------------------------------------------------------

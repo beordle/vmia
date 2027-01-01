@@ -78,7 +78,7 @@ import {
 import {parseDylinkSection, WasmDylinkContext} from './wasm_dylink.mjs';
 import {describeGuestThread, newGuestThread, workerFactory} from './guest_thread.mjs';
 import {endGuest, reasonOf} from './guest_exit.mjs';
-import {guestMirror, mirrorGrowth, mirrorRange, mirrorSyscall} from './guest_mirror.mjs';
+import {guestMirror, mirrorEnter, mirrorGrowth, mirrorLeave, mirrorRange, mirrorSyscall} from './guest_mirror.mjs';
 import {handleSharedFutex} from './shared_futex.mjs';
 import {ModuleMemory, refreshed, sharedMemoryUpTo} from './shared_memory.mjs';
 import {nativeWasmSwapSyscall, openSwapBackend, swapImports} from './swap.mjs';
@@ -381,7 +381,9 @@ export class Vmia {
     }
     if (needsSharedMem) {
       const maxPages = Math.max(256, Math.min(65535, output.maxMemoryPages ?? 65535));
-      vmia.#memory = new WebAssembly.Memory({initial: 256, maximum: maxPages, shared: true});
+      // More than the module asks for: what the kernel never touches of it costs nothing, which is not so
+      // of memory it has to grow by (host/wasm/linear_memory.h).
+      vmia.#memory = new WebAssembly.Memory({initial: Math.min(2048, maxPages), maximum: maxPages, shared: true});
     }
     const getMemory = () => vmia.#memoryNow();
     vmia.#swap = await openSwapBackend(output.swap);
@@ -441,7 +443,7 @@ export class Vmia {
     // enable on V8 (Node/Chrome/Edge) and SpiderMonkey (Firefox).
     vmia.#exports.vmia_aot_set_cross_tail?.(WEBKIT ? 0 : 1);
     if (output.jitEdgeRegisters) {
-      vmia.#exports.vmia_jit_set_codegen(+!!output.jitEdgeRegisters);
+      vmia.#exports.vmia_jit_set_codegen(1);
     }
     if (needsSharedMem) {
       await vmia.#startMtWorkers(compiled, output.workers);
@@ -605,7 +607,17 @@ export class Vmia {
     const gBuf = new Uint8Array(entry.memory.buffer);
     gBuf.set(pathBytes, base);
     gBuf[base + pathBytes.length] = 0;
-    mirrorRange(this.#mirrorOf(proc, entry), base, pathBytes.length + 1, true);
+    mirrorEnter(this.#mirrorOf(proc, entry));
+    try {
+      return this.#nativeWasmReadMirrored(proc, entry, base, pathBytes.length + 1);
+    } finally {
+      mirrorLeave(this.#mirrorOf(proc, entry));
+    }
+  }
+
+  // The file whose name, of `nameBytes` with its NUL, is at `base` of the guest's memory.
+  #nativeWasmReadMirrored(proc, entry, base, nameBytes) {
+    mirrorRange(this.#mirrorOf(proc, entry), base, nameBytes, true);
     // NR_OPENAT = 56, AT_FDCWD = -100, O_RDONLY | O_NONBLOCK = 0x800
     const fd = this.#exports.vmia_native_wasm_syscall(
       proc, 56n, -100n, BigInt(base), 0x800n, 0n, 0n, 0n, entry.actionPtr, entry.childPtr,
@@ -1518,6 +1530,7 @@ export class Vmia {
     }
     const swapped = nativeWasmSwapSyscall(this.#exports, this.#swap, proc, entry.memory, bNr, b0, b1, b2, b3);
     if (swapped !== null) return swapped;
+    mirrorEnter(this.#mirrorOf(proc, entry));
     if (!mirrorSyscall(this.#mirrorOf(proc, entry), bNr, b0, b1, b2, b3, b4, b5, true)) {
       this.#nativeWasmSyncAll(proc, entry.memory, true);
     }
@@ -1533,6 +1546,7 @@ export class Vmia {
     }
     const action = this.#view().getInt32(entry.actionPtr, true);
     if (action === 1) {
+      mirrorLeave(this.#mirrorOf(proc, entry));
       if (!cur.isMain && cur.ctid) {
         const dv = new DataView(entry.memory.buffer);
         if (cur.ctid + 4 <= dv.byteLength) dv.setInt32(cur.ctid, 0, true);
@@ -1558,6 +1572,7 @@ export class Vmia {
       if (!mirrorSyscall(this.#mirrorOf(proc, entry), bNr, b0, b1, b2, b3, b4, b5, false, ret)) {
         this.#nativeWasmSyncAll(proc, entry.memory, false);
       }
+      mirrorLeave(this.#mirrorOf(proc, entry));
       const childProc = this.#view().getUint32(entry.childPtr, true);
       entry.pendingFork = {childProc, childPid: ret};
       const dv = new DataView(entry.memory.buffer);
@@ -1566,6 +1581,7 @@ export class Vmia {
       return 0n;
     }
     if (ret === -512n) { // synchronous SA_RESTART (-ERESTARTSYS)
+      mirrorLeave(this.#mirrorOf(proc, entry));
       this.#nativeWasmDeliverSignals(proc, entry, cur);
       if (cur.parked || entry.pendingFork) return 0n;
       return this.#nativeWasmSyscall(proc, bNr, b0, b1, b2, b3, b4, b5);
@@ -1573,6 +1589,7 @@ export class Vmia {
     if (!mirrorSyscall(this.#mirrorOf(proc, entry), bNr, b0, b1, b2, b3, b4, b5, false, ret)) {
       this.#nativeWasmSyncAll(proc, entry.memory, false);
     }
+    mirrorLeave(this.#mirrorOf(proc, entry));
     this.#nativeWasmDeliverSignals(proc, entry, cur);
     if (!noblock && this.#nativeSnapReq && entry.instrumented && !entry.inInit && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
       // Freeze guest at this syscall boundary: unwind call stack into linear memory and save ret!
@@ -1714,6 +1731,7 @@ export class Vmia {
         this.#nativeWasmSyncAll(proc, entry.memory, false);
       }
     }
+    if (c) mirrorLeave(this.#mirrorOf(proc, entry)); // entered when the call was made, before it parked
     const dv = new DataView(entry.memory.buffer);
     dv.setInt32(cur.asyncBase, 2, true); // REWINDING
     dv.setBigInt64(cur.asyncBase + 8, isRestart ? -4n : BigInt(retVal), true);
@@ -2263,11 +2281,11 @@ export class Vmia {
   // Detailed Wasm linear-memory breakdown: live vs recycled 64 KiB chunks, RO dedup savings,
   // GuestPaged tables, and remaining host/malloc/stack overhead.
   memoryStats() {
-    const linear = this.memoryBytes();
+    let linear = this.memoryBytes();
     if (!this.#exports?.vmia_memory_stats) {
       return {linearBytes: linear, liveChunksBytes: 0, freeChunksBytes: 0, waitingChunksBytes: 0, dedupSavedBytes: 0, dedupIndexedBytes: 0, tableBytes: 0, hostOtherBytes: linear};
     }
-    const at = this.#alloc(56);
+    const at = this.#alloc(64);
     if (!at) return null;
     this.#exports.vmia_memory_stats(at);
     const v = this.#view();
@@ -2278,6 +2296,7 @@ export class Vmia {
     const dedupIndexed = Number(v.getBigUint64(at + 32, true));
     const tableBytes = Number(v.getBigUint64(at + 40, true));
     const waitingChunks = Number(v.getBigUint64(at + 48, true));
+    linear -= Number(v.getBigUint64(at + 56, true)); // the memory was made with them, and nobody has touched them
     this.#exports.vmia_free(at);
     const totalChunkBytes = totalChunks * 65536;
     return {
@@ -2327,7 +2346,7 @@ export class Vmia {
     const wakeWord = this.#exports.vmia_mt_wake_word?.() ?? 0;
     this.#wakeWord = WakeWord.usable(this.#memory, wakeWord) ? new WakeWord(this.#memory, wakeWord) : null;
     for (let id = 1; id < kernelWorkers; ++id) {
-      const stackBase = this.#exports.vmia_mt_alloc(stackSize);
+      const stackBase = this.#exports.vmia_alloc(stackSize);
       const stackTop = (stackBase + stackSize) & ~15;
       const tlsBase = this.#exports.vmia_mt_alloc(tlsSize);
       const payload = {
@@ -2356,7 +2375,7 @@ export class Vmia {
     if (!newWorker) return;
     // Waited for, because its script loads with this thread's event loop, which a guest will hold.
     await new Promise((resolve, reject) => {
-      const stackBase = this.#exports.vmia_mt_alloc(stackSize);
+      const stackBase = this.#exports.vmia_alloc(stackSize);
       this.#spawner = newWorker(new URL('./thread_spawner.mjs', import.meta.url), message => {
         if (message.type === 'ready') resolve();
         else if (message.type === 'ended') this.#spawnerEnded?.();
