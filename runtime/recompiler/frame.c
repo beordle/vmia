@@ -32,9 +32,14 @@ static RcCell *cell(Cells *c, int64_t at, uint32_t bytes) {
     return &f->cells[f->ncells++];
 }
 
+static void left(RcFrame *f, int64_t at);
 static void escape(RcFrame *f, int64_t at) {
     if (!f->escapes || at < f->lowest) f->lowest = at;
     f->escapes = 1;
+    left(f, at);
+}
+// An address from which on somebody else reads.
+static void left(RcFrame *f, int64_t at) {
     if (f->nleft == f->left_cap) {
         size_t cap = f->left_cap ? 2 * f->left_cap : 8;
         int64_t *p = realloc(f->left, cap * sizeof *p);
@@ -55,7 +60,7 @@ static int by_place(const void *a, const void *b) {
 // A cell that is no part of an object: it is a variable, or a call's return address.
 static int apart(const RcCell *c) { return c->variable || c->link || c->kept; } // not `argument`: the code that runs has it in the frame
 // A cell that is an object alone whatever addresses left below it: where a register is saved.
-static int alone(const RcCell *c) { return !c->reachable || c->kind == RC_CELL_SAVED; }
+static int alone(const RcCell *c) { return !c->word && (!c->reachable || c->kind == RC_CELL_SAVED); }
 
 // The frame's objects (frame.h), once its cells are what they are.
 // An address of the frame with something added that is no constant: an array's element, the
@@ -242,6 +247,78 @@ static void lend(Scan *scan, int64_t at) {
     if (at >= 8 && (!scan->lent || at < scan->lent)) scan->lent = at;
 }
 
+// The 8 bytes a call of the function leaves its return address in that `at` is in, when the function
+// puts nothing else there: where they start; 1 when there are none.
+static int64_t link_at(const RcStack *s, size_t fi, int64_t at) {
+    const RcFunc *f = s->v->p->funcs[fi];
+    const RcFuncStack *st = &s->funcs[fi];
+    const RcSsa *ssa = &s->v->funcs[fi].ssa;
+    int64_t link = 1;
+    for (size_t i = 0; i < f->nblocks && link > 0; ++i)
+        if (f->blocks[i]->term.hint == IR_HINT_CALL && rc_sp_frame(s, st->end[i]) && st->end[i].plus <= at && at < st->end[i].plus + 8) link = st->end[i].plus;
+    for (size_t i = 0; link < 0 && i < f->nblocks; ++i)
+        for (uint32_t k = 0; k < f->blocks[i]->nops; ++k) {
+            const IrOp *op = &f->blocks[i]->ops[k];
+            if (op->op != IR_LOAD && op->op != IR_STORE) continue;
+            RcSp x = st->of[ssa->base[i] + op->a];
+            int64_t bytes = bytes_of((IrType)(op->op == IR_STORE ? op->sty : op->ty));
+            if (!rc_sp_frame(s, x) || x.plus + bytes <= link || x.plus >= link + 8) continue;
+            if (op->op == IR_LOAD || x.plus != link || bytes != 8 || op->b == IR_NONE || f->blocks[i]->ops[op->b].op != IR_CONST) return 1;
+        }
+    return link;
+}
+
+static int index_of(const RcStack *s, size_t fi, size_t block, IrValue k, int64_t *at, IrValue *index) {
+    const IrBlock *b = s->v->p->funcs[fi]->blocks[block];
+    const IrOp *op = &b->ops[k];
+    const RcSp *of = s->funcs[fi].of + s->v->funcs[fi].ssa.base[block];
+    if ((op->op != IR_ADD && op->op != IR_SUB) || op->ty != IR_I64 || op->a == IR_NONE || op->b == IR_NONE) return 0;
+    for (int n = 0; n < 2 && op->op == IR_ADD; ++n) {
+        IrValue base = n ? op->b : op->a, other = n ? op->a : op->b;
+        if (!rc_sp_frame(s, of[base]) || rc_sp_frame(s, of[k]) || ir_is_plain_const(&b->ops[other])) continue;
+        return *at = of[base].plus, *index = other, 1;
+    }
+    if (!ir_is_plain_const(&b->ops[op->b]) || !index_of(s, fi, block, op->a, at, index)) return 0;
+    *at += op->op == IR_ADD ? (int64_t)b->ops[op->b].imm : -(int64_t)b->ops[op->b].imm;
+    return 1;
+}
+
+int rc_frame_indexed(const RcStack *s, size_t fi, size_t block, IrValue k, int64_t *at, int64_t *less, IrValue *index) {
+    if (k == IR_NONE || !index_of(s, fi, block, k, at, index)) return 0;
+    int64_t link = *at < 0 ? link_at(s, fi, *at) : 1;
+    *less = link < 0 ? link + 8 - *at : 0;
+    *at += *less;
+    return 1;
+}
+
+// Whether the block uses the sum k only to add constants to it.
+static int only_moved(const IrBlock *b, const RcSsa *ssa, size_t block, IrValue k) {
+    int moved = 0;
+    for (uint32_t u = k + 1; u < b->nops; ++u) {
+        const IrOp *op = &b->ops[u];
+        if (op->a != k && op->b != k && op->c != k) continue;
+        if (!ssa->live[ssa->base[block] + u]) continue;
+        if ((op->op != IR_ADD && op->op != IR_SUB) || op->a != k || op->b == IR_NONE || !ir_is_plain_const(&b->ops[op->b])) return 0;
+        moved = 1;
+    }
+    return moved && b->term.cond != k && b->term.target != k;
+}
+
+// An address of the frame with something added that is no constant, as operation k computes it.
+static void indexes(RcFrame *out, Scan *scan, const RcStack *s, size_t fi, size_t block, IrValue k) {
+    const IrBlock *b = s->v->p->funcs[fi]->blocks[block];
+    int64_t at, less;
+    IrValue index;
+    if (only_moved(b, &s->v->funcs[fi].ssa, block, k) || !rc_frame_indexed(s, fi, block, k, &at, &less, &index)) return;
+    const IrOp *other = &b->ops[index];
+    const IrOp *by = other->b != IR_NONE ? &b->ops[other->b] : NULL;
+    uint32_t step = 1;
+    if (by && ir_is_plain_const(by) && other->op == IR_SHL && by->imm < 16) step = UINT32_C(1) << by->imm;
+    if (by && ir_is_plain_const(by) && other->op == IR_MUL && by->imm && by->imm < 65536) step = (uint32_t)by->imm;
+    indexed(out, at, step, !not_below(b, index, 0));
+    escape(out, at), lend(scan, at);
+}
+
 static int scan_frame(RcFrames *fr, size_t fi, Scan *scan) {
     const RcStack *s = fr->s;
     const RcProgram *p = s->v->p;
@@ -323,6 +400,9 @@ static int scan_frame(RcFrames *fr, size_t fi, Scan *scan) {
             const IrOp *op = &b->ops[k];
             RcValue v = ssa->base[i] + k;
             const IrValue operands[3] = {op->a, op->b, op->c};
+            if (op->op == IR_ADD || op->op == IR_SUB) {
+                if (rc_bits_wants(&fv->slots, b, op, 0, bits[v])) indexes(out, scan, s, fi, i, k);
+            }
             int access = op->op == IR_LOAD || op->op == IR_STORE || op->op == IR_ATOMIC_RMW || op->op == IR_CMPXCHG;
             for (int n = 0; n < 3; ++n) {
                 if (operands[n] == IR_NONE) continue;
@@ -346,14 +426,7 @@ static int scan_frame(RcFrames *fr, size_t fi, Scan *scan) {
                 if ((op->op == IR_ADD || op->op == IR_SUB) && rc_sp_frame(s, st->of[v])) continue; // moved by a constant
                 if (op->op == IR_EQ || op->op == IR_NE || op->op == IR_LTU || op->op == IR_LTS || op->op == IR_LEU || op->op == IR_LES)
                     continue; // compared: nothing of it goes on
-                if (op->op == IR_ADD && op->a != IR_NONE && op->b != IR_NONE) {
-                    const IrOp *other = &b->ops[n == 0 ? op->b : op->a];
-                    const IrOp *by = other->b != IR_NONE ? &b->ops[other->b] : NULL;
-                    uint32_t step = 1;
-                    if (by && ir_is_plain_const(by) && other->op == IR_SHL && by->imm < 16) step = UINT32_C(1) << by->imm;
-                    if (by && ir_is_plain_const(by) && other->op == IR_MUL && by->imm && by->imm < 65536) step = (uint32_t)by->imm;
-                    if (!ir_is_plain_const(other)) indexed(out, x.plus, step, !not_below(b, n == 0 ? op->b : op->a, 0));
-                }
+                if (op->op == IR_ADD && op->b != IR_NONE && op->ty == IR_I64 && !ir_is_plain_const(&b->ops[n == 0 ? op->b : op->a])) continue; // indexes()
                 if (n == 0 && (op->op == IR_LOAD_STATE || op->op == IR_STORE_STATE)) spanned(out, x.plus, ir_state_span_bytes(op->imm));
                 escape(out, x.plus), lend(scan, x.plus);
             }
@@ -425,6 +498,10 @@ static int frame(RcFrames *fr, size_t fi, const Scan *scans) {
             RcCell *c = &out->cells[i];
             if (c->at != at || c->at >= 0 || c->kind == RC_CELL_SAVED) continue;
             c->maybe_passed = 1;
+            if (h->callee != RC_NO_FUNC && rc_stack_words(s, h->callee)) {
+                c->word = 1;
+                if (at == h->bottom + scans[h->callee].lent) left(out, at);
+            }
             at += c->bytes;
         }
     }

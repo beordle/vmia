@@ -502,6 +502,32 @@ __asm__(".text\n.globl jumps_by_address\njumps_by_address:\n mov pointed(%rip), 
 __attribute__((noinline)) static u32 through_jumps(u32 k) { // 0
     return (u32)whole_part((double)k) - 4 * k + (u32)jumps_with_stack(k, 0, 0, 0, 0, 0, 5) - (u32)seventh(k, 0, 0, 0, 0, 0, 5);
 }
+// smaller is reached by a call by address that wants nothing of it, and by the jump of picks_smaller
+// through a pointer: that it gives a result is known by whom that returns to. tells_on goes on to told, of a variable number of arguments,
+// with its own: it names none of them. seventh_kept reads its seventh argument where the frame is
+// not known whole (rdx held an address of it, and is read after the call).
+u64 picks_smaller(u64 a, u64 b), seventh_kept(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g);
+u32 tells_on(u32 n, ...);
+extern void (*volatile smaller_at)(u64 a, u64 b);
+// before_index writes a byte at its array's start, an index and -1, as one address: counted from
+// before the array, where the calls it makes leave their return address.
+u64 before_index(u64 a);
+__asm__(".text\n.globl picks_smaller\npicks_smaller:\n mov smaller_at(%rip), %rax\n jmp *%rax\n int3\n"
+        ".type smaller, @function\nsmaller:\n mov %rdi, %rax\n cmp %rsi, %rdi\n cmova %rsi, %rax\n ret\n"
+        ".globl tells_on\ntells_on:\n xor %eax, %eax\n jmp told\n"
+        ".globl seventh_kept\nseventh_kept:\n sub $24, %rsp\n lea 8(%rsp), %rdx\n mov %rdi, (%rdx)\n call writes_rdx\n"
+        " imul nought(%rip), %rdx\n mov 32(%rsp), %rax\n add %rdx, %rax\n add 8(%rsp), %rax\n add $24, %rsp\n ret\n"
+        "writes_rdx:\n mov $5, %edx\n ret\n"
+        ".globl before_index\nbefore_index:\n push %rbp\n mov %rsp, %rbp\n sub $32, %rsp\n movq $0, -32(%rbp)\n movq $0, -24(%rbp)\n"
+        " mov %rdi, %rax\n and $7, %eax\n movb $3, -31(%rbp,%rax)\n movb $45, -33(%rbp,%rax)\n"
+        " lea -32(%rbp), %rdi\n call sums_bytes\n leave\n ret\n"
+        "sums_bytes:\n xor %eax, %eax\n xor %ecx, %ecx\n9: movzbl (%rdi,%rcx), %edx\n add %rdx, %rax\n inc %rcx\n cmp $16, %rcx\n jne 9b\n ret\n"
+        ".data\n.balign 8\n.globl smaller_at\nsmaller_at: .quad smaller\nnought: .quad 0\n.text\n");
+__attribute__((noinline)) static u32 through_unnamed(u32 k) { // 0
+    if (picks_smaller(k, k + 9ull) != k) return 1; // (compared at once: the call by address would be shown the flags)
+    smaller_at(k, 1);
+    return (u32)seventh_kept(k, 0, 0, 0, 0, 0, 7) - k - 7 + (u32)before_index(k % 7 + 1) - 48 + tells_on(7, k, 1, 2, 3, 4, k, 5) - told(7, k, 1, 2, 3, 4, k, 5);
+}
 __attribute__((noinline)) static u32 through_pointer(u32 k) { return (u32)jumps_by_address(k, 7) - (u32)by_pointer(k, 7); } // 0
 
 // What a call leaves in rcx, a byte of it written by the function (`sete cl`), the whole of it kept in
@@ -536,7 +562,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         s += (u32)byte_after(s >> 5) + (u32)half_after(s >> 9 & 0xffff);
         s += telling(s, s >> 7) + counting(s >> 2);
         s += (u32)chooses(k >> 30) + (u32)chooses_unchecked(k >> 30) - 6;
-        s += through_jumps(k) + through_pointer(k) + through_rest(k);
+        s += through_jumps(k) + through_pointer(k) + through_unnamed(k) + through_rest(k);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);

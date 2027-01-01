@@ -28,6 +28,7 @@ void rc_stack_destroy(RcStack *s) {
         free(s->funcs[i].by_run);
         free(s->funcs[i].saved);
         free(s->funcs[i].rest);
+        free(s->funcs[i].stored);
         free(s->funcs[i].syscalls);
     }
     free(s->funcs);
@@ -1141,6 +1142,7 @@ static int uses(RcStack *s, size_t fi) {
     int64_t *loaded_at = NULL;
     st->above = 0; // found anew each time: what the stack pointer is known to be only grows
     memset(st->saved, 0, s->words * sizeof *st->saved);
+    memset(st->stored, 0, s->words * sizeof *st->stored);
     for (size_t i = 0; i < f->nblocks; ++i)
         for (uint32_t k = 0; k < f->blocks[i]->nops; ++k) {
             const IrOp *op = &f->blocks[i]->ops[k];
@@ -1203,7 +1205,7 @@ static int uses(RcStack *s, size_t fi) {
                     int loaded = 0;
                     for (size_t q = 0; q < nloaded && !loaded; ++q) loaded = loaded_at[q] < at.plus + 8 && loaded_at[q] + 8 > at.plus;
                     if (!loaded || !whole || !bit(st->keeps, x.base)) changed |= add(st->maybe, x.base);
-                    if (!loaded && x.plus == 0) add(st->saved, x.base);
+                    if (x.plus == 0) add(loaded ? st->stored : st->saved, x.base);
                     continue;
                 }
                 changed |= add(st->takes, x.base);
@@ -1372,7 +1374,10 @@ static int handed_back(RcStack *s) {
             RcLeave leave;
             for (size_t i = 0; st->pre && i < p->funcs[fi]->nblocks; ++i) {
                 if (!rc_stack_leave(s, fi, i, &site, &leave) || leave.call) continue;
-                if (!leave.callers) changed |= leave.callee != RC_NO_FUNC && gives_back(s, fi, leave.callee, o, bit(st->gives_high, o));
+                if (rc_stack_tail_by_address(s, fi, i)) { // those a run saw it go to
+                    for (uint32_t e = p->jumps_of[fi]; e < p->jumps_of[fi + 1]; ++e)
+                        if (p->jumps[e].block == i) changed |= gives_back(s, fi, p->jumps[e].callee, o, bit(st->gives_high, o));
+                } else if (!leave.callers) changed |= leave.callee != RC_NO_FUNC && gives_back(s, fi, leave.callee, o, bit(st->gives_high, o));
                 else if (slot) changed |= hands_back(s, fi, st->pre[i * nslots + (size_t)(slot - fv->slots.slots)], o, bit(st->gives_high, o), 0);
                 else if (!touches(fv, o)) changed |= hands_back_unnamed(s, fi, i, o, bit(st->gives_high, o));
             }
@@ -1493,6 +1498,56 @@ void rc_stack_print(const RcStack *s, FILE *out) {
     }
 }
 
+// Whether the function's code alone says it takes the register.
+static int by_code(const RcFuncStack *st, uint32_t offset) { return bit(st->takes, offset) && !(st->by_run && bit(st->by_run, offset)); }
+
+int64_t rc_stack_words(const RcStack *s, size_t fi) {
+    const RcFuncStack *st = &s->funcs[fi];
+    const RcSp *returns = st->returns.kind == RC_SP_PLUS ? &st->returns : &s->guess; // one that never returns
+    return st->rest && returns->kind == RC_SP_PLUS ? returns->plus : 0;
+}
+
+// A function that leaves by a jump to one with a variable number of arguments (stack.h): 1 when it
+// has the registers after the named ones of that one that it was entered with itself.
+// Whether some function that `fi` is left to takes the register by its own code: then `fi`, which
+// does not name the register, takes it as a named argument too.
+static int left_to_one_naming(const RcStack *s, size_t fi, uint32_t offset) {
+    size_t site = 0;
+    for (size_t i = 0; i < s->v->p->funcs[fi]->nblocks; ++i) {
+        RcLeave leave;
+        if (!rc_stack_leave(s, fi, i, &site, &leave) || leave.call || leave.callee == RC_NO_FUNC) continue;
+        if (!rc_stack_rest(s, leave.callee, offset) && by_code(&s->funcs[leave.callee], offset)) return 1;
+    }
+    return 0;
+}
+
+static int hands_rest_on(RcStack *s, size_t fi) {
+    const RcFunc *f = s->v->p->funcs[fi];
+    const RcFuncValues *fv = &s->v->funcs[fi];
+    RcFuncStack *st = &s->funcs[fi];
+    size_t site = 0, named = 0;
+    for (size_t at = 0; at < s->passing; ++at) named += bit(st->takes, s->order[at]);
+    if (st->rest || !named) return 0;
+    for (size_t i = 0; i < f->nblocks; ++i) {
+        RcLeave leave;
+        if (!rc_stack_leave(s, fi, i, &site, &leave) || leave.call || leave.callee == RC_NO_FUNC || !s->funcs[leave.callee].rest) continue;
+        for (size_t at = 0; at < s->passing; ++at) {
+            uint32_t o = s->order[at];
+            size_t q = 0;
+            while (q < fv->slots.n && fv->slots.slots[q].offset != o) q++;
+            RcValue w = q < fv->slots.n ? st->pre[i * fv->slots.n + q] : RC_NO_VALUE;
+            if (!rc_stack_rest(s, leave.callee, o)) continue;
+            // One it does not name it takes for the callee alone, which takes it as one of the rest.
+            if (q == fv->slots.n ? left_to_one_naming(s, fi, o) : by_code(st, o)) continue;
+            if (q == fv->slots.n ? f->ncalls != 0 // it does not name the register: only a callee may have changed it
+                                 : w == RC_NO_VALUE || st->of[w].kind != RC_SP_PLUS || st->of[w].base != o || st->of[w].plus) continue;
+            if (!st->rest && !(st->rest = calloc(s->words, sizeof *st->rest))) return -1;
+            add(st->rest, o);
+        }
+    }
+    return st->rest != NULL;
+}
+
 int rc_stack_build(RcStack *s, const RcValues *v, const RcSource *run) {
     const RcProgram *p = v->p;
     memset(s, 0, sizeof *s);
@@ -1548,6 +1603,7 @@ int rc_stack_build(RcStack *s, const RcValues *v, const RcSource *run) {
         st->seen = calloc(s->words, sizeof *st->seen);
         st->by_run = calloc(s->words, sizeof *st->by_run);
         st->saved = calloc(s->words, sizeof *st->saved);
+        st->stored = calloc(s->words, sizeof *st->stored);
         st->probed = s->run ? (uint32_t)s->run->depends(s->run->ctx, f->entry, 0, RC_ON_CALLS) : 0;
         for (size_t b = 0; s->syscall_wants && b < nblocks; ++b) {
             int n = f->blocks[b]->term.kind == IR_TERM_SYSCALL ? run->syscall_arguments(run->ctx, f->blocks[b]->pc) : -1;
@@ -1661,7 +1717,17 @@ int rc_stack_build(RcStack *s, const RcValues *v, const RcSource *run) {
         if (!st->above || !n || !named) continue;
         if (!(st->rest = calloc(s->words, sizeof *st->rest))) return rc_stack_destroy(s), -1;
         for (size_t at = 0; at < s->passing; ++at)
-            if (bit(st->saved, s->order[at])) add(st->rest, s->order[at]);
+            if (bit(st->saved, s->order[at]) || (bit(st->stored, s->order[at]) && !by_code(st, s->order[at]))) add(st->rest, s->order[at]);
     }
+    for (int more = 1; more;) { // and those that leave by a jump to one
+        more = 0;
+        for (size_t i = 0; i < p->nfuncs; ++i) {
+            int had = s->funcs[i].rest != NULL, r = hands_rest_on(s, i);
+            if (r < 0) return rc_stack_destroy(s), -1;
+            more |= r && !had;
+        }
+    }
+    for (size_t i = 0; i < p->nfuncs; ++i)
+        if (rc_stack_words(s, i)) s->funcs[i].stack_takes = 0;
     return 0;
 }

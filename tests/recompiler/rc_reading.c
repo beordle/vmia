@@ -178,6 +178,11 @@ uint64_t rc_call_n(uint64_t pc, unsigned n, ...) {
     const RcReadingRun *f = &functions[last = i];
     _Alignas(16) unsigned char state[sizeof entered];
     for (size_t o = 0; o + 8 <= sizeof state; o += 8) memcpy(state + o, &poison, 8);
+    // Its arguments on the stack are words of that value, where its stack pointer says.
+    _Alignas(16) uint64_t above[72];
+    const uint64_t stack = (uint64_t)(uintptr_t)above;
+    for (size_t k = 0; k < sizeof above / sizeof *above; ++k) above[k] = poison;
+    memcpy(state + sp_at, &stack, 8);
     va_list args;
     va_start(args, n);
     for (unsigned k = 0; k < n; ++k) {

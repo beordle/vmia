@@ -67,6 +67,9 @@ typedef struct RcCell {
     // Nothing but where calls the function makes leave their return address: every store to it is
     // of a constant at the place the stack pointer has when a call leaves, and it is never loaded.
     uint8_t link;
+    // One of its callee's words on the stack, which that one is given the address of (stack.h:
+    // rc_stack_words): it does not end what starts below it.
+    uint8_t word;
 } RcCell;
 
 // What of the frame is neither a variable nor a call's return address, as the objects a reader
@@ -123,6 +126,14 @@ const RcCell *rc_frame_private(const RcFrames *fr, size_t fi, int64_t at);
 const RcCell *rc_frame_variable(const RcFrames *fr, size_t fi, int64_t at);
 
 // The object of function fi that has the byte at `at`, or NULL; and the cell that starts there.
+// Whether operation k of the block adds something that is no constant (*index, a value of the block)
+// to a place of the frame (*at), constants added to the sum counted into the place: `x + fp` and
+// -64 added to that is the place fp - 64 with x added. *less is what the place is short of the
+// object meant: one counted from before its start (`a[i - 1]`) can come to lie where a call the
+// function makes leaves its return address, where nothing of the function's is, and is then of
+// what starts above. The address is *at - *less + the index.
+int rc_frame_indexed(const RcStack *s, size_t fi, size_t block, IrValue k, int64_t *at, int64_t *less, IrValue *index);
+
 const RcObject *rc_frame_object(const RcFrames *fr, size_t fi, int64_t at);
 const RcCell *rc_frame_cell(const RcFrames *fr, size_t fi, int64_t at);
 

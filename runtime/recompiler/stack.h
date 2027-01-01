@@ -84,7 +84,12 @@ typedef struct RcFuncStack {
     // what such a function keeps to walk its arguments by. `rest` (NULL: it is none) are those of
     // the registers arguments are passed in, when the function has a parameter that is none of
     // them: the arguments after its named ones, as many of them as a call wrote. They stay in `maybe`; one a run saw used is in `takes` as well.
-    uint64_t *saved, *rest;
+    // Its caller's words on the stack are then arguments after the named ones too, reached by their
+    // address (rc_stack_words) and not each by its place: `stack_takes` has none. A function that
+    // leaves by a jump to such a one with some of those registers as it was entered with them has
+    // them, and the words, as that one does. (`stored`: as `saved`, but loaded by the function too,
+    // which counts where the function is such a one: it may read the first of them by their place.)
+    uint64_t *saved, *stored, *rest;
     uint8_t above;
     // By block, for a function that makes system calls (else NULL): 1 + how many arguments the
     // system call that ends the block reads (RcSource.syscall_arguments), 0 where that is not said.
@@ -159,6 +164,8 @@ void rc_stack_wants(const RcStack *s, size_t fi, uint64_t *bits);
 int rc_stack_carried(const RcStack *s, size_t fi, const RcDef *d);
 // Whether function fi has a variable number of arguments and the register at `offset` is one of
 // those that hold the ones after its named parameters (RcFuncStack.rest).
+// Where such a function's caller's words on the stack start, from the stack pointer it is entered with; 0: it is none, or not known.
+int64_t rc_stack_words(const RcStack *s, size_t fi);
 static inline int rc_stack_rest(const RcStack *s, size_t fi, uint32_t offset) { return s->funcs[fi].rest && rc_stack_bit(s->funcs[fi].rest, offset); }
 
 // As text, a function a line: what it returns with, keeps, takes and gives.
