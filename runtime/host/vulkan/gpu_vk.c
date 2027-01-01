@@ -5313,7 +5313,7 @@ static VkPipeline vk_pso_for_state(VkGpuCtx *c, VkGpuPipeline *pso, uint32_t pri
     };
     VkPipelineRasterizationStateCreateInfo rs = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-        .depthClampEnable = dclamp,
+        .depthClampEnable = (dclamp && c->has_depth_clamp) ? 1u : 0u,
         .polygonMode = fill ? 1u : 0u, // 0=FILL, 1=LINE
         .cullMode = cull,              // 0=NONE, 1=FRONT, 2=BACK
         .frontFace = (front == 0u) ? 1u : 0u, // Metal CW(0)->VK_CW(1), Metal CCW(1)->VK_CCW(0)
@@ -8822,7 +8822,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         uint32_t row_len = (bt.bytes_per_row > tight_bpr && bbytes) ? ((bt.bytes_per_row / bbytes) * bw) : 0u;
                         uint32_t img_h = (bt.bytes_per_image && bt.bytes_per_row) ? ((bt.bytes_per_image / bt.bytes_per_row) * bh) : 0u;
                         if (img_h && img_h < bt.height) img_h = 0u;
-                        uint32_t prev_layout = st->cur_layout;
+                        uint32_t prev_layout = vk_tex_layout(st);
                         vk_transition_image(c, cb, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                         VkBufferImageCopy bic = {
                             .bufferOffset = bt.buffer_offset,
@@ -8885,6 +8885,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     } else if (sb->host_va && db->host_va) {
                         if (cb) {
                             (void)c->end_cmd(cb);
+                            vk_desc_batch_flush(c);
                             vk_async_drain(c);
                             VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
                             if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
