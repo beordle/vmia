@@ -223,7 +223,26 @@ static void join(RcFrame *f) {
     f->ncells = n + 1;
 }
 
-static int frame(RcFrames *fr, size_t fi) {
+// What a function's operations and calls say of its frame, until every function's are read: who may
+// see a word passed on the stack depends on what the callee does with the address of it.
+typedef struct Handed { // a call, or a jump to another function
+    int64_t bottom;     // where the stack pointer is as the callee starts
+    uint32_t callee;    // RC_NO_FUNC: not known
+    uint8_t call;
+} Handed;
+typedef struct Scan {
+    int64_t *given; // the addresses of the frame handed over in a register, where a block ends
+    size_t ngiven;
+    Handed *handed;
+    size_t nhanded;
+    int64_t lent;   // the lowest address of its caller's words on the stack that left the function's hands; 0: none
+} Scan;
+
+static void lend(Scan *scan, int64_t at) {
+    if (at >= 8 && (!scan->lent || at < scan->lent)) scan->lent = at;
+}
+
+static int scan_frame(RcFrames *fr, size_t fi, Scan *scan) {
     const RcStack *s = fr->s;
     const RcProgram *p = s->v->p;
     const RcFunc *f = p->funcs[fi];
@@ -237,9 +256,8 @@ static int frame(RcFrames *fr, size_t fi) {
     out->whole = 1;
     size_t site = 0, total = (size_t)ssa->base[f->nblocks] + ssa->ndefs;
     uint64_t *bits = calloc(total ? total : 1, sizeof *bits);
-    int64_t *given = NULL; // the addresses of the frame handed over in a register, where a block ends
-    size_t ngiven = 0, given_cap = 0;
-    if (!bits) return -1;
+    size_t given_cap = 0;
+    if (!bits || !(scan->handed = malloc((f->nblocks ? f->nblocks : 1) * sizeof *scan->handed))) return free(bits), -1;
     rc_stack_wants(s, fi, bits);
     // An address of the frame that the function goes on using without the analysis following it:
     // a register that held one, written anew by something not known to keep it (a callee, a
@@ -248,7 +266,7 @@ static int frame(RcFrames *fr, size_t fi) {
     {
         RcValue nops = ssa->base[f->nblocks];
         uint8_t *ever = calloc(nslots + ssa->ndefs + 1, 1), *lost = ever ? ever + nslots : NULL;
-        if (!ever) return free(given), free(bits), -1;
+        if (!ever) return free(bits), -1;
         for (size_t i = 0; i < f->nblocks; ++i)
             for (uint32_t k = 0; k < f->blocks[i]->nops; ++k) {
                 const IrOp *op = &f->blocks[i]->ops[k];
@@ -258,7 +276,7 @@ static int frame(RcFrames *fr, size_t fi) {
             }
         // (Not by a callee that never returns: nothing is read after it. Nor read by code no path reaches.)
         uint8_t *never = calloc(f->nblocks ? f->nblocks : 1, 1);
-        if (!never) return free(ever), free(given), free(bits), -1;
+        if (!never) return free(ever), free(bits), -1;
         RcLeave leave;
         for (size_t i = 0, site = 0; i < f->nblocks; ++i)
             never[i] = rc_stack_leave(s, fi, i, &site, &leave) && leave.call && rc_stack_never_returns(s, leave.callee);
@@ -287,6 +305,17 @@ static int frame(RcFrames *fr, size_t fi) {
             }
         free(ever);
     }
+    // An address of the frame on one path and something else on another (a list's tail: a local head
+    // first, then each node): what follows goes through the one or the other, not by a known place.
+    for (size_t d = 0; d < ssa->ndefs; ++d) {
+        const RcDef *def = &ssa->defs[d];
+        RcValue v = ssa->base[f->nblocks] + (RcValue)d;
+        if (def->kind != RC_DEF_PHI || st->of[v].kind != RC_SP_NOT || !(bits[v] >> 32) || fv->slots.slots[def->slot].offset == sp) continue;
+        for (uint32_t k = 0; k < def->nargs; ++k) {
+            RcValue w = ssa->phi_args[def->args + k];
+            if (w != RC_NO_VALUE && rc_sp_frame(s, st->of[w])) escape(out, st->of[w].plus), lend(scan, st->of[w].plus);
+        }
+    }
     for (size_t i = 0; i < f->nblocks; ++i) {
         const IrBlock *b = f->blocks[i];
         if (st->in[i].kind == RC_SP_NOT || st->end[i].kind == RC_SP_NOT) out->whole = 0;
@@ -301,7 +330,7 @@ static int frame(RcFrames *fr, size_t fi) {
                 if (!rc_sp_frame(s, x)) continue;
                 if (access && n == 0) {
                     RcCell *c = cell(&cells, x.plus, bytes_of((IrType)(op->op == IR_STORE ? op->sty : op->ty)));
-                    if (!c) return free(given), free(bits), -1;
+                    if (!c) return free(bits), -1;
                     if (op->op != IR_STORE) c->loads++;
                     if (op->op != IR_LOAD) c->stores++;
                     // What is stored: what one register held at entry, or anything else.
@@ -326,7 +355,7 @@ static int frame(RcFrames *fr, size_t fi) {
                     if (!ir_is_plain_const(other)) indexed(out, x.plus, step, !not_below(b, n == 0 ? op->b : op->a, 0));
                 }
                 if (n == 0 && (op->op == IR_LOAD_STATE || op->op == IR_STORE_STATE)) spanned(out, x.plus, ir_state_span_bytes(op->imm));
-                escape(out, x.plus);
+                escape(out, x.plus), lend(scan, x.plus);
             }
         }
         RcLeave leave;
@@ -334,57 +363,44 @@ static int frame(RcFrames *fr, size_t fi) {
         for (size_t q = 0; q < nslots; ++q) {
             RcValue w = st->pre[i * nslots + q];
             if (w == RC_NO_VALUE || !rc_sp_frame(s, st->of[w]) || !rc_stack_may_hand(s, &leave, &fv->slots.slots[q])) continue;
-            escape(out, st->of[w].plus);
-            if (ngiven == given_cap) {
+            escape(out, st->of[w].plus), lend(scan, st->of[w].plus);
+            if (scan->ngiven == given_cap) {
                 size_t cap = given_cap ? 2 * given_cap : 8;
-                int64_t *p = realloc(given, cap * sizeof *p);
-                if (!p) return free(given), free(bits), -1;
-                given = p, given_cap = cap;
+                int64_t *p = realloc(scan->given, cap * sizeof *p);
+                if (!p) return free(bits), -1;
+                scan->given = p, given_cap = cap;
             }
-            given[ngiven++] = st->of[w].plus;
+            scan->given[scan->ngiven++] = st->of[w].plus;
         }
         int call = leave.call;
         uint32_t callee = leave.callee;
+        if (st->end[i].kind != RC_SP_PLUS) continue;
+        if (call || callee != RC_NO_FUNC) scan->handed[scan->nhanded++] = (Handed){st->end[i].plus, callee, (uint8_t)call};
         // Arguments on the stack: above the return address the call pushed.
-        if (!call || st->end[i].kind != RC_SP_PLUS) continue;
+        if (!call) continue;
         RcCell *pushed = cell(&cells, st->end[i].plus, 8); // the return address: the callee's to load
-        if (!pushed) return free(given), free(bits), -1;
+        if (!pushed) return free(bits), -1;
         pushed->passed = 1;
         for (unsigned n = 0; callee != RC_NO_FUNC && n < 64; ++n) {
             if (!(s->funcs[callee].stack_takes >> n & 1)) continue;
             RcCell *c = cell(&cells, st->end[i].plus + 8 + 8 * (int64_t)n, 8);
-            if (!c) return free(given), free(bits), -1;
+            if (!c) return free(bits), -1;
             c->passed = 1;
-        }
-        if (callee == RC_NO_FUNC) { // marked once the cells are joined: remember where the bottom is
-            RcCell *c = cell(&cells, st->end[i].plus + 8, 0);
-            if (!c) return free(given), free(bits), -1;
-            c->maybe_passed = 1;
         }
     }
     free(bits);
-    // The bottoms of the frame at calls of somebody unknown were kept as cells of no bytes: out with
-    // them, and the run of cells from each upward may be arguments.
-    size_t nbottoms = 0;
-    int64_t *bottoms = malloc((out->ncells ? out->ncells : 1) * sizeof *bottoms);
-    if (!bottoms) return free(given), -1;
-    size_t kept = 0;
-    for (size_t i = 0; i < out->ncells; ++i) {
-        if (!out->cells[i].bytes) bottoms[nbottoms++] = out->cells[i].at;
-        else out->cells[kept++] = out->cells[i];
-    }
-    out->ncells = kept;
+    return cells.failed ? -1 : 0;
+}
+
+static int frame(RcFrames *fr, size_t fi, const Scan *scans) {
+    const RcStack *s = fr->s;
+    const RcFunc *f = s->v->p->funcs[fi];
+    const RcSsa *ssa = &s->v->funcs[fi].ssa;
+    const RcFuncStack *st = &s->funcs[fi];
+    const Scan *scan = &scans[fi];
+    RcFrame *out = &fr->funcs[fi];
+    if (st->slot == UINT32_MAX) return 0;
     join(out);
-    for (size_t k = 0; k < nbottoms; ++k) {
-        int64_t at = bottoms[k];
-        for (size_t i = 0; i < out->ncells; ++i) {
-            RcCell *c = &out->cells[i];
-            if (c->at != at || c->at >= 0) continue;
-            c->maybe_passed = 1;
-            at += c->bytes;
-        }
-    }
-    free(bottoms);
     for (size_t i = 0; i < out->ncells; ++i) {
         RcCell *c = &out->cells[i];
         c->reachable = out->escapes && c->at + (int64_t)c->bytes > out->lowest;
@@ -397,13 +413,27 @@ static int frame(RcFrames *fr, size_t fi) {
         else c->kind = RC_CELL_LOCAL;
         if (c->kind != RC_CELL_SAVED) c->saved = UINT32_MAX;
     }
-    if (cells.failed) return free(given), -1;
+    // Arguments on the stack nobody says who reads: the run of cells from the bottom at a call of
+    // somebody unknown, and from where the address leads that a callee lets out of its hands (one
+    // that takes a variable number of arguments does). It ends where a register is saved for the
+    // callers: what that held at entry is no argument of anybody's, and the arguments lie below it.
+    for (size_t k = 0; k < scan->nhanded; ++k) {
+        const Handed *h = &scan->handed[k];
+        if (!h->call || (h->callee != RC_NO_FUNC && !scans[h->callee].lent)) continue;
+        int64_t at = h->bottom + (h->callee == RC_NO_FUNC ? 8 : scans[h->callee].lent);
+        for (size_t i = 0; i < out->ncells; ++i) {
+            RcCell *c = &out->cells[i];
+            if (c->at != at || c->at >= 0 || c->kind == RC_CELL_SAVED) continue;
+            c->maybe_passed = 1;
+            at += c->bytes;
+        }
+    }
     // Which saved registers may be variables. First those whose every access is the whole cell,
     // with every load proven; then, of at most 64 of them, those never loaded twice in a row.
     size_t ncand = 0;
     uint8_t *cand = calloc(out->ncells ? out->ncells : 1, 1); // 1 + the cell's bit
     uint64_t *state = calloc(3 * (f->nblocks ? f->nblocks : 1), sizeof *state);
-    if (!cand || !state) return free(given), free(cand), free(state), -1;
+    if (!cand || !state) return free(cand), free(state), -1;
     for (size_t k = 0; k < out->ncells; ++k) {
         RcCell *c = &out->cells[k];
         // A saved register that an address which left below it reaches is followed too: `kept`.
@@ -453,12 +483,11 @@ static int frame(RcFrames *fr, size_t fi) {
         // they were given, whatever was stored there: not where a register is saved (an argument
         // stored for a callee that is given its address is the register as entered too).
         int pointed = 0;
-        for (size_t q = 0; q < ngiven; ++q) pointed |= given[q] >= c->at && given[q] < c->at + (int64_t)c->bytes;
+        for (size_t q = 0; q < scan->ngiven; ++q) pointed |= scan->given[q] >= c->at && scan->given[q] < c->at + (int64_t)c->bytes;
         c->kept = cand[k] && !(bad >> (cand[k] - 1) & 1) && c->kind == RC_CELL_SAVED && !pointed;
         c->variable = cand[k] && !(bad >> (cand[k] - 1) & 1) && rc_cell_private(out, c);
         c->argument = cand[k] && !(bad >> (cand[k] - 1) & 1) && c->kind == RC_CELL_LOCAL && !c->variable && !c->link;
     }
-    free(given);
     free(cand);
     free(state);
     // Which cells are only where calls leave their return address.
@@ -491,10 +520,25 @@ int rc_frames_build(RcFrames *fr, const RcStack *s) {
     fr->s = s;
     size_t n = s->v->p->nfuncs;
     fr->funcs = calloc(n ? n : 1, sizeof *fr->funcs);
-    if (!fr->funcs) return -1;
-    for (size_t i = 0; i < n; ++i)
-        if (frame(fr, i)) return rc_frames_destroy(fr), -1;
-    return 0;
+    Scan *scans = calloc(n ? n : 1, sizeof *scans);
+    int failed = !fr->funcs || !scans;
+    for (size_t i = 0; i < n && !failed; ++i) failed = scan_frame(fr, i, &scans[i]);
+    // A function that leaves by a jump to one that lets the address out: its caller's words are that one's.
+    for (int more = !failed; more;) {
+        more = 0;
+        for (size_t i = 0; i < n; ++i)
+            for (size_t k = 0; k < scans[i].nhanded; ++k) {
+                const Handed *h = &scans[i].handed[k];
+                int64_t was = scans[i].lent;
+                if (!h->call && h->callee != RC_NO_FUNC && scans[h->callee].lent) lend(&scans[i], h->bottom + scans[h->callee].lent);
+                more |= scans[i].lent != was;
+            }
+    }
+    for (size_t i = 0; i < n && !failed; ++i) failed = frame(fr, i, scans);
+    for (size_t i = 0; scans && i < n; ++i) free(scans[i].given), free(scans[i].handed);
+    free(scans);
+    if (failed) rc_frames_destroy(fr);
+    return failed ? -1 : 0;
 }
 
 void rc_frames_destroy(RcFrames *fr) {

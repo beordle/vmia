@@ -261,6 +261,37 @@ NI u32 several(u32 n, ...) {
     return h;
 }
 
+// The same, which hands its list on: who reads the words on the stack is not whom they were passed to.
+NI u32 walk_rest(u32 n, __builtin_va_list *rest) {
+    u32 h = n;
+    while (n--) h = h * 33 ^ __builtin_va_arg(*rest, u32);
+    return h;
+}
+NI u32 told(u32 n, ...) {
+    __builtin_va_list rest;
+    __builtin_va_start(rest, n);
+    u32 h = walk_rest(n, &rest);
+    __builtin_va_end(rest);
+    return h;
+}
+NI u32 telling(u32 a, u32 b) { return told(8, a, b, a ^ b, a + b, a - b, a * 3, b * 5, a >> 3) + told(2, b, a); }
+
+// The address of a record in the frame on one path and of somebody else's on another, where paths
+// meet (the tail of a list whose head is a local): what is written through it is read from the frame.
+typedef struct Item {
+    u64 key, other, count;
+    struct Item *next;
+} Item;
+u64 counted(Item *at, u64 how);
+__asm__(".text\n.globl counted\ncounted:\n sub $40, %rsp\n movq $5, 16(%rsp)\n mov %rsp, %rcx\n test $1, %sil\n je 1f\n mov %rdi, %rcx\n"
+        " test $2, %sil\n je 1f\n mov 24(%rdi), %rcx\n1: incq 16(%rcx)\n mov 16(%rsp), %rax\n add $40, %rsp\n ret\n");
+NI u32 counting(u32 s) {
+    static Item items[2];
+    items[0].next = &items[1];
+    u32 h = (u32)counted(items, s) * 7 + (u32)counted(items, s >> 2);
+    return h * 31 + (u32)(items[0].count * 3 + items[1].count);
+}
+
 // A result in two registers (16 bytes by value), the second of them read through a meeting of
 // paths in the caller; and a register of which a function writes one byte and reads that byte only
 // (the flag of both(), a `setcc`).
@@ -443,6 +474,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         s += same_letters(k & 1 ? folded : (const u8 *)"01234x", 6) + (u32)both_results(s & 0xffff);
         s += (u32)ones_after(s >> 3);
         s += (u32)byte_after(s >> 5) + (u32)half_after(s >> 9 & 0xffff);
+        s += telling(s, s >> 7) + counting(s >> 2);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);

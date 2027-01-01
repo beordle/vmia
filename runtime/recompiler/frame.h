@@ -21,7 +21,9 @@
 //     somewhere short of the saved registers would be one nobody could check).
 //   - `passed`: a known callee loads it as an argument on the stack.
 //   - `maybe_passed`: it is in the run of cells at the bottom of the frame at a call of somebody
-//     unknown, where arguments on the stack would be. A guess on the safe side.
+//     unknown, where arguments on the stack would be (a guess on the safe side); or in the run from
+//     where an address leads that a known callee lets out of its hands: one that takes a variable
+//     number of arguments hands on where they are, and whoever it hands that to reads them.
 //
 // A cell none of these holds for, in a frame that is `whole` (the stack pointer is known wherever
 // the function is), is private: only the function's own loads and stores at known places touch it.

@@ -65,6 +65,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -777,6 +778,8 @@ static int syscall_arity(uint64_t number) {
         {SYS_getpid, 0}, {SYS_exit, 1}, {SYS_kill, 2}, {SYS_fcntl, 3}, {SYS_getcwd, 2}, {SYS_rename, 2}, {SYS_unlink, 1}, {SYS_readlink, 3},
         {SYS_gettimeofday, 2}, {SYS_arch_prctl, 2}, {SYS_gettid, 0}, {SYS_time, 1}, {SYS_futex, 6}, {SYS_set_tid_address, 1},
         {SYS_clock_gettime, 2}, {SYS_exit_group, 1}, {SYS_tkill, 2}, {SYS_openat, 4}, {SYS_newfstatat, 4}, {SYS_getrandom, 3},
+        {SYS_pread64, 4}, {SYS_pwrite64, 4}, {SYS_fsync, 1}, {SYS_fdatasync, 1}, {SYS_ftruncate, 2}, {SYS_geteuid, 0}, {SYS_fchown, 3},
+        {SYS_mkdir, 2}, {SYS_rmdir, 1}, {SYS_fchmod, 2}, {SYS_utimes, 2},
     };
     for (size_t i = 0; i < sizeof of / sizeof *of; ++i)
         if (of[i].number == number) return of[i].arguments;
@@ -826,6 +829,27 @@ static void sys_clear(void) {
     sys_n = sys_at = sys_neffects = 0;
 }
 
+// What the system calls a guest here makes write: how many bytes at which argument (0: as many as the result says).
+static const struct { uint16_t number; uint8_t arg; uint16_t bytes; } sys_writes[] = {
+    {SYS_stat, 1, sizeof(struct stat)}, {SYS_lstat, 1, sizeof(struct stat)}, {SYS_fstat, 1, sizeof(struct stat)}, {SYS_newfstatat, 2, sizeof(struct stat)},
+    {SYS_read, 1, 0}, {SYS_pread64, 1, 0}, {SYS_getcwd, 0, 0}, {SYS_readlink, 1, 0}, {SYS_getrandom, 0, 0},
+    {SYS_clock_gettime, 1, sizeof(struct timespec)}, {SYS_gettimeofday, 0, sizeof(struct timeval)},
+};
+
+// One more effect of the system call being made: `size` bytes as they are now.
+static SysEffect *sys_effect(uint64_t at, uint32_t size) {
+    if (sys_neffects == sys_room) {
+        sys_room = sys_room ? 2 * sys_room : 64;
+        sys_effects = realloc(sys_effects, sys_room * sizeof *sys_effects);
+        if (!sys_effects) die("out of memory", sys_room);
+    }
+    SysEffect *e = &sys_effects[sys_neffects++];
+    *e = (SysEffect){.at = at, .size = size, .arg = -1, .slot = -1, .off = SYS_REACH, .bytes = malloc(size)};
+    if (!e->bytes) die("out of memory", size);
+    memcpy(e->bytes, (const void *)(uintptr_t)at, size);
+    return e;
+}
+
 // The interpreter's block ended with a system call: makes it, and keeps it.
 static void sys_make(void) {
     if (sys_n == sys_calls_room) {
@@ -851,14 +875,7 @@ static void sys_make(void) {
             for (uint64_t q = end; q < rg[i].size && same < 16; ++q) // one effect across short runs it left as they were
                 if (p[q] != now[q]) end = q + 1, same = 0;
                 else same++;
-            if (sys_neffects == sys_room) {
-                sys_room = sys_room ? 2 * sys_room : 64;
-                sys_effects = realloc(sys_effects, sys_room * sizeof *sys_effects);
-                if (!sys_effects) die("out of memory", sys_room);
-            }
-            SysEffect *e = &sys_effects[sys_neffects++];
-            *e = (SysEffect){.at = rg[i].at + o, .size = (uint32_t)(end - o), .arg = -1, .slot = -1, .off = SYS_REACH, .bytes = malloc(end - o)};
-            if (!e->bytes) die("out of memory", end - o);
+            SysEffect *e = sys_effect(rg[i].at + o, (uint32_t)(end - o));
             for (int k = 0; e->at >= STACK && e->at < STACK + STACK_SIZE && k < 6; ++k) {
                 uint64_t a = c->args[k];
                 if (a <= e->at && e->at - a < e->off) e->arg = (int8_t)k, e->slot = -1, e->off = (uint32_t)(e->at - a);
@@ -868,9 +885,17 @@ static void sys_make(void) {
                     if (w <= e->at && e->at - w < e->off) e->arg = (int8_t)k, e->slot = (int16_t)j, e->off = (uint32_t)(e->at - w);
                 }
             }
-            memcpy(e->bytes, now + o, end - o);
             o = end - 1;
         }
+    // And what a call is known to write, whether or not it was there before: the reading form's
+    // function has its own frame, which held something else.
+    for (size_t k = 0; k < sizeof sys_writes / sizeof *sys_writes; ++k) {
+        if (sys_writes[k].number != c->number || (int64_t)c->result < 0) continue;
+        uint64_t size = sys_writes[k].bytes ? sys_writes[k].bytes : c->result, at = c->args[sys_writes[k].arg];
+        if (!size || !mapped_address(at) || !mapped_address(at + size - 1)) continue;
+        SysEffect *e = sys_effect(at, (uint32_t)size);
+        e->arg = (int8_t)sys_writes[k].arg, e->off = 0;
+    }
     c->neffects = sys_neffects - c->effects;
     free(was);
     // Memory the call added: what was there before the guest writes it.
@@ -1240,7 +1265,9 @@ static void run(uint32_t compare_runs) {
                 const Pending *c = &pending[--npending];
                 if (c->ret != pc) continue; // left some other way
                 for (uint32_t o = 0; o + 8 <= c->kept; o += 8)
-                    if (memcmp(c->above + o, (const void *)(uintptr_t)(c->sp_called + 8 + o), 8)) saw(&changed_above, c->from, 8 + o);
+                    if (memcmp(c->above + o, (const void *)(uintptr_t)(c->sp_called + 8 + o), 8))
+                        for (uint32_t at = o; at < o + 8; ++at) // by bytes: a cell beside the one written did not change
+                            if (c->above[at] != *(const unsigned char *)(uintptr_t)(c->sp_called + 8 + at)) saw(&changed_above, c->from, 8 + at);
                 saw(&moves, c->from | pc << 32, sp - c->sp_from);
                 returned_with(c->target);
                 break;
