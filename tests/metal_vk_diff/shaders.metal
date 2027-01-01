@@ -49619,3 +49619,63 @@ vertex W161VpOut vs_w161_multivp(constant float4 &seed [[buffer(0)]], uint vid [
     o.vp = iid & 3u;
     return o;
 }
+
+// =========================================================================
+// Wave 162 (+2,000 tests -> 28,311 total): Compute->Tess, Dual VS+FS ArgBuf, Render+Compute ICB & Tile Resume/Tex/Atomic
+// =========================================================================
+kernel void cs_w162_gen_qf(device MTLQuadTessellationFactorsHalf *out [[buffer(0)]], constant float4 &f [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    if (gid == 0u) {
+        out[0].edgeTessellationFactor[0] = half(f.x);
+        out[0].edgeTessellationFactor[1] = half(f.y);
+        out[0].edgeTessellationFactor[2] = half(f.x);
+        out[0].edgeTessellationFactor[3] = half(f.y);
+        out[0].insideTessellationFactor[0] = half(f.z);
+        out[0].insideTessellationFactor[1] = half(f.w);
+    }
+}
+kernel void cs_w162_gen_tf(device MTLTriangleTessellationFactorsHalf *out [[buffer(0)]], constant float4 &f [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    if (gid == 0u) {
+        out[0].edgeTessellationFactor[0] = half(f.x);
+        out[0].edgeTessellationFactor[1] = half(f.y);
+        out[0].edgeTessellationFactor[2] = half(f.z);
+        out[0].insideTessellationFactor = half(f.w);
+    }
+}
+
+struct W162VSArg { const device float4 *verts [[id(0)]]; float4 xform [[id(1)]]; };
+struct W162FSArg { texture2d<float> tex [[id(0)]]; sampler smp [[id(1)]]; float4 tint [[id(2)]]; };
+vertex VOut vs_w162_darg(constant W162VSArg &va [[buffer(0)]], uint vid [[vertex_id]]) {
+    float4 p = va.verts[vid];
+    VOut o;
+    o.pos = float4(p.xy * va.xform.xy + va.xform.zw, 0.5f, 1.0f);
+    o.uv = p.xy * 0.5f + 0.5f;
+    o.col = float4(1.0f);
+    return o;
+}
+fragment float4 fs_w162_darg(VOut in [[stage_in]], constant W162FSArg &fa [[buffer(0)]]) {
+    return float4(saturate(fa.tex.sample(fa.smp, in.uv).rgb * fa.tint.rgb + fa.tint.a * 0.1f), 1.0f);
+}
+
+kernel void cs_w162_icb_s1(const device uint *in [[buffer(0)]], device uint *mid [[buffer(1)]], constant uint &k [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    mid[gid] = (in[gid] + k * 7u) * 3u;
+}
+kernel void cs_w162_icb_s2(const device uint *mid [[buffer(0)]], device uint *out [[buffer(1)]], constant uint &k [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    out[gid] = (mid[gid] ^ (k * 19u + gid)) + 11u;
+}
+
+kernel void tile_w162_tex_atom(imageblock<W153TilePix> ib,
+                               texture2d<float> extTex [[texture(0)]],
+                               sampler extSmp [[sampler(0)]],
+                               device atomic_uint *sumBuf [[buffer(0)]],
+                               constant float4 &p [[buffer(1)]],
+                               ushort2 tid [[thread_position_in_threadgroup]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    W153TilePix px = ib.read(tid);
+    float2 uv = (float2(gid) + 0.5f) / 16.0f;
+    float3 ext = extTex.sample(extSmp, uv).rgb;
+    float3 blended = saturate(mix(px.color.rgb, ext, p.x) + p.y * 0.1f);
+    px.color = float4(blended, 1.0f);
+    ib.write(px, tid);
+    uint lum = uint(round(blended.r * 100.0f));
+    atomic_fetch_add_explicit(&sumBuf[0], lum, memory_order_relaxed);
+}
