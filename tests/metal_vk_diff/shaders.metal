@@ -47660,3 +47660,80 @@ kernel void cs_w144_tex2d_ret_old(texture2d<uint, access::read_write> t [[textur
         out_u32[5] = t.read(uint2(0u, 0u)).x;                           // 999
     }
 }
+
+
+// ==================== Wave 145 (P5 #23): Texture Atomic load/store/CAS (2D/2DArray/3D) + depth2d_ms::read ====================
+kernel void cs_w145_tex2d_load_store(texture2d<uint, access::read_write> src [[texture(0)]],
+                                     texture2d<uint, access::read_write> dst [[texture(1)]],
+                                     device uint *out_u32 [[buffer(0)]],
+                                     uint2 gid [[thread_position_in_grid]]) {
+    uint4 v = src.atomic_load(gid);
+    dst.atomic_store(uint4(v.x * 2u + 5u), gid);
+    threadgroup_barrier(mem_flags::mem_texture);
+    out_u32[gid.y * 4u + gid.x] = dst.atomic_load(gid).x;
+}
+
+kernel void cs_w145_tex2d_cas_loop(texture2d<uint, access::read_write> t [[texture(0)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    uint2 p = uint2(gid & 3u, 0u);
+    uint4 exp = t.atomic_load(p);
+    while (!t.atomic_compare_exchange_weak(p, &exp, uint4(exp.x + gid + 1u))) {}
+}
+
+kernel void cs_w145_tex2d_cas_semantics(texture2d<uint, access::read_write> t [[texture(0)]],
+                                        device uint *out_u32 [[buffer(0)]],
+                                        uint gid [[thread_position_in_grid]]) {
+    if (gid == 0u) {
+        uint4 exp = uint4(123u);
+        bool ok1 = t.atomic_compare_exchange_weak(uint2(0u, 0u), &exp, uint4(888u));
+        out_u32[0] = ok1 ? 1u : 0u;   // 0 (mismatch: texel is 777)
+        out_u32[1] = exp.x;           // updated to 777
+        bool ok2 = t.atomic_compare_exchange_weak(uint2(0u, 0u), &exp, uint4(888u));
+        out_u32[2] = ok2 ? 1u : 0u;   // 1 (match: 777 -> 888)
+        out_u32[3] = exp.x;           // 777
+        out_u32[4] = t.atomic_load(uint2(0u, 0u)).x; // 888
+    }
+}
+
+kernel void cs_w145_tex2d_sint_cas(texture2d<int, access::read_write> t [[texture(0)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    uint2 p = uint2(gid & 3u, 0u);
+    int delta = int(gid) - 20;
+    int4 exp = t.atomic_load(p);
+    while (!t.atomic_compare_exchange_weak(p, &exp, int4(exp.x + delta))) {}
+}
+
+kernel void cs_w145_tex2da_lsc(texture2d_array<uint, access::read_write> ta [[texture(0)]],
+                               uint3 gid [[thread_position_in_grid]]) {
+    uint init_v = (gid.z + 1u) * 100u + gid.y * 4u + gid.x;
+    ta.atomic_store(uint4(init_v), gid.xy, gid.z);
+    uint4 exp = ta.atomic_load(gid.xy, gid.z);
+    ta.atomic_compare_exchange_weak(gid.xy, gid.z, &exp, uint4(exp.x + 17u));
+}
+
+kernel void cs_w145_tex3d_lsc(texture3d<uint, access::read_write> t3 [[texture(0)]],
+                              uint3 gid [[thread_position_in_grid]]) {
+    uint init_v = gid.z * 16u + gid.y * 4u + gid.x + 1u;
+    t3.atomic_store(uint4(init_v), gid);
+    uint4 exp = t3.atomic_load(gid);
+    t3.atomic_compare_exchange_weak(gid, &exp, uint4(exp.x * 3u));
+}
+
+fragment float4 fs_w145_read_depth_ms(W128VOut in [[stage_in]], depth2d_ms<float> dms [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.col.x * 64.0f), 63u), min(uint(in.col.y * 64.0f), 63u));
+    uint ns = dms.get_num_samples();
+    float sum = 0.0f;
+    for (uint i = 0u; i < ns; ++i) sum += dms.read(p, i);
+    float avg = sum / float(max(ns, 1u));
+    return float4(avg, 1.0f - avg, float(ns) / 8.0f, 1.0f);
+}
+
+kernel void cs_w145_tex2d_fmax_cas(texture2d<uint, access::read_write> t [[texture(0)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    uint2 p = uint2(gid & 3u, (gid >> 2) & 1u);
+    float cand = 0.25f + float((gid * 13u + 5u) % 53u) * 0.125f;
+    uint4 exp = t.atomic_load(p);
+    while (as_type<float>(exp.x) < cand) {
+        if (t.atomic_compare_exchange_weak(p, &exp, uint4(as_type<uint>(cand)))) break;
+    }
+}
