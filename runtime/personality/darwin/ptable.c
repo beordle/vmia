@@ -667,26 +667,31 @@ int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32
         return 0;
     }
     const KernelPidNamespace *ns = pidns_for(records, observer);
+    // Require un-suspended background processes to remain idle at priority <= 3 for a grace
+    // period before eviction so active ExtensionKit/RunningBoard transitions are never killed
+    // mid-flight (2s normally; 500ms when within 2 processes of the hard budget cliff).
+    const uint64_t normal_grace_ns = UINT64_C(2000000000);
+    const uint64_t urgent_grace_ns = UINT64_C(500000000);
     uint32_t live_count = 0;
     uint32_t unmanaged_count = 0;
-    KernelPidRecord *oldest_susp = NULL;
-    uint64_t oldest_susp_ns = UINT64_MAX;
-    KernelPidRecord *oldest_bg = NULL;
-    int32_t lowest_bg_prio = INT32_MAX;
-    uint64_t oldest_bg_ns = UINT64_MAX;
-    // Require un-suspended background processes to remain idle at priority <= 3 for at least
-    // 5 seconds before jetsam eviction so active ExtensionKit/RunningBoard transitions are
-    // never killed mid-flight (which can leave launchd_sim in "service not yet quiesced").
-    const uint64_t bg_grace_ns = UINT64_C(5000000000);
     FOR_EACH_PROCESS(records, process) {
         if (process->state == KERNEL_PID_ZOMBIE || process->exiting || !pidns_visible(records, ns, process->id))
             continue;
         live_count++;
         const KernelDarwinRecord *dr = kernel_ptable_darwin_peek(records, process);
-        if (process->id <= 1 || !dr->memorystatus_managed) {
-            unmanaged_count++;
+        if (process->id <= 1 || !dr->memorystatus_managed) unmanaged_count++;
+    }
+    const uint64_t bg_grace_ns = (budget > 2u && live_count >= budget - 2u) ? urgent_grace_ns : normal_grace_ns;
+    KernelPidRecord *oldest_susp = NULL;
+    uint64_t oldest_susp_ns = UINT64_MAX;
+    KernelPidRecord *oldest_bg = NULL;
+    int32_t lowest_bg_prio = INT32_MAX;
+    uint64_t oldest_bg_ns = UINT64_MAX;
+    FOR_EACH_PROCESS(records, process) {
+        if (process->state == KERNEL_PID_ZOMBIE || process->exiting || !pidns_visible(records, ns, process->id))
             continue;
-        }
+        const KernelDarwinRecord *dr = kernel_ptable_darwin_peek(records, process);
+        if (process->id <= 1 || !dr->memorystatus_managed) continue;
         if (process->id == observer || process->id == exclude_pid) continue;
         if (dr->pid_suspended && dr->suspended_at_ns < oldest_susp_ns) {
             oldest_susp_ns = dr->suspended_at_ns;

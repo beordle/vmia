@@ -2597,7 +2597,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
                 uint64_t now_ns = (uint64_t)kernel_clock_monotonic_ns();
                 result.value = kernel_ptable_darwin_set_jetsam_priority(ptable, task->process->pid, target, prio, now_ns);
 #ifdef __ANDROID__
-                if (prio <= 3 && result.value == 0) {
+                if (result.value == 0) {
                     for (int i = 0; i < 8; ++i) {
                         int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(ptable, task->process->pid, target, 32u, now_ns);
                         if (victim <= 0) break;
