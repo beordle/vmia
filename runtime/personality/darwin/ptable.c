@@ -636,7 +636,7 @@ int kernel_ptable_darwin_set_jetsam_priority(KernelProcessTable *table, int32_t 
         KernelDarwinRecord *dr = slot(records, process);
         dr->jetsam_priority_set = 1;
         dr->jetsam_priority = priority;
-        if (priority < 100) { // below JETSAM_PRIORITY_FOREGROUND (100 in modern XNU)
+        if (priority < 10) { // below JETSAM_PRIORITY_FOREGROUND (10)
             if (!dr->suspended_at_ns) dr->suspended_at_ns = now_ns;
         } else if (!dr->pid_suspended) {
             dr->suspended_at_ns = 0;
@@ -699,14 +699,14 @@ int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32
         if (dr->pid_suspended && dr->suspended_at_ns < oldest_susp_ns) {
             oldest_susp_ns = dr->suspended_at_ns;
             oldest_susp = process;
-        } else if (dr->jetsam_priority_set && dr->jetsam_priority <= 30 &&
+        } else if (dr->jetsam_priority_set && dr->jetsam_priority <= 3 &&
                    dr->suspended_at_ns > 0 && now_ns >= dr->suspended_at_ns + bg_grace_ns &&
                    (dr->jetsam_priority < lowest_bg_prio ||
                     (dr->jetsam_priority == lowest_bg_prio && dr->suspended_at_ns < oldest_bg_ns))) {
             lowest_bg_prio = dr->jetsam_priority;
             oldest_bg_ns = dr->suspended_at_ns;
             oldest_bg = process;
-        } else if (dr->jetsam_priority_set && dr->jetsam_priority > 30 && dr->jetsam_priority < 100 &&
+        } else if (dr->jetsam_priority_set && dr->jetsam_priority > 3 && dr->jetsam_priority < 10 &&
                    dr->suspended_at_ns > 0 && now_ns >= dr->suspended_at_ns + bg_grace_ns &&
                    (dr->jetsam_priority < lowest_nonfg_prio ||
                     (dr->jetsam_priority == lowest_nonfg_prio && dr->suspended_at_ns < oldest_nonfg_ns))) {
@@ -716,13 +716,12 @@ int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32
         }
     }
     // Dynamic thresholds derived from the device's process budget and live core-daemon baseline.
-    // Modern XNU jetsam bands (sys/kern_memorystatus.h): IDLE=0, BACKGROUND=30, MAIL=40,
-    // FREEZER=75, UI_SUPPORT=80, FOREGROUND_SUPPORT=90, FOREGROUND=100, IMPORTANT=180.
+    // XNU simulator jetsam bands: IDLE=0, BACKGROUND=3, MAIL=4, UI_SUPPORT=8, FOREGROUND_SUPPORT=9, FOREGROUND=10.
     // Reserve headroom for the host wrapper processes plus transient xpcproxy/WebContent spawns
     // so total Android child processes never reach the device's phantom process cap:
     // - Tier 1 (suspended): evict above budget - 8 (floored at unmanaged_count + 1, capped at budget - 4).
-    // - Tier 2 (un-suspended idle bg, prio <= 30): evict above budget - 5 (floored at unmanaged_count + 2, capped at budget - 3).
-    // - Tier 3 (non-foreground cached bg, 30 < prio < 100): evict at/above budget - 3 so backgrounded apps
+    // - Tier 2 (un-suspended idle bg, prio <= 3): evict above budget - 5 (floored at unmanaged_count + 2, capped at budget - 3).
+    // - Tier 3 (non-foreground cached bg, 4 <= prio < 10): evict at/above budget - 3 so backgrounded apps
     //   with assertions never push the session over Android's hard max_phantom_processes cliff.
     uint32_t susp_cap = budget > 4u ? budget - 4u : budget;
     uint32_t susp_thresh = budget > 8u ? budget - 8u : budget;
