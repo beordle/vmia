@@ -9255,6 +9255,16 @@
       "stage": "comp",
       "words": 582
     },
+    "cs_w163_heap_fill": {
+      "sha256": "c7c7405018751cd8a8ec1885dd25aaf92e6bd762b1c19b35d6eab6d8eb0b2729",
+      "stage": "comp",
+      "words": 771
+    },
+    "cs_w163_particles": {
+      "sha256": "dfcba081c2bc29d7b89cbf4680a496934c4815045f39f4f6fe8044c4e7dbd04a",
+      "stage": "comp",
+      "words": 980
+    },
     "cs_w96_frustum_cull": {
       "sha256": "e8f8b31e8099293d8a3d232c475bf3f7c24df6efab899d6ad721283e09d7a981",
       "stage": "comp",
@@ -20799,6 +20809,26 @@
       "sha256": "bfd31de830cb91b5856a7cb7d69297021f71f0ad35ce1b28184a8c84ea2ed4d9",
       "stage": "frag",
       "words": 780
+    },
+    "fs_w163_blur": {
+      "sha256": "c6f4fc778d0b3b375f78a63a13a64cbee62faa538f21b25b3a1f661cb56150b6",
+      "stage": "frag",
+      "words": 1855
+    },
+    "fs_w163_fwd16": {
+      "sha256": "4f4be80f0faa42f47c23c7a1af34dcac635e01e899b094ffd40921d3b6341977",
+      "stage": "frag",
+      "words": 1788
+    },
+    "fs_w163_heap_read": {
+      "sha256": "6ab516cf89f7532d82955910da88e27c5b71bdc0da0186d92026f9b8ae97f9e1",
+      "stage": "frag",
+      "words": 583
+    },
+    "fs_w163_ssr_taa": {
+      "sha256": "6c5c6da8b367c735139e702c64364199a56a32d71eff56cdce94fd0fe6133c1a",
+      "stage": "frag",
+      "words": 3102
     },
     "fs_w95_sample2d": {
       "sha256": "38cd53c1d7fd4a7f34df16c417ec4c2009a3062b9ce7c8e227cf594b1cd1d0ed",

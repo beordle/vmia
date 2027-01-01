@@ -49679,3 +49679,100 @@ kernel void tile_w162_tex_atom(imageblock<W153TilePix> ib,
     uint lum = uint(round(blended.r * 100.0f));
     atomic_fetch_add_explicit(&sumBuf[0], lum, memory_order_relaxed);
 }
+
+// =========================================================================
+// Wave 163 (+2,000 tests -> 30,311 total!): Forward+ 16-Light PBR, SSR/TAA/GodRays, Bloom/Particles & Multi-CB Heap+Event
+// =========================================================================
+struct W163Light { float4 posRad; float4 colInt; };
+fragment float4 fs_w163_fwd16(VOut in [[stage_in]], const device W163Light *lights [[buffer(0)]], constant float4 &mat [[buffer(1)]]) {
+    float3 P = float3(in.uv * 2.0f - 1.0f, 0.0f);
+    float3 N = normalize(float3((in.uv - 0.5f) * 0.8f, 1.0f));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+    float rough = max(mat.x, 0.12f), metal = mat.y;
+    float3 alb = float3(0.65f, 0.55f, 0.45f) * (1.0f - metal) + float3(0.04f);
+    float3 acc = float3(0.04f, 0.05f, 0.07f);
+    for (int i = 0; i < 16; ++i) {
+        float3 L = lights[i].posRad.xyz - P;
+        float dist = length(L);
+        float att = saturate(1.0f - dist / max(lights[i].posRad.w, 0.25f));
+        att = att * att * lights[i].colInt.w;
+        float3 ldir = L / max(dist, 0.001f);
+        float ndl = max(dot(N, ldir), 0.0f);
+        float3 H = normalize(ldir + V);
+        float spec = pow(max(dot(N, H), 0.0f), mix(48.0f, 4.0f, rough)) * (0.25f + 0.75f * metal);
+        acc += (alb * ndl + float3(spec)) * lights[i].colInt.rgb * att;
+    }
+    return float4(saturate(acc), 1.0f);
+}
+
+struct W163SsrU { uint mode; float p0; float p1; float p2; };
+fragment float4 fs_w163_ssr_taa(VOut in [[stage_in]], texture2d<float> curT [[texture(0)]], texture2d<float> histT [[texture(1)]], constant W163SsrU &u [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::linear);
+    if (u.mode == 0u) {
+        // Screen-Space Reflections 6-step raymarch
+        float2 uv = in.uv;
+        float2 dir = float2(u.p0, u.p1) * 0.06f;
+        float3 refl = float3(0.0f);
+        for (int i = 1; i <= 6; ++i) {
+            float2 suv = clamp(uv + dir * float(i), 0.02f, 0.98f);
+            refl += curT.sample(s, suv).rgb * (1.0f / 6.0f);
+        }
+        float3 base = curT.sample(s, uv).rgb;
+        return float4(saturate(mix(base, refl, u.p2)), 1.0f);
+    } else if (u.mode == 1u) {
+        // TAA 3x3 AABB neighborhood clamping
+        float3 mn = float3(1.0f), mx = float3(0.0f);
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                float3 c = curT.sample(s, in.uv + float2(float(dx), float(dy)) * 0.125f).rgb;
+                mn = min(mn, c); mx = max(mx, c);
+            }
+        }
+        float3 cur = curT.sample(s, in.uv).rgb;
+        float3 his = clamp(histT.sample(s, in.uv + float2(u.p0, u.p1) * 0.05f).rgb, mn, mx);
+        return float4(saturate(mix(cur, his, u.p2)), 1.0f);
+    } else {
+        // Volumetric God-Rays radial scattering
+        float2 sun = float2(u.p0, u.p1);
+        float2 d = (in.uv - sun) * (1.0f / 8.0f);
+        float2 tc = in.uv;
+        float3 sum = float3(0.0f);
+        float decay = 1.0f;
+        for (int i = 0; i < 8; ++i) {
+            tc -= d;
+            sum += curT.sample(s, clamp(tc, 0.0f, 1.0f)).rgb * decay * 0.15f;
+            decay *= u.p2;
+        }
+        return float4(saturate(sum), 1.0f);
+    }
+}
+
+fragment float4 fs_w163_blur(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant float4 &dirTh [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::linear);
+    constexpr float w[5] = {0.227f, 0.195f, 0.122f, 0.054f, 0.016f};
+    float3 sum = max(t.sample(s, in.uv).rgb - float3(dirTh.z), 0.0f) * w[0];
+    for (int i = 1; i < 5; ++i) {
+        float2 off = dirTh.xy * float(i) * 0.125f;
+        sum += max(t.sample(s, in.uv + off).rgb - float3(dirTh.z), 0.0f) * w[i];
+        sum += max(t.sample(s, in.uv - off).rgb - float3(dirTh.z), 0.0f) * w[i];
+    }
+    return float4(saturate(sum * dirTh.w), 1.0f);
+}
+
+kernel void cs_w163_particles(device float4 *pos [[buffer(0)]], const device float4 *vel [[buffer(1)]],
+                              constant float &dt [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    float4 p = pos[gid];
+    float4 v = vel[gid];
+    float2 np = clamp(p.xy + v.xy * dt, -0.75f, 0.75f);
+    float2 qnp = round(np * 4.0f) * 0.25f;
+    pos[gid] = float4(qnp, p.z, saturate(p.w + length(v.xy) * dt));
+}
+
+kernel void cs_w163_heap_fill(device float4 *buf [[buffer(0)]], constant float4 &p [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    float x = float(gid & 7u) / 7.0f, y = float((gid >> 3) & 7u) / 7.0f;
+    buf[gid] = float4(saturate(x * p.x + p.z), saturate(y * p.y + p.w), saturate((x + y) * 0.5f), 1.0f);
+}
+fragment float4 fs_w163_heap_read(VOut in [[stage_in]], const device float4 *buf [[buffer(0)]]) {
+    uint x = min(uint(in.uv.x * 8.0f), 7u), y = min(uint(in.uv.y * 8.0f), 7u);
+    return buf[y * 8u + x];
+}
