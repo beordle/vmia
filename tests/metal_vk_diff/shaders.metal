@@ -48842,3 +48842,145 @@ vertex VOut vs_w154_quad_z(const device float4 *verts [[buffer(0)]], constant fl
     VOut o; o.pos = float4(p.xy, p.z, 1.0f); o.uv = p.xy * 0.5f + 0.5f; o.col = col;
     return o;
 }
+
+// =========================================================================
+// Wave 155 (+2,000 tests): 64/16/8-bit ALU, FP16/FP32 Math & Pack, TG Parallel Algos, Boundary Atomics & Multi-Stage Chains
+// =========================================================================
+kernel void cs_w155_alu(device uint *out [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    uint mode = cfg.x;
+    uint a = gid * cfg.y + cfg.z + 1u;
+    uint b = (gid ^ cfg.w) * 3u + 5u;
+    int sa = int(a) - 32;
+    int sb = int(b) - 20;
+    uint r = 0u;
+    switch (mode) {
+        case 0u: { ulong x = (ulong(a) << 20) | ulong(b); ulong y = (ulong(b) << 17) | ulong(a); r = uint(((x * y) >> 16) ^ ((x + y) >> 7)); break; }
+        case 1u: { long x = long(sa) * 100003L - 77777L; long y = long(sb) * 33331L + 12345L; r = uint(((x / (y | 1L)) ^ (x % (y | 1L))) & 0xFFFFFFFFL); break; }
+        case 2u: r = mulhi(a * 0x10203u, b * 0x40507u) ^ uint(mulhi(sa * 100000, sb * 70000)); break;
+        case 3u: r = (clz(a) << 24) | (ctz(b | 1u) << 16) | (popcount(a ^ b) << 8) | (reverse_bits(a) >> 24); break;
+        case 4u: r = extract_bits(a * 0x9E37u, (gid & 15u), 8u) | (insert_bits(a, b, (gid & 7u), 6u) & 0xFFFF00u); break;
+        case 5u: r = addsat(a << 26, b << 26) ^ subsat(a << 26, b << 27); break;
+        case 6u: r = uint(addsat(sa * 100000000, sb * 100000000)) ^ uint(subsat(sa * 100000000, sb * 100000000)); break;
+        case 7u: r = hadd(a * 17u, b * 23u) ^ rhadd(a * 19u, b * 29u) ^ absdiff(sa * 37, sb * 41); break;
+        case 8u: { ushort2 u16 = ushort2(a & 0xFFFFu, b & 0xFFFFu); short2 s16 = short2(sa * 13, sb * 17); r = uint(u16.x + u16.y) ^ (uint(ushort(s16.x - s16.y)) << 16); break; }
+        case 9u: { uchar4 u8 = uchar4(a, b, a ^ b, a + b); char4 s8 = char4(sa, sb, sa - sb, sa + sb); r = uint(u8.x) | (uint(u8.y) << 8) | (uint(uchar(s8.z)) << 16) | (uint(uchar(s8.w)) << 24); break; }
+        case 10u: { half2 h = half2(half(float(gid + 1u) * 0.125f), half(float(cfg.y & 7u) * 0.25f)); half2 h2 = fma(h, half2(1.5h, 0.75h), half2(0.25h, -0.5h)); r = as_type<uint>(h2); break; }
+        case 11u: { float f = float(sa) * 0.25f; uint bits = as_type<uint>(f); r = bits ^ as_type<uint>(clamp(f, -2.0f, 3.0f)); break; }
+        default: r = select(a + b, a ^ b, (gid & 1u) != 0u); break;
+    }
+    out[gid] = r;
+}
+
+kernel void cs_w155_math(device uint *out [[buffer(0)]], constant float4 &p [[buffer(1)]], constant uint &mode [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    float x = p.x + float(gid) * p.y;
+    float y = p.z + float((gid * 7u) & 15u) * p.w;
+    float r = 0.0f;
+    switch (mode) {
+        case 0u: r = fma(x, y, 0.35f) + rsqrt(abs(x) + 1.0f); break;
+        case 1u: r = fract(x * 1.37f + 0.031f) + fmod(x + 3.53f, 1.25f); break;
+        case 2u: { float ip = 0.0f; float fp = modf(x * 2.13f + 0.031f, ip); r = ip * 0.1f + fp; break; }
+        case 3u: { int ex = 0; float m = frexp(abs(x) + 0.53f, ex); r = ldexp(m, ex - 1); break; }
+        case 4u: r = atan2(y + 0.137f, x + 0.231f) * 0.3f; break;
+        case 5u: r = sinh(clamp(x, -1.5f, 1.5f)) * 0.2f + cosh(clamp(y, -1.5f, 1.5f)) * 0.2f + tanh(x - y); break;
+        case 6u: r = asinh(x) * 0.3f + acosh(abs(y) + 1.13f) * 0.3f + atanh(clamp(x * 0.2f, -0.8f, 0.8f)); break;
+        case 7u: r = exp2(clamp(x, -3.0f, 3.0f)) * 0.1f + log2(abs(y) + 1.03f) + powr(abs(x) + 0.53f, 1.35f) * 0.2f; break;
+        case 8u: r = copysign(abs(x), y - 0.531f) + rint(x * 2.31f + 0.07f) * 0.1f + trunc(y * 1.71f + 0.07f) * 0.1f + sign(x - y + 0.037f); break;
+        case 9u: { float3 a = normalize(float3(x + 0.23f, y + 0.31f, 1.0f)); float3 b = normalize(float3(-0.3f, 0.8f, 0.5f)); r = dot(reflect(a, b), cross(a, b)) + distance(a, b); break; }
+        case 10u: { float4 v = float4(saturate(x * 0.25f), saturate(y * 0.25f), 0.4f, 0.8f); uint pk = pack_float_to_unorm4x8(v); float4 u = unpack_unorm4x8_to_float(pk); r = dot(u, float4(0.25f)); break; }
+        case 11u: { float2 v = clamp(float2(x * 0.3f, y * 0.3f), -1.0f, 1.0f); uint pk = pack_float_to_snorm2x16(v); float2 u = unpack_snorm2x16_to_float(pk); r = u.x * 0.5f + u.y * 0.5f; break; }
+        default: { half4 h = half4(half(round(x * 8.0f) * 0.125f), half(round(y * 8.0f) * 0.125f), 0.5h, 1.0h); r = float(dot(h, h)) + smoothstep(0.0f, 2.0f, abs(x)); break; }
+    }
+    out[gid] = uint(int(round(clamp(r, -100.0f, 100.0f) * 16.0f)));
+}
+
+kernel void cs_w155_tg_scan(const device uint *in [[buffer(0)]], device uint *out [[buffer(1)]],
+                            uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup uint tmp[32];
+    tmp[tid] = in[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 1u; stride < 32u; stride <<= 1u) {
+        uint v = (tid >= stride) ? tmp[tid - stride] : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tmp[tid] += v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[tid] = tmp[tid];
+}
+
+kernel void cs_w155_tg_sort(const device uint *in [[buffer(0)]], device uint *out [[buffer(1)]],
+                            uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup uint arr[32];
+    arr[tid] = in[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 2u; k <= 32u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            uint ixj = tid ^ j;
+            if (ixj > tid) {
+                uint a = arr[tid], b = arr[ixj];
+                bool asc = ((tid & k) == 0u);
+                if ((asc && a > b) || (!asc && a < b)) { arr[tid] = b; arr[ixj] = a; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    out[tid] = arr[tid];
+}
+
+kernel void cs_w155_tg_reduce(const device uint *in [[buffer(0)]], device uint *out [[buffer(1)]],
+                              constant uint &op [[buffer(2)]], uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup uint buf[32];
+    buf[tid] = in[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            uint a = buf[tid], b = buf[tid + s];
+            if (op == 0u) buf[tid] = a + b;
+            else if (op == 1u) buf[tid] = min(a, b);
+            else if (op == 2u) buf[tid] = max(a, b);
+            else buf[tid] = a ^ b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) out[0] = buf[0];
+}
+
+kernel void cs_w155_tg_conv(const device uint *in [[buffer(0)]], device uint *out [[buffer(1)]],
+                            uint2 tid [[thread_position_in_threadgroup]]) {
+    threadgroup uint tile[8][9]; // padded for transpose + 3x3 stencil
+    tile[tid.y][tid.x] = in[tid.y * 8u + tid.x];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint xm = (tid.x > 0u) ? tid.x - 1u : 0u;
+    uint xp = (tid.x < 7u) ? tid.x + 1u : 7u;
+    uint ym = (tid.y > 0u) ? tid.y - 1u : 0u;
+    uint yp = (tid.y < 7u) ? tid.y + 1u : 7u;
+    // Transposed 3x3 weighted sum
+    out[tid.x * 8u + tid.y] = tile[tid.y][tid.x] * 4u + tile[ym][tid.x] + tile[yp][tid.x] + tile[tid.y][xm] + tile[tid.y][xp];
+}
+
+kernel void cs_w155_atom_u(device atomic_uint *dst [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    uint op = cfg.x;
+    uint val = (gid * cfg.y + cfg.z) ^ cfg.w;
+    if (op == 0u) atomic_fetch_add_explicit(&dst[0], val & 0xFFFFu, memory_order_relaxed);
+    else if (op == 1u) atomic_fetch_sub_explicit(&dst[0], val & 0xFFu, memory_order_relaxed);
+    else if (op == 2u) atomic_fetch_min_explicit(&dst[0], val, memory_order_relaxed);
+    else if (op == 3u) atomic_fetch_max_explicit(&dst[0], val, memory_order_relaxed);
+    else if (op == 4u) atomic_fetch_and_explicit(&dst[0], val | 0xFF0000FFu, memory_order_relaxed);
+    else if (op == 5u) atomic_fetch_or_explicit(&dst[0], val & 0x00FFFF00u, memory_order_relaxed);
+    else atomic_fetch_xor_explicit(&dst[0], val, memory_order_relaxed);
+}
+
+kernel void cs_w155_atom_s(device atomic_int *dst [[buffer(0)]], constant int4 &cfg [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    int op = cfg.x;
+    int val = int(gid) * cfg.y + cfg.z;
+    if (op == 0) atomic_fetch_min_explicit(&dst[0], val, memory_order_relaxed);
+    else if (op == 1) atomic_fetch_max_explicit(&dst[0], val, memory_order_relaxed);
+    else atomic_fetch_add_explicit(&dst[0], val, memory_order_relaxed);
+}
+
+kernel void cs_w155_tex_mod(texture2d<float, access::read> src [[texture(0)]],
+                            texture2d<float, access::write> dst [[texture(1)]],
+                            constant float4 &bias [[buffer(0)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    float4 c = src.read(gid);
+    dst.write(float4(saturate(c.rgb * bias.x + bias.yzw), 1.0f), gid);
+}
