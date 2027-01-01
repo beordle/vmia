@@ -49504,3 +49504,65 @@ kernel void cs_w159_gemm4(const device float *A [[buffer(0)]], const device floa
     for (uint k = 0u; k < 4u; ++k) sum += A[gid.y * 4u + k] * B[k * 4u + gid.x];
     C[gid.y * 4u + gid.x] = uint(int(round(sum * 64.0f)));
 }
+
+// =========================================================================
+// Wave 160 (+2,000 tests -> 24,311 total): Grad/Bias/MinLodClamp, Border/Addr, Swizzle & Integer Textures+Meta
+// =========================================================================
+struct W160GradU { uint mode; float p0; float p1; float p2; };
+fragment float4 fs_w160_grad(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant W160GradU &u [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::linear, mip_filter::linear);
+    float2 uv = in.uv * 0.8f + 0.1f;
+    if (u.mode == 0u) return t.sample(s, uv, bias(u.p0));
+    if (u.mode == 1u) return t.sample(s, uv, gradient2d(float2(u.p0, 0.0f), float2(0.0f, u.p1)));
+    return t.sample(s, uv, min_lod_clamp(u.p0));
+}
+
+fragment float4 fs_w160_addr(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4 &u [[buffer(0)]]) {
+    float2 uv = in.uv * u.xy + u.zw;
+    return t.sample(s, uv);
+}
+
+fragment float4 fs_w160_swiz2d(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant uint &useRead [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    if (useRead != 0u) return t.read(uint2(clamp(in.uv * 8.0f, 0.0f, 7.0f)));
+    return t.sample(s, in.uv);
+}
+fragment float4 fs_w160_swiz2da(VOut in [[stage_in]], texture2d_array<float> t [[texture(0)]], constant uint &sl [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    return t.sample(s, in.uv, sl);
+}
+fragment float4 fs_w160_swiz3d(VOut in [[stage_in]], texture3d<float> t [[texture(0)]], constant float &z [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    return t.sample(s, float3(in.uv, z));
+}
+
+kernel void cs_w160_itex_u(texture2d<uint> t2 [[texture(0)]], texture2d_array<uint> t2a [[texture(1)]],
+                           texture3d<uint> t3 [[texture(2)]], device uint *out [[buffer(0)]],
+                           constant uint4 &cfg [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    uint x = gid & 7u, y = (gid >> 3) & 7u;
+    uint mode = cfg.x;
+    uint r = 0u;
+    if (mode == 0u) {
+        uint4 v = t2.read(uint2(x, y));
+        r = (v.x + v.y * 3u + v.z * 5u + v.w * 7u) ^ (t2.get_width() << 16) ^ (t2.get_height() << 8) ^ t2.get_num_mip_levels();
+    } else if (mode == 1u) {
+        uint4 v = t2a.read(uint2(x, y), cfg.y & 3u);
+        r = (v.x + v.y * 7u + v.z * 11u) ^ (t2a.get_array_size() << 20) ^ t2a.get_width();
+    } else {
+        uint4 v = t3.read(uint3(x & 3u, y & 3u, cfg.y & 3u));
+        r = (v.x * 5u + v.y * 9u + v.z * 13u) ^ (t3.get_depth() << 16) ^ t3.get_height();
+    }
+    out[gid] = r;
+}
+
+kernel void cs_w160_itex_s(texture2d<int> t2 [[texture(0)]], texture2d_array<int> t2a [[texture(1)]],
+                           device uint *out [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    uint x = gid & 7u, y = (gid >> 3) & 7u;
+    if (cfg.x == 0u) {
+        int4 v = t2.read(uint2(x, y));
+        out[gid] = uint(v.x * 3 + v.y * 5 + v.z * 7 + v.w * 11);
+    } else {
+        int4 v = t2a.read(uint2(x, y), cfg.y & 3u);
+        out[gid] = uint(v.x * 7 - v.y * 9 + v.z * 13);
+    }
+}
