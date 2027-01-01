@@ -48764,3 +48764,81 @@ kernel void cs_w153_stress_sum(const device uint *inA [[buffer(0)]], const devic
                                uint gid [[thread_position_in_grid]]) {
     outC[gid] = inA[gid] + inB[gid] * (k + 1u) + gid;
 }
+
+// =========================================================================
+// Wave 154 (+2,000 tests): Vertex Formats, Instancing/Restart, 4-RT Blend/Mask & Dynamic State
+// =========================================================================
+struct W154VfFIn { float2 pos [[attribute(0)]]; float4 val [[attribute(1)]]; };
+vertex VOut vs_w154_vf_f(W154VfFIn in [[stage_in]], constant float4 &scale [[buffer(2)]]) {
+    VOut o; o.pos = float4(in.pos, 0.5f, 1.0f); o.uv = in.pos * 0.5f + 0.5f;
+    o.col = saturate(in.val * scale.x + scale.y);
+    return o;
+}
+
+struct W154VfUIn { float2 pos [[attribute(0)]]; uint4 val [[attribute(1)]]; };
+vertex VOut vs_w154_vf_u(W154VfUIn in [[stage_in]], constant float4 &scale [[buffer(2)]]) {
+    VOut o; o.pos = float4(in.pos, 0.5f, 1.0f); o.uv = in.pos * 0.5f + 0.5f;
+    o.col = saturate(float4(in.val) * scale.x + scale.y);
+    return o;
+}
+
+struct W154VfSIn { float2 pos [[attribute(0)]]; int4 val [[attribute(1)]]; };
+vertex VOut vs_w154_vf_s(W154VfSIn in [[stage_in]], constant float4 &scale [[buffer(2)]]) {
+    VOut o; o.pos = float4(in.pos, 0.5f, 1.0f); o.uv = in.pos * 0.5f + 0.5f;
+    o.col = saturate(float4(in.val) * scale.x + scale.y);
+    return o;
+}
+
+struct W154InstIn {
+    float2 pos [[attribute(0)]];
+    float4 instOffCol [[attribute(1)]];
+};
+vertex VOut vs_w154_inst(W154InstIn in [[stage_in]], uint vid [[vertex_id]], uint iid [[instance_id]], uint bi [[base_instance]]) {
+    VOut o;
+    float2 p = in.pos * 0.25f + in.instOffCol.xy;
+    o.pos = float4(p, 0.5f, 1.0f);
+    o.uv = p * 0.5f + 0.5f;
+    o.col = float4(saturate(in.instOffCol.z), saturate(in.instOffCol.w), float((iid + bi) & 7u) / 7.0f, 1.0f);
+    return o;
+}
+
+vertex VOut vs_w154_topo(const device float4 *verts [[buffer(0)]], constant float4 &tint [[buffer(1)]], uint vid [[vertex_id]]) {
+    float4 p = verts[vid];
+    VOut o; o.pos = float4(p.xy, p.z, 1.0f); o.uv = p.xy * 0.5f + 0.5f;
+    o.col = float4(saturate(tint.rgb * (0.4f + 0.6f * p.w)), 1.0f);
+    return o;
+}
+
+struct W154PtOut { float4 pos [[position]]; float2 uv; float4 col; float psize [[point_size]]; };
+vertex W154PtOut vs_w154_pt(const device float4 *verts [[buffer(0)]], constant float4 &tint [[buffer(1)]], uint vid [[vertex_id]]) {
+    float4 p = verts[vid];
+    W154PtOut o; o.pos = float4(p.xy, p.z, 1.0f); o.uv = p.xy * 0.5f + 0.5f;
+    o.col = float4(saturate(tint.rgb * (0.4f + 0.6f * p.w)), 1.0f);
+    o.psize = 2.0f;
+    return o;
+}
+
+struct W154Mrt4 { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; float4 c2 [[color(2)]]; float4 c3 [[color(3)]]; };
+fragment W154Mrt4 fs_w154_mrt4(VOut in [[stage_in]], constant float4 *cols [[buffer(0)]]) {
+    W154Mrt4 o;
+    o.c0 = cols[0]; o.c1 = cols[1]; o.c2 = cols[2]; o.c3 = cols[3];
+    return o;
+}
+
+fragment float4 fs_w154_pack4(VOut in [[stage_in]],
+                              texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]],
+                              texture2d<float> t2 [[texture(2)]], texture2d<float> t3 [[texture(3)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    uint q = ((in.uv.x >= 0.5f) ? 1u : 0u) + ((in.uv.y >= 0.5f) ? 2u : 0u);
+    float2 uv = float2(fract(in.uv.x * 2.0f), fract(in.uv.y * 2.0f));
+    if (q == 0u) return t0.sample(s, uv);
+    if (q == 1u) return t1.sample(s, uv);
+    if (q == 2u) return t2.sample(s, uv);
+    return t3.sample(s, uv);
+}
+
+vertex VOut vs_w154_quad_z(const device float4 *verts [[buffer(0)]], constant float4 &col [[buffer(1)]], uint vid [[vertex_id]]) {
+    float4 p = verts[vid];
+    VOut o; o.pos = float4(p.xy, p.z, 1.0f); o.uv = p.xy * 0.5f + 0.5f; o.col = col;
+    return o;
+}
