@@ -103,6 +103,7 @@ const char *kernel_gpu_op_name(uint32_t op) {
     case VMIA_GPU_OP_CREATE_ICB: return "CREATE_ICB";
     case VMIA_GPU_OP_CREATE_STITCHED_LIBRARY: return "CREATE_STITCHED_LIB";
     case VMIA_GPU_OP_GET_ARGBUF_LAYOUT: return "GET_ARGBUF_LAYOUT";
+    case VMIA_GPU_OP_GET_FUNC_REFLECTION: return "GET_FUNC_REFL";
     default: return "UNKNOWN";
     }
 }
@@ -635,6 +636,19 @@ static int kernel_gpu_dispatch_inner(KernelGpuContext *ctx, uint32_t op,
         }
         memcpy(out_struct, &lay, sizeof(lay));
         *out_struct_size = sizeof(lay);
+        return 0;
+    }
+    case VMIA_GPU_OP_GET_FUNC_REFLECTION: {
+        // scalars: [fn_handle], out_struct: serialized VmiaGpuReflArg + VmiaGpuReflMember blob
+        if (in_scalar_count < 1 || !out_struct || !out_struct_size || !max_out_struct) return -1;
+        void *fn_obj = kernel_gpu_lookup(ctx, (uint32_t)in_scalars[0], VMIA_GPU_OBJ_FUNCTION);
+        if (!fn_obj) return -1;
+        size_t written = 0;
+        if (ctx->backend && ctx->backend->function_get_reflection && ctx->backend_ctx) {
+            if (ctx->backend->function_get_reflection(ctx->backend_ctx, fn_obj, out_struct, max_out_struct, &written) != 0)
+                return -1;
+        }
+        *out_struct_size = written;
         return 0;
     }
     case VMIA_GPU_OP_CREATE_FUNCTION: {

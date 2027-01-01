@@ -59,6 +59,7 @@ enum VmiaGpuOp {
     VMIA_GPU_OP_CREATE_ICB = 24,
     VMIA_GPU_OP_CREATE_STITCHED_LIBRARY = 25,
     VMIA_GPU_OP_GET_ARGBUF_LAYOUT = 26,
+    VMIA_GPU_OP_GET_FUNC_REFLECTION = 27,
 };
 
 enum VmiaGpuStitchNodeKind {
@@ -842,6 +843,28 @@ typedef struct {
     VmiaGpuArgBufField fields[32];
 } VmiaGpuArgBufLayout;
 
+typedef struct {
+    uint32_t offset;
+    uint32_t data_type; // MTLDataType
+    uint32_t array_length;
+    uint32_t _pad;
+    char name[64];
+} VmiaGpuReflMember;
+
+typedef struct {
+    uint32_t kind;          // MTLArgumentType: 0=Buffer, 2=Texture, 3=Sampler
+    uint32_t index;         // Metal [[buffer(N)]]/[[texture(N)]]/[[sampler(N)]]
+    uint32_t data_size;     // bufferDataSize
+    uint32_t align;         // bufferAlignment
+    uint32_t access;        // MTLArgumentAccess: 0=ReadOnly, 1=ReadWrite, 2=WriteOnly
+    uint32_t data_type;     // bufferDataType (MTLDataType)
+    uint32_t tex_type;      // MTLTextureType (2=2D, 3=2DArray, 5=Cube, 7=3D)
+    uint32_t tex_data_type; // MTLDataType for texture
+    uint32_t member_count;  // number of VmiaGpuReflMember immediately following
+    uint32_t _pad;
+    char name[64];
+} VmiaGpuReflArg;
+
 typedef struct KernelGpuBackend {
     const char *name;
     void *(*context_create)(void);
@@ -860,6 +883,7 @@ typedef struct KernelGpuBackend {
     int (*library_get_functions)(void *ctx, void *lib_obj, char *out_buf, size_t out_cap, size_t *out_len);
     uint32_t (*get_function_type)(void *ctx, void *lib_obj, const char *name);
     int (*function_get_argbuf_layout)(void *ctx, void *fn_obj, uint32_t buf_index, VmiaGpuArgBufLayout *out);
+    int (*function_get_reflection)(void *ctx, void *fn_obj, void *out_buf, size_t out_cap, size_t *out_len);
     void *(*function_create)(void *ctx, const KernelGpuContext *gctx, const VmiaGpuFunctionDesc *desc,
                              size_t desc_bytes, uint32_t *out_func_type);
     void *(*render_pipeline_create)(void *ctx, const KernelGpuContext *gctx, const VmiaGpuRenderPipelineDesc *desc);

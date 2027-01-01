@@ -3222,3 +3222,222 @@ int air_llvm_stitch_graph_to_spirv(const AirLlvmLinkedFn *funcs, uint32_t func_c
     air_bc_destroy(&bc);
     return rc;
 }
+
+static uint32_t refl_msl_type_to_mtl_data_type(const char *s, unsigned len) {
+    if (!s || !len) return 0u;
+    if (len == 5 && memcmp(s, "float", 5) == 0) return 3u;
+    if (len == 6 && memcmp(s, "float2", 6) == 0) return 4u;
+    if (len == 6 && memcmp(s, "float3", 6) == 0) return 5u;
+    if (len == 6 && memcmp(s, "float4", 6) == 0) return 6u;
+    if (len == 8 && memcmp(s, "float2x2", 8) == 0) return 7u;
+    if (len == 8 && memcmp(s, "float3x3", 8) == 0) return 11u;
+    if (len == 8 && memcmp(s, "float4x4", 8) == 0) return 15u;
+    if (len == 4 && memcmp(s, "half", 4) == 0) return 16u;
+    if (len == 5 && memcmp(s, "half2", 5) == 0) return 17u;
+    if (len == 5 && memcmp(s, "half3", 5) == 0) return 18u;
+    if (len == 5 && memcmp(s, "half4", 5) == 0) return 19u;
+    if (len == 3 && memcmp(s, "int", 3) == 0) return 29u;
+    if (len == 4 && memcmp(s, "int2", 4) == 0) return 30u;
+    if (len == 4 && memcmp(s, "int3", 4) == 0) return 31u;
+    if (len == 4 && memcmp(s, "int4", 4) == 0) return 32u;
+    if (len == 4 && memcmp(s, "uint", 4) == 0) return 33u;
+    if (len == 5 && memcmp(s, "uint2", 5) == 0) return 34u;
+    if (len == 5 && memcmp(s, "uint3", 5) == 0) return 35u;
+    if (len == 5 && memcmp(s, "uint4", 5) == 0) return 36u;
+    if (len == 5 && memcmp(s, "short", 5) == 0) return 37u;
+    if (len == 6 && memcmp(s, "ushort", 6) == 0) return 41u;
+    if (len == 4 && memcmp(s, "char", 4) == 0) return 45u;
+    if (len == 5 && memcmp(s, "uchar", 5) == 0) return 49u;
+    if (len == 4 && memcmp(s, "bool", 4) == 0) return 53u;
+    return 1u; // MTLDataTypeStruct fallback
+}
+
+int air_llvm_extract_func_reflection(const AirMtlb *lib, const char *name,
+                                     void *out_buf, size_t out_cap, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!lib || !name || !out_buf || out_cap < 4u || !air_llvm_available()) return -1;
+    const AirMtlbFunction *fn = air_mtlb_find(lib, name);
+    if (!fn || fn->bitcode_offset > lib->slice_size || fn->bitcode_size > lib->slice_size - fn->bitcode_offset ||
+        fn->bitcode_size < 16u) return -2;
+
+    LLVMContextRef lctx = g_llvm.ctx_create();
+    if (!lctx) return -3;
+    LLVMMemoryBufferRef mb = g_llvm.mb_create((const char *)(lib->slice + fn->bitcode_offset),
+                                              (size_t)fn->bitcode_size, name, 0);
+    if (!mb) { g_llvm.ctx_dispose(lctx); return -4; }
+    LLVMModuleRef lmod = NULL;
+    int prc = g_llvm.parse_bc2(lctx, mb, &lmod);
+    g_llvm.mb_dispose(mb);
+    if (prc != 0 || !lmod) { g_llvm.ctx_dispose(lctx); return -5; }
+
+    typedef struct {
+        uint32_t offset;
+        uint32_t data_type;
+        uint32_t array_length;
+        uint32_t _pad;
+        char name[64];
+    } ReflMem;
+    typedef struct {
+        uint32_t kind;
+        uint32_t index;
+        uint32_t data_size;
+        uint32_t align;
+        uint32_t access;
+        uint32_t data_type;
+        uint32_t tex_type;
+        uint32_t tex_data_type;
+        uint32_t member_count;
+        uint32_t _pad;
+        char name[64];
+    } ReflArg;
+
+    uint8_t *dst = (uint8_t *)out_buf;
+    size_t pos = 4u;
+    uint32_t arg_cnt = 0u;
+    static const char *const kMdNames[3] = {"air.vertex", "air.fragment", "air.kernel"};
+    for (int mi = 0; mi < 3; ++mi) {
+        unsigned nent = g_llvm.named_md_num(lmod, kMdNames[mi]);
+        if (nent == 0 || nent > 16) continue;
+        LLVMValueRef entries[16];
+        g_llvm.named_md_ops(lmod, kMdNames[mi], entries);
+        for (unsigned ei = 0; ei < nent; ++ei) {
+            if (!entries[ei]) continue;
+            unsigned nops = g_llvm.md_node_num(entries[ei]);
+            if (nops < 3 || nops > 16) continue;
+            LLVMValueRef eops[16];
+            g_llvm.md_node_ops(entries[ei], eops);
+            if (!eops[0] || !eops[2]) continue;
+            size_t fnlen = 0;
+            const char *fstr = g_llvm.val_name2(eops[0], &fnlen);
+            if (fstr && fnlen > 0 && strcmp(fstr, name) != 0 && nent > 1) continue;
+
+            unsigned nin = g_llvm.md_node_num(eops[2]);
+            if (nin == 0 || nin > 64) continue;
+            LLVMValueRef inops[64];
+            g_llvm.md_node_ops(eops[2], inops);
+            for (unsigned pi = 0; pi < nin; ++pi) {
+                if (!inops[pi]) continue;
+                unsigned pn = g_llvm.md_node_num(inops[pi]);
+                if (pn == 0 || pn > 64) continue;
+                LLVMValueRef pops[64];
+                g_llvm.md_node_ops(inops[pi], pops);
+                int has_res = 0;
+                ReflArg ra;
+                memset(&ra, 0, sizeof(ra));
+                ra.align = 4u;
+                ra.tex_type = 2u;      // MTLTextureType2D
+                ra.tex_data_type = 3u; // MTLDataTypeFloat
+                LLVMValueRef struct_md = NULL;
+                for (unsigned j = 0; j < pn; ++j) {
+                    if (!pops[j] || g_llvm.is_const(pops[j])) continue;
+                    unsigned slen = 0;
+                    const char *s = g_llvm.md_string(pops[j], &slen);
+                    if (!s) continue;
+                    int has_u = (j + 1u < pn && pops[j + 1u] && g_llvm.is_const(pops[j + 1u]));
+                    uint32_t next_u = has_u ? (uint32_t)g_llvm.const_int_zext(pops[j + 1u]) : 0u;
+                    if (slen == 10 && memcmp(s, "air.buffer", 10) == 0) {
+                        ra.kind = 0u; has_res = 1;
+                    } else if (slen == 11 && memcmp(s, "air.texture", 11) == 0) {
+                        ra.kind = 2u; has_res = 1;
+                    } else if (slen == 11 && memcmp(s, "air.sampler", 11) == 0) {
+                        ra.kind = 3u; has_res = 1;
+                    } else if (slen == 18 && memcmp(s, "air.location_index", 18) == 0 && has_u) {
+                        ra.index = next_u;
+                    } else if (slen == 17 && memcmp(s, "air.arg_type_size", 17) == 0 && has_u) {
+                        ra.data_size = next_u;
+                    } else if (slen == 15 && memcmp(s, "air.buffer_size", 15) == 0 && has_u && ra.data_size == 0u) {
+                        ra.data_size = next_u;
+                    } else if (slen == 23 && memcmp(s, "air.arg_type_align_size", 23) == 0 && has_u) {
+                        ra.align = next_u ? next_u : 4u;
+                    } else if (slen == 9 && memcmp(s, "air.write", 9) == 0) {
+                        ra.access = 2u;
+                    } else if (slen == 14 && memcmp(s, "air.read_write", 14) == 0) {
+                        ra.access = 1u;
+                    } else if (slen == 20 && memcmp(s, "air.struct_type_info", 20) == 0 && j + 1u < pn && pops[j + 1u]) {
+                        struct_md = pops[j + 1u];
+                        ra.data_type = 1u; // MTLDataTypeStruct
+                    } else if (slen == 12 && memcmp(s, "air.arg_name", 12) == 0 && j + 1u < pn && pops[j + 1u]) {
+                        unsigned nlen = 0;
+                        const char *an = g_llvm.md_string(pops[j + 1u], &nlen);
+                        if (an && nlen > 0) {
+                            size_t cp = nlen < sizeof(ra.name) - 1 ? nlen : sizeof(ra.name) - 1;
+                            memcpy(ra.name, an, cp);
+                            ra.name[cp] = '\0';
+                        }
+                    } else if (slen == 17 && memcmp(s, "air.arg_type_name", 17) == 0 && j + 1u < pn && pops[j + 1u]) {
+                        unsigned tlen = 0;
+                        const char *tn = g_llvm.md_string(pops[j + 1u], &tlen);
+                        if (tn && tlen > 0) {
+                            if (ra.kind == 0u && ra.data_type == 0u)
+                                ra.data_type = refl_msl_type_to_mtl_data_type(tn, tlen);
+                            if (ra.kind == 2u) {
+                                if (strstr(tn, "2d_array")) ra.tex_type = 3u;
+                                else if (strstr(tn, "cube_array")) ra.tex_type = 6u;
+                                else if (strstr(tn, "cube")) ra.tex_type = 5u;
+                                else if (strstr(tn, "3d")) ra.tex_type = 7u;
+                                else if (strstr(tn, "1d")) ra.tex_type = 0u;
+                                if (strstr(tn, "half")) ra.tex_data_type = 16u;
+                                else if (strstr(tn, "ushort")) ra.tex_data_type = 41u;
+                                else if (strstr(tn, "uint")) ra.tex_data_type = 33u;
+                                else if (strstr(tn, "int")) ra.tex_data_type = 29u;
+                            }
+                        }
+                    }
+                }
+                if (!has_res || !ra.name[0]) continue;
+                ReflMem mems[96];
+                uint32_t mcnt = 0u;
+                if (struct_md && ra.kind == 0u) {
+                    unsigned sn = g_llvm.md_node_num(struct_md);
+                    if (sn > 0 && sn <= 512) {
+                        LLVMValueRef *sops = (LLVMValueRef *)malloc(sn * sizeof(LLVMValueRef));
+                        if (sops) {
+                            g_llvm.md_node_ops(struct_md, sops);
+                            for (unsigned k = 0; k + 4u < sn && mcnt < 96u; ++k) {
+                                if (sops[k] && g_llvm.is_const(sops[k]) &&
+                                    sops[k + 1u] && g_llvm.is_const(sops[k + 1u]) &&
+                                    sops[k + 2u] && g_llvm.is_const(sops[k + 2u]) &&
+                                    sops[k + 3u] && !g_llvm.is_const(sops[k + 3u]) &&
+                                    sops[k + 4u] && !g_llvm.is_const(sops[k + 4u])) {
+                                    unsigned tl = 0, nl = 0;
+                                    const char *ts = g_llvm.md_string(sops[k + 3u], &tl);
+                                    const char *ns = g_llvm.md_string(sops[k + 4u], &nl);
+                                    if (ts && ns && nl > 0 && !(tl >= 4 && memcmp(ts, "air.", 4) == 0) &&
+                                        !(nl >= 4 && memcmp(ns, "air.", 4) == 0)) {
+                                        ReflMem *rm = &mems[mcnt++];
+                                        memset(rm, 0, sizeof(*rm));
+                                        rm->offset = (uint32_t)g_llvm.const_int_zext(sops[k]);
+                                        rm->data_type = refl_msl_type_to_mtl_data_type(ts, tl);
+                                        size_t cp = nl < sizeof(rm->name) - 1 ? nl : sizeof(rm->name) - 1;
+                                        memcpy(rm->name, ns, cp);
+                                        rm->name[cp] = '\0';
+                                        k += 4u;
+                                    }
+                                }
+                            }
+                            free(sops);
+                        }
+                    }
+                }
+                ra.member_count = mcnt;
+                size_t need = sizeof(ra) + (size_t)mcnt * sizeof(ReflMem);
+                if (pos + need > out_cap) break;
+                memcpy(dst + pos, &ra, sizeof(ra));
+                pos += sizeof(ra);
+                if (mcnt > 0) {
+                    memcpy(dst + pos, mems, (size_t)mcnt * sizeof(ReflMem));
+                    pos += (size_t)mcnt * sizeof(ReflMem);
+                }
+                arg_cnt++;
+            }
+            if (arg_cnt > 0) break;
+        }
+        if (arg_cnt > 0) break;
+    }
+
+    memcpy(dst, &arg_cnt, 4u);
+    if (out_len) *out_len = pos;
+    g_llvm.mod_dispose(lmod);
+    g_llvm.ctx_dispose(lctx);
+    return 0;
+}

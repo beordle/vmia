@@ -10545,11 +10545,23 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         }
                         uint32_t wid_v = next_id++;
                         spv_op(&body, SPV_OP_LOAD, 4); spv_push(&body, id_uvec3); spv_push(&body, wid_v); spv_push(&body, id_var_wid);
-                        uint32_t wx = next_id++, wy = next_id++, gx = next_id++, gy = next_id++, px = next_id++, py = next_id++;
+                        uint32_t wx = next_id++, wy = next_id++;
                         spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_u32); spv_push(&body, wx); spv_push(&body, wid_v); spv_push(&body, 0u);
                         spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_u32); spv_push(&body, wy); spv_push(&body, wid_v); spv_push(&body, 1u);
-                        spv_op(&body, SPV_OP_IMUL, 5); spv_push(&body, id_u32); spv_push(&body, gx); spv_push(&body, wx); spv_push(&body, id_wg_x);
-                        spv_op(&body, SPV_OP_IMUL, 5); spv_push(&body, id_u32); spv_push(&body, gy); spv_push(&body, wy); spv_push(&body, id_wg_y);
+                        uint32_t eff_tw = id_wg_x, eff_th = id_wg_y;
+                        if (id_var_pc && id_bool) {
+                            uint32_t pc_tw = spv_emit_push_word(&ctx, 29u);
+                            uint32_t pc_th = spv_emit_push_word(&ctx, 30u);
+                            uint32_t has_tw = next_id++, has_th = next_id++;
+                            eff_tw = next_id++; eff_th = next_id++;
+                            spv_op(&body, SPV_OP_INOT_EQUAL, 5); spv_push(&body, id_bool); spv_push(&body, has_tw); spv_push(&body, pc_tw); spv_push(&body, id_c_u32_zero);
+                            spv_op(&body, SPV_OP_INOT_EQUAL, 5); spv_push(&body, id_bool); spv_push(&body, has_th); spv_push(&body, pc_th); spv_push(&body, id_c_u32_zero);
+                            spv_op(&body, SPV_OP_SELECT, 6); spv_push(&body, id_u32); spv_push(&body, eff_tw); spv_push(&body, has_tw); spv_push(&body, pc_tw); spv_push(&body, id_wg_x);
+                            spv_op(&body, SPV_OP_SELECT, 6); spv_push(&body, id_u32); spv_push(&body, eff_th); spv_push(&body, has_th); spv_push(&body, pc_th); spv_push(&body, id_wg_y);
+                        }
+                        uint32_t gx = next_id++, gy = next_id++, px = next_id++, py = next_id++;
+                        spv_op(&body, SPV_OP_IMUL, 5); spv_push(&body, id_u32); spv_push(&body, gx); spv_push(&body, wx); spv_push(&body, eff_tw);
+                        spv_op(&body, SPV_OP_IMUL, 5); spv_push(&body, id_u32); spv_push(&body, gy); spv_push(&body, wy); spv_push(&body, eff_th);
                         spv_op(&body, SPV_OP_IADD, 5); spv_push(&body, id_u32); spv_push(&body, px); spv_push(&body, gx); spv_push(&body, tx);
                         spv_op(&body, SPV_OP_IADD, 5); spv_push(&body, id_u32); spv_push(&body, py); spv_push(&body, gy); spv_push(&body, ty);
                         uint32_t uv_u2 = next_id++, ld_img = next_id++, res = next_id++;
@@ -10598,11 +10610,23 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         }
                         uint32_t wid_v = next_id++;
                         spv_op(&body, SPV_OP_LOAD, 4); spv_push(&body, id_uvec3); spv_push(&body, wid_v); spv_push(&body, id_var_wid);
-                        uint32_t wx = next_id++, wy = next_id++, gx = next_id++, gy = next_id++, px = next_id++, py = next_id++;
+                        uint32_t wx = next_id++, wy = next_id++;
                         spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_u32); spv_push(&body, wx); spv_push(&body, wid_v); spv_push(&body, 0u);
                         spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_u32); spv_push(&body, wy); spv_push(&body, wid_v); spv_push(&body, 1u);
-                        spv_op(&body, SPV_OP_IMUL, 5); spv_push(&body, id_u32); spv_push(&body, gx); spv_push(&body, wx); spv_push(&body, id_wg_x);
-                        spv_op(&body, SPV_OP_IMUL, 5); spv_push(&body, id_u32); spv_push(&body, gy); spv_push(&body, wy); spv_push(&body, id_wg_y);
+                        uint32_t eff_tw = id_wg_x, eff_th = id_wg_y;
+                        if (id_var_pc && id_bool) {
+                            uint32_t pc_tw = spv_emit_push_word(&ctx, 29u);
+                            uint32_t pc_th = spv_emit_push_word(&ctx, 30u);
+                            uint32_t has_tw = next_id++, has_th = next_id++;
+                            eff_tw = next_id++; eff_th = next_id++;
+                            spv_op(&body, SPV_OP_INOT_EQUAL, 5); spv_push(&body, id_bool); spv_push(&body, has_tw); spv_push(&body, pc_tw); spv_push(&body, id_c_u32_zero);
+                            spv_op(&body, SPV_OP_INOT_EQUAL, 5); spv_push(&body, id_bool); spv_push(&body, has_th); spv_push(&body, pc_th); spv_push(&body, id_c_u32_zero);
+                            spv_op(&body, SPV_OP_SELECT, 6); spv_push(&body, id_u32); spv_push(&body, eff_tw); spv_push(&body, has_tw); spv_push(&body, pc_tw); spv_push(&body, id_wg_x);
+                            spv_op(&body, SPV_OP_SELECT, 6); spv_push(&body, id_u32); spv_push(&body, eff_th); spv_push(&body, has_th); spv_push(&body, pc_th); spv_push(&body, id_wg_y);
+                        }
+                        uint32_t gx = next_id++, gy = next_id++, px = next_id++, py = next_id++;
+                        spv_op(&body, SPV_OP_IMUL, 5); spv_push(&body, id_u32); spv_push(&body, gx); spv_push(&body, wx); spv_push(&body, eff_tw);
+                        spv_op(&body, SPV_OP_IMUL, 5); spv_push(&body, id_u32); spv_push(&body, gy); spv_push(&body, wy); spv_push(&body, eff_th);
                         spv_op(&body, SPV_OP_IADD, 5); spv_push(&body, id_u32); spv_push(&body, px); spv_push(&body, gx); spv_push(&body, tx);
                         spv_op(&body, SPV_OP_IADD, 5); spv_push(&body, id_u32); spv_push(&body, py); spv_push(&body, gy); spv_push(&body, ty);
                         uint32_t uv_u2 = next_id++, ld_img = next_id++;

@@ -2534,7 +2534,8 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
     uint64_t output_address, output_capacity;
     if (!darwin_iokit_method_output(args, arg_size, &request, &output_address, &output_capacity) ||
         request.output_size > 1024 ||
-        (output_capacity && (request.selector != VMIA_GPU_OP_GET_LIBRARY_FUNCTIONS ||
+        (output_capacity && ((request.selector != VMIA_GPU_OP_GET_LIBRARY_FUNCTIONS &&
+                              request.selector != VMIA_GPU_OP_GET_FUNC_REFLECTION) ||
                              output_capacity > 65536 || output_address > UINT64_MAX - output_capacity)))
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
     uint64_t in_scalars[16] = {0};
