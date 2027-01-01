@@ -1097,6 +1097,7 @@ typedef struct {
     int is_software;
     int is_adreno;
     int is_adreno_5xx;
+    int is_apple_gpu;
     VkImage mega_img;
     VkDeviceMemory mega_mem;
     uint32_t mega_w, mega_h, mega_fmt;
@@ -1231,6 +1232,7 @@ typedef struct {
     uint8_t fs_inline_smp_mask;
     uint8_t vs_writes_ssbo;
     uint8_t fs_writes_ssbo;
+    uint8_t fs_uses_input_att;
     uint16_t fs_cube_read_mask;
     uint16_t fs_dref_smp_mask;
     uint16_t vs_dref_smp_mask;
@@ -1819,6 +1821,8 @@ static void *vk_context_create(void) {
     PFN_vkGetPhysicalDeviceFeatures get_feats = (PFN_vkGetPhysicalDeviceFeatures)gipa(inst, "vkGetPhysicalDeviceFeatures");
     if (get_feats) get_feats(chosen, avail_features);
     uint32_t enabled_features[64] = {0};
+    enabled_features[0] = avail_features[0] ? 1u : 0u;   /* robustBufferAccess: matches Metal bounds-checked buffer semantics */
+    enabled_features[1] = avail_features[1] ? 1u : 0u;   /* fullDrawIndexUint32 */
     enabled_features[2] = avail_features[2] ? 1u : 0u;   /* imageCubeArray */
     enabled_features[3] = avail_features[3] ? 1u : 0u;   /* VkPhysicalDeviceFeatures.independentBlend */
     enabled_features[6] = avail_features[6] ? 1u : 0u;   /* sampleRateShading */
@@ -2480,6 +2484,9 @@ static void *vk_context_create(void) {
             if (strstr(props.deviceName, "Adreno (TM) 5") || strstr(props.deviceName, "Adreno 5")) {
                 c->is_adreno_5xx = 1;
             }
+        }
+        if (props.vendorID == 0x106Bu || strstr(props.deviceName, "Apple")) {
+            c->is_apple_gpu = 1;
         }
     }
 #ifndef _WIN32
@@ -4795,6 +4802,20 @@ static uint8_t vk_spv_writes_ssbo(const uint32_t *words, size_t word_count) {
     return writes;
 }
 
+static uint8_t vk_spv_uses_input_att(const uint32_t *words, size_t word_count) {
+    if (!words || word_count < 5u || words[0] != 0x07230203u) return 0u;
+    for (size_t i = 5u; i < word_count;) {
+        uint32_t wc = words[i] >> 16;
+        uint32_t op = words[i] & 0xFFFFu;
+        if (wc == 0u || i + wc > word_count) break;
+        if (op == 25u /* OpTypeImage */ && wc >= 4u && words[i + 3u] == 6u /* SubpassData */) {
+            return 1u;
+        }
+        i += wc;
+    }
+    return 0u;
+}
+
 static void vk_record_ssbo_readbacks(VkGpuBuffer **dst, uint32_t *dst_n, VkGpuBuffer *const *src) {
     for (uint32_t bi = 0; bi < VMIA_VK_MAX_BUFFERS; ++bi) {
         VkGpuBuffer *b = src[bi];
@@ -4823,6 +4844,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
             if (vfn->has_spv) pso->vs_writes_ssbo = vk_spv_writes_ssbo(vfn->spv.words, vfn->spv.word_count);
             if (ffn && ffn->has_spv) {
                 pso->fs_writes_ssbo = vk_spv_writes_ssbo(ffn->spv.words, ffn->spv.word_count);
+                pso->fs_uses_input_att = vk_spv_uses_input_att(ffn->spv.words, ffn->spv.word_count);
                 for (uint32_t bi = 0; bi < ffn->spv.binding_count; ++bi) {
                     if (ffn->spv.bindings[bi].kind == AIR_RES_STORAGE_IMAGE_2D &&
                         ffn->spv.bindings[bi].metal_index < 8u) {
@@ -4915,6 +4937,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                             }
                             pso->fs_cube_read_mask |= lspv.cube_read_mask;
                             pso->fs_writes_ssbo = vk_spv_writes_ssbo(lspv.words, lspv.word_count);
+                            pso->fs_uses_input_att = vk_spv_uses_input_att(lspv.words, lspv.word_count);
                             pso->fs_dref_smp_mask |= lspv.dref_sampler_mask;
                         }
                     }
@@ -7822,7 +7845,12 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     if (shadow_cache) { shadow_cache->pc = pc; shadow_cache->pc_valid = 1; }
                     pc_dirty = 0;
                 }
-                if (rp_draw_count > 0 && c->cmd_barrier) {
+                // Subpass self-dependency barrier is only needed when the fragment shader reads
+                // a SubpassData input attachment. Skip inside MSAA passes on Apple Silicon
+                // (KosmicKrisp/Metal), where Metal TBDR orders tile-local programmable blending
+                // natively and an MSAA subpass barrier triggers IOGPU GPURestart / DEVICE_LOST.
+                if (rp_draw_count > 0 && cur_pso && cur_pso->fs_uses_input_att &&
+                    !(c->is_apple_gpu && cur_rt && cur_rt->sample_count > 1u) && c->cmd_barrier) {
                     VkMemoryBarrier mb = {
                         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -7956,7 +7984,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         if (shadow_cache) { shadow_cache->pc = pc; shadow_cache->pc_valid = 1; }
                         pc_dirty = 0;
                     }
-                    if (rp_draw_count > 0 && c->cmd_barrier) {
+                    if (rp_draw_count > 0 && cur_pso && cur_pso->fs_uses_input_att &&
+                        !(c->is_apple_gpu && cur_rt && cur_rt->sample_count > 1u) && c->cmd_barrier) {
                         VkMemoryBarrier mb = {
                             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                             .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -7999,6 +8028,17 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 (void *)cur_gfx, (void *)ib->buf, (unsigned long long)di.index_buffer_offset,
                                 (unsigned long long)ib->length, di.index_type, di.base_vertex, di.base_instance);
                         fflush(stderr);
+                    }
+                    uint64_t idx_stride = di.index_type ? 4ull : 2ull;
+                    if (di.index_buffer_offset > ib->length ||
+                        (uint64_t)di.index_count * idx_stride > ib->length - di.index_buffer_offset) {
+                        if (g_vk_trace) {
+                            fprintf(stderr, "[vk-drawi] skip OOB ib off=%llu cnt=%u stride=%llu len=%llu\n",
+                                    (unsigned long long)di.index_buffer_offset, di.index_count,
+                                    (unsigned long long)idx_stride, (unsigned long long)ib->length);
+                        }
+                        p += hdr.size;
+                        continue;
                     }
                     c->cmd_bind_ib(cb, ib->buf, di.index_buffer_offset, di.index_type ? 1u : 0u);
                     int scaled_this_draw = 0;
