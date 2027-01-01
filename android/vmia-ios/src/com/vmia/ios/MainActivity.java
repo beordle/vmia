@@ -12,9 +12,11 @@ import android.graphics.Rect;
 import android.hardware.HardwareBuffer;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
@@ -422,6 +424,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         cmd.add("darwin-air=c");
         cmd.add("--debug");
         cmd.add("darwin-gpu-trace=0");
+        cmd.add("--debug");
+        cmd.add("darwin-jetsam-budget=" + resolveJetsamBudget());
         File debugArgsFile = new File(baseDir, "debug_args.txt");
         if (debugArgsFile.exists()) {
             try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(debugArgsFile))) {
@@ -1006,6 +1010,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
+    }
+
+    private int resolveJetsamBudget() {
+        // Android 11 and below do not enforce PhantomProcessKiller.
+        if (Build.VERSION.SDK_INT < 31) return 0;
+        try {
+            // Developer Options -> "Disable child process restrictions"
+            String monitor = Settings.Global.getString(
+                    getContentResolver(), "settings_enable_monitor_phantom_procs");
+            if ("0".equals(monitor) || "false".equalsIgnoreCase(monitor)) return 0;
+            String maxStr = Settings.Global.getString(
+                    getContentResolver(), "max_phantom_processes");
+            if (maxStr != null && !maxStr.isEmpty()) {
+                int parsed = Integer.parseInt(maxStr.trim());
+                if (parsed > 0) return parsed;
+            }
+        } catch (Exception ignored) {}
+        return 32;
     }
 
     private static void ensureSimulatorCapabilities(File rootfs) {

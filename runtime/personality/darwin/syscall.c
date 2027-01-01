@@ -2576,7 +2576,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             // stay well below Android's phantom process killer threshold.
             if (suspending && result.value == 0 && ptable) {
                 for (int i = 0; i < 8; ++i) {
-                    int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(ptable, task->process->pid, 20u);
+                    int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(ptable, task->process->pid, 0, 32u, now_ns);
                     if (victim <= 0) break;
                     (void)kernel_kill(task, victim, 9);
                 }
@@ -2599,7 +2599,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
 #ifdef __ANDROID__
                 if (prio <= 3 && result.value == 0) {
                     for (int i = 0; i < 8; ++i) {
-                        int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(ptable, task->process->pid, 20u);
+                        int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(ptable, task->process->pid, target, 32u, now_ns);
                         if (victim <= 0) break;
                         (void)kernel_kill(task, victim, 9);
                     }

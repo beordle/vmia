@@ -647,29 +647,52 @@ int kernel_ptable_darwin_set_jetsam_priority(KernelProcessTable *table, int32_t 
     return result;
 }
 
+void kernel_ptable_darwin_set_jetsam_budget(KernelProcessTable *table, uint32_t budget) {
+    if (!table) return;
+    lock(table);
+    area(table->records)->jetsam_budget = budget;
+    area(table->records)->jetsam_budget_set = 1;
+    unlock(table);
+}
+
 int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32_t observer,
-                                                uint32_t max_live_procs) {
-    if (!table || !max_live_procs) return 0;
+                                                int32_t exclude_pid, uint32_t default_budget,
+                                                uint64_t now_ns) {
+    if (!table) return 0;
     lock(table);
     KernelPidTable *records = table->records;
+    uint32_t budget = area(records)->jetsam_budget_set ? area(records)->jetsam_budget : default_budget;
+    if (!budget) {
+        unlock(table);
+        return 0;
+    }
     const KernelPidNamespace *ns = pidns_for(records, observer);
     uint32_t live_count = 0;
+    uint32_t unmanaged_count = 0;
     KernelPidRecord *oldest_susp = NULL;
     uint64_t oldest_susp_ns = UINT64_MAX;
     KernelPidRecord *oldest_bg = NULL;
     int32_t lowest_bg_prio = INT32_MAX;
     uint64_t oldest_bg_ns = UINT64_MAX;
+    // Require un-suspended background processes to remain idle at priority <= 3 for at least
+    // 5 seconds before jetsam eviction so active ExtensionKit/RunningBoard transitions are
+    // never killed mid-flight (which can leave launchd_sim in "service not yet quiesced").
+    const uint64_t bg_grace_ns = UINT64_C(5000000000);
     FOR_EACH_PROCESS(records, process) {
         if (process->state == KERNEL_PID_ZOMBIE || process->exiting || !pidns_visible(records, ns, process->id))
             continue;
         live_count++;
-        if (process->id <= 1 || process->id == observer) continue;
         const KernelDarwinRecord *dr = kernel_ptable_darwin_peek(records, process);
-        if (!dr->memorystatus_managed) continue;
+        if (process->id <= 1 || !dr->memorystatus_managed) {
+            unmanaged_count++;
+            continue;
+        }
+        if (process->id == observer || process->id == exclude_pid) continue;
         if (dr->pid_suspended && dr->suspended_at_ns < oldest_susp_ns) {
             oldest_susp_ns = dr->suspended_at_ns;
             oldest_susp = process;
         } else if (dr->jetsam_priority_set && dr->jetsam_priority <= 3 &&
+                   dr->suspended_at_ns > 0 && now_ns >= dr->suspended_at_ns + bg_grace_ns &&
                    (dr->jetsam_priority < lowest_bg_prio ||
                     (dr->jetsam_priority == lowest_bg_prio && dr->suspended_at_ns < oldest_bg_ns))) {
             lowest_bg_prio = dr->jetsam_priority;
@@ -677,9 +700,29 @@ int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32
             oldest_bg = process;
         }
     }
+    // Dynamic thresholds derived from the device's process budget and live core-daemon baseline.
+    // Reserve headroom for the 2 host wrapper processes plus transient xpcproxy/WebContent spawns
+    // so total Android child processes never reach the device's phantom process cap:
+    // - Suspended processes: evict above budget - 8 (floored at unmanaged_count + 1, capped at budget - 4).
+    // - Un-suspended idle bg (prio <= 3, >= 5s): evict above budget - 5 (floored at unmanaged_count + 2, capped at budget - 3).
+    uint32_t susp_cap = budget > 4u ? budget - 4u : budget;
+    uint32_t susp_thresh = budget > 8u ? budget - 8u : budget;
+    if (susp_thresh < unmanaged_count + 1u) susp_thresh = unmanaged_count + 1u;
+    if (susp_thresh > susp_cap) susp_thresh = susp_cap;
+
+    uint32_t bg_cap = budget > 3u ? budget - 3u : budget;
+    uint32_t bg_thresh = budget > 5u ? budget - 5u : budget;
+    if (bg_thresh < unmanaged_count + 2u) bg_thresh = unmanaged_count + 2u;
+    if (bg_thresh > bg_cap) bg_thresh = bg_cap;
+
     int32_t victim = 0;
-    KernelPidRecord *pick = oldest_susp ? oldest_susp : (live_count > max_live_procs + 4u ? oldest_bg : NULL);
-    if (live_count > max_live_procs && pick) {
+    KernelPidRecord *pick = NULL;
+    if (oldest_susp && live_count > susp_thresh) {
+        pick = oldest_susp;
+    } else if (oldest_bg && live_count > bg_thresh) {
+        pick = oldest_bg;
+    }
+    if (pick) {
         KernelDarwinRecord *dr = slot(records, pick);
         dr->pid_suspended = 0;
         dr->jetsam_priority_set = 0;

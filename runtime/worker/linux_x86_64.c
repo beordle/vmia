@@ -1526,8 +1526,14 @@ static void open_instance(WorkerProcess *self) {
     if (kernel_local_instance_init(&worker.instance, shared, worker.multi, &linux_process_table_host,
                                    kernel_wake_host(), &worker.process_host))
         fail("cannot open the process table");
-    if (worker.multi) kernel_darwin_instance_add(&worker.instance);
-    else kernel_darwin_instance_attach(&worker.instance);
+    if (worker.multi) {
+        kernel_darwin_instance_add(&worker.instance);
+        const char *jb = debug_option("darwin-jetsam-budget");
+        if (jb) {
+            int val = atoi(jb);
+            kernel_ptable_darwin_set_jetsam_budget(&worker.instance.processes, val > 0 ? (uint32_t)val : 0u);
+        }
+    } else kernel_darwin_instance_attach(&worker.instance);
     // Allow Darwin guests to register HOST_NOTIFY_CALENDAR_{CHANGE,SET} watches on Linux
     // instead of failing with KERN_NOT_SUPPORTED + immediate MACH_NOTIFY_SEND_ONCE spin-loops.
     if (kernel_darwin_shared(&worker.instance.instance))
@@ -4552,6 +4558,7 @@ const DebugOptionInfo linux_worker_debug_options[] = {
     {"darwin-gpu", "auto|vulkan|soft", "select Darwin guest GPU backend (vulkan probes host Vulkan/Lavapipe, soft uses core software)"},
     {"darwin-air", "auto|c|llvm", "select AIR->SPIR-V translator backend (auto prefers host libLLVM, c forces pure-C Route A, llvm forces Route B)"},
     {"darwin-gpu-trace", "0|1|2|3", "trace Vulkan render passes, pipelines, draw calls (3 enables shadow cache check)"},
+    {"darwin-jetsam-budget", "N", "dynamic live process budget for Android managed jetsam (0=unlimited, default 32 on Android)"},
     {"darwin-service-trace", NULL, "trace Darwin Mach/XPC service lookups and RPCs to stderr"},
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
     {"syscall-stats", "SECONDS",

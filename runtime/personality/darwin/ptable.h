@@ -126,6 +126,8 @@ typedef struct {
     _Atomic uint32_t used; // some record has a state: until then a new process has nothing to inherit
     uint64_t boot_salt[2]; // generated on the first Mach-O exec in the instance
     char mempath[KERNEL_DARWIN_MEMPATH_BYTES]; // the guest's Jetsam properties path
+    uint32_t jetsam_budget; // 0 = unlimited; >0 = dynamic live process budget (e.g. Android phantom cap)
+    uint8_t jetsam_budget_set;
     uint64_t last_coalition;
     KernelDarwinCoalition coalitions[KERNEL_DARWIN_COALITIONS];
     // Append-only during a boot. The count publishes immutable entries to path walkers.
@@ -173,8 +175,10 @@ int kernel_ptable_darwin_set_suspended(KernelProcessTable *table, int32_t observ
                                        int suspended, uint64_t now_ns);
 int kernel_ptable_darwin_set_jetsam_priority(KernelProcessTable *table, int32_t observer, int32_t target,
                                              int32_t priority, uint64_t now_ns);
+void kernel_ptable_darwin_set_jetsam_budget(KernelProcessTable *table, uint32_t budget);
 int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32_t observer,
-                                                uint32_t max_live_procs);
+                                                int32_t exclude_pid, uint32_t default_budget,
+                                                uint64_t now_ns);
 enum KernelDarwinPriorityScope { DARWIN_PRIORITY_PROCESS, DARWIN_PRIORITY_GROUP, DARWIN_PRIORITY_USER };
 int kernel_ptable_darwin_priority(KernelProcessTable *table, int32_t observer, const KernelCredentials *caller,
                                  enum KernelDarwinPriorityScope scope, uint32_t who, int set, int *nice);
