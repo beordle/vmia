@@ -47549,3 +47549,114 @@ fragment float4 fs_w143_derivs(W128VOut in [[stage_in]]) {
     float fw = fwidth(f) * 8.0f;
     return float4(saturate(dx), saturate(dy), saturate(fw), 1.0f);
 }
+
+
+// ==================== Wave 144 (P5 #22): Metal 3.1+ Texture Atomics (2D/2DArray/3D uint/sint + Fragment) ====================
+kernel void cs_w144_tex2d_add_sub(texture2d<uint, access::read_write> t [[texture(0)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    uint col = gid & 3u;
+    t.atomic_fetch_add(uint2(col, 0u), uint4(gid + 1u));
+    t.atomic_fetch_sub(uint2(col, 1u), uint4(gid + 1u));
+}
+
+kernel void cs_w144_read_2d_u32(texture2d<uint, access::read> t [[texture(0)]],
+                                device uint *out_u32 [[buffer(0)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    out_u32[gid.y * 4u + gid.x] = t.read(gid).x;
+}
+
+kernel void cs_w144_read_2d_s32(texture2d<int, access::read> t [[texture(0)]],
+                                device uint *out_u32 [[buffer(0)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    out_u32[gid.y * 4u + gid.x] = uint(t.read(gid).x);
+}
+
+kernel void cs_w144_tex2d_minmax_u(texture2d<uint, access::read_write> t [[texture(0)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    uint col = gid & 3u;
+    uint val = (gid * 17u + 3u) % 900u;
+    t.atomic_fetch_min(uint2(col, 0u), uint4(val));
+    t.atomic_fetch_max(uint2(col, 1u), uint4(val));
+}
+
+kernel void cs_w144_tex2d_minmax_s(texture2d<int, access::read_write> t [[texture(0)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    uint col = gid & 3u;
+    int val = int((gid * 19u + 7u) % 200u) - 100;
+    t.atomic_fetch_min(uint2(col, 0u), int4(val));
+    t.atomic_fetch_max(uint2(col, 1u), int4(val));
+}
+
+kernel void cs_w144_tex2d_bitwise(texture2d<uint, access::read_write> t [[texture(0)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    t.atomic_fetch_or(uint2(0u, 0u), uint4(1u << gid));
+    t.atomic_fetch_and(uint2(1u, 0u), uint4(~(1u << (gid * 2u))));
+    t.atomic_fetch_xor(uint2(2u, 0u), uint4((gid & 1u) ? 0x0F0F0F0Fu : 0x00FF00FFu));
+    if (gid == 0u) {
+        t.atomic_exchange(uint2(3u, 0u), uint4(0xCAFEBABEu));
+        t.atomic_fetch_or(uint2(0u, 1u), uint4(0x1357u));
+        t.atomic_fetch_and(uint2(1u, 1u), uint4(0x0F0Fu));
+        t.atomic_fetch_xor(uint2(2u, 1u), uint4(0xFFFFu));
+        t.atomic_exchange(uint2(3u, 1u), uint4(0x7777u));
+    }
+}
+
+kernel void cs_w144_tex2da_add(texture2d_array<uint, access::read_write> ta [[texture(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    uint x = gid.x & 3u;
+    uint y = (gid.x >> 2) & 1u;
+    uint slice = gid.y;
+    ta.atomic_fetch_add(uint2(x, y), slice, uint4((slice + 1u) * 10u + gid.x));
+}
+
+kernel void cs_w144_read_2da_u32(texture2d_array<uint, access::read> ta [[texture(0)]],
+                                 device uint *out_u32 [[buffer(0)]],
+                                 uint3 gid [[thread_position_in_grid]]) {
+    out_u32[gid.z * 8u + gid.y * 4u + gid.x] = ta.read(gid.xy, gid.z).x;
+}
+
+kernel void cs_w144_tex3d_add_max(texture3d<uint, access::read_write> t3 [[texture(0)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+    uint3 c = uint3(gid.x & 3u, (gid.x >> 2) & 3u, (gid.x >> 4) & 3u);
+    if (c.z < 2u) {
+        t3.atomic_fetch_add(c, uint4((gid.y + 1u) * (gid.x + 1u)));
+    } else {
+        t3.atomic_fetch_max(c, uint4((gid.y + 1u) * (gid.x + 5u)));
+    }
+}
+
+kernel void cs_w144_read_3d_u32(texture3d<uint, access::read> t3 [[texture(0)]],
+                                device uint *out_u32 [[buffer(0)]],
+                                uint3 gid [[thread_position_in_grid]]) {
+    out_u32[gid.z * 16u + gid.y * 4u + gid.x] = t3.read(gid).x;
+}
+
+fragment float4 fs_w144_overdraw_cnt(W128VOut in [[stage_in]],
+                                     texture2d<uint, access::read_write> cnt [[texture(0)]]) {
+    uint2 p = uint2(uint(in.pos.x), uint(in.pos.y));
+    cnt.atomic_fetch_add(p, uint4(1u));
+    return float4(1.0f);
+}
+
+fragment float4 fs_w144_heatmap_vis(W128VOut in [[stage_in]],
+                                    texture2d<uint, access::read> cnt [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.col.x * 64.0f), 63u), min(uint(in.col.y * 64.0f), 63u));
+    uint c = cnt.read(p).x;
+    if (c == 0u) return float4(0.05f, 0.05f, 0.10f, 1.0f);
+    if (c == 1u) return float4(0.15f, 0.60f, 0.90f, 1.0f);
+    if (c == 2u) return float4(0.20f, 0.90f, 0.30f, 1.0f);
+    return float4(0.95f, 0.25f, 0.15f, 1.0f);
+}
+
+kernel void cs_w144_tex2d_ret_old(texture2d<uint, access::read_write> t [[texture(0)]],
+                                  device uint *out_u32 [[buffer(0)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    if (gid == 0u) {
+        out_u32[0] = t.atomic_fetch_add(uint2(0u, 0u), uint4(25u)).x;   // old=100, new=125
+        out_u32[1] = t.atomic_fetch_sub(uint2(0u, 0u), uint4(10u)).x;   // old=125, new=115
+        out_u32[2] = t.atomic_fetch_or(uint2(0u, 0u), uint4(0x100u)).x; // old=115, new=371
+        out_u32[3] = t.atomic_fetch_xor(uint2(0u, 0u), uint4(0x55u)).x; // old=371, new=371^0x55=306
+        out_u32[4] = t.atomic_exchange(uint2(0u, 0u), uint4(999u)).x;   // old=306, new=999
+        out_u32[5] = t.read(uint2(0u, 0u)).x;                           // 999
+    }
+}
