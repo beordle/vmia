@@ -38,6 +38,30 @@ int rc_slot_written_by(const RcSlot *slot, const IrBlock *b, const IrOp *op) {
     return ir_call_writes(b, op, slot->offset, slot->bytes);
 }
 
+static int exact(const IrBlock *b, const IrOp *op, IrHelperTouch *t) {
+    return (op->op == IR_CALL || op->op == IR_CALL_IF) && ir_call_touch(b, op, t) && t->exact;
+}
+// The bytes of a vector slot a span covers, a bit each.
+static uint64_t bytes_of(const RcSlot *slot, uint64_t span) {
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; span && i < slot->bytes && i < 64; ++i)
+        bytes |= (uint64_t)(slot->offset + i - ir_state_span_offset(span) < ir_state_span_bytes(span)) << i;
+    return bytes;
+}
+
+uint64_t rc_slot_needed_by(const RcSlot *slot, const IrBlock *b, const IrOp *op) {
+    IrHelperTouch t;
+    if (!slot->v128 || !exact(b, op, &t)) return rc_slot_read_by(slot, b, op) ? ~UINT64_C(0) : 0;
+    uint64_t bytes = 0;
+    for (const uint64_t *span = t.needs; *span; ++span) bytes |= bytes_of(slot, *span);
+    return bytes;
+}
+
+uint64_t rc_slot_made_by(const RcSlot *slot, const IrBlock *b, const IrOp *op) {
+    IrHelperTouch t;
+    return slot->v128 && exact(b, op, &t) ? bytes_of(slot, t.makes) : 0;
+}
+
 static int is_identifier(const char *s) {
     if (!s || !*s || (*s >= '0' && *s <= '9')) return 0;
     for (; *s; ++s)

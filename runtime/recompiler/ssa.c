@@ -10,6 +10,7 @@ void rc_ssa_destroy(RcSsa *s) {
     free(s->reach);
     free(s->in);
     free(s->out);
+    free(s->before);
     free(s->live);
     memset(s, 0, sizeof *s);
 }
@@ -228,6 +229,8 @@ int rc_ssa_build(RcSsa *s, const RcFunc *f, const RcSlots *slots) {
     }
     if (s->failed) return rc_ssa_destroy(s), -1;
     simplify(s);
+    if (!(s->before = malloc((s->ndefs ? s->ndefs : 1) * sizeof *s->before))) return rc_ssa_destroy(s), -1;
+    rc_ssa_before(s, s->before);
     return 0;
 }
 
@@ -373,7 +376,8 @@ int rc_ssa_said_reads(const RcSsa *s, RcSaidRead *read, void *ctx) {
         for (uint32_t k = 0; k < b->nops; ++k) {
             const IrOp *op = &b->ops[k];
             for (uint32_t t = 0; t < n && rc_slots_said(op); ++t)
-                if (now[t] != RC_NO_VALUE && slots->slots[t].local && rc_slot_read_by(&slots->slots[t], b, op)) read(ctx, s->base[i] + k, t, now[t]);
+                if (now[t] != RC_NO_VALUE && slots->slots[t].local && rc_slot_read_by(&slots->slots[t], b, op))
+                    read(ctx, s->base[i] + k, t, now[t], rc_slot_needed_by(&slots->slots[t], b, op));
             const RcSlot *put = op->op == IR_PUT ? rc_slots_of(slots, op) : NULL;
             if (put) now[put - slots->slots] = s->base[i] + k;
             for (d = afters(s, d, i, k); d < s->ndefs && is_after(&s->defs[d], i, k); ++d) now[s->defs[d].slot] = nops + (RcValue)d;
@@ -386,21 +390,23 @@ int rc_ssa_said_reads(const RcSsa *s, RcSaidRead *read, void *ctx) {
 // Definitions to be looked at, each once.
 typedef struct Seen {
     const RcSsa *s;
+    const uint64_t *bits; // or NULL: by s->live
     uint8_t *seen;
     RcValue *work;
     size_t n;
 } Seen;
+static int counts(const Seen *q, RcValue v) { return q->bits ? q->bits[v] != 0 : q->s->live[v]; }
 static void see(Seen *q, RcValue w) {
     uint32_t nops = q->s->base[q->s->f->nblocks];
     if (w != RC_NO_VALUE && w >= nops && !q->seen[w - nops]) q->seen[w - nops] = 1, q->work[q->n++] = w;
 }
-static void see_said(void *ctx, RcValue op, uint32_t slot, RcValue writer) {
+static void see_said(void *ctx, RcValue op, uint32_t slot, RcValue writer, uint64_t needed) {
     Seen *q = ctx;
     (void)slot;
-    if (q->s->live[op]) see(q, writer);
+    if (q->bits ? needed != 0 : q->s->live[op]) see(q, writer); // a helper's call is there for what it does
 }
 
-int rc_ssa_reads_outside(const RcSsa *s, uint64_t *entry, uint64_t *after) {
+int rc_ssa_reads_outside(const RcSsa *s, const uint64_t *bits, uint64_t *entry, uint64_t *after) {
     const RcFunc *f = s->f;
     uint32_t nops = s->base[f->nblocks];
     size_t words = rc_ssa_words(s);
@@ -408,10 +414,10 @@ int rc_ssa_reads_outside(const RcSsa *s, uint64_t *entry, uint64_t *after) {
     if (after) memset(after, 0, (f->ncalls ? f->ncalls : 1) * words * sizeof *after);
     // The definitions a needed GET, or a helper's call, may read, through PHIs (a PHI's writers
     // are its slot's).
-    Seen q = {s, calloc(s->ndefs ? s->ndefs : 1, 1), malloc((s->ndefs ? s->ndefs : 1) * sizeof *q.work), 0};
+    Seen q = {s, bits, calloc(s->ndefs ? s->ndefs : 1, 1), malloc((s->ndefs ? s->ndefs : 1) * sizeof *q.work), 0};
     if (!q.seen || !q.work || rc_ssa_said_reads(s, see_said, &q)) return free(q.seen), free(q.work), -1;
     for (RcValue v = 0; v < nops; ++v)
-        if (s->live[v]) see(&q, s->reach[v]);
+        if (counts(&q, v)) see(&q, s->reach[v]);
     while (q.n) {
         const RcDef *d = &s->defs[q.work[--q.n] - nops];
         if (d->kind == RC_DEF_ENTRY) entry[d->slot / 64] |= UINT64_C(1) << (d->slot % 64);
@@ -423,6 +429,10 @@ int rc_ssa_reads_outside(const RcSsa *s, uint64_t *entry, uint64_t *after) {
                 else hi = mid;
             }
             if (lo < f->ncalls) after[lo * words + d->slot / 64] |= UINT64_C(1) << (d->slot % 64);
+        }
+        if (bits && d->kind == RC_DEF_AFTER && d->after == RC_AFTER_HELPER) { // it leaves a part as it was
+            uint64_t made = rc_slot_made_by(&s->slots->slots[d->slot], f->blocks[d->block], &f->blocks[d->block]->ops[d->op]);
+            if (made && bits[nops + (size_t)(d - s->defs)] & RC_VECTOR_BYTES & ~made) see(&q, s->before[d - s->defs]);
         }
         for (uint32_t a = 0; d->kind == RC_DEF_PHI && a < d->nargs; ++a) see(&q, s->phi_args[d->args + a]);
     }

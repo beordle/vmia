@@ -126,7 +126,7 @@ int rc_values_build(RcValues *v, const RcProgram *p, int flags_at_fault) {
             RcFuncValues *f = &v->funcs[i];
             const RcFunc *fn = p->funcs[i];
             RcSees sees = {v->flags_at_fault, f->return_shows, f->call_shows};
-            if (rc_ssa_live(&f->ssa, &sees) || rc_ssa_reads_outside(&f->ssa, f->entry_reads, f->after_reads))
+            if (rc_ssa_live(&f->ssa, &sees) || rc_ssa_reads_outside(&f->ssa, NULL, f->entry_reads, f->after_reads))
                 return rc_values_destroy(v), -1;
             flags_from_outside(f, fn);
             any_entry |= f->entry_flags;

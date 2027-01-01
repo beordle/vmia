@@ -187,6 +187,15 @@ typedef struct IrHelper {
 enum { IR_HELPER_TOUCH_SPANS = 7 };
 typedef struct IrHelperTouch {
     uint64_t reads[IR_HELPER_TOUCH_SPANS + 1], writes[IR_HELPER_TOUCH_SPANS + 1];
+    // More, where the call says so (`exact`; ir_call_touch clears it first): what it reads and writes
+    // for its work, apart from what it reads only to leave it as it was (the upper half of ADDSD's
+    // destination). Its value and the bytes of `makes` (a span, or 0: none) depend on `needs` alone;
+    // the other bytes of the register it writes it leaves as they were. For who follows values
+    // (recompiler/); whoever keeps registers elsewhere than in the state goes by `reads` and
+    // `writes`, which hold all of it: a byte left as it was must be in the state to be left there.
+    // Exception flags (MXCSR's sticky bits) are in none of these but `writes`.
+    uint8_t exact;
+    uint64_t needs[IR_HELPER_TOUCH_SPANS + 1], makes;
 } IrHelperTouch;
 
 static inline int ir_helper_spans_touch(const uint64_t *spans, uint32_t offset, uint32_t bytes) {
@@ -504,6 +513,7 @@ static inline int ir_is_const_pc(const IrOp *op) { return op->op == IR_CONST && 
 // where only the helper's lists say (ir_helper_reads, ir_helper_writes).
 static inline int ir_call_touch(const IrBlock *b, const IrOp *op, IrHelperTouch *t) {
     const IrHelper *h = (const IrHelper *)(uintptr_t)op->imm;
+    t->exact = 0;
     if (!h || !h->touch) return 0;
     // CALL_IF's first operand is its condition: the helper's arguments are the other two.
     IrValue from[3] = {op->op == IR_CALL_IF ? op->b : op->a, op->op == IR_CALL_IF ? op->c : op->b, op->op == IR_CALL_IF ? IR_NONE : op->c};

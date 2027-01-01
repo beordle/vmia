@@ -394,6 +394,16 @@ u64 ones_after(u64 v);
 __asm__(".text\n.globl ones_after\nones_after:\n call leaves_vector\n pcmpeqd %xmm7, %xmm7\n movq %xmm7, %rdx\n shr $40, %rdx\n add %rdx, %rax\n ret\n"
         ".globl leaves_vector\nleaves_vector:\n movq %rdi, %xmm7\n paddq %xmm7, %xmm7\n movq %xmm7, %rax\n ret\n");
 
+// A byte written in a register a call left something in: the rest of the register is "read" to be left
+// as it was, and nobody ever looks at it. And the same of the low half of a vector register, which
+// CVTSI2SD writes. What the functions called left there is none of their results.
+u64 byte_after(u64 v);
+__asm__(".text\n.globl byte_after\nbyte_after:\n call leaves_count\n test $1, %al\n setne %cl\n or $2, %cl\n movzbl %cl, %edx\n add %rdx, %rax\n ret\n"
+        ".globl leaves_count\nleaves_count:\n lea 3(%rdi), %rcx\n lea (%rcx,%rcx), %rax\n ret\n");
+u64 half_after(u64 v);
+__asm__(".text\n.globl half_after\nhalf_after:\n call leaves_half\n cvtsi2sd %rax, %xmm6\n addsd %xmm6, %xmm6\n cvttsd2si %xmm6, %rax\n ret\n"
+        ".globl leaves_half\nleaves_half:\n movq %rdi, %xmm6\n paddq %xmm6, %xmm6\n movq %xmm6, %rax\n ret\n");
+
 // A table of the program's, and what counts from where it is: from 0, which is no address.
 static const u8 folded[16] = "0123456789abcdef";
 NI u32 same_letters(const u8 *p, u32 n) {
@@ -432,6 +442,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         s += has_filled(s, k) + (u32)both_at_once(s >> 9);
         s += same_letters(k & 1 ? folded : (const u8 *)"01234x", 6) + (u32)both_results(s & 0xffff);
         s += (u32)ones_after(s >> 3);
+        s += (u32)byte_after(s >> 5) + (u32)half_after(s >> 9 & 0xffff);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);

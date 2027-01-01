@@ -1138,6 +1138,34 @@ static unsigned uses(X86SseOp op) {
     }
 }
 
+// Of an operation on the low bytes of its registers: how many of the source it needs and of the
+// destination, and how many low bytes of the destination it makes (the rest stays as it was).
+// 0 where that is not said.
+static int low_part(X86SseOp op, int w, unsigned *from, unsigned *into, unsigned *makes) {
+    switch (op) {
+    case X86_SSE_ADDSS: case X86_SSE_SUBSS: case X86_SSE_MULSS: case X86_SSE_DIVSS: case X86_SSE_MINSS: case X86_SSE_MAXSS:
+    case X86_SSE_CMPSS:
+        return *from = *into = *makes = 4, 1;
+    case X86_SSE_ADDSD: case X86_SSE_SUBSD: case X86_SSE_MULSD: case X86_SSE_DIVSD: case X86_SSE_MINSD: case X86_SSE_MAXSD:
+    case X86_SSE_CMPSD:
+        return *from = *into = *makes = 8, 1;
+    case X86_SSE_SQRTSS: case X86_SSE_RCPSS: case X86_SSE_RSQRTSS: case X86_SSE_ROUNDSS: case X86_SSE_MOVSS_REG:
+        return *from = *makes = 4, *into = 0, 1;
+    case X86_SSE_SQRTSD: case X86_SSE_ROUNDSD: case X86_SSE_MOVSD_REG: return *from = *makes = 8, *into = 0, 1;
+    case X86_SSE_CVTSS2SD: return *from = 4, *makes = 8, *into = 0, 1;
+    case X86_SSE_CVTSD2SS: return *from = 8, *makes = 4, *into = 0, 1;
+    case X86_SSE_CVTSI2SS: return *from = w ? 8 : 4, *makes = 4, *into = 0, 1;
+    case X86_SSE_CVTSI2SD: return *from = w ? 8 : 4, *makes = 8, *into = 0, 1;
+    case X86_SSE_MOVSS_LOAD: case X86_SSE_MOVD_ZX: return *from = 4, *makes = 16, *into = 0, 1;
+    case X86_SSE_MOVSD_LOAD: case X86_SSE_MOVQ_ZX: return *from = 8, *makes = 16, *into = 0, 1;
+    case X86_SSE_UCOMISS: case X86_SSE_COMISS: return *from = *into = 4, *makes = 0, 1;
+    case X86_SSE_UCOMISD: case X86_SSE_COMISD: return *from = *into = 8, *makes = 0, 1;
+    case X86_SSE_CVTSS2SI: case X86_SSE_CVTTSS2SI: case X86_SSE_MOVD_OUT: return *from = 4, *into = *makes = 0, 1;
+    case X86_SSE_CVTSD2SI: case X86_SSE_CVTTSD2SI: case X86_SSE_MOVQ_OUT: return *from = 8, *into = *makes = 0, 1;
+    default: return 0;
+    }
+}
+
 static int touch(uint64_t desc, uint64_t src_offset, uint64_t imm, IrHelperTouch *t) {
     (void)imm;
     unsigned op = (unsigned)desc & 0xffff, nr = 0, nw = 0;
@@ -1163,6 +1191,16 @@ static int touch(uint64_t desc, uint64_t src_offset, uint64_t imm, IrHelperTouch
     }
     if (u & WRITES_XMM0) t->writes[nw++] = IR_STATE_SPAN(xmm0, 16);
     t->reads[nr] = t->writes[nw] = 0;
+    unsigned from, into, makes;
+    t->exact = !mmx && low_part((X86SseOp)op, (desc & X86_SSE_W) != 0, &from, &into, &makes);
+    if (t->exact) {
+        unsigned n = 0;
+        t->needs[n++] = IR_STATE_SPAN(src_offset, from);
+        t->needs[n++] = IR_STATE_SPAN(mxcsr, 4);
+        if (into) t->needs[n++] = IR_STATE_SPAN(d, into);
+        t->needs[n] = 0;
+        t->makes = makes ? IR_STATE_SPAN(d, makes) : 0;
+    }
     return 1;
 }
 const IrHelper x86_sse_helper = {"sse", helper, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, X86_HELPER_SSE, 3, x86_helper_sse_reads, x86_helper_fp,

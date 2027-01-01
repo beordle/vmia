@@ -42,6 +42,12 @@ const RcSlot *rc_slots_of(const RcSlots *s, const IrOp *op);
 // What it may write it may also leave, or write in part: who needs the slot after it needs it before.
 int rc_slot_read_by(const RcSlot *slot, const IrBlock *b, const IrOp *op);
 int rc_slot_written_by(const RcSlot *slot, const IrBlock *b, const IrOp *op);
+// Which of the slot it needs for what it does, as bits.h counts them (a vector register's bytes, any
+// other slot's bits), and which of what it leaves there it makes itself: the rest it leaves as it
+// was. By the call's word (IrHelperTouch.exact); else all of what it may read, and none made.
+#define RC_VECTOR_BYTES UINT64_C(0xffff)
+uint64_t rc_slot_needed_by(const RcSlot *slot, const IrBlock *b, const IrOp *op);
+uint64_t rc_slot_made_by(const RcSlot *slot, const IrBlock *b, const IrOp *op);
 // Whether the operation reads the state on its own and says which of it: rc_slot_read_by() is then
 // what it reads, not only what it may.
 int rc_slots_said(const IrOp *op);

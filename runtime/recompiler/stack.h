@@ -56,6 +56,9 @@ typedef struct RcFuncStack {
     // functions keep for their callers (a guess: RcStack.guess_keeps). What an indirect callee
     // takes is not known, and is not counted; a read after a call on one path of several counts.
     uint64_t *takes, *gives;
+    // Of the vector registers in `takes` and `gives`, those of which more than the low 8 bytes are
+    // used: a double is handed in the low half, and the rest of the register is nobody's.
+    uint64_t *takes_high, *gives_high;
     // What the function hands on, as it was entered with it, to somebody unknown (itself, or through
     // a callee that does): not known to be an argument, so not in `takes`, but whoever is handed an
     // address in it may use it.
@@ -121,6 +124,7 @@ static inline int rc_stack_bit(const uint64_t *bits, uint32_t offset) { return (
 // do not keep for their callers.
 typedef struct RcLeave {
     const uint64_t *wants; // bits by state offset / 8, or NULL: unknown
+    const uint64_t *high;  // with `wants`: the vector registers of which more than the low half is wanted
     uint32_t callee;       // RC_NO_FUNC: none, or not known
     uint8_t unknown, callers, call;
     uint8_t syscall; // a system call: `arguments` of them are read

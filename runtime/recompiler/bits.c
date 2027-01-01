@@ -23,6 +23,18 @@ static uint64_t below(uint64_t d) {
     return d;
 }
 
+// The bits of an integer that lies at the bottom of a vector of which `bytes` are wanted, and back.
+static uint64_t of_bytes(uint64_t bytes) {
+    uint64_t bits = 0;
+    for (int i = 0; i < 8; ++i) bits |= (bytes >> i & 1) * UINT64_C(0xff) << 8 * i;
+    return bits;
+}
+static uint64_t to_bytes(uint64_t bits) {
+    uint64_t bytes = 0;
+    for (int i = 0; i < 8; ++i) bytes |= (uint64_t)((bits >> 8 * i & 0xff) != 0) << i;
+    return bytes;
+}
+
 uint64_t rc_bits_wants(const RcSlots *slots, const IrBlock *b, const IrOp *op, int n, uint64_t wanted) {
     if (rc_fixed(op)) return 0;
     if (has_effect(slots, op)) {
@@ -30,7 +42,12 @@ uint64_t rc_bits_wants(const RcSlots *slots, const IrBlock *b, const IrOp *op, i
         return ALL;
     }
     if (op->op == IR_PUT) return wanted; // of a register: whoever reads it
+    if (op->ty == IR_V128) {
+        if (op->op == IR_AND || op->op == IR_OR || op->op == IR_XOR || op->op == IR_ANDN || op->op == IR_NOT) return wanted;
+        if (op->op == IR_ZEXT && is_int((IrType)op->sty)) return of_bytes(wanted) & ir_mask((IrType)op->sty);
+    }
     if (!is_int((IrType)op->ty)) return wanted ? ALL : 0;
+    if (op->op == IR_TRUNC && op->sty == IR_V128) return to_bytes(wanted & ir_mask((IrType)op->ty));
     uint64_t d = wanted & ir_mask((IrType)op->ty);
     IrValue other = n == 0 ? op->b : n == 1 ? op->a : IR_NONE;
     const IrOp *k = other != IR_NONE && ir_is_plain_const(&b->ops[other]) ? &b->ops[other] : NULL;
@@ -57,6 +74,10 @@ void rc_bits_run(const RcSsa *s, uint64_t *bits) {
                 RcValue w = s->phi_args[def->args + a];
                 if (w != RC_NO_VALUE && (bits[w] | want) != bits[w]) bits[w] |= want, changed = 1;
             }
+            // What a helper's call leaves of a register as it was, it is wanted of what it was.
+            RcValue was = def->kind == RC_DEF_AFTER && def->after == RC_AFTER_HELPER ? s->before[d] : RC_NO_VALUE;
+            uint64_t made = was != RC_NO_VALUE && want ? rc_slot_made_by(&s->slots->slots[def->slot], f->blocks[def->block], &f->blocks[def->block]->ops[def->op]) : 0;
+            if (made && (bits[was] | (want & RC_VECTOR_BYTES & ~made)) != bits[was]) bits[was] |= want & RC_VECTOR_BYTES & ~made, changed = 1;
         }
         for (size_t i = f->nblocks; i-- > 0;) {
             const IrBlock *b = f->blocks[i];

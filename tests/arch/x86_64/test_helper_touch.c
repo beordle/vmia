@@ -50,7 +50,7 @@ int main(void) {
     CHECK_EQ(wrong, 0u);
     CHECK(calls > 10000);
     // The packed form answers as the plain one does.
-    IrHelperTouch plain, packed;
+    IrHelperTouch plain = {0}, packed = {0};
     uint64_t desc = X86_SSE_ADDSD | 3u << X86_SSE_DST_SHIFT;
     CHECK(x86_sse_helper.touch(desc, X86_SLOT_XMM(5), 0, &plain) == 1);
     CHECK(x86_sse_exact_helper.touch(desc | UINT64_C(7) << 32, X86_SLOT_XMM(5), 0, &packed) == 1);
@@ -61,5 +61,12 @@ int main(void) {
     CHECK(ir_helper_spans_touch(plain.reads, X86_SLOT_XMM(3), 16) && ir_helper_spans_touch(plain.reads, X86_SLOT_XMM(5), 16));
     CHECK(!ir_helper_spans_touch(plain.reads, X86_SLOT_XMM(0), 16) && !ir_helper_spans_touch(plain.writes, X86_SLOT_XMM(5), 16));
     CHECK(ir_helper_spans_touch(plain.writes, X86_SLOT_XMM(3), 16));
+    // ADDSD needs and makes the low halves; CVTSI2SD needs nothing of its destination, and leaves its
+    // upper half. A packed operation says no more than its reads and writes.
+    CHECK(plain.exact && packed.exact && plain.makes == IR_STATE_SPAN(X86_SLOT_XMM(3), 8) && packed.makes == plain.makes);
+    CHECK(ir_helper_spans_touch(plain.needs, X86_SLOT_XMM(3), 8) && !ir_helper_spans_touch(plain.needs, X86_SLOT_XMM(3) + 8, 8));
+    CHECK(x86_sse_helper.touch(X86_SSE_CVTSI2SD | 3u << X86_SSE_DST_SHIFT, X86_SLOT_XTMP, 0, &plain) == 1 && plain.exact);
+    CHECK(!ir_helper_spans_touch(plain.needs, X86_SLOT_XMM(3), 16) && ir_helper_spans_touch(plain.reads, X86_SLOT_XMM(3), 16));
+    CHECK(x86_sse_helper.touch(X86_SSE_ADDPD | 3u << X86_SSE_DST_SHIFT, X86_SLOT_XMM(5), 0, &plain) == 1 && !plain.exact);
     return check_result();
 }

@@ -73,6 +73,7 @@ typedef struct RcSsa {
     size_t nphi_args, phi_args_cap;
     RcValue *reach;    // of each operation: a GET of a local slot's writer, else RC_NO_VALUE
     RcValue *in, *out; // [block * slots->n + slot]: the slot's writer where the block starts and ends
+    RcValue *before;   // of each definition: rc_ssa_before
     uint8_t *live;     // of each value, after rc_ssa_live: it is needed
     int failed;
 } RcSsa;
@@ -87,9 +88,10 @@ void rc_ssa_destroy(RcSsa *s);
 int rc_ssa_live(RcSsa *s, const RcSees *sees);
 
 // Every read of a slot by an operation that reads the state on its own and says which of it
-// (rc_slots_said: a call of a helper): the operation, the slot, and the value it reads there, its
-// writer. What a GET reads is `reach`. 0, or -1 without memory.
-typedef void RcSaidRead(void *ctx, RcValue op, uint32_t slot, RcValue writer);
+// (rc_slots_said: a call of a helper): the operation, the slot, the value it reads there, its
+// writer, and which of it it needs (rc_slot_needed_by: none, when it only leaves it as it was). What
+// a GET reads is `reach`. 0, or -1 without memory.
+typedef void RcSaidRead(void *ctx, RcValue op, uint32_t slot, RcValue writer, uint64_t needed);
 int rc_ssa_said_reads(const RcSsa *s, RcSaidRead *read, void *ctx);
 
 // After rc_ssa_live: the slots that come into the function from outside and are read there, as
@@ -98,7 +100,10 @@ int rc_ssa_said_reads(const RcSsa *s, RcSaidRead *read, void *ctx);
 // was entered with them (through PHIs); `after` (one such set for each of the function's calls, or
 // NULL), those it reads as that call left them. A slot a leave only shows is not read here. 0, or
 // -1 without memory.
-int rc_ssa_reads_outside(const RcSsa *s, uint64_t *entry, uint64_t *after);
+// With `bits` (bits.h) a read counts when some bit of it is wanted, not when it is needed; what a
+// helper's call leaves of a register as it was is read when those who read the register after it
+// want it.
+int rc_ssa_reads_outside(const RcSsa *s, const uint64_t *bits, uint64_t *entry, uint64_t *after);
 static inline size_t rc_ssa_words(const RcSsa *s) { return (s->slots->n + 63) / 64 + !s->slots->n; }
 
 // before[k], of each definition k made after an operation (RC_DEF_AFTER): the slot's writer just

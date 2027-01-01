@@ -8,6 +8,9 @@
 // byte nobody ever wanted those 56. Without this every such instruction makes the register look
 // like one the function was handed.
 //
+// Of a vector it is the bytes that are counted, bit n for byte n (all ones: all of it): a double lies
+// in the low 8 of a register's 16, and an instruction that makes one there leaves the others.
+//
 // The caller says who wants what at the function's edges (what a callee takes, what the function
 // gives): it sets those values' bits before the call. Here the operations with an effect are added
 // (an address, a stored value's bytes, a condition), and the wants are carried back through the
