@@ -597,6 +597,9 @@ void kernel_ptable_wait_member_word(KernelProcessTable *table, _Atomic uint32_t 
 // Whether the calling thread holds no word the broker's process may wait for (only members' words,
 // or none): the condition of a request to a broker that another host process runs.
 int kernel_ptable_may_ask_broker(void);
+// Whether the calling thread holds a member's word. Others of its process may wait for that word with the process's own
+// locks held (core/event/kernel_lock.h), so until it lets go of it, it takes none of those.
+int kernel_ptable_holds_member_word(void);
 // Drains every other thread in this host process out of any shared instance lock word before
 // terminating the host process (_exit / fatal signal), and blocks new outermost acquisitions. A
 // change to the table is one critical section with the wake-ups it sends after its lock goes

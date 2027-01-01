@@ -225,6 +225,8 @@ void kernel_ptable_unlock_member_word(_Atomic uint32_t *word) {
 
 int kernel_ptable_may_ask_broker(void) { return thread_locks_held == thread_member_locks_held; }
 
+int kernel_ptable_holds_member_word(void) { return thread_member_locks_held != 0; }
+
 void kernel_ptable_exit_begin(KernelProcessTable *table) {
     atomic_store_explicit(&local_exiting, 1, memory_order_seq_cst);
     for (unsigned spins = 0; spins < 1000000u; ++spins) {
