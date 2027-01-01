@@ -1078,6 +1078,8 @@ typedef struct {
     int has_occ_precise;
     int has_vtx_divisor;
     int has_alpha_to_one;
+    int has_fill_mode_non_solid;
+    int has_independent_blend;
     PFN_vkCmdCopyImageToBuffer cmd_copy_img_to_buf;
     PFN_vkCmdCopyBufferToImage cmd_copy_buf_to_img;
     PFN_vkCmdCopyImage cmd_copy_img;
@@ -1843,6 +1845,9 @@ static void *vk_context_create(void) {
     enabled_features[32] = avail_features[32] ? 1u : 0u; /* VkPhysicalDeviceFeatures.shaderStorageImageWriteWithoutFormat */
     enabled_features[37] = avail_features[37] ? 1u : 0u; /* shaderClipDistance */
     int has_depth_clamp = enabled_features[11] ? 1 : 0;
+    int has_fill_mode_non_solid = enabled_features[13] ? 1 : 0;
+    int has_alpha_to_one = enabled_features[17] ? 1 : 0;
+    int has_independent_blend = enabled_features[3] ? 1 : 0;
     int has_anisotropy = enabled_features[19] ? 1 : 0;
     int has_tex_etc2 = enabled_features[20] ? 1 : 0;
     int has_tex_astc_ldr = enabled_features[21] ? 1 : 0;
@@ -1929,6 +1934,9 @@ static void *vk_context_create(void) {
 #endif
     if (dev_rc != VK_SUCCESS || !dev) {
         has_depth_clamp = 0;
+        has_fill_mode_non_solid = 0;
+        has_alpha_to_one = 0;
+        has_independent_blend = 0;
         has_anisotropy = 0;
         has_tex_etc2 = 0;
         has_tex_astc_ldr = 0;
@@ -2042,7 +2050,9 @@ static void *vk_context_create(void) {
     c->is_swiftshader = dev_is_sws;
     c->has_occ_precise = has_occ_precise;
     c->has_vtx_divisor = has_vtx_divisor;
-    c->has_alpha_to_one = enabled_features[17] ? 1 : 0;
+    c->has_alpha_to_one = has_alpha_to_one;
+    c->has_fill_mode_non_solid = has_fill_mode_non_solid;
+    c->has_independent_blend = has_independent_blend;
     if (c->create_query_pool) {
         VkQueryPoolCreateInfo qpci = {
             .sType = 11u, // VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
@@ -5120,6 +5130,9 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                     .alphaBlendOp = 0, .colorWriteMask = 0xFu,
                 };
             }
+            if (!c->has_independent_blend && natt > 1u) {
+                for (uint32_t ci = 1u; ci < natt; ++ci) cbas[ci] = cbas[0];
+            }
             uint32_t pso_has_stencil = (d->stencil_format != 0u || d->depth_format == 255u || d->depth_format == 260u) ? 1u : 0u;
             uint32_t pso_depth_fmt = pso_has_stencil ? 130u : (d->depth_format == 250u ? 124u : (d->depth_format != 0u ? 126u : 0u));
             uint32_t pso_has_depth = pso_depth_fmt ? 1u : 0u;
@@ -5286,7 +5299,7 @@ static VkPipeline vk_pso_for_state(VkGpuCtx *c, VkGpuPipeline *pso, uint32_t pri
     uint32_t topo = (prim_type < 5u) ? prim_type : 3u;
     uint32_t cull = (cur_cull < 3u) ? cur_cull : 0u;
     uint32_t front = cur_front ? 1u : 0u;
-    uint32_t fill = cur_fill ? 1u : 0u;
+    uint32_t fill = (cur_fill && c && c->has_fill_mode_non_solid) ? 1u : 0u;
     uint32_t dclamp = (cur_depth_clamp && c && c->has_depth_clamp) ? 1u : 0u;
     uint32_t res_bit = has_resolve ? 1u : 0u;
     if ((!cur_ds || !pso->has_depth) && cull == 0u && front == 1u && fill == 0u && !dclamp && !res_bit) {
