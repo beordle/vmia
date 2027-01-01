@@ -105,7 +105,18 @@ int rc_stack_seen_takes(const RcStack *s, size_t fi, size_t block, uint32_t offs
         for (; e < end; ++e)
             if (bit(s->funcs[s->v->p->calls[e].callee].takes, offset)) return 1;
     }
+    for (uint32_t e = s->v->p->jumps_of[fi]; rc_stack_tail_by_address(s, fi, block) && e < s->v->p->jumps_of[fi + 1]; ++e)
+        if (s->v->p->jumps[e].block == block && bit(s->funcs[s->v->p->jumps[e].callee].takes, offset)) return 1;
     return 0;
+}
+
+int rc_stack_tail_by_address(const RcStack *s, size_t fi, size_t block) {
+    const RcFunc *f = s->v->p->funcs[fi];
+    const IrTerm *t = &f->blocks[block]->term;
+    if (t->kind != IR_TERM_JUMP_IND || t->hint != IR_HINT_NONE || !rc_sp_frame(s, s->funcs[fi].end[block]) || s->funcs[fi].end[block].plus) return 0;
+    for (uint32_t e = f->out[block]; e < f->out[block + 1]; ++e)
+        if (f->edges[e].from == block) return 0; // a switch: its cases are the function's own
+    return 1;
 }
 
 // Whether what the callee does is a guess: it is unknown, or its own result is.
@@ -854,6 +865,13 @@ static int uses(RcStack *s, size_t fi) {
                 changed |= hands_on_vectors(s, fi, i, s->funcs[p->calls[e].callee].takes, s->funcs[p->calls[e].callee].takes_high) |
                            hands_on(s, fi, i, s->funcs[p->calls[e].callee].takes, st->takes) |
                            hands_on(s, fi, i, s->funcs[p->calls[e].callee].takes_high, st->takes_high);
+        }
+        // The same of a jump by address in place of a return.
+        for (uint32_t e = p->jumps_of[fi]; rc_stack_tail_by_address(s, fi, i) && e < p->jumps_of[fi + 1]; ++e) {
+            const RcFuncStack *to = &s->funcs[p->jumps[e].callee];
+            if (p->jumps[e].block != i) continue;
+            changed |= hands_on_vectors(s, fi, i, to->takes, to->takes_high) | hands_on(s, fi, i, to->takes, st->takes) |
+                       hands_on(s, fi, i, to->takes_high, st->takes_high);
         }
         // What it hands on, as entered, to somebody unknown, itself or through a callee.
         if (leave.unknown) changed |= hands_on(s, fi, i, s->every, st->through);

@@ -131,7 +131,7 @@ for level in "$@"; do
     if [ "$level" -ge 7 ]; then
         # The reading form of the same analyses (recompiler/reading.h): every function, C a compiler
         # takes, and what it still holds that nobody would have written. It is not run.
-        grep -q '^rc_guest: reading form: 92 of 92 functions, 89 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
+        grep -q '^rc_guest: reading form: 95 of 95 functions, 92 of them without a stack pointer$' "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
         # A conversion between an address and a number, or between two structures' addresses, that is the
         # whole of what is assigned, handed or returned is not written: those two warnings are off.
         "$cc" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-unused -Wno-type-limits -Wno-maybe-uninitialized -Wno-uninitialized \
@@ -167,7 +167,7 @@ for level in "$@"; do
             fi
             "$out/rc_guest" read "$dir" 20 "$out/guest" >"$dir/read.out" 2>"$out/read.log"
             cmp "$out/native.out" "$dir/read.out"
-            grep -q ' reading form run: 77 of 92 functions compared (42 of them with calls or what the model does not say runs by itself; it says so of 66); [1-9][0-9]* calls compared, 0 differ; .*; 0 against what the model says; [1-9][0-9]* system calls given what the interpreter.s gave$' \
+            grep -q ' reading form run: 80 of 95 functions compared (44 of them with calls or what the model does not say runs by itself; it says so of 67); [1-9][0-9]* calls compared, 0 differ; .*; 0 against what the model says; [1-9][0-9]* system calls given what the interpreter.s gave$' \
                 "$out/read.log" || { cat "$out/read.log"; exit 1; }
             # A call by address is a call of the function at that address, its arguments by position
             # (section 0.56): the one in the guest is run so, and no call is left for want of it.
@@ -287,6 +287,11 @@ for level in "$@"; do
                 { echo "recompiler: an index of a table of the program's is not written as one" >&2; exit 1; }
             grep -q ' const uint64_t its = f_[0-9a-f]*(.*); rc_give(rdx, .*); return its;$' "$dir/reading.c" ||
                 { echo "recompiler: a jump in place of a return loses its result" >&2; exit 1; }
+            # A jump by address in place of a return is a call, its result the function's (section 0.76).
+            pointer=$(nm "$out/guest" | sed -n 's/^0*\([0-9a-f]*\) . jumps_by_address$/\1/p')
+            sed -n "/ f_$pointer(.*{\$/,/^}/p" "$dir/reading.c" | grep -q '^ *return rc_call(r_[a-z0-9_]*, p_rdi, p_rsi);$' &&
+                grep -q "^function $pointer: [1-9][0-9]* calls compared, 0 differ$" "$dir/reading_run.txt" ||
+                { echo "recompiler: a jump by address in place of a return is not written as a call, or was not compared" >&2; exit 1; }
             # x compared equal with x is ones whatever x was (section 0.68): the function called before
             # does not give the register, and nothing is read of what it left there.
             ones=$(nm "$out/guest" | sed -n 's/^0*\([0-9a-f]*\) . ones_after$/\1/p')
@@ -548,7 +553,7 @@ for level in "$@"; do
         { echo "recompiler: level $level: no function takes the tree's node in rdi"; exit 1; }
     grep -A4 '^record [0-9]*: 4 fields, accessed in 0 functions; s[0-9]*$' "$dir/records.txt" | grep -c "a callee's" | grep -q '^[1-9]' ||
         { echo "recompiler: level $level: no caller's value has the node's fields from its callee"; exit 1; }
-    grep -q ' stack: 89 of 92 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
+    grep -q ' stack: 92 of 95 functions return with the stack pointer moved by a known distance .* [1-9][0-9]* moves of the run checked, 0 differ$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     grep -q ' stack: an unknown callee is taken to keep rbx rbp ' "$out/emit.$level.log" ||
         { echo "recompiler: level $level: the registers an unknown callee keeps were not found" >&2; exit 1; }
@@ -591,7 +596,7 @@ for level in "$@"; do
     grep -q '^function [0-9a-f]*: .*; takes rsi; gives rax; .*; [1-9][0-9]* calls asked: seen to use rsi, on that alone rsi$' "$dir/stack.txt" ||
         { echo "recompiler: level $level: the run did not say that handed_in takes its second argument" >&2; exit 1; }
     # (The others are several()'s and fills()'s arguments after their named one: the code leaves them a "may use".)
-    grep -q " signatures: [1-9][0-9]* of 92 functions were asked what they depend on .* 14 more are taken on the run's word alone; " \
+    grep -q " signatures: [1-9][0-9]* of 95 functions were asked what they depend on .* 14 more are taken on the run's word alone; " \
         "$out/emit.$level.log" || { grep ' signatures: ' "$out/emit.$level.log" >&2; exit 1; }
     # The frames (recompiler/frame.h): cells nobody else can see are found, saved registers among
     # them, and no call of the run changed one.
@@ -599,7 +604,7 @@ for level in "$@"; do
     # one object, and a callee reaches only an object whose address left (or what it was passed).
     grep -q ' objects: [1-9][0-9]* accesses of known frames in the run ([1-9][0-9]* by callees) against [1-9][0-9]* objects: 0 reach across the end of their object, 0 by a callee where no address led, 0 at no known place; callees reached [1-9][0-9]* of the [1-9][0-9]* objects' \
         "$out/emit.$level.log" || { grep ' objects: ' "$out/emit.$level.log" >&2; echo "recompiler: level $level: the run does not agree with the frames' objects" >&2; exit 1; }
-    grep -q ' frame: 89 of 92 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
+    grep -q ' frame: 92 of 95 functions have their frame known whole, .* [1-9][0-9]* of [0-9]* saved registers are private, [1-9][0-9]* of them and [0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables; over the calls of the run [1-9][0-9]* private cells were held, 0 changed$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     # lost() reads its frame pointer after a callee that is not known to keep it: its frame is not known whole.
     grep -q '^function [0-9a-f]*: frame not known whole; a register that held an address of it is read after something not known to keep it$' "$dir/frame.txt" ||
@@ -611,9 +616,10 @@ for level in "$@"; do
     [ "$(grep -c '; takes rsi rdi; gives rax; ' "$dir/stack.txt")" -ge 2 ] ||
         { echo "recompiler: level $level: stack.txt lacks the arguments and result of hash() or insert()" >&2; cat "$dir/stack.txt" >&2; exit 1; }
     # The program's values (recompiler/values.h): writes nothing needs are found, most of them
-    # once a call and a return show the flags only where the other side reads them. (One return does:
-    # by_guess's, after which in_data calls an address no run saw it call.)
-    grep -q ' values: [1-9][0-9]* writes of registers and flags, [1-9][0-9]* not needed ([1-9][0-9]* when every leave shows the flags), .* [1-9][0-9]* of [0-9]* calls and the returns of 1 functions show the flags$' \
+    # once a call and a return show the flags only where the other side reads them. (Two returns do:
+    # by_guess's, after which in_data calls an address no run saw it call, and through_jumps's,
+    # after which _start calls what ends with a jump by address: whom that reaches nobody knows.)
+    grep -q ' values: [1-9][0-9]* writes of registers and flags, [1-9][0-9]* not needed ([1-9][0-9]* when every leave shows the flags), .* [1-9][0-9]* of [0-9]* calls and the returns of 2 functions show the flags$' \
         "$out/emit.$level.log" || { cat "$out/emit.$level.log"; exit 1; }
     # What passes between functions (recompiler/values.h): insert() reads what its own call returned.
     grep -q 'to [0-9a-f]* reads: \(.* \)\?rax\( \|$\)' "$dir/values.txt" || { echo "recompiler: level $level: values.txt lacks a result read" >&2; exit 1; }
@@ -634,7 +640,7 @@ for level in "$@"; do
     done
     # A function that only jumps to another (section 0.75) takes what that one takes, in a vector
     # register and on the stack, and gives what it gives.
-    for passes in "jumps_with_vector:xmm0; gives xmm0" "jumps_with_stack:rdi stack+0; gives rax"; do
+    for passes in "jumps_with_vector:xmm0; gives xmm0" "jumps_with_stack:rdi stack+0; gives rax" "jumps_by_address:rsi rdi; gives rax"; do
         at=$(nm "$out/guest" | sed -n "s/^0*\([0-9a-f]*\) . ${passes%%:*}\$/\1/p")
         grep -q "^function $at: .*; takes ${passes#*:};" "$dir/stack.txt" ||
             { echo "recompiler: level $level: ${passes%%:*} ($at) does not take ${passes#*:}" >&2; grep "^function $at:" "$dir/stack.txt" >&2; exit 1; }

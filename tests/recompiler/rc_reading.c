@@ -20,9 +20,13 @@ static char vectors[64]; // a vector register read as a called function was ente
 static void (*needed)(const char *what);
 static const RcReadingRun *functions;
 static size_t nfunctions, npassing, nunwritten;
+static uint32_t result_at; // where the program's functions give their result: the first register any of them does
 static const uint32_t *passing_at, *unwritten_at;
 void rc_reading_functions(const RcReadingRun *table, size_t n, const uint32_t *passing, size_t count, const uint32_t *unwritten, size_t nu) {
     functions = table, nfunctions = n, passing_at = passing, npassing = count, unwritten_at = unwritten, nunwritten = nu;
+    result_at = UINT32_MAX;
+    for (size_t i = 0; i < n; ++i)
+        if (table[i].result < result_at) result_at = table[i].result;
 }
 // A register no function of the program writes is, in a function called by another, what it was
 // when the first one was entered.
@@ -185,9 +189,10 @@ uint64_t rc_call_n(uint64_t pc, unsigned n, ...) {
     if (f->others || (f->passing & ~given)) nobodys("an argument not given to the function called by address", NULL, pc);
     unsigned char result[16];
     memcpy(result, &poison, 8), memcpy(result + 8, &poison, 8);
-    if (!f->bytes) nobodys("the result of a function called by address that gives none,", NULL, pc);
+    if (!f->bytes || f->result != result_at) nobodys("the result of a function called by address that gives none,", NULL, pc);
     f->run(state, result);
-    uint64_t r;
+    uint64_t r = poison;
+    if (f->result != result_at) return r;
     memcpy(&r, result, 8);
     return r;
 }

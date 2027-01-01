@@ -175,8 +175,11 @@ static inline int rc_sp_frame_or_weak(const RcStack *s, RcSp x) {
 
 // 0, or -1 without memory.
 // Whether a function a run saw the call by address that ends the function's block `block` go to
-// takes the register at state `offset`.
+// takes the register at state `offset`; the same of a jump by address in place of a return.
 int rc_stack_seen_takes(const RcStack *s, size_t fi, size_t block, uint32_t offset);
+// Whether the block ends with a jump by address in place of a return: to no block of the function,
+// with the stack pointer where the function was entered, so that whoever is there returns to the caller.
+int rc_stack_tail_by_address(const RcStack *s, size_t fi, size_t block);
 
 // `run` (or NULL) is asked what a run saw the functions depend on (RcSource.depends); it is used
 // while the structure is built only.

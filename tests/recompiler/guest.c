@@ -493,9 +493,16 @@ __asm__(".text\n.globl jumps_with_vector\njumps_with_vector:\n jmp 7f\n"
         ".globl jumps_with_stack\njumps_with_stack:\n jmp 8f\n"
         ".globl seventh\nseventh:\n8: mov 8(%rsp), %rax\n add %rdi, %rax\n ret\n");
 u64 jumps_with_stack(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g);
+// A call through a pointer in place of a return: a jump to an address read from the program's data,
+// with the arguments as they came. Whoever is there returns to the caller.
+u64 jumps_by_address(u64 a, u64 b), by_pointer(u64 a, u64 b);
+__asm__(".text\n.globl jumps_by_address\njumps_by_address:\n mov pointed(%rip), %rax\n jmp *%rax\n int3\n"
+        ".globl by_pointer\nby_pointer:\n lea 3(%rdi,%rsi,2), %rax\n ret\n"
+        ".data\n.balign 8\npointed: .quad by_pointer\n.text\n");
 __attribute__((noinline)) static u32 through_jumps(u32 k) { // 0
     return (u32)whole_part((double)k) - 4 * k + (u32)jumps_with_stack(k, 0, 0, 0, 0, 0, 5) - (u32)seventh(k, 0, 0, 0, 0, 0, 5);
 }
+__attribute__((noinline)) static u32 through_pointer(u32 k) { return (u32)jumps_by_address(k, 7) - (u32)by_pointer(k, 7); } // 0
 
 __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
     u32 s = 1;
@@ -517,7 +524,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         s += (u32)byte_after(s >> 5) + (u32)half_after(s >> 9 & 0xffff);
         s += telling(s, s >> 7) + counting(s >> 2);
         s += (u32)chooses(k >> 30) + (u32)chooses_unchecked(k >> 30) - 6;
-        s += through_jumps(k);
+        s += through_jumps(k) + through_pointer(k);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);

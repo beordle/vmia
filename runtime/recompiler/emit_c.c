@@ -1975,6 +1975,7 @@ static int unnamed_from_entry(const Ctx *c, uint32_t r) {
 }
 
 static void reading_left(const Ctx *c, uint32_t result);
+static void reading_by_address(const Ctx *c, IrValue target);
 static void reading_call_by_address(const Ctx *c, IrValue target, int never) {
     const RcStack *st = c->stack;
     FILE *out = c->out;
@@ -1982,6 +1983,25 @@ static void reading_call_by_address(const Ctx *c, IrValue target, int never) {
     const Slot *into = r == UINT32_MAX || vector_at(st, r) ? NULL : slot_at(c, r);
     int typed = into && c->call_result && c->call_result[c->bi] && call_into(c, into, UINT32_MAX);
     if (!into && r != UINT32_MAX && r == unnamed_result(c)) fprintf(out, "r_%s = ", register_name(c, r));
+    reading_by_address(c, target);
+    fputs(typed ? ");" : ";", out);
+    if (!never) reading_left(c, (into && c->call_result && c->call_result[c->bi]) || (!into && r != UINT32_MAX && r == unnamed_result(c)) ? r : UINT32_MAX);
+}
+// A jump by address in place of a return: the call, whose result is the function's when that is in
+// the register functions give theirs in; what it leaves in another nobody says.
+static void reading_tail_by_address(const Ctx *c, IrValue target) {
+    uint32_t r = result_of(c, c->own);
+    int same = r != UINT32_MAX && r == program_result(c);
+    if (same) fputs(reading_out(c), c->out);
+    reading_by_address(c, target);
+    fputs(";", c->out);
+    if (r == UINT32_MAX) fputs(" return;", c->out);
+    else if (!same) fprintf(c->out, " %src_left%s(%s);", reading_out(c), vector_at(c->stack, r) ? "_vector" : "", register_name(c, r));
+}
+// The call itself: whom, and the arguments.
+static void reading_by_address(const Ctx *c, IrValue target) {
+    const RcStack *st = c->stack;
+    FILE *out = c->out;
     fputs("rc_call(", out);
     lo(c, target);
     const RcSlots *vs = &c->values->slots;
@@ -2004,8 +2024,7 @@ static void reading_call_by_address(const Ctx *c, IrValue target, int never) {
         else if (rc_stack_bit(c->own->takes, st->order[i])) fprintf(out, "p_%s", register_name(c, st->order[i]));
         else fprintf(out, "rc_entry(%s, %" PRIu32 ")", register_name(c, st->order[i]), st->order[i]);
     }
-    fputs(typed ? "));" : ");", out);
-    if (!never) reading_left(c, (into && c->call_result && c->call_result[c->bi]) || (!into && r != UINT32_MAX && r == unnamed_result(c)) ? r : UINT32_MAX);
+    fputs(")", out);
 }
 
 // A call of the program's function at `target`, or of code that is none: `x = f_...(a, b)`.
@@ -3210,6 +3229,10 @@ static void terminator(const Ctx *c) {
                     int never = reading_never(c, rc_block_end(c->b));
                     reading_call_by_address(c, t->target, never);
                     reading_on(c, rc_block_end(c->b), never);
+                    break;
+                }
+                if (c->own && rc_stack_tail_by_address(c->stack, c->fi, c->bi)) {
+                    reading_tail_by_address(c, t->target);
                     break;
                 }
                 // Where a run saw it go and the function's own code is: the cases of a switch
