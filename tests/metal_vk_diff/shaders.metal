@@ -48024,3 +48024,83 @@ vertex VOut vs_w149_vfmt_s(W149VFmtS in [[stage_in]]) {
     VOut o; o.pos = float4(in.pos, 0.0f, 1.0f); o.uv = in.pos * 0.5f + 0.5f;
     o.col = float4(saturate((float3(in.col.rgb) + 128.0f) / 256.0f), 1.0f); return o;
 }
+
+// ===== Wave 150: Texture / Sampler / LOD / Gather / Shadow / Blit / Compressed Shaders =====
+struct W150SmpPrm { float sx, sy, bx, by; uint mode; float lod; };
+fragment float4 fs_w150_smp_uv(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant W150SmpPrm &p [[buffer(0)]]) {
+    float2 uv = in.uv * float2(p.sx, p.sy) + float2(p.bx, p.by);
+    float4 c;
+    if (p.mode == 1u) c = t.sample(s, uv, level(p.lod));
+    else if (p.mode == 2u) c = t.sample(s, uv, bias(p.lod));
+    else c = t.sample(s, uv);
+    return float4(saturate(c.rgb), 1.0f);
+}
+struct W150CmpPrm { uint op; float dref; };
+fragment float4 fs_w150_depth_cmp(VOut in [[stage_in]], depth2d<float> dt [[texture(0)]], sampler s [[sampler(0)]], constant W150CmpPrm &p [[buffer(0)]]) {
+    if (p.op == 0u) {
+        float v = dt.sample_compare(s, in.uv, p.dref);
+        return float4(v, 1.0f - v, 0.3f, 1.0f);
+    }
+    float4 g = dt.gather_compare(s, in.uv, p.dref);
+    return float4((g.x + g.y + g.z + g.w) * 0.25f, g.x, g.z, 1.0f);
+}
+struct W150T1dPrm { uint mode; float scale; float bias; };
+fragment float4 fs_w150_t1d(VOut in [[stage_in]], texture1d<float> t [[texture(0)]], constant W150T1dPrm &p [[buffer(0)]]) {
+    constexpr sampler s(address::repeat, filter::nearest);
+    if (p.mode == 0u) return float4(t.sample(s, in.uv.x * p.scale + p.bias).rgb, 1.0f);
+    if (p.mode == 1u) { uint w = t.get_width(); return float4(t.read(min(uint(in.uv.x * float(w)), w - 1u)).rgb, 1.0f); }
+    return float4(t.sample(s, in.uv.y * p.scale + p.bias).rgb, 1.0f);
+}
+struct W150T1daPrm { uint sl; uint mode; float scale; };
+fragment float4 fs_w150_t1da(VOut in [[stage_in]], texture1d_array<float> t [[texture(0)]], constant W150T1daPrm &p [[buffer(0)]]) {
+    constexpr sampler s(address::repeat, filter::nearest);
+    if (p.mode == 0u) return float4(t.sample(s, in.uv.x * p.scale, p.sl).rgb, 1.0f);
+    if (p.mode == 1u) { uint w = t.get_width(); return float4(t.read(min(uint(in.uv.x * float(w)), w - 1u), p.sl).rgb, 1.0f); }
+    return float4(float(t.get_array_size()) / 8.0f, t.sample(s, in.uv.y * p.scale, p.sl).gb, 1.0f);
+}
+struct W150T2daPrm { uint sl; uint mode; float lod; };
+fragment float4 fs_w150_t2da(VOut in [[stage_in]], texture2d_array<float> t [[texture(0)]], constant W150T2daPrm &p [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest, mip_filter::nearest);
+    if (p.mode == 0u) return float4(t.sample(s, in.uv, p.sl).rgb, 1.0f);
+    if (p.mode == 1u) return float4(t.sample(s, in.uv, p.sl, level(p.lod)).rgb, 1.0f);
+    if (p.mode == 2u) return float4(t.sample(s, in.uv, p.sl, bias(p.lod)).rgb, 1.0f);
+    if (p.mode == 3u) return float4(t.sample(s, in.uv, p.sl, gradient2d(float2(0.05f, 0.0f), float2(0.0f, 0.05f))).rgb, 1.0f);
+    if (p.mode == 4u) return float4(t.gather(s, in.uv, p.sl, int2(1, 0), component::x).xyz, 1.0f);
+    if (p.mode == 5u) return float4(t.gather(s, in.uv, p.sl, int2(0, 1), component::y).xyz, 1.0f);
+    if (p.mode == 6u) { uint2 c = uint2(min(uint(in.uv.x * 16.0f), 15u), min(uint(in.uv.y * 16.0f), 15u)); return float4(t.read(c, p.sl, 0u).rgb, 1.0f); }
+    return float4(float(t.get_array_size()) / 8.0f, float(t.get_num_mip_levels()) / 8.0f, t.sample(s, in.uv, p.sl, level(p.lod)).r, 1.0f);
+}
+struct W150T3dPrm { uint mode; float z; float lod; };
+fragment float4 fs_w150_t3d(VOut in [[stage_in]], texture3d<float> t [[texture(0)]], constant W150T3dPrm &p [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest, mip_filter::nearest);
+    float3 uvw = float3(in.uv, p.z);
+    if (p.mode == 0u) return float4(t.sample(s, uvw).rgb, 1.0f);
+    if (p.mode == 1u) return float4(t.sample(s, uvw, level(p.lod)).rgb, 1.0f);
+    if (p.mode == 2u) return float4(t.sample(s, uvw, bias(p.lod)).rgb, 1.0f);
+    if (p.mode == 3u) return float4(t.sample(s, uvw, int3(1, 0, 0)).rgb, 1.0f);
+    if (p.mode == 4u) { uint3 c = uint3(min(uint(in.uv.x * 8.0f), 7u), min(uint(in.uv.y * 8.0f), 7u), min(uint(p.z * 8.0f), 7u)); return float4(t.read(c, 0u).rgb, 1.0f); }
+    return float4(float(t.get_depth()) / 16.0f, t.sample(s, uvw, level(p.lod)).gb, 1.0f);
+}
+struct W150CubePrm { uint face; uint mode; float lod; };
+fragment float4 fs_w150_tcube(VOut in [[stage_in]], texturecube<float> t [[texture(0)]], constant W150CubePrm &p [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest, mip_filter::nearest);
+    float2 q = in.uv * 1.4f - 0.7f;
+    float3 d;
+    if (p.face == 0u) d = float3(1.0f, q.y, -q.x);
+    else if (p.face == 1u) d = float3(-1.0f, q.y, q.x);
+    else if (p.face == 2u) d = float3(q.x, 1.0f, -q.y);
+    else if (p.face == 3u) d = float3(q.x, -1.0f, q.y);
+    else if (p.face == 4u) d = float3(q.x, q.y, 1.0f);
+    else d = float3(-q.x, q.y, -1.0f);
+    if (p.mode == 0u) return float4(t.sample(s, d).rgb, 1.0f);
+    if (p.mode == 1u) return float4(t.sample(s, d, level(p.lod)).rgb, 1.0f);
+    if (p.mode == 2u) return float4(t.sample(s, d, bias(p.lod)).rgb, 1.0f);
+    return float4(t.gather(s, d, component::x).xyz, 1.0f);
+}
+struct W150QlodPrm { float scale; uint clamped; };
+fragment float4 fs_w150_qlod(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant W150QlodPrm &p [[buffer(0)]]) {
+    constexpr sampler s(address::repeat, filter::linear, mip_filter::linear);
+    float2 uv = in.uv * p.scale;
+    float l = (p.clamped != 0u) ? t.calculate_clamped_lod(s, uv) : t.calculate_unclamped_lod(s, uv);
+    return float4(saturate((l + 2.0f) / 6.0f), 0.35f, 0.65f, 1.0f);
+}
