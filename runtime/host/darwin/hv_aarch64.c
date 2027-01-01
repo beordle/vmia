@@ -1756,7 +1756,7 @@ static int hv_restore_thread_cb(KernelSnapshotRestore *restore, const KernelSnap
 }
 
 int hv_aarch64_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int trace, int image, int snapshots,
-                       void (*resumed)(const void *context), const void *context) {
+                       int saved_clock, void (*resumed)(const void *context), const void *context) {
     struct stat st;
     if (fstat(image, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) return 125;
     size_t size = (size_t)st.st_size;
@@ -1774,6 +1774,7 @@ int hv_aarch64_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int tr
         .memory = &mm,
         .host_cpu = &host_cpu,
         .translator = &aarch64_isa_translator,
+        .saved_clock = saved_clock,
         .thread = hv_restore_thread_cb,
         .host = &restored,
     };

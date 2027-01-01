@@ -117,7 +117,7 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `--trace[=CATEGORIES]` | 系统调用跟踪 | `ELFRUN_TRACE`、Windows `--trace` |
 | `--debug KEY[=VALUE]` | 调试开关，可重复 | 见第 3 节 |
 
-`restore` 接受其中只属于新宿主环境的那些（`--name`、`--root`、`--upper`、`-v`、`--egress`、`--dns`、`-p`、`--user`、`--trace`、`--record` 及其选项、`--debug`），加上 `--remap /GUEST`（今天的 `ELFRUN_SNAPSHOT_REMAP`）。程序、参数、环境变量和 CPU 都在快照里。根由 `--root DIR` 起的实例，恢复时要再给一次 `--root`：快照记的是根的种类和各层，不是宿主路径。根是按摘要记下的 rootfs 包时可以不给：`restore` 用 `$VMIA_HOME/packs` 里的，或从快照记的 URL 取一次（11-snapshot.md"根从哪里来"）。
+`restore` 接受其中只属于新宿主环境的那些（`--name`、`--root`、`--upper`、`-v`、`--egress`、`--dns`、`-p`、`--user`、`--trace`、`--record` 及其选项、`--debug`），加上 `--clock host|saved`（guest 的墙上时钟是宿主的，还是从快照的时间接着走；11-snapshot.md"实例的墙上时钟"）和 `--remap /GUEST`（今天的 `ELFRUN_SNAPSHOT_REMAP`）。程序、参数、环境变量和 CPU 都在快照里。根由 `--root DIR` 起的实例，恢复时要再给一次 `--root`：快照记的是根的种类和各层，不是宿主路径。根是按摘要记下的 rootfs 包时可以不给：`restore` 用 `$VMIA_HOME/packs` 里的，或从快照记的 URL 取一次（11-snapshot.md"根从哪里来"）。
 
 `--same-cpu`（今天的 `ELFRUN_SNAPSHOT_SAME_CPU`）是**拍**快照时的许可，属于 `vmia snapshot`：它允许给一个看见宿主 CPU（`--cpu host`）的实例拍一份只能在同样 CPU 上恢复的快照。恢复时没有什么可选的，快照自己带着它的 CPU。
 
@@ -175,7 +175,7 @@ umask 也不取调用者的：guest 的第一个进程从 022 开始（`core/fd/
 `debug-not-bytes`、`debug-window-not-its-format`、`debug-banks-not-its-format`、`debug-banks-out-of-range`）、
 V（`debug-not-one-of`：`aot=bogus`）。`check_layout.sh` 的第 7 条规则：`runtime/` 里每一处读环境变量（`getenv`、`secure_getenv`、`_wgetenv`、`GetEnvironmentVariable`）都要在 `tools/environment_known.txt` 里有一行，那里也不能有没有对应调用的行。表里有两类：宿主的事实（`VMIA_HOME`、`HOME`、`TMPDIR`、`LOCALAPPDATA`、代理和证书的变量），可以加，要写理由；macOS 的启动器、显示和 worker 在第 4 步之前读的设置，只删不加。第 4 步的前一半做完后，第二类只剩 `display/` 的四行（`--gui` 到来时删）；今天 `display/` 只剩 `VMIA_SCALE`（等 `--gui=scale=N`），另有 Darwin personality 的一组（见第 8 节）。客户代码（`guest/darwin/`，模拟 iOS 程序加载的库）读的是 guest 自己的环境，不是 vmia 的设置，也列在表里，单独一节。
 
-`RunSpec` 怎样到达 worker：Linux 上 launcher、broker 和第一个 worker 是同一个进程 fork 出来的，直接在内存里；另两个宿主的 worker 是另一个宿主进程，交给它的是同一种记录，**启动记录**（`core/instance/worker_start.h` 的 `WorkerStart`：`argv`、`env`、`--debug`、`-p`、`-w`、`--user`、`--trace`、`--cpu`、`--insn-policy`、`--egress`、`--dns`、`--remap`、`--allow-setuid`、是否恢复、是否报告已运行），编码和解码只在 core 里有一份（`worker_start_encode`、`worker_start_decode`，实例共有的设置由 `worker_start_of_instance` 从 `RunSpec` 取）。宿主只管送字节：macOS 写成文件作为 worker 的描述符 7，Windows 放在只读 section 里句柄和挂载路径之后（`host/win32/worker_options.c`；`WindowsWorkerOptions` 只剩宿主的东西：句柄、挂载、broker 的管道名、沙箱、快照序号）。fork 和 `execve` 出来的进程从实例继承，不重新解析。
+`RunSpec` 怎样到达 worker：Linux 上 launcher、broker 和第一个 worker 是同一个进程 fork 出来的，直接在内存里；另两个宿主的 worker 是另一个宿主进程，交给它的是同一种记录，**启动记录**（`core/instance/worker_start.h` 的 `WorkerStart`：`argv`、`env`、`--debug`、`-p`、`-w`、`--user`、`--trace`、`--cpu`、`--insn-policy`、`--egress`、`--dns`、`--remap`、`--clock`、`--allow-setuid`、是否恢复、是否报告已运行），编码和解码只在 core 里有一份（`worker_start_encode`、`worker_start_decode`，实例共有的设置由 `worker_start_of_instance` 从 `RunSpec` 取）。宿主只管送字节：macOS 写成文件作为 worker 的描述符 7，Windows 放在只读 section 里句柄和挂载路径之后（`host/win32/worker_options.c`；`WindowsWorkerOptions` 只剩宿主的东西：句柄、挂载、broker 的管道名、沙箱、快照序号）。fork 和 `execve` 出来的进程从实例继承，不重新解析。
 
 ## 4. 所有权
 

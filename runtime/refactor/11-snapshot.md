@@ -477,6 +477,16 @@ Windows 的会话恢复没有走 posix 的屏障，成员之间可能留下毫�
 快照的 `SNAPSHOT_CLOCK` 在记录末尾追加 `realtime_offset`、`rtc_offset` 和时区（旧的读者读到实时时间就
 停下），恢复时放回实例：guest 设的时间在新宿主上与真实时间仍差同样多。
 
+所以恢复后墙上时钟从拍摄时**跳到现在**，快照放了多久就跳多久。多数程序要的是这个（证书、日志、别的机器上的时间）。
+但快照里若有一对互相计时的程序，跳过去的时间就算在它们头上：服务器按墙上时钟算"多久没收到数据"，快照放得比它的
+期限久，恢复后第一次检查就断开，而两头其实谁也没闲着。`vmia restore --clock saved`（网页是 `?clock=saved`；默认 `host`）让墙上时钟也
+从快照的时间接着走：`realtime_offset` 取"快照的墙上时间 + guest 单调时钟自快照以来走过的时间 − 宿主的墙上时间"，
+于是它与单调时钟的差和拍摄时一样，会话的每个成员算出同一个值（差几毫秒以内）；RTC 跟着移同样多。代价是 guest 的时间落后于真实时间，
+校验证书有效期的程序、与外面的机器比时间的程序会看到，所以由恢复的人选，不是默认。文件时间戳仍是宿主的。
+选择在 `RunSpec.saved_clock`，经启动记录（`saved-clock`）或直接到 `KernelSnapshotRestore.saved_clock`，由 `restore_clock` 一处执行。
+`vmia boot-darwin --restore` 没有这个选项。测试：check L 的 `shadow-snapshot-wall`（两个进程，vDSO 和系统调用，两种选择都测）；
+WebAssembly 上用一个真的会话试过（放了近三小时、里面的服务器一小时没收到数据就断开的快照：`host` 断，`saved` 不断）；macOS、Windows 只编译。
+
 差别：没有系统调用的进程看不到别的进程设的新时间，直到它下一次系统调用（Linux 立即可见）；
 文件时间戳仍取自宿主文件系统，不随 guest 设的时间变；没有 `adjtimex`、`clock_adjtime` 的调整，也没有
 RTC 的中断（`RTC_AIE_ON` 等是 `ENOTTY`，read 是 `EINVAL`）。测试：check L 的 `shadow-clock-set`

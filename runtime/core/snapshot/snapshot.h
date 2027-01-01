@@ -525,6 +525,7 @@ struct KernelSnapshotRestore {
     struct KernelProcFs *proc;           // optional
     struct KernelEpollRegistry *epolls;  // for epoll instances; optional
     const KernelBlockHooks *block;       // what host files the restore opens drop the locks with
+    int saved_clock; // the guest's wall clock goes on from the snapshot's time, as its monotonic clock does
     // The host CPU (guest_cpu_host); NULL when the host cannot be asked: the recorded model is
     // then taken on trust.
     const GuestCpuModel *host_cpu;

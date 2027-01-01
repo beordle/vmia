@@ -1360,6 +1360,7 @@ static int wasm_a64_prepare_member_cb(void *host, unsigned index, uint32_t pid, 
         .host_kinds = wasm_a64_host_kinds,
         .host_kind_count = sizeof(wasm_a64_host_kinds) / sizeof(wasm_a64_host_kinds[0]),
         .remap = h->remap,
+        .saved_clock = h->spec->saved_clock,
         .thread = wasm_a64_restore_thread_cb,
         .host = &h->ctxs[index],
     };

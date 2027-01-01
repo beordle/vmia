@@ -615,7 +615,7 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
     if (guest_cpu_host(GUEST_X86_64, &host)) return "cannot read the host CPU's features";
     MmSpace memory = darwin_x86_memory_view(&worker.space);
     KernelSnapshotRestore restore = {.memory = &memory, .host_cpu = &host, .translator = &x86_isa_translator,
-                                    .remap = start->remap, .thread = restore_thread, .host = threads,
+                                    .remap = start->remap, .saved_clock = start->saved_clock, .thread = restore_thread, .host = threads,
                                     .extra_section = darwin_extra_section_cb,
                                     .open_base_source = snapshot_http_open_base_source};
     int multi = start->restore_member_count > 1;

@@ -1990,7 +1990,8 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
     GuestIsaPolicy isa;
     setup_vdso_clock(); // the restore keeps the snapshot's page again (core/snapshot/snapshot.c)
     const char *failure = windows_snapshot_restore_member(options->snapshot, options->start.restore_url,
-                                                          options->start.restore_lazy, options->snapshot_index, process,
+                                                          options->start.restore_lazy, options->start.saved_clock,
+                                                          options->snapshot_index, process,
                                                           options->start.remap, engine->translator, restore_thread,
                                                           &restoring, &isa, message, sizeof(message));
     if (failure) return reject(failure);

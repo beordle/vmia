@@ -591,7 +591,7 @@ int windows_snapshot_machine(HANDLE file, const char *restore_url, GuestMachine 
     return kernel_snapshot_source_machine(&source, machine);
 }
 
-const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url, int restore_lazy,
+const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url, int restore_lazy, int saved_clock,
                                      unsigned index, const WindowsSnapshotProcess *process, const char *remap,
                                      const GuestIsaTranslator *translator,
                                      int (*thread)(KernelSnapshotRestore *restore,
@@ -707,7 +707,7 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
             .epolls = windows_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
             .translator = translator, .host_kinds = windows_file_snapshot_kinds,
             .host_kind_count = sizeof(windows_file_snapshot_kinds) / sizeof(windows_file_snapshot_kinds[0]),
-            .remap = remap, .thread = thread, .session = grouped ? &sess_src->session : NULL,
+            .remap = remap, .saved_clock = saved_clock, .thread = thread, .session = grouped ? &sess_src->session : NULL,
             .share_file = grouped ? share_description : NULL,
             .host = grouped ? windows_checkpoint : NULL,
             .process_host = GetCurrentProcessId(),
@@ -782,7 +782,7 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
         .epolls = windows_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
         .translator = translator, .host_kinds = windows_file_snapshot_kinds,
         .host_kind_count = sizeof(windows_file_snapshot_kinds) / sizeof(windows_file_snapshot_kinds[0]),
-        .remap = remap, .thread = thread, .session = grouped ? &session->session : NULL,
+        .remap = remap, .saved_clock = saved_clock, .thread = thread, .session = grouped ? &session->session : NULL,
         .share_file = grouped ? share_description : NULL,
         .host = grouped ? windows_checkpoint : NULL,
         .process_host = GetCurrentProcessId(),

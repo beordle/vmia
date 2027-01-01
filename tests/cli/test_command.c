@@ -593,6 +593,12 @@ static void test_restore(void) {
     CHECK_EQ(pinned.result, 0);
     CHECK(pinned.command.spec.standby && pinned.command.spec.handoff && pinned.command.spec.restore_lazy && pinned.command.spec.root.read_only);
     done(&pinned);
+    Line clock = parse("restore", "--clock", "saved", "app.snap", NULL);
+    CHECK_EQ(clock.result, 0);
+    CHECK(clock.command.spec.saved_clock);
+    done(&clock);
+    CHECK_REFUSED(parse("restore", "--clock", "stopped", "app.snap", NULL), "host or saved");
+    CHECK_REFUSED(parse("run", "--clock", "saved", "--root", "/r", "a", NULL), "does not take");
     CHECK_REFUSED(parse("preflight", "--handoff", "app.snap", NULL), "does not take");
     Line check = parse("preflight", "--root", "/x.pack:ro", "-v", "C:/src:/work:ro", "app.snap", NULL);
     CHECK_EQ(check.result, 0);

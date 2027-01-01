@@ -19,6 +19,7 @@ const char vmia_usage[] =
     "       vmia snapshot [--exit | --hold [--defer-sync]] [--same-cpu] NAME FILE\n"
     "       vmia preflight [--root DIR_OR_PACK[:MODE]] [-v HOST:GUEST[:MODE]]... FILE\n"
     "       vmia restore [OPTIONS] [--remap /GUEST]... [--yes] FILE|URL   (without --root: the pack it names)\n"
+    "                    [--clock host|saved]      (saved: its wall clock goes on from the snapshot's time)\n"
     "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
     "       vmia import ARCHIVE [default]\n"
     "       vmia pull [default|alpine|OCI_REF [NAME]] [--mirror HOST]\n"
@@ -135,6 +136,7 @@ static const Option options[] = {
     {"--handoff", FOR_RUN | FOR_RESTORE, 0, false},
     {"--lazy", FOR_RUN | FOR_RESTORE, 0, false},
     {"--eager", FOR_RESTORE, 0, false},
+    {"--clock", FOR_RESTORE, 1, false},
     {"--yes", FOR_RESTORE, 0, false},
 };
 
@@ -306,6 +308,10 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     }
     else if (!strcmp(name, "--lazy")) spec->restore_lazy = true;
     else if (!strcmp(name, "--eager")) spec->restore_lazy = false;
+    else if (!strcmp(name, "--clock")) {
+        spec->saved_clock = !strcmp(value, "saved");
+        if (!spec->saved_clock && strcmp(value, "host")) return wrong(report, "--clock takes host or saved");
+    }
     else if (!strcmp(name, "--yes")) command->yes = true;
     return failed ? no_memory(report) : 0;
 }

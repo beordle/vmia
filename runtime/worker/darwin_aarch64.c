@@ -375,7 +375,7 @@ int darwin_worker_main(const WorkerStart *start) {
         }
         if (hv_aarch64_selected())
             return hv_aarch64_restore(&execution.space, execution.diagnostic_fd, execution.trace, WORKER_RESTORE_FD,
-                                      snapshots, say_ready, start);
+                                      snapshots, start->saved_clock, say_ready, start);
         return fixed_native_restore(&execution.space, execution.diagnostic_fd, execution.trace, WORKER_RESTORE_FD,
                                     snapshots, say_ready, start);
     }

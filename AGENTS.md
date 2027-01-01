@@ -79,6 +79,9 @@ same file restores in the Windows x64 worker, and in the x86_64 slice of macOS's
 `tests/migrate/hosts.sh` carries one between hosts by hand) (`runtime/refactor/11-snapshot.md`,
 "跨主机迁移").
 
+A restored guest's wall clock is the host's, so it jumps by the time the snapshot lay; `vmia restore
+--clock saved` lets it go on from the snapshot's time, as the monotonic clock always does.
+
 ### Options of `vmia run`
 
 `vmia --help` lists them all; `runtime/refactor/31-cli.md` is the design.

@@ -58,6 +58,8 @@
 //                           that joined the restored instance by itself (`vmia exec`) reads it too.
 //                           Then the same of a program it starts with posix_spawn ("spawned clock
 //                           kept")
+//   snapshot wall FILE      prints "ready", waits for FILE, and says in two processes, by the vDSO and by
+//                           the call, whether the wall clock is as far from the monotonic one as before
 //   snapshot clock-now FILE writes its CLOCK_MONOTONIC time to FILE (through FILE.new, renamed)
 //   snapshot fork-later FORK_FILE GO_FILE  has no child, prints "ready" and waits for FORK_FILE;
 //                           then forks a child that waits for GO_FILE and exits 7, and waits for
@@ -237,6 +239,34 @@ static int peer_clock(const char *file) {
         return 1;
     }
     return peer_behind("spawned", spawned) || result;
+}
+
+// How far the wall clock is from the monotonic one, by the vDSO or by the system call.
+static int64_t wall_gap(int by_call) {
+    struct timespec wall, steady;
+    if (by_call ? syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &steady) || syscall(SYS_clock_gettime, CLOCK_REALTIME, &wall)
+                : clock_gettime(CLOCK_MONOTONIC, &steady) || clock_gettime(CLOCK_REALTIME, &wall))
+        return INT64_MIN;
+    return (wall.tv_sec - steady.tv_sec) * INT64_C(1000) + (wall.tv_nsec - steady.tv_nsec) / 1000000;
+}
+
+static int wall_moved(const char *who, const char *file) {
+    int64_t before[2] = {wall_gap(0), wall_gap(1)};
+    for (int tries = 0; tries < 3000 && access(file, F_OK); ++tries) pause_ms(20); // 60 seconds
+    for (int by_call = 0; by_call < 2; ++by_call) {
+        int64_t moved = wall_gap(by_call) - before[by_call];
+        dprintf(1, "%s %s: wall clock %s\n", who, by_call ? "call" : "vdso",
+                moved > -300 && moved < 300 ? "kept" : moved >= 1000 && moved < 60000 ? "moved" : "wrong");
+    }
+    return 0;
+}
+
+static int wall(const char *file) {
+    pid_t child = fork();
+    if (!child) _exit(wall_moved("child", file));
+    dprintf(1, "ready\n");
+    int status = wall_moved("parent", file), ended = 0;
+    return child < 0 || waitpid(child, &ended, 0) != child || ended || status;
 }
 
 static int clock_now(const char *file) {
@@ -1132,6 +1162,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "lazy-readers")) return lazy_readers();
     if (argc == 3 && !strcmp(argv[1], "counter")) return counter(atoi(argv[2]));
     if (argc == 3 && !strcmp(argv[1], "peer-clock")) return peer_clock(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "wall")) return wall(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "clock-now")) return clock_now(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "open-file")) return open_file(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "state")) return state(argv[2]);

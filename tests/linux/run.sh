@@ -3121,6 +3121,22 @@ peer_clock() {
 expect "$test_name" 0 peer_clock
 expect_line "$test_name" stdout 'peer clock kept'
 expect_line "$test_name" stdout 'spawned clock kept'
+# The wall clock of a restored instance is the host's, so it jumps by the time the snapshot lay;
+# with `--clock saved` it goes on from the snapshot's, in every process, as the monotonic one does.
+test_name=shadow-snapshot-wall
+rm -f "$out/$test_name.go"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" wall "$out/$test_name.go"
+if selected "$test_name"; then
+    sleep 1.2
+    : >"$out/$test_name.go"
+fi
+for clock in host saved; do
+    expect "$test_name-$clock" 0 timeout 60 $restore --clock "$clock" --root / "$out/$test_name.snap"
+    [ "$clock" = saved ] && wall=kept || wall=moved
+    for who in 'parent vdso' 'parent call' 'child vdso' 'child call'; do
+        expect_line "$test_name-$clock" stdout "$who: wall clock $wall"
+    done
+done
 # Under a root of its own the worker is confined (refactor/45-sandbox.md: Landlock where the kernel
 # has it, which `--root /` turns off): a restore reads the snapshot it names all the same, a lazy
 # one pages it in, and the worker's seccomp filter lets the kernel go on with a sleep a stop

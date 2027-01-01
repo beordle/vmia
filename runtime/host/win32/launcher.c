@@ -737,6 +737,7 @@ static int read_spec(const RunSpec *spec, Request *request) {
         // The snapshot has the program, its arguments, its environment and its CPU.
         worker->start.restore = true;
         worker->start.restore_lazy = spec->restore_lazy;
+        worker->start.saved_clock = spec->saved_clock;
         worker->start.standby = spec->standby != NULL;
         worker->start.cpu = NULL;
         if (strncmp(spec->restore, "http://", 7) == 0 || strncmp(spec->restore, "https://", 8) == 0 ||

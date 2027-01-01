@@ -6629,6 +6629,7 @@ static int wasm_prepare_member_cb(void *host, unsigned index, uint32_t pid, int 
         .host_kinds = wasm_host_kinds,
         .host_kind_count = sizeof(wasm_host_kinds) / sizeof(wasm_host_kinds[0]),
         .remap = h->remap,
+        .saved_clock = h->spec->saved_clock,
         .thread = wasm_restore_thread_cb,
         .host = &h->ctxs[index],
         .open_base_source = wasm_open_base_source,

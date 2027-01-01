@@ -145,6 +145,7 @@ typedef struct {
     const char *restore;
     const char *standby; // hold all guest threads until the controller grants execution
     bool handoff; // pin the local pack, and validate all snapshot members on restore
+    bool saved_clock; // --clock saved: the guest's wall clock goes on from the snapshot's time, not the host's
     bool restore_lazy; // --lazy: restore memory pages on demand instead of eagerly
     RunStrings remap; // guest mount points taken from this specification whatever the snapshot recorded
 

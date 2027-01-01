@@ -30,6 +30,6 @@ int hv_aarch64_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,
 
 // Restores a VMIA AArch64 snapshot (from either `hv` or `shadow`) and resumes on a hardware vCPU.
 int hv_aarch64_restore(DarwinGuestSpace *space, int diagnostic_fd, int trace, int image, int snapshots,
-                       void (*resumed)(const void *context), const void *context);
+                       int saved_clock, void (*resumed)(const void *context), const void *context);
 
 #endif

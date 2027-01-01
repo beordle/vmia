@@ -418,7 +418,7 @@ async function loadSnapshot(data, wasm, output, settings) {
     }});
     instance.image('rootfs', pack);
     instance.snapshotSource(file.size, read);
-    const args = ['restore', ...settings, '--root', 'rootfs', ...(remap ? ['--remap', '/'] : []), 'file.vmia-snap'];
+    const args = ['restore', ...clockOf(data), ...settings, '--root', 'rootfs', ...(remap ? ['--remap', '/'] : []), 'file.vmia-snap'];
     let restored = false;
     const began = performance.now();
     const running = instance.run(args, {terminal: data.size, onStep: () => {
@@ -628,7 +628,7 @@ onmessage = async ({data}) => {
         port.postMessage({type: 'read', id, offset, length});
       });
       vmia.snapshotSourceAsync(data.webrtcSize, readRange, {headBytes: data.webrtcHeadSize});
-      const restoreArgs = ['restore', '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'postcopy://snap'];
+      const restoreArgs = ['restore', ...clockOf(data), '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'postcopy://snap'];
       const running = start(restoreArgs, {stdin: true});
       const stopDrain = vmia.startBackgroundDrain(() => port.postMessage({type: 'finish'}));
       const ms = (performance.now() - began).toFixed(0);
@@ -646,7 +646,7 @@ onmessage = async ({data}) => {
       postMessage({type: 'status', text: `Connecting to Post-copy live migration ${data.postcopy}…`});
       const pc = await connectPostCopyWs(data.postcopy);
       vmia.snapshotSourceAsync(pc.size, (off, len) => pc.readRange(off, len), {headBytes: pc.headSize});
-      const restoreArgs = ['restore', '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'postcopy://snap'];
+      const restoreArgs = ['restore', ...clockOf(data), '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'postcopy://snap'];
       const running = start(restoreArgs, {stdin: true});
       const stopDrain = vmia.startBackgroundDrain(() => pc.finish());
       const ms = (performance.now() - began).toFixed(0);
@@ -663,7 +663,7 @@ onmessage = async ({data}) => {
     if (data.restore) {
       const canSab = Boolean(data.isolated && typeof SharedArrayBuffer === 'function');
       postMessage({type: 'status', text: `Restoring ${data.restore} lazily over HTTP 206 Range${canSab ? '' : ' (async no-SAB)'}…`});
-      const restoreArgs = ['restore', ...(isDesktop ? ['--gui'] : []), ...gpu, ...audio, '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'cos://snap'];
+      const restoreArgs = ['restore', ...clockOf(data), ...(isDesktop ? ['--gui'] : []), ...gpu, ...audio, '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'cos://snap'];
       let snapSize = 0;
       let reqLabel = '';
       if (canSab) {
@@ -711,7 +711,7 @@ onmessage = async ({data}) => {
           vmia.snapshotSourceAsync(warm.size, async (off, len) =>
             new Uint8Array(await warm.file.slice(off, off + len).arrayBuffer()), {blockSize: 65536});
         }
-        const restoreArgs = ['restore', '--lazy', '--gui', ...gpu, ...audio, ...egressOf(data),
+        const restoreArgs = ['restore', ...clockOf(data), '--lazy', '--gui', ...gpu, ...audio, ...egressOf(data),
                              ...sourceOf(data), '--remap', '/', '--remap', '/tmp',
                              '--root', 'rootfs', 'opfs://warm'];
         trail(`instant-booting from warm OPFS snapshot (${(warm.size / 1048576).toFixed(1)} MiB)`);
@@ -797,6 +797,8 @@ async function takeRoot(pack) {
 }
 
 // The guest's network (refactor/40-wisp.md): `--egress` the page's relay and its --dns, or none.
+// `?clock=saved`: the restored guest's wall clock goes on from the snapshot's time, not the host's.
+const clockOf = data => (data.clock ? ['--clock', data.clock] : []);
 const egressOf = data => (data.wisp ? ['--egress', data.wisp, ...(data.dns ? ['--dns', data.dns] : [])] : []);
 // Where the page's rootfs.pack is published (page.mjs): a snapshot records it with the pack's
 // digest, and a native `vmia restore` without --root fetches the pack from there once

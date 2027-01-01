@@ -757,7 +757,7 @@ if (pushBackBtn) {
 const settings = {isolated: self.crossOriginIsolated, wisp: relay, ticket, dns, aot: query.get('aot'), rootSource: packUrl, packed: site.packed,
                   preload: query.get('preload'), translate: query.get('translate'), mt: query.get('mt'), whole: query.get('whole'),
                   noWarm: query.get('noWarm') ?? query.get('nowarm'),
-                  restore: restoreUrl, postcopy: postcopyUrl, lazyRoot: query.get('lazy-root') ?? query.get('lazyRoot')};
+                  restore: restoreUrl, postcopy: postcopyUrl, clock: query.get('clock'), lazyRoot: query.get('lazy-root') ?? query.get('lazyRoot')};
 if (gui) startDesktop();
 else if (restoreLink) openShared(restoreLink);
 else worker.postMessage({type: 'start', gpu, cols: terminal.cols, rows: terminal.rows, ...settings});

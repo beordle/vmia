@@ -4006,6 +4006,7 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
     KernelSnapshotRestoredThreads threads = {0};
     KernelSnapshotRestore restore = {.memory = &space, .host_cpu = &host, .translator = &aarch64_isa_translator,
                                     .remap = start ? start->remap : NULL,
+                                    .saved_clock = start && start->saved_clock,
                                     .thread = restore_thread, .host = &threads};
 
     SnapshotSource *lazy_source = NULL;
