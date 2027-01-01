@@ -47795,3 +47795,78 @@ fragment float4 fs_w146_tex1da(W128VOut in [[stage_in]], texture1d_array<float> 
     uint slice = min(uint(in.col.y * float(n)), n - 1u);
     return float4(t1a.sample(s, in.col.x, slice).rgb, 1.0f);
 }
+
+// ===== Wave 147: texture2d_ms_array / depth2d_ms_array =====
+fragment float4 fs_w147_read_ms_arr_f32(VOut in [[stage_in]], texture2d_ms_array<float> ms [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 64.0f), 63u), min(uint(in.uv.y * 64.0f), 63u));
+    uint n = ms.get_array_size();
+    uint ns = ms.get_num_samples();
+    uint sl = min(uint(in.uv.y * float(n)), n - 1u);
+    float3 acc = float3(0.0f);
+    for (uint i = 0u; i < ns; ++i) acc += ms.read(p, sl, i).rgb;
+    acc /= float(max(ns, 1u));
+    return float4(saturate(acc), 1.0f);
+}
+
+fragment uint fs_w147_write_u32_param(VOut in [[stage_in]], constant uint &val [[buffer(0)]]) {
+    return val;
+}
+
+fragment float4 fs_w147_read_ms_arr_u32(VOut in [[stage_in]], texture2d_ms_array<uint> ms [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 64.0f), 63u), min(uint(in.uv.y * 64.0f), 63u));
+    uint ns = ms.get_num_samples();
+    uint a0 = 0u, a1 = 0u;
+    for (uint i = 0u; i < ns; ++i) {
+        a0 += ms.read(p, 0u, i).x;
+        a1 += ms.read(p, 1u, i).x;
+    }
+    float r = float(a0) / (float(max(ns, 1u)) * 255.0f);
+    float g = float(a1) / (float(max(ns, 1u)) * 255.0f);
+    return float4(saturate(r), saturate(g), float(ms.get_array_size()) / 4.0f, 1.0f);
+}
+
+fragment int fs_w147_write_s32_param(VOut in [[stage_in]], constant int &val [[buffer(0)]]) {
+    return val;
+}
+
+fragment float4 fs_w147_read_ms_arr_s32(VOut in [[stage_in]], texture2d_ms_array<int> ms [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 64.0f), 63u), min(uint(in.uv.y * 64.0f), 63u));
+    uint ns = ms.get_num_samples();
+    int a0 = 0, a1 = 0;
+    for (uint i = 0u; i < ns; ++i) {
+        a0 += ms.read(p, 0u, i).x;
+        a1 += ms.read(p, 1u, i).x;
+    }
+    float r = (float(a0) / float(max(ns, 1u)) + 100.0f) / 220.0f;
+    float g = (float(a1) / float(max(ns, 1u)) + 100.0f) / 220.0f;
+    return float4(saturate(r), saturate(g), 0.3f, 1.0f);
+}
+
+fragment float4 fs_w147_read_ms_arr_depth(VOut in [[stage_in]], depth2d_ms_array<float> dm [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 64.0f), 63u), min(uint(in.uv.y * 64.0f), 63u));
+    uint ns = dm.get_num_samples();
+    uint n = dm.get_array_size();
+    uint sl = (in.uv.x < 0.5f) ? 0u : min(1u, n - 1u);
+    float acc = 0.0f;
+    for (uint i = 0u; i < ns; ++i) acc += dm.read(p, sl, i);
+    acc /= float(max(ns, 1u));
+    return float4(saturate(acc), 1.0f - saturate(acc), float(n) / 4.0f, 1.0f);
+}
+
+fragment float4 fs_w147_vis_2da(VOut in [[stage_in]], texture2d_array<float> ta [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    uint sl = (in.uv.x < 0.5f) ? 0u : 1u;
+    return float4(ta.sample(s, in.uv, sl).rgb, 1.0f);
+}
+
+kernel void cs_w147_resolve_ms_arr(texture2d_ms_array<float> src [[texture(0)]],
+                                   texture2d<float, access::write> dst [[texture(1)]],
+                                   uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 64u || gid.y >= 64u) return;
+    uint ns = src.get_num_samples();
+    uint sl = (gid.y < 32u) ? 0u : 1u;
+    float3 acc = float3(0.0f);
+    for (uint i = 0u; i < ns; ++i) acc += src.read(gid, sl, i).rgb;
+    acc /= float(max(ns, 1u));
+    dst.write(float4(saturate(acc), 1.0f), gid);
+}
