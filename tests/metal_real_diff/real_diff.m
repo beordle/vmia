@@ -845,6 +845,114 @@ static void run_mps_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const ch
 // =========================================================================
 // Suite 3: Apple SceneKit (SCNRenderer real 3D PBR/Phong engine)
 // =========================================================================
+static CGImageRef make_checker_cgimage(int w, int h) {
+    uint8_t *px = (uint8_t *)malloc((size_t)(w * h * 4));
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            int chk = ((x >> 3) ^ (y >> 3)) & 1;
+            uint8_t *p = px + (y * w + x) * 4;
+            p[0] = chk ? 235 : 40;
+            p[1] = chk ? 185 : 90;
+            p[2] = chk ? 55  : 215;
+            p[3] = 255;
+        }
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(px, (size_t)w, (size_t)h, 8, (size_t)(w * 4), cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(cs);
+    free(px);
+    return img;
+}
+
+static CGImageRef make_normal_cgimage(int w, int h) {
+    uint8_t *px = (uint8_t *)malloc((size_t)(w * h * 4));
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            float nx = 0.55f * sinf((float)x * 0.45f) * cosf((float)y * 0.45f);
+            float ny = 0.55f * cosf((float)x * 0.45f) * sinf((float)y * 0.45f);
+            float nz = sqrtf(fmaxf(0.01f, 1.0f - nx * nx - ny * ny));
+            uint8_t *p = px + (y * w + x) * 4;
+            p[0] = (uint8_t)((nx * 0.5f + 0.5f) * 255.0f);
+            p[1] = (uint8_t)((ny * 0.5f + 0.5f) * 255.0f);
+            p[2] = (uint8_t)((nz * 0.5f + 0.5f) * 255.0f);
+            p[3] = 255;
+        }
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(px, (size_t)w, (size_t)h, 8, (size_t)(w * 4), cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(cs);
+    free(px);
+    return img;
+}
+
+static CGImageRef make_sky_cgimage(int w, int h) {
+    uint8_t *px = (uint8_t *)malloc((size_t)(w * h * 4));
+    for (int y = 0; y < h; ++y) {
+        float v = (float)y / (float)(h - 1);
+        for (int x = 0; x < w; ++x) {
+            float u = (float)x / (float)(w - 1);
+            float sun = expf(-((u - 0.3f)*(u - 0.3f) + (v - 0.25f)*(v - 0.25f)) * 45.0f);
+            float r = (v < 0.5f ? (0.25f + 0.45f * (1.0f - v * 2.0f)) : 0.22f) + sun * 0.9f;
+            float g = (v < 0.5f ? (0.45f + 0.35f * (1.0f - v * 2.0f)) : 0.18f) + sun * 0.8f;
+            float b = (v < 0.5f ? 0.92f : 0.16f) + sun * 0.5f;
+            uint8_t *p = px + (y * w + x) * 4;
+            p[0] = (uint8_t)(fminf(1.0f, r) * 255.0f);
+            p[1] = (uint8_t)(fminf(1.0f, g) * 255.0f);
+            p[2] = (uint8_t)(fminf(1.0f, b) * 255.0f);
+            p[3] = 255;
+        }
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(px, (size_t)w, (size_t)h, 8, (size_t)(w * 4), cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(cs);
+    free(px);
+    return img;
+}
+
+static void render_scn_case(SCNRenderer *renderer, id<MTLCommandQueue> queue,
+                            id<MTLTexture> rt, id<MTLTexture> dt,
+                            SCNScene *scene, SCNNode *cam, MTLClearColor cc,
+                            const char *out_dir, const char *name) {
+    renderer.scene = scene;
+    renderer.pointOfView = cam;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = rt;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = cc;
+    rp.depthAttachment.texture = dt;
+    rp.depthAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+    rp.depthAttachment.clearDepth = 1.0;
+    [renderer renderAtTime:0.0 viewport:CGRectMake(0, 0, 64, 64) commandBuffer:cb passDescriptor:rp];
+    [cb commit]; [cb waitUntilCompleted];
+    dump_tex_rgba8(out_dir, name, rt, 64, 64);
+}
+
+static void render_ca_case(CARenderer *car, id<MTLCommandQueue> queue, id<MTLTexture> rt,
+                           CALayer *root, const char *out_dir, const char *name) {
+    car.layer = root;
+    [CATransaction flush];
+    [car beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL];
+    [car addUpdateRect:car.bounds];
+    [car render];
+    [car endFrame];
+    id<MTLCommandBuffer> syncCb = [queue commandBuffer];
+    [syncCb commit];
+    [syncCb waitUntilCompleted];
+    dump_tex_rgba8(out_dir, name, rt, 64, 64);
+}
+
 static void run_scenekit_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
     fprintf(stderr, "[real_diff] === Suite 3: SceneKit (SCNRenderer) ===\n");
     const NSUInteger W = 64, H = 64;
@@ -958,6 +1066,261 @@ static void run_scenekit_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, con
         [cb commit]; [cb waitUntilCompleted];
         dump_tex_rgba8(out_dir, "scn_02_pbr_gold_torus", rt, W, H);
     }
+
+    CGImageRef checkerImg = make_checker_cgimage(64, 64);
+    CGImageRef normalImg = make_normal_cgimage(64, 64);
+    CGImageRef skyImg = make_sky_cgimage(64, 32);
+
+    // 3. Phong high shininess
+    {
+        SCNScene *sc = [SCNScene scene];
+        SCNNode *cam = [SCNNode node]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 1.0, 3.8); [cam lookAt:SCNVector3Zero]; [sc.rootNode addChildNode:cam];
+        SCNNode *l = [SCNNode node]; l.light = [SCNLight light]; l.light.type = SCNLightTypeOmni; l.position = SCNVector3Make(2.5, 3.5, 3.0); [sc.rootNode addChildNode:l];
+        SCNSphere *s = [SCNSphere sphereWithRadius:0.85];
+        s.firstMaterial.lightingModelName = SCNLightingModelPhong;
+        s.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.18 green:0.42 blue:0.88 alpha:1.0];
+        s.firstMaterial.specular.contents = [NSColor whiteColor];
+        s.firstMaterial.shininess = 40.0;
+        SCNNode *sn = [SCNNode nodeWithGeometry:s]; sn.position = SCNVector3Make(-0.6, 0, 0); [sc.rootNode addChildNode:sn];
+        SCNCylinder *c = [SCNCylinder cylinderWithRadius:0.45 height:1.4];
+        c.firstMaterial.lightingModelName = SCNLightingModelPhong;
+        c.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.85 green:0.35 blue:0.55 alpha:1.0];
+        c.firstMaterial.specular.contents = [NSColor whiteColor];
+        c.firstMaterial.shininess = 12.0;
+        SCNNode *cn = [SCNNode nodeWithGeometry:c]; cn.position = SCNVector3Make(0.8, 0, -0.2); cn.eulerAngles = SCNVector3Make(0.2, 0.4, 0.3); [sc.rootNode addChildNode:cn];
+        render_scn_case(renderer, queue, rt, dt, sc, cam, MTLClearColorMake(0.05,0.07,0.12,1), out_dir, "scn_03_phong_shininess");
+    }
+    // 4. Lambert + Constant emissive
+    {
+        SCNScene *sc = [SCNScene scene];
+        SCNNode *cam = [SCNNode node]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 1.2, 3.8); [cam lookAt:SCNVector3Zero]; [sc.rootNode addChildNode:cam];
+        SCNNode *l = [SCNNode node]; l.light = [SCNLight light]; l.light.type = SCNLightTypeDirectional; l.eulerAngles = SCNVector3Make(-0.8, 0.4, 0); [sc.rootNode addChildNode:l];
+        SCNBox *b = [SCNBox boxWithWidth:1.1 height:1.1 length:1.1 chamferRadius:0.0];
+        b.firstMaterial.lightingModelName = SCNLightingModelLambert;
+        b.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.78 green:0.52 blue:0.22 alpha:1.0];
+        SCNNode *bn = [SCNNode nodeWithGeometry:b]; bn.position = SCNVector3Make(-0.7, 0, 0); bn.eulerAngles = SCNVector3Make(0.3, 0.6, 0.1); [sc.rootNode addChildNode:bn];
+        SCNSphere *s = [SCNSphere sphereWithRadius:0.65];
+        s.firstMaterial.lightingModelName = SCNLightingModelConstant;
+        s.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.20 green:0.92 blue:0.85 alpha:1.0];
+        SCNNode *sn = [SCNNode nodeWithGeometry:s]; sn.position = SCNVector3Make(0.85, 0.1, 0.1); [sc.rootNode addChildNode:sn];
+        render_scn_case(renderer, queue, rt, dt, sc, cam, MTLClearColorMake(0.08,0.06,0.10,1), out_dir, "scn_04_lambert_constant");
+    }
+    // 5. PBR roughness ramp (3 spheres)
+    {
+        SCNScene *sc = [SCNScene scene];
+        SCNNode *cam = [SCNNode node]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 0.8, 4.2); [cam lookAt:SCNVector3Zero]; [sc.rootNode addChildNode:cam];
+        SCNNode *l = [SCNNode node]; l.light = [SCNLight light]; l.light.type = SCNLightTypeDirectional; l.light.intensity = 1600; l.eulerAngles = SCNVector3Make(-0.6, 0.5, 0); [sc.rootNode addChildNode:l];
+        float roughs[3] = {0.1f, 0.5f, 0.9f};
+        for (int i = 0; i < 3; ++i) {
+            SCNSphere *s = [SCNSphere sphereWithRadius:0.52];
+            s.firstMaterial.lightingModelName = SCNLightingModelPhysicallyBased;
+            s.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.85 green:0.28 blue:0.24 alpha:1.0];
+            s.firstMaterial.metalness.contents = @0.6;
+            s.firstMaterial.roughness.contents = @(roughs[i]);
+            SCNNode *sn = [SCNNode nodeWithGeometry:s]; sn.position = SCNVector3Make((i - 1) * 1.15f, 0, 0); [sc.rootNode addChildNode:sn];
+        }
+        render_scn_case(renderer, queue, rt, dt, sc, cam, MTLClearColorMake(0.04,0.06,0.09,1), out_dir, "scn_05_pbr_roughness_ramp");
+    }
+    // 6. Textured diffuse checkerboard
+    {
+        SCNScene *sc = [SCNScene scene];
+        SCNNode *cam = [SCNNode node]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 1.2, 3.6); [cam lookAt:SCNVector3Zero]; [sc.rootNode addChildNode:cam];
+        SCNNode *l = [SCNNode node]; l.light = [SCNLight light]; l.light.type = SCNLightTypeOmni; l.position = SCNVector3Make(2.0, 3.0, 3.5); [sc.rootNode addChildNode:l];
+        SCNNode *la = [SCNNode node]; la.light = [SCNLight light]; la.light.type = SCNLightTypeAmbient; la.light.color = [NSColor colorWithSRGBRed:0.25 green:0.25 blue:0.25 alpha:1]; [sc.rootNode addChildNode:la];
+        SCNBox *b = [SCNBox boxWithWidth:1.35 height:1.35 length:1.35 chamferRadius:0.06];
+        b.firstMaterial.lightingModelName = SCNLightingModelBlinn;
+        b.firstMaterial.diffuse.contents = (__bridge id)checkerImg;
+        SCNNode *bn = [SCNNode nodeWithGeometry:b]; bn.eulerAngles = SCNVector3Make(0.4, 0.65, 0.1); [sc.rootNode addChildNode:bn];
+        render_scn_case(renderer, queue, rt, dt, sc, cam, MTLClearColorMake(0.07,0.09,0.14,1), out_dir, "scn_06_diffuse_texture_map");
+    }
+    // 7. Normal map bump lighting
+    {
+        SCNScene *sc = [SCNScene scene];
+        SCNNode *cam = [SCNNode node]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 0.4, 3.0); [cam lookAt:SCNVector3Zero]; [sc.rootNode addChildNode:cam];
+        SCNNode *l = [SCNNode node]; l.light = [SCNLight light]; l.light.type = SCNLightTypeOmni; l.position = SCNVector3Make(2.8, 2.2, 2.5); [sc.rootNode addChildNode:l];
+        SCNSphere *s = [SCNSphere sphereWithRadius:1.0];
+        s.firstMaterial.lightingModelName = SCNLightingModelBlinn;
+        s.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.45 green:0.65 blue:0.85 alpha:1.0];
+        s.firstMaterial.specular.contents = [NSColor whiteColor];
+        s.firstMaterial.normal.contents = (__bridge id)normalImg;
+        s.firstMaterial.normal.intensity = 1.0;
+        [sc.rootNode addChildNode:[SCNNode nodeWithGeometry:s]];
+        render_scn_case(renderer, queue, rt, dt, sc, cam, MTLClearColorMake(0.05,0.07,0.11,1), out_dir, "scn_07_normal_map_bump");
+    }
+    // 8. PBR textured diffuse + normal + roughness
+    {
+        SCNScene *sc = [SCNScene scene];
+        SCNNode *cam = [SCNNode node]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 1.4, 3.4); [cam lookAt:SCNVector3Zero]; [sc.rootNode addChildNode:cam];
+        SCNNode *l = [SCNNode node]; l.light = [SCNLight light]; l.light.type = SCNLightTypeDirectional; l.light.intensity = 1500; l.eulerAngles = SCNVector3Make(-0.7, 0.5, 0); [sc.rootNode addChildNode:l];
+        SCNTorus *t = [SCNTorus torusWithRingRadius:0.9 pipeRadius:0.36];
+        t.firstMaterial.lightingModelName = SCNLightingModelPhysicallyBased;
+        t.firstMaterial.diffuse.contents = (__bridge id)checkerImg;
+        t.firstMaterial.normal.contents = (__bridge id)normalImg;
+        t.firstMaterial.metalness.contents = @0.5;
+        t.firstMaterial.roughness.contents = @0.3;
+        SCNNode *tn = [SCNNode nodeWithGeometry:t]; tn.eulerAngles = SCNVector3Make(0.5, 0.3, 0); [sc.rootNode addChildNode:tn];
+        render_scn_case(renderer, queue, rt, dt, sc, cam, MTLClearColorMake(0.06,0.08,0.12,1), out_dir, "scn_08_pbr_textured_normal");
+    }
+    // 9. Multi-light RGB omni + floor
+    {
+        SCNScene *sc = [SCNScene scene];
+        SCNNode *cam = [SCNNode node]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 1.8, 3.8); [cam lookAt:SCNVector3Zero]; [sc.rootNode addChildNode:cam];
+        NSArray *cols = @[[NSColor colorWithSRGBRed:1 green:0.15 blue:0.15 alpha:1],
+                          [NSColor colorWithSRGBRed:0.15 green:1 blue:0.15 alpha:1],
+                          [NSColor colorWithSRGBRed:0.2 green:0.35 blue:1 alpha:1]];
+        float lx[3] = {-2.5f, 0.0f, 2.5f}, lz[3] = {1.5f, 2.8f, 1.5f};
+        for (int i = 0; i < 3; ++i) {
+            SCNNode *ln = [SCNNode node]; ln.light = [SCNLight light]; ln.light.type = SCNLightTypeOmni;
+            ln.light.color = cols[i]; ln.position = SCNVector3Make(lx[i], 2.2f, lz[i]); [sc.rootNode addChildNode:ln];
+        }
+        SCNSphere *s = [SCNSphere sphereWithRadius:0.85];
+        s.firstMaterial.lightingModelName = SCNLightingModelBlinn;
+        s.firstMaterial.diffuse.contents = [NSColor whiteColor];
+        SCNNode *sn = [SCNNode nodeWithGeometry:s]; sn.position = SCNVector3Make(0, 0.2, 0); [sc.rootNode addChildNode:sn];
+        SCNPlane *fl = [SCNPlane planeWithWidth:6 height:6];
+        fl.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.75 green:0.75 blue:0.75 alpha:1];
+        SCNNode *fn = [SCNNode nodeWithGeometry:fl]; fn.eulerAngles = SCNVector3Make(-M_PI_2, 0, 0); fn.position = SCNVector3Make(0, -0.7, 0); [sc.rootNode addChildNode:fn];
+        render_scn_case(renderer, queue, rt, dt, sc, cam, MTLClearColorMake(0.04,0.04,0.06,1), out_dir, "scn_09_multi_light_rgb");
+    }
+    // 10. Spot light with real-time shadow map
+    {
+        SCNScene *sc = [SCNScene scene];
+        SCNNode *cam = [SCNNode node]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 2.4, 3.8); [cam lookAt:SCNVector3Make(0, -0.2, 0)]; [sc.rootNode addChildNode:cam];
+        SCNNode *sl = [SCNNode node]; sl.light = [SCNLight light]; sl.light.type = SCNLightTypeSpot;
+        sl.light.castsShadow = YES; sl.light.shadowRadius = 2.0; sl.light.shadowMapSize = CGSizeMake(256, 256);
+        sl.light.spotInnerAngle = 25; sl.light.spotOuterAngle = 60;
+        sl.position = SCNVector3Make(2.0, 3.8, 2.0); [sl lookAt:SCNVector3Zero]; [sc.rootNode addChildNode:sl];
+        SCNNode *la = [SCNNode node]; la.light = [SCNLight light]; la.light.type = SCNLightTypeAmbient; la.light.color = [NSColor colorWithSRGBRed:0.22 green:0.24 blue:0.28 alpha:1]; [sc.rootNode addChildNode:la];
+        SCNBox *b = [SCNBox boxWithWidth:0.9 height:0.9 length:0.9 chamferRadius:0.04];
+        b.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.9 green:0.35 blue:0.2 alpha:1];
+        SCNNode *bn = [SCNNode nodeWithGeometry:b]; bn.position = SCNVector3Make(0.2, 0.0, 0.2); bn.eulerAngles = SCNVector3Make(0, 0.4, 0); [sc.rootNode addChildNode:bn];
+        SCNPlane *fl = [SCNPlane planeWithWidth:6 height:6];
+        fl.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.82 green:0.82 blue:0.80 alpha:1];
+        SCNNode *fn = [SCNNode nodeWithGeometry:fl]; fn.eulerAngles = SCNVector3Make(-M_PI_2, 0, 0); fn.position = SCNVector3Make(0, -0.5, 0); [sc.rootNode addChildNode:fn];
+        render_scn_case(renderer, queue, rt, dt, sc, cam, MTLClearColorMake(0.06,0.08,0.12,1), out_dir, "scn_10_spot_light_shadow");
+    }
+    // 11. Alpha transparency blending
+    {
+        SCNScene *sc = [SCNScene scene];
+        SCNNode *cam = [SCNNode node]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 0.5, 3.6); [cam lookAt:SCNVector3Zero]; [sc.rootNode addChildNode:cam];
+        SCNNode *l = [SCNNode node]; l.light = [SCNLight light]; l.light.type = SCNLightTypeOmni; l.position = SCNVector3Make(2.0, 3.0, 3.5); [sc.rootNode addChildNode:l];
+        SCNNode *la = [SCNNode node]; la.light = [SCNLight light]; la.light.type = SCNLightTypeAmbient; la.light.color = [NSColor colorWithSRGBRed:0.25 green:0.25 blue:0.25 alpha:1]; [sc.rootNode addChildNode:la];
+        SCNBox *b = [SCNBox boxWithWidth:1.1 height:1.1 length:1.1 chamferRadius:0.05];
+        b.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.15 green:0.82 blue:0.35 alpha:1];
+        SCNNode *bn = [SCNNode nodeWithGeometry:b]; bn.position = SCNVector3Make(0.25, 0, -0.6); bn.eulerAngles = SCNVector3Make(0.2, 0.5, 0); [sc.rootNode addChildNode:bn];
+        SCNSphere *s = [SCNSphere sphereWithRadius:0.85];
+        s.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.25 green:0.55 blue:0.95 alpha:1];
+        s.firstMaterial.transparency = 0.45;
+        SCNNode *sn = [SCNNode nodeWithGeometry:s]; sn.position = SCNVector3Make(-0.2, 0, 0.55); [sc.rootNode addChildNode:sn];
+        render_scn_case(renderer, queue, rt, dt, sc, cam, MTLClearColorMake(0.10,0.08,0.14,1), out_dir, "scn_11_alpha_transparency");
+    }
+    // 12. Scene distance fog
+    {
+        SCNScene *sc = [SCNScene scene];
+        sc.fogStartDistance = 2.0; sc.fogEndDistance = 6.5;
+        sc.fogColor = [NSColor colorWithSRGBRed:0.65 green:0.72 blue:0.82 alpha:1.0];
+        SCNNode *cam = [SCNNode node]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 0.6, 3.2); [cam lookAt:SCNVector3Make(0, 0, -2)]; [sc.rootNode addChildNode:cam];
+        SCNNode *l = [SCNNode node]; l.light = [SCNLight light]; l.light.type = SCNLightTypeDirectional; l.eulerAngles = SCNVector3Make(-0.6, 0.3, 0); [sc.rootNode addChildNode:l];
+        for (int i = 0; i < 3; ++i) {
+            SCNBox *b = [SCNBox boxWithWidth:0.8 height:0.8 length:0.8 chamferRadius:0.05];
+            b.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.85 green:0.25 blue:0.20 alpha:1];
+            SCNNode *bn = [SCNNode nodeWithGeometry:b]; bn.position = SCNVector3Make((i - 1) * 0.85f, 0, -i * 1.4f); bn.eulerAngles = SCNVector3Make(0.2, 0.5, 0); [sc.rootNode addChildNode:bn];
+        }
+        render_scn_case(renderer, queue, rt, dt, sc, cam, MTLClearColorMake(0.65,0.72,0.82,1), out_dir, "scn_12_fog_depth_fade");
+    }
+    // 13. Diverse primitives (cone, capsule, pyramid, tube)
+    {
+        SCNScene *sc = [SCNScene scene];
+        SCNNode *cam = [SCNNode node]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 1.4, 4.4); [cam lookAt:SCNVector3Zero]; [sc.rootNode addChildNode:cam];
+        SCNNode *l = [SCNNode node]; l.light = [SCNLight light]; l.light.type = SCNLightTypeOmni; l.position = SCNVector3Make(2.5, 3.5, 3.5); [sc.rootNode addChildNode:l];
+        SCNNode *la = [SCNNode node]; la.light = [SCNLight light]; la.light.type = SCNLightTypeAmbient; la.light.color = [NSColor colorWithSRGBRed:0.2 green:0.2 blue:0.25 alpha:1]; [sc.rootNode addChildNode:la];
+        SCNCone *g1 = [SCNCone coneWithTopRadius:0.05 bottomRadius:0.45 height:1.0]; g1.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.9 green:0.3 blue:0.2 alpha:1];
+        SCNCapsule *g2 = [SCNCapsule capsuleWithCapRadius:0.28 height:1.1]; g2.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.2 green:0.8 blue:0.4 alpha:1];
+        SCNPyramid *g3 = [SCNPyramid pyramidWithWidth:0.75 height:0.9 length:0.75]; g3.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.3 green:0.5 blue:0.95 alpha:1];
+        SCNTube *g4 = [SCNTube tubeWithInnerRadius:0.22 outerRadius:0.42 height:0.8]; g4.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.95 green:0.8 blue:0.2 alpha:1];
+        SCNNode *n1=[SCNNode nodeWithGeometry:g1], *n2=[SCNNode nodeWithGeometry:g2], *n3=[SCNNode nodeWithGeometry:g3], *n4=[SCNNode nodeWithGeometry:g4];
+        n1.position=SCNVector3Make(-0.85, 0.45, 0); n2.position=SCNVector3Make(0.85, 0.45, 0);
+        n3.position=SCNVector3Make(-0.85,-0.55, 0); n4.position=SCNVector3Make(0.85,-0.55, 0); n4.eulerAngles=SCNVector3Make(0.6,0.3,0);
+        [sc.rootNode addChildNode:n1]; [sc.rootNode addChildNode:n2]; [sc.rootNode addChildNode:n3]; [sc.rootNode addChildNode:n4];
+        render_scn_case(renderer, queue, rt, dt, sc, cam, MTLClearColorMake(0.06,0.08,0.12,1), out_dir, "scn_13_diverse_primitives");
+    }
+    // 14. Custom procedural SCNGeometry mesh (octahedron)
+    {
+        SCNScene *sc = [SCNScene scene];
+        SCNNode *cam = [SCNNode node]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 1.0, 3.2); [cam lookAt:SCNVector3Zero]; [sc.rootNode addChildNode:cam];
+        SCNNode *l = [SCNNode node]; l.light = [SCNLight light]; l.light.type = SCNLightTypeOmni; l.position = SCNVector3Make(2.5, 3.0, 2.5); [sc.rootNode addChildNode:l];
+        SCNNode *la = [SCNNode node]; la.light = [SCNLight light]; la.light.type = SCNLightTypeAmbient; la.light.color = [NSColor colorWithSRGBRed:0.2 green:0.2 blue:0.25 alpha:1]; [sc.rootNode addChildNode:la];
+        SCNVector3 verts[6] = {{0,1.1f,0},{1,0,0},{0,0,1},{-1,0,0},{0,0,-1},{0,-1.1f,0}};
+        uint16_t idx[24] = {0,2,1, 0,3,2, 0,4,3, 0,1,4, 5,1,2, 5,2,3, 5,3,4, 5,4,1};
+        SCNGeometrySource *vs = [SCNGeometrySource geometrySourceWithVertices:verts count:6];
+        SCNGeometrySource *ns = [SCNGeometrySource geometrySourceWithNormals:verts count:6];
+        SCNGeometryElement *el = [SCNGeometryElement geometryElementWithData:[NSData dataWithBytes:idx length:sizeof(idx)]
+                                                               primitiveType:SCNGeometryPrimitiveTypeTriangles primitiveCount:8 bytesPerIndex:2];
+        SCNGeometry *geo = [SCNGeometry geometryWithSources:@[vs, ns] elements:@[el]];
+        geo.firstMaterial.lightingModelName = SCNLightingModelBlinn;
+        geo.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.75 green:0.35 blue:0.92 alpha:1];
+        SCNNode *gn = [SCNNode nodeWithGeometry:geo]; gn.eulerAngles = SCNVector3Make(0.25, 0.55, 0.1); [sc.rootNode addChildNode:gn];
+        render_scn_case(renderer, queue, rt, dt, sc, cam, MTLClearColorMake(0.06,0.06,0.12,1), out_dir, "scn_14_custom_geometry_mesh");
+    }
+    // 15. IBL lightingEnvironment (mipmapped 16x16 MTLTextureTypeCube) + reflective PBR chrome sphere
+    {
+        MTLTextureDescriptor *cd = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB size:16 mipmapped:YES];
+        cd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> cube = [dev newTextureWithDescriptor:cd];
+        uint8_t cpx[16 * 16 * 4];
+        for (int f = 0; f < 6; ++f) {
+            for (int y = 0; y < 16; ++y) {
+                for (int x = 0; x < 16; ++x) {
+                    uint8_t *p = cpx + (y * 16 + x) * 4;
+                    float v = (float)y / 15.0f;
+                    p[0] = (uint8_t)((f == 0 || f == 2 ? 240 : 60) * (1.0f - 0.5f * v));
+                    p[1] = (uint8_t)((f == 1 || f == 2 ? 220 : 120) * (1.0f - 0.4f * v));
+                    p[2] = (uint8_t)((f == 4 || f == 5 ? 245 : 90) * (1.0f - 0.3f * v));
+                    p[3] = 255;
+                }
+            }
+            [cube replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 slice:f
+                      withBytes:cpx bytesPerRow:16 * 4 bytesPerImage:16 * 16 * 4];
+        }
+        id<MTLCommandBuffer> bcb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [bcb blitCommandEncoder];
+        [blit generateMipmapsForTexture:cube];
+        [blit endEncoding];
+        [bcb commit]; [bcb waitUntilCompleted];
+
+        SCNScene *sc = [SCNScene scene];
+        sc.background.contents = cube;
+        SCNNode *cam = [SCNNode node]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 0.3, 3.0); [cam lookAt:SCNVector3Zero]; [sc.rootNode addChildNode:cam];
+        SCNNode *l = [SCNNode node]; l.light = [SCNLight light]; l.light.type = SCNLightTypeDirectional; l.eulerAngles = SCNVector3Make(-0.6, 0.5, 0); [sc.rootNode addChildNode:l];
+        SCNSphere *s = [SCNSphere sphereWithRadius:0.95];
+        s.firstMaterial.lightingModelName = SCNLightingModelBlinn;
+        s.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.25 green:0.28 blue:0.35 alpha:1];
+        s.firstMaterial.reflective.contents = cube;
+        s.firstMaterial.reflective.intensity = 1.0;
+        s.firstMaterial.shininess = 60.0;
+        [sc.rootNode addChildNode:[SCNNode nodeWithGeometry:s]];
+        render_scn_case(renderer, queue, rt, dt, sc, cam, MTLClearColorMake(0.08,0.12,0.22,1), out_dir, "scn_15_ibl_env_reflection");
+    }
+    // 16. Node hierarchy + doubleSided + emission
+    {
+        SCNScene *sc = [SCNScene scene];
+        SCNNode *cam = [SCNNode node]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 1.4, 4.0); [cam lookAt:SCNVector3Zero]; [sc.rootNode addChildNode:cam];
+        SCNNode *l = [SCNNode node]; l.light = [SCNLight light]; l.light.type = SCNLightTypeOmni; l.position = SCNVector3Make(2.0, 3.0, 3.0); [sc.rootNode addChildNode:l];
+        SCNNode *pivot = [SCNNode node]; pivot.eulerAngles = SCNVector3Make(0.2, 0.5, 0.3); [sc.rootNode addChildNode:pivot];
+        SCNPlane *pl = [SCNPlane planeWithWidth:1.8 height:1.2];
+        pl.firstMaterial.doubleSided = YES;
+        pl.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.25 green:0.65 blue:0.92 alpha:1];
+        SCNNode *pn = [SCNNode nodeWithGeometry:pl]; [pivot addChildNode:pn];
+        SCNSphere *em = [SCNSphere sphereWithRadius:0.42];
+        em.firstMaterial.diffuse.contents = [NSColor colorWithSRGBRed:0.2 green:0.2 blue:0.2 alpha:1];
+        em.firstMaterial.emission.contents = [NSColor colorWithSRGBRed:0.95 green:0.45 blue:0.10 alpha:1];
+        SCNNode *en = [SCNNode nodeWithGeometry:em]; en.position = SCNVector3Make(0.5, 0.3, 0.5); [pivot addChildNode:en];
+        render_scn_case(renderer, queue, rt, dt, sc, cam, MTLClearColorMake(0.05,0.08,0.12,1), out_dir, "scn_16_hierarchy_doublesided");
+    }
+
+    CGImageRelease(checkerImg);
+    CGImageRelease(normalImg);
+    CGImageRelease(skyImg);
 }
 
 // =========================================================================
@@ -1017,6 +1380,180 @@ static void run_coreanimation_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue
         [syncCb waitUntilCompleted];
         dump_tex_rgba8(out_dir, "ca_01_grad_card_shadow_shape", rt, W, H);
     }
+
+    CGImageRef checkerImg = make_checker_cgimage(64, 64);
+
+    // 2. Multi colored shadows
+    {
+        CALayer *root = [CALayer layer]; root.frame = CGRectMake(0,0,W,H); root.backgroundColor = [NSColor colorWithSRGBRed:0.92 green:0.94 blue:0.96 alpha:1].CGColor;
+        CALayer *a = [CALayer layer]; a.frame = CGRectMake(8, 22, 22, 22); a.backgroundColor = [NSColor colorWithSRGBRed:0.95 green:0.3 blue:0.25 alpha:1].CGColor;
+        a.cornerRadius = 6; a.shadowColor = [NSColor colorWithSRGBRed:0.8 green:0.1 blue:0.1 alpha:1].CGColor; a.shadowOpacity = 0.8f; a.shadowRadius = 5; a.shadowOffset = CGSizeMake(3, -3);
+        CALayer *b = [CALayer layer]; b.frame = CGRectMake(34, 16, 22, 28); b.backgroundColor = [NSColor colorWithSRGBRed:0.2 green:0.5 blue:0.95 alpha:1].CGColor;
+        b.cornerRadius = 4; b.shadowColor = [NSColor colorWithSRGBRed:0.1 green:0.2 blue:0.8 alpha:1].CGColor; b.shadowOpacity = 0.75f; b.shadowRadius = 3; b.shadowOffset = CGSizeMake(-2, -4);
+        [root addSublayer:a]; [root addSublayer:b];
+        render_ca_case(car, queue, rt, root, out_dir, "ca_02_multi_shadow_colors");
+    }
+    // 3. masksToBounds + cornerRadius clipping
+    {
+        CALayer *root = [CALayer layer]; root.frame = CGRectMake(0,0,W,H); root.backgroundColor = [NSColor colorWithSRGBRed:0.10 green:0.12 blue:0.18 alpha:1].CGColor;
+        CALayer *box = [CALayer layer]; box.frame = CGRectMake(8, 8, 48, 48); box.cornerRadius = 16; box.masksToBounds = YES; box.backgroundColor = [NSColor colorWithSRGBRed:0.2 green:0.3 blue:0.5 alpha:1].CGColor;
+        CALayer *c1 = [CALayer layer]; c1.frame = CGRectMake(-8, -8, 36, 36); c1.backgroundColor = [NSColor colorWithSRGBRed:0.95 green:0.4 blue:0.2 alpha:1].CGColor;
+        CALayer *c2 = [CALayer layer]; c2.frame = CGRectMake(20, 20, 36, 36); c2.backgroundColor = [NSColor colorWithSRGBRed:0.2 green:0.85 blue:0.45 alpha:1].CGColor;
+        [box addSublayer:c1]; [box addSublayer:c2]; [root addSublayer:box];
+        render_ca_case(car, queue, rt, root, out_dir, "ca_03_masks_to_bounds_corner");
+    }
+    // 4. layer.mask circular CAShapeLayer
+    {
+        CALayer *root = [CALayer layer]; root.frame = CGRectMake(0,0,W,H); root.backgroundColor = [NSColor colorWithSRGBRed:0.12 green:0.10 blue:0.18 alpha:1].CGColor;
+        CAGradientLayer *g = [CAGradientLayer layer]; g.frame = CGRectMake(4, 4, 56, 56);
+        g.colors = @[(__bridge id)[NSColor colorWithSRGBRed:1 green:0.6 blue:0.1 alpha:1].CGColor,
+                     (__bridge id)[NSColor colorWithSRGBRed:0.1 green:0.8 blue:0.9 alpha:1].CGColor];
+        CAShapeLayer *mask = [CAShapeLayer layer]; mask.frame = g.bounds;
+        CGPathRef cp = CGPathCreateWithEllipseInRect(CGRectMake(4, 4, 48, 48), NULL);
+        mask.path = cp; CGPathRelease(cp);
+        g.mask = mask; [root addSublayer:g];
+        render_ca_case(car, queue, rt, root, out_dir, "ca_04_layer_mask_circle");
+    }
+    // 5. CAShapeLayer Bezier + dashed stroke
+    {
+        CALayer *root = [CALayer layer]; root.frame = CGRectMake(0,0,W,H); root.backgroundColor = [NSColor colorWithSRGBRed:0.08 green:0.12 blue:0.16 alpha:1].CGColor;
+        CAShapeLayer *sh = [CAShapeLayer layer]; sh.frame = root.bounds;
+        CGMutablePathRef p = CGPathCreateMutable();
+        CGPathMoveToPoint(p, NULL, 6, 12);
+        CGPathAddCurveToPoint(p, NULL, 20, 58, 44, 6, 58, 52);
+        sh.path = p; CGPathRelease(p);
+        sh.fillColor = nil; sh.strokeColor = [NSColor colorWithSRGBRed:0.98 green:0.82 blue:0.22 alpha:1].CGColor;
+        sh.lineWidth = 4.0; sh.lineCap = kCALineCapRound; sh.lineDashPattern = @[@8, @5];
+        [root addSublayer:sh];
+        render_ca_case(car, queue, rt, root, out_dir, "ca_05_shape_bezier_dash");
+    }
+    // 6. CAShapeLayer even-odd fill rule (donut)
+    {
+        CALayer *root = [CALayer layer]; root.frame = CGRectMake(0,0,W,H); root.backgroundColor = [NSColor colorWithSRGBRed:0.15 green:0.18 blue:0.25 alpha:1].CGColor;
+        CAShapeLayer *sh = [CAShapeLayer layer]; sh.frame = root.bounds;
+        CGMutablePathRef p = CGPathCreateMutable();
+        CGPathAddEllipseInRect(p, NULL, CGRectMake(6, 6, 52, 52));
+        CGPathAddEllipseInRect(p, NULL, CGRectMake(18, 18, 28, 28));
+        sh.path = p; CGPathRelease(p);
+        sh.fillRule = kCAFillRuleEvenOdd;
+        sh.fillColor = [NSColor colorWithSRGBRed:0.92 green:0.32 blue:0.52 alpha:1].CGColor;
+        [root addSublayer:sh];
+        render_ca_case(car, queue, rt, root, out_dir, "ca_06_shape_evenodd_fill");
+    }
+    // 7. CATransform3D perspective rotation
+    {
+        CALayer *root = [CALayer layer]; root.frame = CGRectMake(0,0,W,H); root.backgroundColor = [NSColor colorWithSRGBRed:0.10 green:0.10 blue:0.15 alpha:1].CGColor;
+        CALayer *card = [CALayer layer]; card.frame = CGRectMake(12, 12, 40, 40);
+        card.backgroundColor = [NSColor colorWithSRGBRed:0.25 green:0.75 blue:0.95 alpha:1].CGColor;
+        card.borderColor = [NSColor whiteColor].CGColor; card.borderWidth = 3; card.cornerRadius = 6;
+        CATransform3D t = CATransform3DIdentity;
+        t.m34 = -1.0 / 120.0;
+        t = CATransform3DRotate(t, 0.55, 0, 1, 0);
+        t = CATransform3DRotate(t, 0.35, 1, 0, 0);
+        card.transform = t;
+        [root addSublayer:card];
+        render_ca_case(car, queue, rt, root, out_dir, "ca_07_transform3d_persp");
+    }
+    // 8. Radial CAGradientLayer
+    {
+        CAGradientLayer *g = [CAGradientLayer layer]; g.frame = CGRectMake(0,0,W,H);
+        g.type = kCAGradientLayerRadial;
+        g.colors = @[(__bridge id)[NSColor colorWithSRGBRed:1 green:0.95 blue:0.3 alpha:1].CGColor,
+                     (__bridge id)[NSColor colorWithSRGBRed:0.9 green:0.25 blue:0.35 alpha:1].CGColor,
+                     (__bridge id)[NSColor colorWithSRGBRed:0.1 green:0.15 blue:0.45 alpha:1].CGColor];
+        g.locations = @[@0.0, @0.55, @1.0];
+        g.startPoint = CGPointMake(0.4, 0.4); g.endPoint = CGPointMake(1.0, 1.0);
+        render_ca_case(car, queue, rt, g, out_dir, "ca_08_gradient_radial");
+    }
+    // 9. Conic CAGradientLayer
+    {
+        CAGradientLayer *g = [CAGradientLayer layer]; g.frame = CGRectMake(0,0,W,H);
+        g.type = kCAGradientLayerConic;
+        g.colors = @[(__bridge id)[NSColor colorWithSRGBRed:0.95 green:0.2 blue:0.2 alpha:1].CGColor,
+                     (__bridge id)[NSColor colorWithSRGBRed:0.2 green:0.9 blue:0.3 alpha:1].CGColor,
+                     (__bridge id)[NSColor colorWithSRGBRed:0.2 green:0.35 blue:0.95 alpha:1].CGColor,
+                     (__bridge id)[NSColor colorWithSRGBRed:0.95 green:0.2 blue:0.2 alpha:1].CGColor];
+        g.startPoint = CGPointMake(0.5, 0.5); g.endPoint = CGPointMake(1.0, 0.5);
+        render_ca_case(car, queue, rt, g, out_dir, "ca_09_gradient_conic");
+    }
+    // 10. Alpha blending & group opacity
+    {
+        CALayer *root = [CALayer layer]; root.frame = CGRectMake(0,0,W,H); root.backgroundColor = [NSColor colorWithSRGBRed:0.12 green:0.15 blue:0.20 alpha:1].CGColor;
+        CALayer *grp = [CALayer layer]; grp.frame = CGRectMake(0,0,W,H); grp.opacity = 0.65f; grp.allowsGroupOpacity = YES;
+        CALayer *a = [CALayer layer]; a.frame = CGRectMake(8, 8, 34, 34); a.backgroundColor = [NSColor colorWithSRGBRed:0.95 green:0.25 blue:0.2 alpha:1].CGColor;
+        CALayer *b = [CALayer layer]; b.frame = CGRectMake(22, 22, 34, 34); b.backgroundColor = [NSColor colorWithSRGBRed:0.2 green:0.85 blue:0.95 alpha:1].CGColor;
+        [grp addSublayer:a]; [grp addSublayer:b]; [root addSublayer:grp];
+        render_ca_case(car, queue, rt, root, out_dir, "ca_10_alpha_group_opacity");
+    }
+    // 11. CATextLayer (CoreText)
+    {
+        CALayer *root = [CALayer layer]; root.frame = CGRectMake(0,0,W,H); root.backgroundColor = [NSColor colorWithSRGBRed:0.12 green:0.16 blue:0.28 alpha:1].CGColor;
+        CATextLayer *tl = [CATextLayer layer]; tl.frame = CGRectMake(4, 16, 56, 32);
+        tl.string = @"GPU"; tl.fontSize = 22; tl.alignmentMode = kCAAlignmentCenter;
+        tl.foregroundColor = [NSColor colorWithSRGBRed:0.98 green:0.90 blue:0.35 alpha:1].CGColor;
+        tl.contentsScale = 1.0;
+        [root addSublayer:tl];
+        render_ca_case(car, queue, rt, root, out_dir, "ca_11_text_layer_coretext");
+    }
+    // 12. CALayer.filters (CIFilter CIGaussianBlur)
+    {
+        CALayer *root = [CALayer layer]; root.frame = CGRectMake(0,0,W,H); root.backgroundColor = [NSColor colorWithSRGBRed:0.08 green:0.10 blue:0.15 alpha:1].CGColor;
+        CALayer *sq = [CALayer layer]; sq.frame = CGRectMake(14, 14, 36, 36);
+        sq.backgroundColor = [NSColor colorWithSRGBRed:0.95 green:0.45 blue:0.15 alpha:1].CGColor;
+        CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
+        [blur setValue:@3.0 forKey:kCIInputRadiusKey];
+        sq.filters = @[blur];
+        [root addSublayer:sq];
+        render_ca_case(car, queue, rt, root, out_dir, "ca_12_cifilter_blur_layer");
+    }
+    // 13. CALayer.backgroundFilters (CIFilter CIColorInvert)
+    {
+        CAGradientLayer *root = [CAGradientLayer layer]; root.frame = CGRectMake(0,0,W,H);
+        root.colors = @[(__bridge id)[NSColor colorWithSRGBRed:0.15 green:0.65 blue:0.90 alpha:1].CGColor,
+                        (__bridge id)[NSColor colorWithSRGBRed:0.90 green:0.30 blue:0.25 alpha:1].CGColor];
+        CALayer *panel = [CALayer layer]; panel.frame = CGRectMake(12, 12, 40, 40); panel.cornerRadius = 8; panel.masksToBounds = YES;
+        panel.backgroundColor = [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.12].CGColor;
+        CIFilter *inv = [CIFilter filterWithName:@"CIColorInvert"];
+        panel.backgroundFilters = @[inv];
+        [root addSublayer:panel];
+        render_ca_case(car, queue, rt, root, out_dir, "ca_13_cifilter_bg_invert");
+    }
+    // 14. CAReplicatorLayer ring
+    {
+        CALayer *root = [CALayer layer]; root.frame = CGRectMake(0,0,W,H); root.backgroundColor = [NSColor colorWithSRGBRed:0.08 green:0.10 blue:0.16 alpha:1].CGColor;
+        CAReplicatorLayer *rep = [CAReplicatorLayer layer]; rep.frame = root.bounds;
+        rep.instanceCount = 8;
+        rep.instanceTransform = CATransform3DMakeRotation(M_PI / 4.0, 0, 0, 1);
+        rep.instanceRedOffset = -0.08f; rep.instanceGreenOffset = 0.06f; rep.instanceBlueOffset = 0.05f;
+        CALayer *dot = [CALayer layer]; dot.frame = CGRectMake(28, 6, 8, 12); dot.cornerRadius = 4;
+        dot.backgroundColor = [NSColor colorWithSRGBRed:0.95 green:0.35 blue:0.35 alpha:1].CGColor;
+        [rep addSublayer:dot]; [root addSublayer:rep];
+        render_ca_case(car, queue, rt, root, out_dir, "ca_14_replicator_ring");
+    }
+    // 15. Continuous squircle + asymmetric maskedCorners
+    {
+        CALayer *root = [CALayer layer]; root.frame = CGRectMake(0,0,W,H); root.backgroundColor = [NSColor colorWithSRGBRed:0.14 green:0.14 blue:0.18 alpha:1].CGColor;
+        CALayer *c = [CALayer layer]; c.frame = CGRectMake(10, 10, 44, 44);
+        c.backgroundColor = [NSColor colorWithSRGBRed:0.30 green:0.82 blue:0.62 alpha:1].CGColor;
+        c.cornerRadius = 18; c.cornerCurve = kCACornerCurveContinuous;
+        c.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMaxYCorner;
+        c.borderWidth = 3; c.borderColor = [NSColor colorWithSRGBRed:0.95 green:0.95 blue:0.98 alpha:1].CGColor;
+        [root addSublayer:c];
+        render_ca_case(car, queue, rt, root, out_dir, "ca_15_squircle_masked_corners");
+    }
+    // 16. Nested compositing + CGImage contents + rotation
+    {
+        CALayer *root = [CALayer layer]; root.frame = CGRectMake(0,0,W,H); root.backgroundColor = [NSColor colorWithSRGBRed:0.10 green:0.12 blue:0.18 alpha:1].CGColor;
+        CALayer *imgL = [CALayer layer]; imgL.frame = CGRectMake(10, 10, 44, 44);
+        imgL.contents = (__bridge id)checkerImg; imgL.cornerRadius = 8; imgL.masksToBounds = YES;
+        imgL.transform = CATransform3DMakeRotation(0.35, 0, 0, 1);
+        CALayer *badge = [CALayer layer]; badge.frame = CGRectMake(26, 26, 16, 16); badge.cornerRadius = 8;
+        badge.backgroundColor = [NSColor colorWithSRGBRed:0.95 green:0.25 blue:0.35 alpha:0.9].CGColor;
+        [imgL addSublayer:badge]; [root addSublayer:imgL];
+        render_ca_case(car, queue, rt, root, out_dir, "ca_16_nested_contents_rot");
+    }
+
+    CGImageRelease(checkerImg);
 }
 
 int main(int argc, char **argv) {
