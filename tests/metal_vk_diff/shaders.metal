@@ -49504,3 +49504,118 @@ kernel void cs_w159_gemm4(const device float *A [[buffer(0)]], const device floa
     for (uint k = 0u; k < 4u; ++k) sum += A[gid.y * 4u + k] * B[k * 4u + gid.x];
     C[gid.y * 4u + gid.x] = uint(int(round(sum * 64.0f)));
 }
+
+// =========================================================================
+// Wave 160 (+2,000 tests -> 24,311 total): Grad/Bias/MinLodClamp, Border/Addr, Swizzle & Integer Textures+Meta
+// =========================================================================
+struct W160GradU { uint mode; float p0; float p1; float p2; };
+fragment float4 fs_w160_grad(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant W160GradU &u [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::linear, mip_filter::linear);
+    float2 uv = in.uv * 0.8f + 0.1f;
+    if (u.mode == 0u) return t.sample(s, uv, bias(u.p0));
+    if (u.mode == 1u) return t.sample(s, uv, gradient2d(float2(u.p0, 0.0f), float2(0.0f, u.p1)));
+    return t.sample(s, uv, min_lod_clamp(u.p0));
+}
+
+fragment float4 fs_w160_addr(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4 &u [[buffer(0)]]) {
+    float2 uv = in.uv * u.xy + u.zw;
+    return t.sample(s, uv);
+}
+
+fragment float4 fs_w160_swiz2d(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant uint &useRead [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    if (useRead != 0u) return t.read(uint2(clamp(in.uv * 8.0f, 0.0f, 7.0f)));
+    return t.sample(s, in.uv);
+}
+fragment float4 fs_w160_swiz2da(VOut in [[stage_in]], texture2d_array<float> t [[texture(0)]], constant uint &sl [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    return t.sample(s, in.uv, sl);
+}
+fragment float4 fs_w160_swiz3d(VOut in [[stage_in]], texture3d<float> t [[texture(0)]], constant float &z [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    return t.sample(s, float3(in.uv, z));
+}
+
+kernel void cs_w160_itex_u(texture2d<uint> t2 [[texture(0)]], texture2d_array<uint> t2a [[texture(1)]],
+                           texture3d<uint> t3 [[texture(2)]], device uint *out [[buffer(0)]],
+                           constant uint4 &cfg [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    uint x = gid & 7u, y = (gid >> 3) & 7u;
+    uint mode = cfg.x;
+    uint r = 0u;
+    if (mode == 0u) {
+        uint4 v = t2.read(uint2(x, y));
+        r = (v.x + v.y * 3u + v.z * 5u + v.w * 7u) ^ (t2.get_width() << 16) ^ (t2.get_height() << 8) ^ t2.get_num_mip_levels();
+    } else if (mode == 1u) {
+        uint4 v = t2a.read(uint2(x, y), cfg.y & 3u);
+        r = (v.x + v.y * 7u + v.z * 11u) ^ (t2a.get_array_size() << 20) ^ t2a.get_width();
+    } else {
+        uint4 v = t3.read(uint3(x & 3u, y & 3u, cfg.y & 3u));
+        r = (v.x * 5u + v.y * 9u + v.z * 13u) ^ (t3.get_depth() << 16) ^ t3.get_height();
+    }
+    out[gid] = r;
+}
+
+kernel void cs_w160_itex_s(texture2d<int> t2 [[texture(0)]], texture2d_array<int> t2a [[texture(1)]],
+                           device uint *out [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    uint x = gid & 7u, y = (gid >> 3) & 7u;
+    if (cfg.x == 0u) {
+        int4 v = t2.read(uint2(x, y));
+        out[gid] = uint(v.x * 3 + v.y * 5 + v.z * 7 + v.w * 11);
+    } else {
+        int4 v = t2a.read(uint2(x, y), cfg.y & 3u);
+        out[gid] = uint(v.x * 7 - v.y * 9 + v.z * 13);
+    }
+}
+
+// =========================================================================
+// Wave 161 (+2,000 tests -> 26,311 total): 3-Cascade CSM, Weighted OIT, RevZ/Clamp/Wireframe, Multi-VP & Shadow Volumes
+// =========================================================================
+vertex float4 vs_w161_csm_depth(const device float4 *verts [[buffer(0)]], constant float4 &off [[buffer(1)]], uint vid [[vertex_id]]) {
+    float4 p = verts[vid];
+    return float4(p.xy * off.x + off.yz, p.z + off.w, 1.0f);
+}
+
+fragment float4 fs_w161_csm_lit(VOut in [[stage_in]], depth2d_array<float> csm [[texture(0)]], constant float4 &u [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest, compare_func::less_equal);
+    uint casc = (in.uv.x < 0.34f) ? 0u : ((in.uv.x < 0.67f) ? 1u : 2u);
+    float recvZ = u.x + in.uv.y * u.y;
+    float sh = 0.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            sh += csm.sample_compare(s, in.uv + float2(float(dx), float(dy)) * 0.0625f, casc, recvZ);
+        }
+    }
+    sh /= 9.0f;
+    float3 tint = (casc == 0u) ? float3(0.9f, 0.5f, 0.4f) : ((casc == 1u) ? float3(0.4f, 0.85f, 0.5f) : float3(0.45f, 0.6f, 0.95f));
+    return float4(saturate(tint * (0.25f + 0.75f * sh)), 1.0f);
+}
+
+struct W161OitOut { float4 accum [[color(0)]]; float reveal [[color(1)]]; };
+fragment W161OitOut fs_w161_oit_layer(VOut in [[stage_in]], constant float4 &col [[buffer(0)]], constant float &z [[buffer(1)]]) {
+    float a = col.a;
+    float w = a * max(0.01f, 1.0f - z * 0.7f);
+    W161OitOut o;
+    o.accum = float4(col.rgb * a, a) * w;
+    o.reveal = a;
+    return o;
+}
+fragment float4 fs_w161_oit_resolve(VOut in [[stage_in]], texture2d<float> accumT [[texture(0)]], texture2d<float> revT [[texture(1)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float4 acc = accumT.sample(s, in.uv);
+    float rev = revT.sample(s, in.uv).r;
+    float3 avg = acc.rgb / max(acc.a, 1e-4f);
+    float3 bg = float3(0.1f, 0.15f, 0.25f);
+    return float4(saturate(mix(avg, bg, saturate(rev))), 1.0f);
+}
+
+struct W161VpOut { float4 pos [[position]]; float2 uv; float4 col; uint vp [[viewport_array_index]]; };
+vertex W161VpOut vs_w161_multivp(constant float4 &seed [[buffer(0)]], uint vid [[vertex_id]], uint iid [[instance_id]]) {
+    constexpr float2 q[6] = {float2(-1,-1), float2(1,-1), float2(1,1), float2(-1,-1), float2(1,1), float2(-1,1)};
+    W161VpOut o;
+    o.pos = float4(q[vid % 6u], 0.5f, 1.0f);
+    o.uv = q[vid % 6u] * 0.5f + 0.5f;
+    float f = float(iid & 3u) * 0.25f;
+    o.col = float4(saturate(seed.x + f), saturate(seed.y + 0.75f - f), saturate(seed.z + f * 0.5f), 1.0f);
+    o.vp = iid & 3u;
+    return o;
+}
