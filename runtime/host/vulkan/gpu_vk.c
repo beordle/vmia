@@ -8372,6 +8372,15 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VkGpuBuffer *ind = (VkGpuBuffer *)kernel_gpu_lookup(gctx, di.indirect_buffer, VMIA_GPU_OBJ_BUFFER);
                 if (ind && ind->buf && di.indirect_offset + 16ull <= ind->length) {
                     vk_sync_buffer_host_to_dev(c, ind);
+                    if (ind->host_va) {
+                        uint32_t iargs[4];
+                        memcpy(iargs, (const uint8_t *)ind->host_va + di.indirect_offset, 16u);
+                        if (pc.v_base_vertex != iargs[2] || pc.v_base_instance != iargs[3]) {
+                            pc.v_base_vertex = iargs[2];
+                            pc.v_base_instance = iargs[3];
+                            pc_dirty = 1;
+                        }
+                    }
                     if (shadow_cache) {
                         shadow_cache->checked_draws++;
                         vk_shadow_verify_set(shadow_cache, VMIA_VK_SET_VERTEX, &desc_dirty[VMIA_VK_SET_VERTEX],
@@ -8532,6 +8541,15 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     dii.indirect_offset + 20ull <= ind->length) {
                     vk_sync_buffer_host_to_dev(c, ib);
                     vk_sync_buffer_host_to_dev(c, ind);
+                    if (ind->host_va) {
+                        uint32_t iargs[5];
+                        memcpy(iargs, (const uint8_t *)ind->host_va + dii.indirect_offset, 20u);
+                        if (pc.v_base_vertex != iargs[3] || pc.v_base_instance != iargs[4]) {
+                            pc.v_base_vertex = iargs[3];
+                            pc.v_base_instance = iargs[4];
+                            pc_dirty = 1;
+                        }
+                    }
                     if (shadow_cache) {
                         shadow_cache->checked_draws++;
                         vk_shadow_verify_set(shadow_cache, VMIA_VK_SET_VERTEX, &desc_dirty[VMIA_VK_SET_VERTEX],
