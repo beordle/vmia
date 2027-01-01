@@ -48984,3 +48984,72 @@ kernel void cs_w155_tex_mod(texture2d<float, access::read> src [[texture(0)]],
     float4 c = src.read(gid);
     dst.write(float4(saturate(c.rgb * bias.x + bias.yzw), 1.0f), gid);
 }
+
+// =========================================================================
+// Wave 156 (+2,000 tests): 4x MSAA Resolve/SampleID/SampleMask, Render-to-Mip/Slice/Cube, 20 RT Formats & Blit
+// =========================================================================
+fragment float4 fs_w156_msaa_sid(VOut in [[stage_in]], constant float4 &p [[buffer(0)]], uint sid [[sample_id]]) {
+    float s = float(sid) * 0.25f;
+    return float4(saturate(p.r + s * 0.3f), saturate(p.g + (1.0f - s) * 0.25f), saturate(p.b + p.a * s), 1.0f);
+}
+
+struct W156SmOut { float4 col [[color(0)]]; uint mask [[sample_mask]]; };
+fragment W156SmOut fs_w156_msaa_mask(VOut in [[stage_in]], constant float4 &col [[buffer(0)]], constant uint &m [[buffer(1)]]) {
+    W156SmOut o;
+    o.col = col;
+    o.mask = m;
+    return o;
+}
+
+fragment float4 fs_w156_sample_arr(VOut in [[stage_in]], texture2d_array<float> t [[texture(0)]], constant uint &sl [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    return float4(t.sample(s, in.uv, sl).rgb, 1.0f);
+}
+
+fragment float4 fs_w156_sample_mip(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant float &lod [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest, mip_filter::nearest);
+    return float4(t.sample(s, in.uv, level(lod)).rgb, 1.0f);
+}
+
+fragment float4 fs_w156_sample_cube(VOut in [[stage_in]], texturecube<float> t [[texture(0)]], constant uint &face [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 d;
+    switch (face) {
+        case 0u: d = float3( 1.0f, -p.y, -p.x); break;
+        case 1u: d = float3(-1.0f, -p.y,  p.x); break;
+        case 2u: d = float3( p.x,  1.0f,  p.y); break;
+        case 3u: d = float3( p.x, -1.0f, -p.y); break;
+        case 4u: d = float3( p.x, -p.y,  1.0f); break;
+        default: d = float3(-p.x, -p.y, -1.0f); break;
+    }
+    return float4(t.sample(s, d).rgb, 1.0f);
+}
+
+fragment float4 fs_w156_rt_f(VOut in [[stage_in]], constant float4 &c [[buffer(0)]]) {
+    return float4(saturate(c.r + in.uv.x * 0.25f), saturate(c.g + in.uv.y * 0.25f), saturate(c.b), saturate(c.a));
+}
+fragment uint4 fs_w156_rt_u(VOut in [[stage_in]], constant uint4 &c [[buffer(0)]]) {
+    uint dx = uint(in.uv.x * 4.0f), dy = uint(in.uv.y * 4.0f);
+    return uint4(c.x + dx * 17u, c.y + dy * 19u, c.z + (dx ^ dy) * 13u, c.w);
+}
+fragment int4 fs_w156_rt_s(VOut in [[stage_in]], constant int4 &c [[buffer(0)]]) {
+    int dx = int(in.uv.x * 4.0f), dy = int(in.uv.y * 4.0f);
+    return int4(c.x + dx * 11, c.y - dy * 13, c.z + (dx - dy) * 7, c.w);
+}
+
+fragment float4 fs_w156_vis_f(VOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float4 v = t.sample(s, in.uv);
+    return float4(saturate(v.rgb), 1.0f);
+}
+fragment float4 fs_w156_vis_u(VOut in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint2 p = uint2(clamp(in.uv * 8.0f, 0.0f, 7.0f));
+    uint4 v = t.read(p);
+    return float4(float(v.x & 255u) / 255.0f, float(v.y & 255u) / 255.0f, float(v.z & 255u) / 255.0f, 1.0f);
+}
+fragment float4 fs_w156_vis_s(VOut in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    uint2 p = uint2(clamp(in.uv * 8.0f, 0.0f, 7.0f));
+    int4 v = t.read(p);
+    return float4(saturate(float(v.x + 128) / 255.0f), saturate(float(v.y + 128) / 255.0f), saturate(float(v.z + 128) / 255.0f), 1.0f);
+}
