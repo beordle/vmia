@@ -30,7 +30,7 @@ onmessage = async ({data: {integrity, count, here}}) => {
   const made = await Promise.all(all);
   const wrong = await downloads.module(url(0), 'sha256-' + btoa('0'.repeat(32))).then(() => 'taken', () => 'refused');
   const gone = await downloads.module(new URL('/gone', location.href)).catch(error => error.message);
-  postMessage({sent: +ask.responseText, wrong, gone, modules: made.every(({module, blob}) => module instanceof WebAssembly.Module && blob.size === ${wasm.length})});
+  postMessage({sent: +ask.responseText, wrong, gone, modules: made.every(module => module instanceof WebAssembly.Module)});
 };
 postMessage('ready');`;
 

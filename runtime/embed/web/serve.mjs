@@ -27,7 +27,7 @@ import {basename, extname, join, resolve, sep} from 'node:path';
 import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {handleSnapshots} from './cloudflare/snapshots.mjs';
-import {handleTicket} from './cloudflare/site.mjs';
+import {handleTicket, IMMUTABLE} from './cloudflare/site.mjs';
 import {securityHeaders} from './cloudflare/headers.mjs';
 
 const types = {
@@ -150,6 +150,10 @@ const serveFileWithRange = (request, response, headers, file, stat, contentType)
     response.writeHead(412, {...baseHeaders, 'Content-Type': 'text/plain; charset=utf-8'});
     return response.end('Precondition Failed\n');
   }
+  if (request.headers['if-none-match']?.split(',').some(tag => tag.trim() === etag)) {
+    response.writeHead(304, baseHeaders);
+    return response.end();
+  }
   const range = request.headers.range;
   if (range) {
     const m = /^bytes=(\d+)-(\d*)$/.exec(range.trim());
@@ -198,11 +202,11 @@ function getOrCreateWs(id) {
 
 const server = createServer((request, response) => {
   const headers = {'Cache-Control': 'no-cache'};
-  if (isolation) {
-    headers['Cross-Origin-Opener-Policy'] = 'same-origin';
-    headers['Cross-Origin-Embedder-Policy'] = 'require-corp';
-    headers['Cross-Origin-Resource-Policy'] = 'same-origin';
-  }
+  // Said either way: a 304 leaves what it does not name as the browser kept it, from a server that ran
+  // the other way on this port.
+  headers['Cross-Origin-Opener-Policy'] = isolation ? 'same-origin' : 'unsafe-none';
+  headers['Cross-Origin-Embedder-Policy'] = isolation ? 'require-corp' : 'unsafe-none';
+  if (isolation) headers['Cross-Origin-Resource-Policy'] = 'same-origin';
   const fail = (code, text) => {
     response.writeHead(code, {...headers, 'Content-Type': 'text/plain; charset=utf-8'});
     response.end(`${text}\n`);
@@ -485,6 +489,7 @@ const server = createServer((request, response) => {
     return fail(404, 'not found');
   }
   if (!stat.isFile()) return fail(404, 'not found');
+  if (IMMUTABLE.test(path.slice(1))) headers['Cache-Control'] = 'public, max-age=31536000, immutable'; // named by its content, as on the site
   return serveFileWithRange(request, response, headers, file, stat,
                             types[extname(file)] || 'application/octet-stream');
 });

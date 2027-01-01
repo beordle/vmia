@@ -11,8 +11,9 @@
 //
 // Code made ahead of time (refactor/39-aot.md, section 10): the image shipped beside the pack
 // (rootfs.aot, its modules in rootfs.aot.d/), whose modules are fetched and compiled, never on the
-// page's main thread, once the pack is in and while the shell already runs, and kept (store.mjs) so
-// that the next visit neither fetches nor translates them again; the images the page made before of what ran here; and what
+// page's main thread, once the pack is in and while the shell already runs: by their addresses on every
+// visit, so that the browser's cache has them and the machine code made of them; the images the page made
+// before of what ran here (store.mjs); and what
 // the interpreter runs now that none of them has, which another worker (translator.mjs) translates
 // a region at a time, and which this instance takes as soon as it comes back. The page's query
 // `?aot=off` runs everything in the interpreter (`--debug aot=off`), to compare; `?preload=off` takes
@@ -156,7 +157,7 @@ const trail = (text, replace = false) => postMessage({type: 'trail', text, repla
 const aot = {
   enabled: true,
   shipped: 0, // modules of the shipped image
-  modules: {fromStore: 0, fetched: 0, failed: 0}, // modules compiled, of both kinds of image
+  modules: {fetched: 0, fromStore: 0, failed: 0}, // modules compiled: of the shipped image, and of those the page made
   made: {loaded: 0, built: 0, blocks: 0, failed: 0, translateMs: 0},
   pending: false, // a request is with the translator
   startMs: 0, // from the worker's start to the shell's start
@@ -168,27 +169,11 @@ const aot = {
 // Subresource Integrity's form of a hex SHA-256: the browser checks what it fetched against it.
 const integrity = digest => `sha256-${btoa(String.fromCharCode(...digest.match(/../g).map(h => parseInt(h, 16))))}`;
 
-// The module named `name` (its SHA-256), compiled: from the store, or else fetched from `url` (by
-// `downloads`, the browser checking its digest) and kept, as a Blob (store.mjs). One promise a name, until the
-// instance takes the module: it asks for each once, and keeps it as long as its image is in use.
-function moduleLoader(store, downloads, url, onUse = null) {
+// The modules of images as an instance asks for them: `take(name)` gives the one of that name (its
+// SHA-256) compiled. One promise a name, until the instance takes the module: it asks for each once, and
+// keeps it as long as its image is in use.
+function moduleLoader(take, onUse = null) {
   const loading = new Map();
-  const load = async name => {
-    const kept = await store?.module(name).catch(() => undefined);
-    if (kept) {
-      ++aot.modules.fromStore;
-      trail(`module ${name.slice(0, 8)} from the store (${kept.module instanceof WebAssembly.Module ? 'compiled' : 'bytes'})`);
-      const module = kept.module instanceof WebAssembly.Module ? kept.module : await compileFrom(kept.bytes);
-      trail(`module ${name.slice(0, 8)} compiled`);
-      return module;
-    }
-    trail(`module ${name.slice(0, 8)} fetched`);
-    const {module, blob} = await (await downloads).module(url(name), integrity(name));
-    trail(`module ${name.slice(0, 8)} compiled (${blob.size} bytes)`);
-    ++aot.modules.fetched;
-    store?.putModule(name, blob, module).catch(() => {});
-    return module;
-  };
   const compiled = new Map(); // what came: given as it is, so that the instance takes it at once
   return (name, preload = false) => {
     const taken = module => {
@@ -198,7 +183,7 @@ function moduleLoader(store, downloads, url, onUse = null) {
     };
     if (!preload) onUse?.(name);
     if (compiled.has(name)) return preload ? compiled.get(name) : taken(compiled.get(name));
-    if (!loading.has(name)) loading.set(name, load(name).then(module => {
+    if (!loading.has(name)) loading.set(name, take(name).then(module => {
       compiled.set(name, module);
       return module;
     }, error => {
@@ -208,6 +193,27 @@ function moduleLoader(store, downloads, url, onUse = null) {
     return preload ? loading.get(name) : loading.get(name).then(taken);
   };
 }
+
+// A module of the shipped image: from its address on every visit, never from a copy of the page's own.
+// The browser keeps what an address answered, and with it the machine code it made of it, which the next
+// visit then starts with; of a Blob's bytes it keeps none (refactor/39-aot.md, section 10.26).
+const shippedModule = (downloads, url) => async name => {
+  trail(`module ${name.slice(0, 8)} asked for`);
+  const module = await (await downloads).module(url(name), integrity(name));
+  trail(`module ${name.slice(0, 8)} compiled`);
+  ++aot.modules.fetched;
+  return module;
+};
+
+// A module of an image the page made, which has no address: from the store.
+const madeModule = store => async name => {
+  const kept = await store.module(name);
+  if (!kept) throw new Error(`module ${name} is not in the store`);
+  const module = kept.module instanceof WebAssembly.Module ? kept.module : await compileFrom(kept.bytes);
+  trail(`module ${name.slice(0, 8)} from the store compiled`);
+  ++aot.modules.fromStore;
+  return module;
+};
 
 let vmia = null;
 let desktop = null;
@@ -796,18 +802,13 @@ const egressOf = data => (data.wisp ? ['--egress', data.wisp, ...(data.dns ? ['-
 const sourceOf = data => (data.rootSource ? ['--root-source', data.rootSource] : []);
 const networkOf = data => (data.wisp ? `, network through ${new URL(data.wisp).host}` : ', no network');
 
-// The index of the shipped image the manifest names (build_web.sh), as kept by its digest or else
-// fetched (the browser checking its digest) and kept; null when there is none.
-async function shippedIndex(store, manifest) {
+// The index of the shipped image the manifest names (build_web.sh), the browser checking its digest; null
+// when there is none.
+async function shippedIndex(manifest) {
   if (!manifest?.sha256) return null;
-  const kept = await store?.module(manifest.sha256).catch(() => undefined);
-  if (kept) return kept.bytes instanceof Blob ? new Uint8Array(await kept.bytes.arrayBuffer()) : kept.bytes;
   const response = await fetch(new URL(manifest.index, import.meta.url), {integrity: integrity(manifest.sha256)})
     .catch(() => null);
-  if (!response?.ok) return null;
-  const blob = await response.blob();
-  store?.putModule(manifest.sha256, blob).catch(() => {});
-  return new Uint8Array(await blob.arrayBuffer());
+  return response?.ok ? new Uint8Array(await response.arrayBuffer()) : null;
 }
 
 // The indexes of the shipped image and of the ones the page made, handed to the instance before it
@@ -827,7 +828,7 @@ async function takeImages(wasm, manifest) {
   const shippedSet = new Set();
   let saveHotTimer = null;
   const recordHotShard = name => {
-    if (!manifestSha || !shippedSet.has(name) || usedShards.has(name) || usedShards.size >= HOT_PRELOAD_LIMIT) return;
+    if (!manifestSha || usedShards.has(name) || usedShards.size >= HOT_PRELOAD_LIMIT) return;
     usedShards.add(name);
     if (!saveHotTimer) {
       saveHotTimer = setTimeout(() => {
@@ -836,21 +837,22 @@ async function takeImages(wasm, manifest) {
       }, 1500);
     }
   };
-  const load = moduleLoader(store, downloads, name => new URL(`${modDir}/${name}.wasm`, import.meta.url), recordHotShard);
-  const wanted = []; // the modules compiled ahead of their use, in this order
-  const index = await shippedIndex(store, resolvedManifest);
+  const shipped = moduleLoader(shippedModule(downloads, name => new URL(`${modDir}/${name}.wasm`, import.meta.url)), recordHotShard);
+  const made = moduleLoader(madeModule(store));
+  const wanted = []; // the modules compiled ahead of their use, in this order: each asks for one
+  const index = await shippedIndex(resolvedManifest);
   if (index) {
-    const number = vmia.aot(index, load);
+    const number = vmia.aot(index, shipped);
     const names = number >= 0 ? vmia.aotModules(number).map(module => module.name) : [];
     for (const name of names) shippedSet.add(name);
     if (aot.preload) {
-      wanted.push(...names);
+      wanted.push(...names.map(name => () => shipped(name, true)));
     } else if (manifestSha && names.length) {
       const hot = await store?.hotModules(manifestSha).catch(() => []) ?? [];
       for (const name of hot) {
         if (shippedSet.has(name)) {
           usedShards.add(name);
-          wanted.push(name);
+          wanted.push(() => shipped(name, true));
         }
       }
     }
@@ -858,11 +860,11 @@ async function takeImages(wasm, manifest) {
   }
   const regions = new Map(); // a region's `region` line -> the number of the image the page made of it
   for (const image of await store?.images().catch(() => []) ?? []) {
-    const number = vmia.aot(image.index, load);
+    const number = vmia.aot(image.index, made);
     if (number < 0) continue;
     regions.set(image.region, number);
     ++aot.made.loaded;
-    for (const {name} of vmia.aotModules(number)) wanted.push(name);
+    for (const {name} of vmia.aotModules(number)) wanted.push(() => made(name, true));
   }
   // Bounded concurrency, so that what the guest asks for meanwhile is not behind all of it.
   const loadModules = async () => {
@@ -871,7 +873,7 @@ async function takeImages(wasm, manifest) {
     await Promise.all(Array.from({length: Math.min(6, queue.length)}, async () => {
       while (queue.length) {
         try {
-          await load(queue.shift(), true); // the module itself where a block already asked for it
+          await queue.shift()(); // the module itself where a block already asked for it
         } catch {} // counted (aot.modules.failed): its blocks go on as those no image has
       }
     }));

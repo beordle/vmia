@@ -16,6 +16,11 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- In Chromium and the browsers built on it, except in a private window, opening the browser page again
+  starts with the machine code the browser made on the visit before: the code a site ships is taken from
+  its address each time, which the browser's cache keeps, and no longer from a copy of the page's own,
+  which was compiled anew every time. A game restored into its map: 29 s before, 20 s now
+  (`runtime/refactor/39-aot.md`, section 10.26).
 - The browser page fetches the whole of a snapshot it restores lazily (up to 256 MiB) while the program
   already runs, so that the program does not stop later for a page of its memory; `?whole=off`: only what
   is used.

@@ -120,7 +120,7 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 | `runtime/embed/web/worker.mjs` | 专用 Web Worker：取 `vmia.wasm` 和根文件系统（压缩的 `rootfs.gzpack`，6.3 节；显示进度），经 `vmia.mjs` 运行 `vmia run -t -w /root rootfs /bin/sh -l`。vmia 不在主线程上跑，guest 再忙页面也不卡。开始前交上预先翻译的代码的索引，模块在 shell 跑起来之后装（发布的映像和页面以前做的），运行中把解释器跑过的块交给翻译器（[39-aot.md](39-aot.md) 第 10 节）；`?aot=off` 全部解释 |
 | `runtime/embed/web/downloads.mjs`、`downloads_worker.mjs` | 又一个 Web Worker，只下载和编译提前翻译好的模块；它从不睡，`worker.mjs` 会（39-aot 第 10.2 节） |
 | `runtime/embed/web/translator.mjs` | 嵌套的 Web Worker，自己一个 `vmia.wasm` 实例，用里面的翻译器把解释器跑过的块翻译成模块，存下、发回（39-aot 第 10.2 节） |
-| `runtime/embed/web/store.mjs` | IndexedDB 里的存放：模块和页面做的映像，按翻译器的摘要和内容的摘要（39-aot 第 10.3 节） |
+| `runtime/embed/web/store.mjs` | IndexedDB 里的存放：页面自己做的映像和它们的模块（发布的模块由浏览器的缓存保存，39-aot 第 10.26 节），按翻译器的摘要和内容的摘要（39-aot 第 10.3 节） |
 | `runtime/embed/js/vmia.mjs` | 和 Node 共用的嵌入方，没有页面专用的代码 |
 | `runtime/embed/web/serve.mjs` | 开发用的服务器，只用 Node：`application/wasm` 等类型，默认带 COOP/COEP（跨源隔离，`SharedArrayBuffer` 以后要用），`--no-isolation` 不带 |
 | `runtime/tools/build_web.sh ROOTFS OUT` | 把上面几样、xterm.js、`vmia.wasm`（去掉 DWARF 的 `.debug_*` 段，留下函数名，`tools/wasm_strip_debug.py`：8.4 MiB → 1.3 MiB，浏览器不用为调试信息留内存）、ROOTFS 打成的 `rootfs.pack`，和它的预先翻译的代码（`rootfs.aot`、`rootfs.aot.d/*.wasm`、清单 `rootfs.aot.json`，`tools/aot_wasm_image.sh`，要 Node）放进一个静态目录，任何 web 服务器都能直接服务 |

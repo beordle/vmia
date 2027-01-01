@@ -1,14 +1,15 @@
 // What the page keeps between visits of the code made ahead of time (refactor/39-aot.md, section
-// 10): in IndexedDB, the modules of the image shipped beside the root file system once fetched, and
-// the images the page made itself of what ran here (translator.mjs), one a region, with their
-// modules. Used by the page's two workers (worker.mjs, translator.mjs); IndexedDB is the browser's,
-// so this is the page's, not every JavaScript host's (embed/js/vmia.mjs).
+// 10): in IndexedDB, the images the page made itself of what ran here (translator.mjs), one a region,
+// with their modules. What the site ships is not here: it has an address, and the browser's own cache
+// keeps it, with the machine code made of it (downloads.mjs). Used by the page's two workers (worker.mjs,
+// translator.mjs); IndexedDB is the browser's, so this is the page's, not every JavaScript host's
+// (embed/js/vmia.mjs).
 //
 // Keys: every record's key begins with the digest of the translator that made it (Vmia.translator):
 // the records of another build are deleted when the store is opened, and vmia.wasm refuses an image
 // of another translator besides, so a stale translation is never used. A module is then named by
-// the SHA-256 of its bytes, which the loader checks of what it fetched; an image the page made is
-// named by its region (the profile's `region` line: the file's content digest and its place).
+// the SHA-256 of its bytes, an image by its region (the profile's `region` line: the file's content
+// digest and its place).
 //
 //   modules  `${translator} ${sha256}` -> {bytes, module?}     bytes: a Blob (a Uint8Array in records
 //                                                              kept before), whose bytes the browser
@@ -19,8 +20,6 @@
 //                                                              cannot: DataCloneError), else compiled
 //                                                              again from the bytes
 //   images   `${translator} ${region}` -> {region, profile, index, modules: [sha256], blocks, made}
-//
-// The shipped image's index is kept as a module is, by its digest (rootfs.aot.json names it).
 //
 // Why IndexedDB and not the origin private file system: a made image and its modules are written in
 // one transaction (never an index whose modules are missing, whatever the tab does meanwhile), the
@@ -180,13 +179,6 @@ export class AotStore {
     const fromOpfs = await this.#readOpfs(name);
     if (fromOpfs) return fromOpfs;
     return done(this.#db.transaction('modules').objectStore('modules').get(this.#prefix + name));
-  }
-
-  // Keeps module `name`: its bytes in OPFS when available (streaming compile, zero IDB bloat),
-  // else in IndexedDB with compiled module where the browser allows it.
-  async putModule(name, bytes, module) {
-    if (this.#opfsDir && await this.#writeOpfs(name, bytes)) return;
-    await this.#putModules([{name, bytes, module}]);
   }
 
   async #putModules(modules, also) {

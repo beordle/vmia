@@ -4,7 +4,7 @@ const {fetchModule} = await import('./downloads.mjs').catch(() => ({}));
 
 onmessage = async ({data: {id, url, integrity}}) => {
   try {
-    postMessage({id, ...await fetchModule(url, integrity)});
+    postMessage({id, module: await fetchModule(url, integrity)});
   } catch (error) {
     postMessage({id, error: error.message});
   }

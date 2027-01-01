@@ -8,8 +8,9 @@
 # Wisp relay (?wisp=; runtime/embed/wisp/server.mjs); then, not isolated, that the first prompt waits
 # for the compressed root file system and for no module made ahead of time; the code made ahead of
 # time (refactor/39-aot.md, section 10): two visits in one browser, the first fetching the shipped
-# image's modules and translating what the interpreter ran, the second taking all of it from
-# IndexedDB, and a busybox workload timed against the interpreter alone (?aot=off); then the desktop
+# image's modules and translating what the interpreter ran, the second asking the server for none of
+# it (the page's store has what it translated, the browser's cache the shipped modules, with their
+# machine code: tests/web/code_cache.mjs), and a busybox workload timed against the interpreter alone (?aot=off); then the desktop
 # with each renderer, a Wayland client of its own (tests/web/wl_window.c) in a copy of the root
 # file system (BUILD_DIR/root, with /usr/local/bin/wl_window), and the instance's screen
 # (tests/android/screen.c, /usr/local/bin/android-screen: its framebuffer, a click, two touches);
@@ -69,6 +70,8 @@ case ",$browsers," in
         "$node" "$repo/tests/website/home.mjs" "$playwright" "$out/website" "$out/website-shots" || exit 1
         # Modules arrive while the worker that asked for them sleeps (runtime/embed/web/downloads.mjs).
         "$node" "$repo/tests/web/downloads.mjs" "$playwright" || exit 1
+        # The next visit starts with the machine code the browser made of them.
+        "$node" "$repo/tests/web/code_cache.mjs" "$playwright" || exit 1
         # A fence is done when the GPU is, and says so (runtime/embed/web/gl.mjs, Fences).
         "$node" "$repo/tests/web/gl_fences.mjs" "$playwright" || exit 1
         # What the page keeps of a WebGL2 context's state (runtime/embed/web/gl_state.mjs) is what the
@@ -84,7 +87,7 @@ case ",$browsers," in
         # The same of virglrenderer's resources, through the C that a snapshot calls (runtime/host/virgl/virgl_contents.h).
         ZIG=$zig NODE=$node sh "$repo/tests/gpu/web.sh" "$out/gpu" "$playwright" || exit 1
         ;;
-    *) printf '%s\n' 'web: home, gl_fences, gl_state, gl_buffers, gl_contents, gpu: skipped: chromium not installed' ;;
+    *) printf '%s\n' 'web: home, downloads, code_cache, gl_fences, gl_state, gl_buffers, gl_contents, gpu: skipped: chromium not installed' ;;
 esac
 
 root=${VMIA_TEST_ROOTFS:-}

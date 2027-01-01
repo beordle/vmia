@@ -3,8 +3,8 @@
 
     python3 runtime/tools/aot_manifest.py SITE/rootfs.aot    # writes SITE/rootfs.aot.json
 
-It holds the digests of the index and of each module, so that what the page kept of them needs no
-fetch (embed/web/worker.mjs, takeImages).
+It holds the digests of the index and of each module: the browser checks what it fetched against them, and
+the page remembers by the index's which modules were used (embed/web/worker.mjs, takeImages).
 """
 import hashlib
 import json

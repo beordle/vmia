@@ -4,26 +4,23 @@
 // room for so many bytes that were not read: a few modules fill it, and then the block that would wake
 // the first worker cannot come either. So what is large is downloaded by a worker that never sleeps.
 
-// A module's bytes compiled: as they stream where the browser can (a Response or a Blob, whose bytes
-// then never come into JavaScript, to wait there for the collector as long as the shell runs), else
-// from their bytes.
+// What holds a module, compiled: a Blob or a Response as it streams, whose bytes then never come into
+// JavaScript, to wait there for the collector as long as the shell runs; where the browser cannot, or a
+// server calls it something else than WebAssembly, and for bytes, from the bytes.
 export async function compileFrom(source) {
   if (source instanceof Blob) source = new Response(source, {headers: {'content-type': 'application/wasm'}});
   if (!(source instanceof Response)) return WebAssembly.compile(source);
-  if (WebAssembly.compileStreaming) {
-    const streamed = await WebAssembly.compileStreaming(source.clone()).catch(() => null);
-    if (streamed) return streamed;
-  }
+  if (WebAssembly.compileStreaming && /^application\/wasm$/i.test(source.headers.get('content-type') ?? ''))
+    return WebAssembly.compileStreaming(source);
   return WebAssembly.compile(await source.arrayBuffer());
 }
 
-// The module at `url`, whose digest the browser checks against `integrity`: {module, blob}, compiled
-// and its bytes.
+// The module at `url`, compiled; the browser checks its digest against `integrity`. The browser's cache is
+// what keeps it for the next visit, with the machine code made of it.
 export async function fetchModule(url, integrity) {
   const response = await fetch(url, {integrity});
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
-  const [module, blob] = await Promise.all([compileFrom(response.clone()), response.blob()]);
-  return {module, blob};
+  return compileFrom(response);
 }
 
 export class Downloads {
@@ -49,10 +46,10 @@ export class Downloads {
       worker.terminate();
       return downloads;
     }
-    worker.onmessage = ({data: {id, error, ...made}}) => {
+    worker.onmessage = ({data: {id, error, module}}) => {
       const {resolve, reject} = downloads.#waiting.get(id);
       downloads.#waiting.delete(id);
-      if (error === undefined) resolve(made);
+      if (error === undefined) resolve(module);
       else reject(new Error(error));
     };
     downloads.#worker = worker;

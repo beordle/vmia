@@ -2,8 +2,8 @@
 // terminal, and what a person types, pastes and resizes reaches it, with the answers the same
 // commands give natively; and the code made ahead of time (refactor/39-aot.md, section 10): on a
 // first visit the shipped image's modules are fetched and most blocks run in them, what the
-// interpreter ran is translated in the page; on a second the modules and the images the page made
-// come from the store, nothing is fetched or translated again; and a busybox workload timed against
+// interpreter ran is translated in the page; on a second the images the page made come from its store,
+// the shipped modules from the browser's (tests/web/code_cache.mjs), nothing is translated again; and a busybox workload timed against
 // `?aot=off`. Playwright drives the page; it is the machine's, not a dependency of vmia's
 // (PLAYWRIGHT names its package directory). VMIA_TEST_ROOTFS gives the workload's native answer.
 //
@@ -49,8 +49,8 @@
 // (chromium's; other engines with their name before the file's).
 import {spawn, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {existsSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
-import {createServer as createHttp} from 'node:http';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {createServer as createHttp, request as requestHttp} from 'node:http';
 import {join} from 'node:path';
 import {inflateSync} from 'node:zlib';
 import {pathToFileURL, fileURLToPath} from 'node:url';
@@ -82,6 +82,22 @@ function startServer(extra) {
     });
     child.on('exit', code => reject(new Error(`serve.mjs exited with ${code}`)));
   });
+}
+
+// What is at `target`, through a server that counts what it is asked for of the modules made ahead of time.
+// (The browser's cache is off while Playwright holds a page's requests, so they are counted here.)
+async function countingModules(target) {
+  const counted = {modules: 0};
+  const server = createHttp((request, response) => {
+    if (/^\/rootfs(-mt)?\.aot\.d\//.test(request.url)) ++counted.modules;
+    const {host, ...headers} = request.headers;
+    request.pipe(requestHttp(new URL(request.url, target), {method: request.method, headers}, answer => {
+      response.writeHead(answer.statusCode, answer.headers);
+      answer.pipe(response);
+    }).on('error', () => response.destroy()));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  return Object.assign(counted, {url: `http://127.0.0.1:${server.address().port}/`, close: () => (server.closeAllConnections(), server.close())});
 }
 
 // Alpine's /etc/profile: \h:\w\$ , in /root. A prompt with nothing typed after it yet, and any.
@@ -286,9 +302,13 @@ async function promptFirst(browser, url) {
   }
 }
 
-// Three visits of the page in one browser (one context: one IndexedDB), and one with ?aot=off.
-async function aheadOfTime(browser, url) {
-  const context = await browser.newContext({viewport: {width: 1000, height: 620}, deviceScaleFactor: 1});
+// Three visits of the page in one browser (one context: one IndexedDB, one cache), and one with ?aot=off.
+async function aheadOfTime(browser, type, target) {
+  const site = await countingModules(target), {url} = site;
+  // A profile on disk, as a user's is: a context of `browser` caches in memory, where Chromium and WebKit
+  // keep no response of some megabytes.
+  const profile = mkdtempSync(join(out, 'profile-'));
+  const context = await type.launchPersistentContext(profile, {viewport: {width: 1000, height: 620}, deviceScaleFactor: 1});
   try {
     // The first: the shipped image's modules are fetched; what the interpreter runs is translated here.
     const first = await openShell(browser, url, 'aot: first visit', context);
@@ -308,15 +328,18 @@ async function aheadOfTime(browser, url) {
     else failed('aot: first visit mostly ahead of time', JSON.stringify(state.counts));
     await first.page.close();
 
-    // The second: everything from the store, nothing fetched. What ran between blocks that had code by then
+    // The second: the images made here are there. What ran between blocks that had code by then
     // was not counted on its own on the first visit, and may be found hot now: little beside what was
     // learned then, which is there. (How soon the modules came decides nothing of it.)
+    const asked = site.modules;
     const second = await openShell(browser, url, 'aot: second visit', context);
     if (!second) return;
     state = await taken(second.page);
-    if (state.modules.fetched === 0 && state.modules.fromStore >= state.shipped && state.made.loaded > 0 && !state.modules.failed)
-      ok(`aot: second visit took ${state.modules.fromStore} modules and ${state.made.loaded} images made here from the store, ` +
-        `fetched none (prompt after ${second.ms} ms; the first: ${first.ms} ms)`);
+    if (asked >= state.shipped && site.modules === asked) ok('aot: second visit asked the server for no module');
+    else failed('aot: second visit asked the server for modules', `${site.modules - asked} of ${state.shipped}, the first ${asked}`);
+    if (state.modules.fetched === state.shipped && state.modules.fromStore > 0 && state.made.loaded > 0 && !state.modules.failed)
+      ok(`aot: second visit took ${state.made.loaded} images made here from the store, ${state.modules.fromStore} modules, ` +
+        `and the ${state.shipped} shipped ones (prompt after ${second.ms} ms; the first: ${first.ms} ms)`);
     else failed('aot: second visit from the store', JSON.stringify(state));
     const before = state.counts;
     const secondMs = await workload(second.page, 'aot: second visit');
@@ -338,7 +361,7 @@ async function aheadOfTime(browser, url) {
     state = await settle(third.page);
     // A region's new blocks go to the translator four at a time (worker.mjs, translateMore), so fewer
     // may be left of each region the visits before ran, and the interpreter runs them again.
-    const left = state.counts.recorded, regions = state.modules.fromStore;
+    const left = state.counts.recorded, regions = state.modules.fetched + state.modules.fromStore;
     if (state.made.built === 0 && left < 4 * regions) ok(`aot: third visit translated nothing again (${left} blocks short of a batch)`);
     else failed('aot: third visit translated again', JSON.stringify({made: state.made, recorded: left, regions}));
     await third.page.close();
@@ -369,6 +392,8 @@ async function aheadOfTime(browser, url) {
       `${interpretedMs} ms interpreted (${(interpretedMs / secondMs).toFixed(1)}x)`);
   } finally {
     await context.close();
+    site.close();
+    rmSync(profile, {recursive: true, force: true, maxRetries: 5});
   }
 }
 
@@ -1162,7 +1187,7 @@ try {
 
       // The code made ahead of time, not isolated: nothing of it needs SharedArrayBuffer.
       if (workloadWant && engine === 'chromium') await promptFirst(browser, plain.url);
-      if (workloadWant) await aheadOfTime(browser, plain.url);
+      if (workloadWant) await aheadOfTime(browser, type, plain.url);
       else note('aot: no VMIA_TEST_ROOTFS: not tried');
     } finally {
       await browser.close();
