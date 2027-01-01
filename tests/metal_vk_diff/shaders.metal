@@ -48024,3 +48024,383 @@ vertex VOut vs_w149_vfmt_s(W149VFmtS in [[stage_in]]) {
     VOut o; o.pos = float4(in.pos, 0.0f, 1.0f); o.uv = in.pos * 0.5f + 0.5f;
     o.col = float4(saturate((float3(in.col.rgb) + 128.0f) / 256.0f), 1.0f); return o;
 }
+
+// ===== Wave 150: Texture / Sampler / LOD / Gather / Shadow / Blit / Compressed Shaders =====
+struct W150SmpPrm { float sx, sy, bx, by; uint mode; float lod; };
+fragment float4 fs_w150_smp_uv(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant W150SmpPrm &p [[buffer(0)]]) {
+    float2 uv = in.uv * float2(p.sx, p.sy) + float2(p.bx, p.by);
+    float4 c;
+    if (p.mode == 1u) c = t.sample(s, uv, level(p.lod));
+    else if (p.mode == 2u) c = t.sample(s, uv, bias(p.lod));
+    else c = t.sample(s, uv);
+    return float4(saturate(c.rgb), 1.0f);
+}
+struct W150CmpPrm { uint op; float dref; };
+fragment float4 fs_w150_depth_cmp(VOut in [[stage_in]], depth2d<float> dt [[texture(0)]], sampler s [[sampler(0)]], constant W150CmpPrm &p [[buffer(0)]]) {
+    if (p.op == 0u) {
+        float v = dt.sample_compare(s, in.uv, p.dref);
+        return float4(v, 1.0f - v, 0.3f, 1.0f);
+    }
+    float4 g = dt.gather_compare(s, in.uv, p.dref);
+    return float4((g.x + g.y + g.z + g.w) * 0.25f, g.x, g.z, 1.0f);
+}
+struct W150T1dPrm { uint mode; float scale; float bias; };
+fragment float4 fs_w150_t1d(VOut in [[stage_in]], texture1d<float> t [[texture(0)]], constant W150T1dPrm &p [[buffer(0)]]) {
+    constexpr sampler s(address::repeat, filter::nearest);
+    if (p.mode == 0u) return float4(t.sample(s, in.uv.x * p.scale + p.bias).rgb, 1.0f);
+    if (p.mode == 1u) { uint w = t.get_width(); return float4(t.read(min(uint(in.uv.x * float(w)), w - 1u)).rgb, 1.0f); }
+    return float4(t.sample(s, in.uv.y * p.scale + p.bias).rgb, 1.0f);
+}
+struct W150T1daPrm { uint sl; uint mode; float scale; };
+fragment float4 fs_w150_t1da(VOut in [[stage_in]], texture1d_array<float> t [[texture(0)]], constant W150T1daPrm &p [[buffer(0)]]) {
+    constexpr sampler s(address::repeat, filter::nearest);
+    if (p.mode == 0u) return float4(t.sample(s, in.uv.x * p.scale, p.sl).rgb, 1.0f);
+    if (p.mode == 1u) { uint w = t.get_width(); return float4(t.read(min(uint(in.uv.x * float(w)), w - 1u), p.sl).rgb, 1.0f); }
+    return float4(float(t.get_array_size()) / 8.0f, t.sample(s, in.uv.y * p.scale, p.sl).gb, 1.0f);
+}
+struct W150T2daPrm { uint sl; uint mode; float lod; };
+fragment float4 fs_w150_t2da(VOut in [[stage_in]], texture2d_array<float> t [[texture(0)]], constant W150T2daPrm &p [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest, mip_filter::nearest);
+    if (p.mode == 0u) return float4(t.sample(s, in.uv, p.sl).rgb, 1.0f);
+    if (p.mode == 1u) return float4(t.sample(s, in.uv, p.sl, level(p.lod)).rgb, 1.0f);
+    if (p.mode == 2u) return float4(t.sample(s, in.uv, p.sl, bias(p.lod)).rgb, 1.0f);
+    if (p.mode == 3u) return float4(t.sample(s, in.uv, p.sl, gradient2d(float2(0.05f, 0.0f), float2(0.0f, 0.05f))).rgb, 1.0f);
+    if (p.mode == 4u) return float4(t.gather(s, in.uv, p.sl, int2(1, 0), component::x).xyz, 1.0f);
+    if (p.mode == 5u) return float4(t.gather(s, in.uv, p.sl, int2(0, 1), component::y).xyz, 1.0f);
+    if (p.mode == 6u) { uint2 c = uint2(min(uint(in.uv.x * 16.0f), 15u), min(uint(in.uv.y * 16.0f), 15u)); return float4(t.read(c, p.sl, 0u).rgb, 1.0f); }
+    return float4(float(t.get_array_size()) / 8.0f, float(t.get_num_mip_levels()) / 8.0f, t.sample(s, in.uv, p.sl, level(p.lod)).r, 1.0f);
+}
+struct W150T3dPrm { uint mode; float z; float lod; };
+fragment float4 fs_w150_t3d(VOut in [[stage_in]], texture3d<float> t [[texture(0)]], constant W150T3dPrm &p [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest, mip_filter::nearest);
+    float3 uvw = float3(in.uv, p.z);
+    if (p.mode == 0u) return float4(t.sample(s, uvw).rgb, 1.0f);
+    if (p.mode == 1u) return float4(t.sample(s, uvw, level(p.lod)).rgb, 1.0f);
+    if (p.mode == 2u) return float4(t.sample(s, uvw, bias(p.lod)).rgb, 1.0f);
+    if (p.mode == 3u) return float4(t.sample(s, uvw, int3(1, 0, 0)).rgb, 1.0f);
+    if (p.mode == 4u) { uint3 c = uint3(min(uint(in.uv.x * 8.0f), 7u), min(uint(in.uv.y * 8.0f), 7u), min(uint(p.z * 8.0f), 7u)); return float4(t.read(c, 0u).rgb, 1.0f); }
+    return float4(float(t.get_depth()) / 16.0f, t.sample(s, uvw, level(p.lod)).gb, 1.0f);
+}
+struct W150CubePrm { uint face; uint mode; float lod; };
+fragment float4 fs_w150_tcube(VOut in [[stage_in]], texturecube<float> t [[texture(0)]], constant W150CubePrm &p [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest, mip_filter::nearest);
+    float2 q = in.uv * 1.4f - 0.7f;
+    float3 d;
+    if (p.face == 0u) d = float3(1.0f, q.y, -q.x);
+    else if (p.face == 1u) d = float3(-1.0f, q.y, q.x);
+    else if (p.face == 2u) d = float3(q.x, 1.0f, -q.y);
+    else if (p.face == 3u) d = float3(q.x, -1.0f, q.y);
+    else if (p.face == 4u) d = float3(q.x, q.y, 1.0f);
+    else d = float3(-q.x, q.y, -1.0f);
+    if (p.mode == 0u) return float4(t.sample(s, d).rgb, 1.0f);
+    if (p.mode == 1u) return float4(t.sample(s, d, level(p.lod)).rgb, 1.0f);
+    if (p.mode == 2u) return float4(t.sample(s, d, bias(p.lod)).rgb, 1.0f);
+    return float4(t.gather(s, d, component::x).xyz, 1.0f);
+}
+struct W150QlodPrm { float scale; uint clamped; };
+fragment float4 fs_w150_qlod(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant W150QlodPrm &p [[buffer(0)]]) {
+    constexpr sampler s(address::repeat, filter::linear, mip_filter::linear);
+    float2 uv = in.uv * p.scale;
+    float l = (p.clamped != 0u) ? t.calculate_clamped_lod(s, uv) : t.calculate_unclamped_lod(s, uv);
+    return float4(saturate((l + 2.0f) / 6.0f), 0.35f, 0.65f, 1.0f);
+}
+
+// ===== Wave 151: Compute Math, Bitfield, Pack, Atomics, SIMD, SGM & Indirect Shaders =====
+struct W151OpPrm { uint op; uint seed; };
+kernel void cs_w151_math_ops(device uchar4 *out [[buffer(0)]], constant W151OpPrm &p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= 64u) return;
+    float t = (float(tid) + 0.5f) / 64.0f;
+    float x = (p.seed == 0u) ? (t * 2.0f + 0.1f)
+            : ((p.seed == 1u) ? (t * 2.0f - 1.0f)
+            : ((p.seed == 2u) ? (t * 0.8f + 0.1f)
+            : ((p.seed == 3u) ? (t * 6.0f - 3.0f) : (t * 0.5f + 0.25f))));
+    float y = 0.2f + 0.7f * fract(t * 3.0f + 0.17f * float(p.seed));
+    float r = 0.0f;
+    switch (p.op) {
+        case 0u:  r = sin(x) * 0.5f + 0.5f; break;
+        case 1u:  r = cos(x) * 0.5f + 0.5f; break;
+        case 2u:  r = atan(tan(clamp(x, -1.2f, 1.2f))) * 0.3f + 0.5f; break;
+        case 3u:  r = asin(clamp(x, -0.95f, 0.95f)) * 0.3f + 0.5f; break;
+        case 4u:  r = acos(clamp(x, -0.95f, 0.95f)) / 3.14159f; break;
+        case 5u:  r = atan(x) * 0.3f + 0.5f; break;
+        case 6u:  r = atan2(x, y) * 0.15f + 0.5f; break;
+        case 7u:  r = sinh(clamp(x, -2.0f, 2.0f)) * 0.12f + 0.5f; break;
+        case 8u:  r = cosh(clamp(x, -2.0f, 2.0f)) * 0.2f; break;
+        case 9u:  r = tanh(x) * 0.5f + 0.5f; break;
+        case 10u: r = exp(clamp(x, -2.0f, 1.0f)) * 0.35f; break;
+        case 11u: r = exp2(clamp(x, -2.0f, 1.5f)) * 0.35f; break;
+        case 12u: r = exp10(clamp(x * 0.3f, -1.0f, 0.5f)) * 0.3f; break;
+        case 13u: r = log(fabs(x) + 0.2f) * 0.25f + 0.5f; break;
+        case 14u: r = log2(fabs(x) + 0.2f) * 0.2f + 0.5f; break;
+        case 15u: r = log10(fabs(x) + 0.2f) * 0.4f + 0.5f; break;
+        case 16u: r = pow(fabs(x) + 0.1f, y) * 0.4f; break;
+        case 17u: r = sqrt(fabs(x) + 0.05f) * 0.5f; break;
+        case 18u: r = rsqrt(fabs(x) + 0.25f) * 0.5f; break;
+        case 19u: r = (floor(x * 3.0f) + 4.0f) * 0.1f; break;
+        case 20u: r = (ceil(x * 3.0f) + 4.0f) * 0.1f; break;
+        case 21u: r = (round(x * 3.0f) + 4.0f) * 0.1f; break;
+        case 22u: r = (trunc(x * 3.0f) + 4.0f) * 0.1f; break;
+        case 23u: r = fract(x * 2.5f + 0.13f); break;
+        case 24u: r = fmod(fabs(x) + 0.1f, y + 0.2f); break;
+        case 25u: r = fma(x, y, 0.5f) * 0.25f + 0.5f; break;
+        case 26u: r = mix(0.1f, 0.9f, saturate(x * 0.5f + 0.5f)); break;
+        case 27u: r = smoothstep(-0.8f, 0.8f, x); break;
+        case 28u: r = length(normalize(float3(x, y, 0.5f)) * float3(0.4f, 0.7f, 0.9f)); break;
+        default:  r = dot(cross(float3(x, y, 0.5f), float3(0.3f, -0.6f, y)), float3(0.2f, 0.4f, 0.5f)) * 0.25f + 0.5f; break;
+    }
+    uchar q = uchar(saturate(r) * 255.0f + 0.5f);
+    out[tid] = uchar4(q, uchar(255u - q), uchar((tid * 4u) & 255u), 255u);
+}
+
+kernel void cs_w151_int_pack_ops(device uint *out [[buffer(0)]], constant W151OpPrm &p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= 64u) return;
+    uint u = (tid * 0x9E3779B1u) ^ (p.seed * 0x85EBCA6Bu + 0x12345678u);
+    uint v = ((tid + 13u) * 0xC2B2AE35u) ^ (p.seed * 0x27D4EB2Fu + 0xCAFEBABEu);
+    int s = int(u), s2 = int(v);
+    uint res = 0u;
+    switch (p.op) {
+        case 0u:  res = clz(u | 1u); break;
+        case 1u:  res = ctz(u | 0x80000000u); break;
+        case 2u:  res = popcount(u); break;
+        case 3u:  res = reverse_bits(u); break;
+        case 4u:  res = extract_bits(u, tid & 15u, 8u); break;
+        case 5u:  res = uint(extract_bits(s, tid & 15u, 8u)); break;
+        case 6u:  res = insert_bits(u, v, tid & 15u, 8u); break;
+        case 7u:  res = mulhi(u, v); break;
+        case 8u:  res = uint(mulhi(s, s2)); break;
+        case 9u:  res = absdiff(u, v); break;
+        case 10u: res = absdiff(s, s2); break;
+        case 11u: res = addsat(u, v); break;
+        case 12u: res = uint(addsat(s, s2)); break;
+        case 13u: res = subsat(u, v); break;
+        case 14u: res = uint(subsat(s, s2)); break;
+        case 15u: res = rotate(u, (tid & 31u)); break;
+        case 16u: res = pack_float_to_unorm4x8(float4(float(tid)/63.0f, 0.25f, 0.75f, 1.0f)); break;
+        case 17u: { float4 f = unpack_unorm4x8_to_float(u); res = pack_float_to_unorm4x8(saturate(f)); } break;
+        case 18u: res = pack_float_to_snorm4x8(float4(float(tid)/32.0f - 1.0f, -0.5f, 0.5f, 0.9f)); break;
+        case 19u: { float4 f = unpack_snorm4x8_to_float(u); res = pack_float_to_unorm4x8(saturate(f * 0.5f + 0.5f)); } break;
+        case 20u: res = pack_float_to_unorm2x16(float2(float(tid)/63.0f, 1.0f - float(tid)/63.0f)); break;
+        case 21u: { float2 f = unpack_unorm2x16_to_float(u); res = pack_float_to_unorm4x8(float4(f, 0.5f, 1.0f)); } break;
+        case 22u: res = pack_float_to_snorm2x16(float2(float(tid)/32.0f - 1.0f, 0.5f)); break;
+        case 23u: { float2 f = unpack_snorm2x16_to_float(u); res = pack_float_to_unorm4x8(float4(f * 0.5f + 0.5f, 0.5f, 1.0f)); } break;
+        case 24u: { half2 h = half2(float2(float(tid)/63.0f, 0.5f)); res = pack_float_to_unorm4x8(float4(float2(h), 0.25f, 1.0f)); } break;
+        case 25u: {
+            float4x4 m = float4x4(float4(1,0,0,0), float4(0,1,0,0), float4(0,0,1,0), float4(0.1f,0.2f,0.3f,1));
+            float4 mv = m * float4(float(tid)/63.0f, 0.4f, 0.6f, 1.0f);
+            res = pack_float_to_unorm4x8(saturate(mv));
+        } break;
+        case 26u: {
+            float3x3 m = float3x3(float3(1.2f,0.1f,0.0f), float3(-0.1f,0.9f,0.2f), float3(0.0f,-0.2f,1.1f));
+            float d = determinant(m) * 0.5f;
+            res = pack_float_to_unorm4x8(float4(saturate(d), 0.5f, 0.25f, 1.0f));
+        } break;
+        case 27u: {
+            float3x3 m = transpose(float3x3(float3(0.8f,0.2f,0.1f), float3(0.1f,0.7f,0.2f), float3(0.2f,0.1f,0.6f)));
+            float3 r3 = m * float3(float(tid)/63.0f, 0.5f, 0.25f);
+            res = pack_float_to_unorm4x8(float4(saturate(r3), 1.0f));
+        } break;
+        case 28u: res = uint(min(s, s2)) ^ uint(max(s, s2)); break;
+        default:  res = min(u, v) ^ max(u, v); break;
+    }
+    out[tid] = res;
+}
+
+kernel void cs_w151_buf_atom_u(device atomic_uint *buf [[buffer(0)]], constant W151OpPrm &p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+    uint slot = tid & 15u;
+    uint val = (tid + 1u) * 3u;
+    switch (p.op) {
+        case 0u: atomic_fetch_add_explicit(&buf[slot], val, memory_order_relaxed); break;
+        case 1u: atomic_fetch_sub_explicit(&buf[slot], 1u, memory_order_relaxed); break;
+        case 2u: atomic_fetch_min_explicit(&buf[slot], val, memory_order_relaxed); break;
+        case 3u: atomic_fetch_max_explicit(&buf[slot], val, memory_order_relaxed); break;
+        case 4u: atomic_fetch_and_explicit(&buf[slot], ~(1u << (tid & 7u)), memory_order_relaxed); break;
+        case 5u: atomic_fetch_or_explicit(&buf[slot], (1u << (tid & 15u)), memory_order_relaxed); break;
+        case 6u: atomic_fetch_xor_explicit(&buf[slot], val, memory_order_relaxed); break;
+        case 7u: if (tid < 16u) atomic_exchange_explicit(&buf[slot], val + 77u, memory_order_relaxed); break;
+        case 8u: { uint exp = 100u + slot; atomic_compare_exchange_weak_explicit(&buf[slot], &exp, 999u, memory_order_relaxed, memory_order_relaxed); } break;
+        default: { uint cur = atomic_load_explicit(&buf[slot], memory_order_relaxed); if (tid < 16u) atomic_store_explicit(&buf[slot], cur + 5u, memory_order_relaxed); } break;
+    }
+}
+
+kernel void cs_w151_buf_atom_s(device atomic_int *buf [[buffer(0)]], constant W151OpPrm &p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+    uint slot = tid & 15u;
+    int val = int(tid) - 16;
+    switch (p.op) {
+        case 0u: atomic_fetch_add_explicit(&buf[slot], val, memory_order_relaxed); break;
+        case 1u: atomic_fetch_sub_explicit(&buf[slot], 2, memory_order_relaxed); break;
+        case 2u: atomic_fetch_min_explicit(&buf[slot], val, memory_order_relaxed); break;
+        case 3u: atomic_fetch_max_explicit(&buf[slot], val, memory_order_relaxed); break;
+        case 4u: atomic_fetch_and_explicit(&buf[slot], ~(1 << (tid & 7u)), memory_order_relaxed); break;
+        case 5u: atomic_fetch_or_explicit(&buf[slot], (1 << (tid & 15u)), memory_order_relaxed); break;
+        case 6u: atomic_fetch_xor_explicit(&buf[slot], val, memory_order_relaxed); break;
+        case 7u: if (tid < 16u) atomic_exchange_explicit(&buf[slot], -50 - int(slot), memory_order_relaxed); break;
+        case 8u: { int exp = 10 + int(slot); atomic_compare_exchange_weak_explicit(&buf[slot], &exp, -777, memory_order_relaxed, memory_order_relaxed); } break;
+        default: { int cur = atomic_load_explicit(&buf[slot], memory_order_relaxed); if (tid < 16u) atomic_store_explicit(&buf[slot], cur - 9, memory_order_relaxed); } break;
+    }
+}
+
+kernel void cs_w151_tg_atom(device uint *out [[buffer(0)]], constant W151OpPrm &p [[buffer(1)]],
+                            uint lid [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) {
+    threadgroup atomic_uint acc[4];
+    threadgroup uint scratch[64];
+    if (lid < 4u) atomic_store_explicit(&acc[lid], (p.op == 2u) ? 9999u : 0u, memory_order_relaxed);
+    scratch[lid] = (lid + 1u) * (gid + 2u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint v = scratch[(lid + 3u) % p.seed];
+    if (p.op == 0u) atomic_fetch_add_explicit(&acc[lid & 3u], v, memory_order_relaxed);
+    else if (p.op == 1u) atomic_fetch_max_explicit(&acc[lid & 3u], v, memory_order_relaxed);
+    else if (p.op == 2u) atomic_fetch_min_explicit(&acc[lid & 3u], v, memory_order_relaxed);
+    else if (p.op == 3u) atomic_fetch_xor_explicit(&acc[lid & 3u], v, memory_order_relaxed);
+    else atomic_fetch_or_explicit(&acc[lid & 3u], 1u << (lid & 15u), memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < 4u) out[gid * 4u + lid] = atomic_load_explicit(&acc[lid], memory_order_relaxed);
+}
+
+kernel void cs_w151_tex_atom_u(texture2d<uint, access::read_write> t [[texture(0)]],
+                               device uint *out [[buffer(0)]], constant W151OpPrm &p [[buffer(1)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 8u || gid.y >= 8u) return;
+    uint v = (gid.x + 1u) * 5u + gid.y + p.seed * 7u;
+    switch (p.op) {
+        case 0u: t.atomic_fetch_add(gid, v); break;
+        case 1u: t.atomic_fetch_sub(gid, 3u); break;
+        case 2u: t.atomic_fetch_min(gid, v); break;
+        case 3u: t.atomic_fetch_max(gid, v); break;
+        case 4u: t.atomic_fetch_and(gid, 0xF0u | (gid.x & 7u)); break;
+        case 5u: t.atomic_fetch_or(gid, 1u << (gid.x & 7u)); break;
+        case 6u: t.atomic_fetch_xor(gid, v); break;
+        case 7u: t.atomic_exchange(gid, v + 100u); break;
+        case 8u: { uint4 exp = uint4(50u + ((gid.y * 8u + gid.x) & 7u), 0u, 0u, 0u); t.atomic_compare_exchange_weak(gid, &exp, uint4(777u, 0u, 0u, 0u)); } break;
+        default: { uint c = t.atomic_load(gid).x; t.atomic_store(uint4(c + 11u, 0u, 0u, 0u), gid); } break;
+    }
+    out[gid.y * 8u + gid.x] = t.atomic_load(gid).x;
+}
+
+kernel void cs_w151_tex_atom_s(texture2d<int, access::read_write> t [[texture(0)]],
+                               device uint *out [[buffer(0)]], constant W151OpPrm &p [[buffer(1)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 8u || gid.y >= 8u) return;
+    int v = int(gid.x) * 4 - 16 + int(gid.y) - int(p.seed) * 5;
+    switch (p.op) {
+        case 0u: t.atomic_fetch_add(gid, v); break;
+        case 1u: t.atomic_fetch_sub(gid, 5); break;
+        case 2u: t.atomic_fetch_min(gid, v); break;
+        case 3u: t.atomic_fetch_max(gid, v); break;
+        case 4u: t.atomic_fetch_and(gid, 0x55); break;
+        case 5u: t.atomic_fetch_or(gid, 1 << (gid.x & 7u)); break;
+        case 6u: t.atomic_fetch_xor(gid, v); break;
+        case 7u: t.atomic_exchange(gid, v - 40); break;
+        case 8u: { int4 exp = int4(10 - int((gid.y * 8u + gid.x) & 7u), 0, 0, 0); t.atomic_compare_exchange_weak(gid, &exp, int4(-333, 0, 0, 0)); } break;
+        default: { int c = t.atomic_load(gid).x; t.atomic_store(int4(c - 7, 0, 0, 0), gid); } break;
+    }
+    out[gid.y * 8u + gid.x] = uint(t.atomic_load(gid).x);
+}
+
+kernel void cs_w151_tex3d_atom_u(texture3d<uint, access::read_write> t [[texture(0)]],
+                                 device uint *out [[buffer(0)]], constant W151OpPrm &p [[buffer(1)]],
+                                 uint3 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 4u || gid.y >= 4u || gid.z >= 4u) return;
+    uint v = gid.x * 3u + gid.y * 5u + gid.z * 7u + p.seed + 1u;
+    switch (p.op) {
+        case 0u: t.atomic_fetch_add(gid, v); break;
+        case 1u: t.atomic_fetch_sub(gid, 2u); break;
+        case 2u: t.atomic_fetch_min(gid, v); break;
+        case 3u: t.atomic_fetch_max(gid, v); break;
+        case 4u: t.atomic_fetch_and(gid, 0x0Fu); break;
+        case 5u: t.atomic_fetch_or(gid, 1u << (gid.z + 4u)); break;
+        case 6u: t.atomic_fetch_xor(gid, v); break;
+        case 7u: t.atomic_exchange(gid, v + 200u); break;
+        case 8u: { uint4 exp = uint4(50u + ((gid.z * 16u + gid.y * 4u + gid.x) & 7u), 0u, 0u, 0u); t.atomic_compare_exchange_weak(gid, &exp, uint4(888u, 0u, 0u, 0u)); } break;
+        default: { uint c = t.atomic_load(gid).x; t.atomic_store(uint4(c + 19u, 0u, 0u, 0u), gid); } break;
+    }
+    out[gid.z * 16u + gid.y * 4u + gid.x] = t.atomic_load(gid).x;
+}
+
+kernel void cs_w151_simd_ops(device uint *out [[buffer(0)]], constant W151OpPrm &p [[buffer(1)]],
+                             uint tid [[thread_position_in_grid]], uint ssz [[threads_per_simdgroup]]) {
+    uint q = tid & 3u;
+    uint v = (q + 1u) * (p.seed + 2u);
+    uint r = 0u;
+    switch (p.op) {
+        case 0u:  r = simd_sum(v) / max(ssz / 4u, 1u); break;
+        case 1u:  r = simd_min(v); break;
+        case 2u:  r = simd_max(v); break;
+        case 3u:  r = simd_and(v | 0xF0u); break;
+        case 4u:  r = simd_or(1u << (q + (p.seed & 7u))); break;
+        case 5u:  r = quad_shuffle_xor(v, 1u); break;
+        case 6u:  r = quad_shuffle(v, (q + p.seed + 1u) & 3u); break;
+        case 7u:  { uint s = quad_shuffle_down(v, 1u); r = (q < 3u) ? s : 0u; } break;
+        case 8u:  { uint s = quad_shuffle_up(v, 1u);   r = (q > 0u) ? s : 0u; } break;
+        case 9u:  r = quad_shuffle_xor(v, 2u); break;
+        case 10u: r = quad_shuffle_rotate_down(v, (p.seed & 3u)); break;
+        case 11u: r = quad_shuffle_rotate_up(v, (p.seed & 3u)); break;
+        case 12u: r = quad_broadcast(v, 0u); break;
+        case 13u: r = quad_sum(v); break;
+        case 14u: r = simd_broadcast_first(v); break;
+        case 15u: r = simd_all(v > p.seed) ? 1u : 0u; break;
+        case 16u: r = simd_any(q == (p.seed & 3u)) ? 1u : 0u; break;
+        case 17u: r = quad_shuffle_xor(v, 3u); break;
+        case 18u: r = quad_min(v); break;
+        default:  r = quad_max(v); break;
+    }
+    out[tid] = r;
+}
+
+kernel void cs_w151_sgm_nn(const device float *A [[buffer(0)]], const device float *B [[buffer(1)]], const device float *C [[buffer(2)]], device float *D [[buffer(3)]]) {
+    simdgroup_float8x8 ma, mb, mc;
+    simdgroup_load(ma, A, 8u, ulong2(0), false);
+    simdgroup_load(mb, B, 8u, ulong2(0), false);
+    simdgroup_load(mc, C, 8u);
+    simdgroup_multiply_accumulate(mc, ma, mb, mc);
+    simdgroup_store(mc, D, 8u);
+}
+kernel void cs_w151_sgm_tn(const device float *A [[buffer(0)]], const device float *B [[buffer(1)]], const device float *C [[buffer(2)]], device float *D [[buffer(3)]]) {
+    simdgroup_float8x8 ma, mb, mc;
+    simdgroup_load(ma, A, 8u, ulong2(0), true);
+    simdgroup_load(mb, B, 8u, ulong2(0), false);
+    simdgroup_load(mc, C, 8u);
+    simdgroup_multiply_accumulate(mc, ma, mb, mc);
+    simdgroup_store(mc, D, 8u);
+}
+kernel void cs_w151_sgm_nt(const device float *A [[buffer(0)]], const device float *B [[buffer(1)]], const device float *C [[buffer(2)]], device float *D [[buffer(3)]]) {
+    simdgroup_float8x8 ma, mb, mc;
+    simdgroup_load(ma, A, 8u, ulong2(0), false);
+    simdgroup_load(mb, B, 8u, ulong2(0), true);
+    simdgroup_load(mc, C, 8u);
+    simdgroup_multiply_accumulate(mc, ma, mb, mc);
+    simdgroup_store(mc, D, 8u);
+}
+kernel void cs_w151_sgm_s12(const device float *A [[buffer(0)]], const device float *B [[buffer(1)]], const device float *C [[buffer(2)]], device float *D [[buffer(3)]]) {
+    simdgroup_float8x8 ma, mb, mc;
+    simdgroup_load(ma, A, 12u, ulong2(0), false);
+    simdgroup_load(mb, B, 12u, ulong2(0), false);
+    simdgroup_load(mc, C, 8u);
+    simdgroup_multiply_accumulate(mc, ma, mb, mc);
+    simdgroup_store(mc, D, 8u);
+}
+
+kernel void cs_w151_sgm_diag(device float *C [[buffer(0)]], constant float &diag [[buffer(1)]]) {
+    simdgroup_float8x8 m(diag);
+    simdgroup_store(m, C, 8u);
+}
+
+kernel void cs_w151_grid_id(device uint *out [[buffer(0)]], uint3 gid [[thread_position_in_grid]], uint3 gsz [[threads_per_grid]]) {
+    uint idx = gid.z * gsz.y * gsz.x + gid.y * gsz.x + gid.x;
+    if (idx < 256u) out[idx] = (gid.x + 1u) * 100u + (gid.y + 1u) * 10u + (gid.z + 1u);
+}
+
+constant bool fc_w151_b [[function_constant(1510)]];
+constant uint fc_w151_u [[function_constant(1511)]];
+constant int  fc_w151_i [[function_constant(1512)]];
+kernel void cs_w151_fconst(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= 32u) return;
+    int v = fc_w151_b ? (int(tid * fc_w151_u) + fc_w151_i) : (int(tid + fc_w151_u) - fc_w151_i);
+    out[tid] = uint(v);
+}
+
+kernel void cs_w151_buf_off(const device uint *src [[buffer(0)]], device uint *dst [[buffer(1)]],
+                            threadgroup uint *tg [[threadgroup(0)]], uint lid [[thread_position_in_threadgroup]]) {
+    tg[lid] = src[lid] ^ 0x5A5Au;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dst[lid] = tg[31u - lid];
+}
