@@ -42,6 +42,8 @@ static int read_manifest(CloudfsRemote *remote) {
     for (uint64_t first = 0; first < remote->opening.pack_count;) {
         int64_t count = remote->metadata->manifest(remote->metadata->context, remote->session, remote->version, first,
                                                    refs, sizeof(refs) / sizeof(refs[0]));
+        // Somebody else has committed since this opened it, and so has taken it over.
+        if (count == -LINUX_EEXIST) return -LINUX_ESTALE;
         if (count <= 0) return count ? (int)count : -LINUX_EIO;
         for (int64_t i = 0; i < count; ++i) {
             int error = cloudfs_image_add_pack(&remote->image, &refs[i]);

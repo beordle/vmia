@@ -706,6 +706,14 @@ static void test_instances(void) {
     CHECK_REFUSED(parse("volume", "web", "a", "1G", NULL), "not an absolute guest path");
     CHECK_REFUSED(parse("volume", "web", "/a", "0", NULL), "not a size");
 
+    line = parse("wait", "web", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_WAIT);
+    CHECK_STR(line.command.names.items[0], "web");
+    done(&line);
+    CHECK_REFUSED(parse("wait", NULL), "needs an instance's name");
+    CHECK_REFUSED(parse("wait", "a", "b", NULL), "needs an instance's name");
+
     line = parse("stop", "a", "b", NULL);
     CHECK_EQ(line.result, 0);
     CHECK_EQ(line.command.kind, VMIA_STOP);

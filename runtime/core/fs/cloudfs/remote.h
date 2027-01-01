@@ -26,7 +26,7 @@ typedef struct {
 
 // Takes the session over (every earlier opener's commits are refused from here on) and reads its version. With
 // `template` (or NULL), a session without a version is that template from here on, and one that has a version is
-// refused: -LINUX_EEXIST.
+// refused: -LINUX_EEXIST. -LINUX_ESTALE: another opener has taken it over meanwhile.
 int cloudfs_remote_open(CloudfsRemote *remote, const CloudfsMetadata *metadata, const CloudfsObjects *objects,
                         const char *session, const CloudfsPackRef *template);
 void cloudfs_remote_close(CloudfsRemote *remote);

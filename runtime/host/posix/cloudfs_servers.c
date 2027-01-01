@@ -25,6 +25,8 @@ struct CloudfsServers {
     CloudfsHttpStore store;
     CloudfsMetadata metadata;
     CloudfsObjects objects;
+    void (*away)(void *context, int error); // cloudfs_servers_persist's, or NULL
+    void *away_context;
 };
 
 // ---- Files of words and values
@@ -74,7 +76,7 @@ static int read_settings(const char *path, const Setting *settings, size_t count
 #define SETTING(word, value) {word, value, sizeof(value)}
 
 static int read_credentials(void *context, CloudfsCredentials *out) {
-    const struct CloudfsServers *servers = context;
+    struct CloudfsServers *servers = context;
     const Setting settings[] = {
         SETTING("access-key", out->access_key),
         SETTING("secret-key", out->secret_key),
@@ -89,85 +91,88 @@ static int read_credentials(void *context, CloudfsCredentials *out) {
 
 static pthread_mutex_t requests = PTHREAD_MUTEX_INITIALIZER;
 
-// Whether what failed with `error` is worth trying once more, a moment later, before the caller hears of it.
-static int once_more(int error, unsigned *tries) {
-    enum { TRIES = 5, FIRST_MS = 100 };
-    if (error != -LINUX_EAGAIN || ++*tries == TRIES) return 0;
-    const long wait = ((long)FIRST_MS << *tries) / 2;
+// Whether what came to `error` is worth trying once more, a moment later, before the caller hears of it.
+static int once_more(CloudfsServers *servers, int error, unsigned *tries) {
+    enum { TRIES = 5, FIRST_MS = 100, LAST_MS = 10000 };
+    const int passing = error == -LINUX_EAGAIN;
+    if (passing) ++*tries;
+    if (servers->away && (!passing || *tries >= TRIES)) servers->away(servers->away_context, passing ? error : 0);
+    if (!passing || (!servers->away && *tries == TRIES)) return 0;
+    const long wait = *tries < 7 ? ((long)FIRST_MS << *tries) / 2 : LAST_MS / 2;
     usleep((useconds_t)((wait + rand() % wait) * 1000)); // not every instance at once
     return 1;
 }
 
 static int metadata_open(void *context, const char *session, CloudfsOpening *out) {
-    const struct CloudfsServers *servers = context;
+    struct CloudfsServers *servers = context;
     int error;
     unsigned tries = 0;
     do {
         pthread_mutex_lock(&requests);
         error = servers->metadata.open(servers->metadata.context, session, out);
         pthread_mutex_unlock(&requests);
-    } while (once_more(error, &tries));
+    } while (once_more(servers, error, &tries));
     return error;
 }
 
 static int64_t metadata_manifest(void *context, const char *session, uint64_t version, uint64_t first, CloudfsPackRef *out,
                                  size_t capacity) {
-    const struct CloudfsServers *servers = context;
+    struct CloudfsServers *servers = context;
     int64_t count;
     unsigned tries = 0;
     do {
         pthread_mutex_lock(&requests);
         count = servers->metadata.manifest(servers->metadata.context, session, version, first, out, capacity);
         pthread_mutex_unlock(&requests);
-    } while (once_more((int)count, &tries));
+    } while (once_more(servers, (int)count, &tries));
     return count;
 }
 
 static int metadata_commit(void *context, const char *session, const CloudfsCommit *commit, uint64_t *version) {
-    const struct CloudfsServers *servers = context;
+    struct CloudfsServers *servers = context;
     int error;
     unsigned tries = 0;
     do {
         pthread_mutex_lock(&requests);
         error = servers->metadata.commit(servers->metadata.context, session, commit, version);
         pthread_mutex_unlock(&requests);
-    } while (once_more(error, &tries));
+    } while (once_more(servers, error, &tries));
     return error;
 }
 
 static int objects_put(void *context, const char *name, const CloudfsSource *source) {
-    const struct CloudfsServers *servers = context;
+    struct CloudfsServers *servers = context;
     int error;
     unsigned tries = 0;
     do {
         pthread_mutex_lock(&requests);
         error = servers->objects.put(servers->objects.context, name, source);
         pthread_mutex_unlock(&requests);
-    } while (once_more(error, &tries));
+    } while (once_more(servers, error, &tries));
     return error;
 }
 
 static int objects_get(void *context, const char *name, uint64_t offset, void *buffer, size_t size) {
-    const struct CloudfsServers *servers = context;
+    struct CloudfsServers *servers = context;
     int error;
     unsigned tries = 0;
     do {
         pthread_mutex_lock(&requests);
         error = servers->objects.get(servers->objects.context, name, offset, buffer, size);
         pthread_mutex_unlock(&requests);
-    } while (once_more(error, &tries));
+    } while (once_more(servers, error, &tries));
     return error;
 }
 
 static int objects_remove(void *context, const char *name) {
-    const struct CloudfsServers *servers = context;
+    struct CloudfsServers *servers = context;
     int error;
     unsigned tries = 0;
     do {
         pthread_mutex_lock(&requests);
         error = servers->objects.remove(servers->objects.context, name);
         pthread_mutex_unlock(&requests);
-    } while (once_more(error, &tries));
+    } while (once_more(servers, error, &tries));
     return error;
 }
 
@@ -194,7 +199,7 @@ static int keep_name(void *argument, const char *name) {
 
 // `found` makes requests of its own: it is called once the listing's are done.
 static int objects_list(void *context, const char *prefix, int (*found)(void *argument, const char *name), void *argument) {
-    const struct CloudfsServers *servers = context;
+    struct CloudfsServers *servers = context;
     Names names = {0};
     int error;
     unsigned tries = 0;
@@ -203,7 +208,7 @@ static int objects_list(void *context, const char *prefix, int (*found)(void *ar
         names.size = 0;
         error = servers->objects.list(servers->objects.context, prefix, keep_name, &names);
         pthread_mutex_unlock(&requests);
-    } while (once_more(error, &tries));
+    } while (once_more(servers, error, &tries));
     for (size_t at = 0; !error && at < names.size; at += strlen(names.names + at) + 1) error = found(argument, names.names + at);
     free(names.names);
     return error;
@@ -297,6 +302,11 @@ void cloudfs_servers_identity(const CloudfsServers *servers, unsigned char out[C
 }
 
 const char *cloudfs_servers_why(const CloudfsServers *servers) { return servers->store.why; }
+
+void cloudfs_servers_persist(CloudfsServers *servers, void (*away)(void *context, int error), void *context) {
+    servers->away = away;
+    servers->away_context = context;
+}
 
 void cloudfs_servers_rest(CloudfsServers *servers) {
     pthread_mutex_lock(&requests);

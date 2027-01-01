@@ -8,7 +8,7 @@ DIR/requests. The metadata proxy is at /meta, the bucket at /bucket. Everything 
 the objects, which are files of DIR/objects.
 
 It holds clients to the protocol: a request that is not signed right, or has no token, is refused. While
-DIR/down exists every answer is a 503; while DIR/lossy exists some requests are carried out and never
+DIR/down exists every answer is a 503, and while DIR/no-objects does every one of the bucket; while DIR/lossy exists some requests are carried out and never
 answered, and some connections are closed after an answer without a word of it. DIR/latency, when it
 exists, is how many milliseconds an answer takes. While DIR/elsewhere exists the sessions' objects are in
 another store, and a commit's is not looked for here.
@@ -169,6 +169,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     answer = metadata(self.command, path[5:], values, body)
                 status, text = 200, json.dumps(answer).encode()
             else:
+                if os.path.exists(os.path.join(root, "no-objects")):
+                    raise Refused(503, "SlowDown")
                 check_signature(self.command, path, query, self.headers, body)
                 status, fields, text = objects(self.command, path[len("/bucket/") :], values, self.headers, body)
         except Refused as refused:

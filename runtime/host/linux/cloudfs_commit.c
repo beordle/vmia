@@ -63,6 +63,8 @@ static int64_t now_ms(void) {
 
 static LinuxCloudfs *volumes[VOLUMES];
 static size_t volume_count;
+static LinuxCloudfs *being_opened; // the next of them, or NULL
+static pthread_mutex_t volumes_lock = PTHREAD_MUTEX_INITIALIZER; // what may change as a command is answered: the three above
 static void (*end_the_instance)(void);
 
 KnownFile *cloudfs_known_file(const struct CloudfsCommitter *own, uint64_t inode) {
@@ -711,7 +713,8 @@ void linux_cloudfs_start(KernelProcessTable *processes, void (*end)(void)) {
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
 }
 
-CloudfsEnd linux_cloudfs_finish(void) {
+CloudfsEnd linux_cloudfs_finish(char *message, size_t capacity) {
+    if (capacity) *message = 0;
     CloudfsEnd result = CLOUDFS_KEPT;
     for (size_t i = 0; i < volume_count; ++i) {
         atomic_store(&volumes[i]->committer->ending, 1);
@@ -724,8 +727,13 @@ CloudfsEnd linux_cloudfs_finish(void) {
         pthread_join(volumes[i]->committer->commits, &ended);
         int error = (int)(intptr_t)ended;
         if (error && error != -LINUX_ESTALE) cloudfs_say(volumes[i], "the last changes are on this machine alone", error);
-        if (error == -LINUX_ESTALE) result = CLOUDFS_TAKEN_OVER;
-        else if (error && result == CLOUDFS_KEPT) result = CLOUDFS_LEFT_HERE;
+        const CloudfsEnd end = error == -LINUX_ESTALE ? CLOUDFS_TAKEN_OVER : error ? CLOUDFS_LEFT_HERE : CLOUDFS_KEPT;
+        if (end > result) {
+            result = end;
+            snprintf(message, capacity, end == CLOUDFS_TAKEN_OVER ? "another instance has opened the session of %s"
+                                                                  : "the last changes of %s are on this machine alone",
+                     volumes[i]->guest);
+        }
         close(volumes[i]->committer->lock);
     }
     return result;
@@ -733,42 +741,57 @@ CloudfsEnd linux_cloudfs_finish(void) {
 
 // ---- The control channel (core/instance/control.h) --------------------------------------------------------
 
-static const char *state_of(const CloudfsShared *shared) {
+static const char *state_of(const CloudfsShared *shared, int opening) {
     if (atomic_load(&shared->stopped)) return "lost";
+    if (opening) return atomic_load(&shared->failing) ? "waiting" : "opening";
     if (atomic_load(&shared->failing) || atomic_load(&shared->fetch_failing)) return "failing";
     return atomic_load(&shared->used) > atomic_load(&shared->limit) ? "over" : "ok";
 }
 
-int linux_cloudfs_control(const ControlStream *stream, const char *line) {
+// Volume `at` of those there are, the one that is being opened the last. Under volumes_lock. NULL after them.
+static const LinuxCloudfs *listed(size_t at) {
+    return at < volume_count ? volumes[at] : at == volume_count ? being_opened : NULL;
+}
+
+// Whether `line` was a command of volumes'. Under volumes_lock.
+static int answer(const ControlStream *stream, const char *line) {
     static const char set[] = "volume-limit ";
     if (!strncmp(line, set, sizeof(set) - 1)) {
         char *guest;
         const uint64_t limit = strtoull(line + sizeof(set) - 1, &guest, 10);
-        size_t at = 0;
-        while (at < volume_count && (*guest != ' ' || strcmp(volumes[at]->guest, guest + 1))) ++at;
-        if (!limit || at == volume_count) {
+        const LinuxCloudfs *volume;
+        for (size_t at = 0; (volume = listed(at)) && (*guest != ' ' || strcmp(volume->guest, guest + 1)); ++at) {}
+        if (!limit || !volume) {
             char message[CONTROL_MESSAGE_BYTES];
             snprintf(message, sizeof(message), "no cloudfs volume is at %.400s", *guest ? guest + 1 : "");
             kernel_control_answer(stream, -LINUX_EINVAL, message);
             return 1;
         }
-        atomic_store(&volumes[at]->shared->limit, limit);
-        cloudfs_ring(&volumes[at]->shared->count_bell); // whose thread sees to it
+        atomic_store(&volume->shared->limit, limit);
+        cloudfs_ring(&volume->shared->count_bell); // whose thread sees to it
     } else if (strcmp(line, "volumes")) {
         return 0;
     }
     static const char head[] = "LIMIT USED PENDING STATE GUEST\n";
     int error = kernel_control_send_data(stream, head, sizeof(head) - 1);
-    for (size_t i = 0; !error && i < volume_count; ++i) {
-        const CloudfsShared *shared = volumes[i]->shared;
+    const LinuxCloudfs *volume;
+    for (size_t i = 0; !error && (volume = listed(i)); ++i) {
+        const CloudfsShared *shared = volume->shared;
         char text[PATH_MAX + 128];
         int size = snprintf(text, sizeof(text), "%" PRIu64 " %" PRIu64 " %" PRIu64 " %s %s\n", atomic_load(&shared->limit),
                             atomic_load(&shared->used), atomic_load(&shared->dirty) + atomic_load(&shared->leaving),
-                            state_of(shared), volumes[i]->guest);
+                            state_of(shared, volume == being_opened), volume->guest);
         if (size > 0) error = kernel_control_send_data(stream, text, (size_t)size < sizeof(text) ? (size_t)size : sizeof(text) - 1);
     }
     kernel_control_answer(stream, 0, "");
     return 1;
+}
+
+int linux_cloudfs_control(const ControlStream *stream, const char *line) {
+    pthread_mutex_lock(&volumes_lock);
+    const int was_one = answer(stream, line);
+    pthread_mutex_unlock(&volumes_lock);
+    return was_one;
 }
 
 // ---- Opening ----------------------------------------------------------------------------------------------
@@ -1004,6 +1027,12 @@ static int read_numbers(LinuxCloudfs *volume) {
     return 0;
 }
 
+// cloudfs_servers_persist's, as the volume is opened.
+static void servers_away(void *context, int error) {
+    LinuxCloudfs *volume = context;
+    if (!atomic_exchange(&volume->shared->failing, -error) && error) cloudfs_say(volume, "cannot open the session, and tries again", error);
+}
+
 // `why`: more than the error says, or "".
 static int open_session(LinuxCloudfs *volume, const char *store, const char *base, const char **what, char *why, size_t capacity) {
     struct CloudfsCommitter *own = volume->committer;
@@ -1016,6 +1045,8 @@ static int open_session(LinuxCloudfs *volume, const char *store, const char *bas
         own->metadata = cloudfs_servers_metadata(own->servers);
         own->objects = cloudfs_servers_objects(own->servers);
         cloudfs_servers_identity(own->servers, own->identity);
+        // A request is what is made again, never the opening: that would take the session back from who has it since.
+        cloudfs_servers_persist(own->servers, servers_away, volume);
     } else if (!error) {
         error = cloudfs_directory_store_open(&own->store, own->directory, &own->metadata, &own->objects);
     }
@@ -1086,8 +1117,9 @@ static LinuxCloudfs *discard(LinuxCloudfs *volume, struct CloudfsCommitter *own,
     return NULL;
 }
 
-LinuxCloudfs *linux_cloudfs_open(const char *store, const char *guest, uint64_t limit, const char *base, char *message,
-                                 size_t capacity) {
+LinuxCloudfs *linux_cloudfs_open(const char *store, const char *guest, uint64_t limit, const char *base, int *taken_over,
+                                 char *message, size_t capacity) {
+    *taken_over = 0;
     LinuxCloudfs *volume = volume_count < VOLUMES ? calloc(1, sizeof(*volume)) : NULL;
     struct CloudfsCommitter *own = calloc(1, sizeof(*own));
     void *shared = mmap(NULL, sizeof(CloudfsShared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -1105,15 +1137,27 @@ LinuxCloudfs *linux_cloudfs_open(const char *store, const char *guest, uint64_t 
     own->interval = interval ? strtol(interval, NULL, 10) : INTERVAL_MS;
     if (own->interval < 1) own->interval = 1;
     char why[PATH_MAX + 128] = "";
+    pthread_mutex_lock(&volumes_lock);
+    being_opened = volume;
+    pthread_mutex_unlock(&volumes_lock);
     int error = open_session(volume, store, base ? base : debug_option("cloudfs-base"), &what, why, sizeof(why));
+    pthread_mutex_lock(&volumes_lock);
+    being_opened = NULL;
+    if (!error) volumes[volume_count++] = volume;
+    pthread_mutex_unlock(&volumes_lock);
     if (error) {
+        *taken_over = error == -LINUX_ESTALE;
         const char *said = *why ? why : own->servers ? cloudfs_servers_why(own->servers) : "";
         snprintf(message, capacity, "%s in %s: %s", what, store,
-                 error == -LINUX_EPROTONOSUPPORT ? "a vmia of another version wrote it" : *said ? said : strerror(-error));
+                 error == -LINUX_EPROTONOSUPPORT ? "a vmia of another version wrote it"
+                 : *taken_over                    ? "another instance has opened it meanwhile"
+                 : *said                          ? said : strerror(-error));
         return discard(volume, own, shared);
     }
     // The broker and the first process part soon.
-    if (own->servers) cloudfs_servers_rest(own->servers);
-    volumes[volume_count++] = volume;
+    if (own->servers) {
+        cloudfs_servers_persist(own->servers, NULL, NULL);
+        cloudfs_servers_rest(own->servers);
+    }
     return volume;
 }

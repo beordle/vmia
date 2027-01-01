@@ -22,6 +22,10 @@ The first public development line. Everything below is new to users of this repo
 - `vmia snapshot` of an instance with `cloudfs=` volumes whose STORE names servers (`STORE/remote`) keeps
   their files of that moment in the object store, and `vmia restore -v STORE:GUEST:cloudfs=SIZE` starts a
   new session from memory and files alike (`runtime/refactor/63-cloudfs.md`, section 11).
+- `vmia wait NAME` prints why an instance ended, once it has: among others `taken-over`, when another instance has
+  opened its cloudfs session, and `not-started` (Linux hosts; `runtime/refactor/31-cli.md`, section 5.4).
+- An instance that is started while the servers of its cloudfs session are away waits for them, instead of ending
+  after a few seconds; `vmia volume` and `vmia stop` reach it meanwhile.
 - On Linux, a snapshot holds a program's writable shared mappings of host files, such as those of an
   open SQLite database in WAL mode, and a restore maps the files again when they have not changed
   (`runtime/refactor/11-snapshot.md`).

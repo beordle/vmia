@@ -511,7 +511,54 @@ static void check_admit(void) {
     free(records);
 }
 
+// Why an instance ended, as its client reads it: one line, whatever the message is.
+static void check_end(void) {
+    const struct {
+        ControlEnd end;
+        const char *line;
+    } cases[] = {
+        {{CONTROL_ENDED_EXITED, 3, ""}, "3 exited\n"},
+        {{CONTROL_ENDED_KILLED, 139, NULL}, "139 killed\n"},
+        {{CONTROL_ENDED_STOPPED, 137, ""}, "137 stopped\n"},
+        {{CONTROL_ENDED_NOT_STARTED, 125, "two\nlines"}, "125 not-started two lines\n"},
+        {{CONTROL_ENDED_TAKEN_OVER, 125, "by another"}, "125 taken-over by another\n"},
+        {{CONTROL_ENDED_UNSAVED, 125, "here"}, "125 unsaved here\n"},
+    };
+    CHECK(kernel_control_is_wait("wait") && !kernel_control_is_wait("wait ") && !kernel_control_is_wait("stop"));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        int ends[2];
+        CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, ends), 0);
+        const ControlStream stream = {stream_read, stream_write, &ends[0]};
+        CHECK_EQ(kernel_control_tell_end(&stream, &cases[i].end), 0);
+        unsigned char header[CONTROL_HEADER_BYTES];
+        char text[64] = "";
+        CHECK_EQ(stream_read(&ends[1], header, sizeof(header)), 0);
+        CHECK_EQ(header[0], CONTROL_DATA);
+        CHECK_EQ(header[1], strlen(cases[i].line));
+        CHECK_EQ(stream_read(&ends[1], text, header[1]), 0);
+        CHECK(!strcmp(text, cases[i].line));
+        CHECK_EQ(stream_read(&ends[1], header, sizeof(header)), 0);
+        CHECK_EQ(header[0], CONTROL_DONE);
+        close(ends[0]);
+        close(ends[1]);
+    }
+    // A message that is longer than a line is cut, and still ends it.
+    static char huge[2 * CONTROL_LINE_BYTES], got[CONTROL_LINE_BYTES];
+    memset(huge, 'x', sizeof(huge) - 1);
+    int ends[2];
+    CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, ends), 0);
+    const ControlStream stream = {stream_read, stream_write, &ends[0]};
+    CHECK_EQ(kernel_control_tell_end(&stream, &(ControlEnd){CONTROL_ENDED_NOT_STARTED, 125, huge}), 0);
+    unsigned char header[CONTROL_HEADER_BYTES];
+    CHECK_EQ(stream_read(&ends[1], header, sizeof(header)), 0);
+    const size_t size = (size_t)header[1] | (size_t)header[2] << 8;
+    CHECK(size < sizeof(got) && !stream_read(&ends[1], got, size) && got[size - 1] == '\n' && got[size - 2] == 'x');
+    close(ends[0]);
+    close(ends[1]);
+}
+
 int main(void) {
+    check_end();
     check_snapshot();
     check_refusal();
     check_exit();

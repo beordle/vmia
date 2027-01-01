@@ -71,8 +71,8 @@ host/linux/broker.c broker_no_openat2 host  whether the host lacks openat2, latc
 host/linux/broker.c cancel_installed host  once per host process: the FIFO open cancel handler is installed
 host/linux/broker.c cache instance  the instance's file of kept translations, which the broker names and its first process reads and writes (refactor/30-persistent-translations.md)
 host/linux/broker.c channel host  this process's connection to the instance's broker
-host/linux/broker.c control_clients host  the broker's connections to the instance's control socket (PosixControlClients), each until its line is whole
 host/linux/broker.c control_pair host  the broker's end of the control socket pair
+host/linux/broker.c stop_asked instance  whether a client asked for the end, which is then why it ends
 host/linux/broker.c dials host  the connections the broker dials for the instance's members
 host/linux/broker.c inprocess_wake host  the in-process broker thread's wake
 host/linux/broker.c member_cache host  pidfd-backed member() lookup cache in the broker
@@ -91,6 +91,8 @@ host/linux/broker.c watch host  this process's connection to the instance's brok
 host/linux/cloudfs_commit.c volume_count instance  how many of volumes there are
 host/linux/cloudfs_commit.c end_the_instance instance  what linux_cloudfs_start was given
 host/linux/cloudfs_commit.c volumes instance  the cloudfs volumes that the broker commits, opened before its first guest process
+host/linux/cloudfs_commit.c being_opened instance  the cloudfs volume that is being opened, which the control channel answers about already
+host/linux/cloudfs_commit.c volumes_lock instance  guards volumes, volume_count and being_opened between the opening and the thread that answers meanwhile
 host/linux/cloudfs_mount.c lower host  dir_fs's operations as cloudfs wraps them, filled in once
 host/linux/cloudfs_mount.c operations host  the file system's operations, hostfs's with cloudfs's own, filled in once
 host/linux/host_process.c keeper host  the keeper of this host process's address space, which the instance knows by host pid (KernelKeepers)

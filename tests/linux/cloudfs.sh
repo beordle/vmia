@@ -28,6 +28,8 @@
 #             the files of that moment; and the restores and snapshots that are refused
 #   template  sessions begin as what another was at one moment, and neither sees what the other does; a file keeps its
 #             inode number in them and wherever a session goes on
+#   ends      vmia wait says why an instance ended; and one that is started while the servers are away waits for them,
+#             says so, can be stopped, and does not take back a session that another has opened since
 #   moved     as takeover, from the other machine; and as outage, with servers that refuse everything
 set -eu
 vmia=$1 guest=$2 store=$3/cloudfs-$4 case=$4
@@ -373,6 +375,84 @@ moved)
     have=$(elsewhere run check)
     [ "$have" -ge "$synced" ] || fail "$synced were synced, $have are there"
     ;;
+ends)
+    servers
+    name=cloudfs-ends-$$ limit=16M
+    ended() { # why, as a pattern, after `waits`
+        wait $waiter || fail "vmia wait: $?"
+        grep -Eqx "$1" "$store.end" || fail "$1: $(cat "$store.end")"
+        status=0
+        wait $instance || status=$?
+        [ "$status" = "$(cut -d' ' -f1 "$store.end")" ] || fail "status $status, and $(cat "$store.end")"
+    }
+    waits() { # once the instance answers at its name
+        i=0
+        until "$vmia" volume "$name" >/dev/null 2>&1; do
+            i=$((i + 1))
+            [ $i -lt 600 ] || fail "no instance: $(cat "$store.err")"
+            sleep 0.05
+        done
+        "$vmia" wait "$name" >"$store.end" &
+        waiter=$!
+        sleep 0.2
+    }
+    state() { "$vmia" volume "$name" | awk 'NR == 2 { print $4 }'; }
+
+    start own
+    waits
+    elsewhere run files
+    ended '125 taken-over another instance has opened the session of /mnt'
+    start own
+    waits
+    "$vmia" stop "$name"
+    ended '137 stopped'
+    program=$guest guest=/bin/sh
+    start -c 'sleep 2; exit 3'
+    guest=$program
+    waits
+    ended '3 exited'
+
+    : >"$servers/down"
+    start write
+    waits
+    wait_for "$store.err" 'cannot open the session, and tries again.*503'
+    [ "$(state)" = waiting ] || fail "$("$vmia" volume "$name")"
+    ! "$vmia" exec "$name" /bin/true 2>"$store.refused" || fail "a process in an instance that has not started"
+    grep -q 'not started yet' "$store.refused" || fail "$(cat "$store.refused")"
+    "$vmia" volume "$name" /mnt 32M | grep -q '^33554432 ' || fail "no other limit"
+    "$vmia" stop "$name"
+    ended '137 stopped'
+    start write
+    waits
+    wait_for "$store.err" 'tries again'
+    [ ! -s "$store.out" ] || fail "the guest ran without its files"
+    rm "$servers/down"
+    wait_for "$store.out" 00
+    [ "$(state)" = ok ] || fail "$("$vmia" volume "$name")"
+    "$vmia" stop "$name"
+    ended '137 stopped'
+
+    # Opened here, but what it holds cannot be read yet; then another opens it. It is not taken back.
+    rm -rf "$store/work"
+    : >"$servers/no-objects"
+    start own
+    waits
+    wait_for "$store.err" 'cannot open the session, and tries again'
+    python3 -c 'import sys, urllib.request as r
+r.urlopen(r.Request(sys.argv[1], b"{}", {"Authorization": "Bearer metadata-token"}))' "$url/meta/sessions/s-1/open"
+    rm "$servers/no-objects"
+    ended '125 taken-over another instance has opened the session of /mnt'
+
+    # What would fail again ends it, also one that waited.
+    : >"$servers/down"
+    start own
+    waits
+    wait_for "$store.err" 'tries again'
+    sed -i 's/^secret-key .*/secret-key another/' "$store/credentials"
+    rm -rf "$store/work" "$servers/down"
+    ended '125 not-started cannot open the session in .*answered 403.*'
+    [ ! -s "$servers/err" ] || fail "$(cat "$servers/err")"
+    ;;
 template)
     servers
     debug=cloudfs-template
@@ -420,6 +500,9 @@ snapshot)
     wait_for "$store.out" ready
     "$vmia" snapshot "$name" "$image" || fail "no snapshot"
     kill -0 $instance || fail "$(cat "$store.err")"
+    # Who keeps the store finds the template's object by this.
+    template=$("$vmia" preflight --root / "$image" | sed -n 's/.*begins as template:[0-9]*://p')
+    [ -f "$servers/objects/brains%templates%$template" ] || fail "preflight names no template: $template"
     sleep 0.3 # the guest goes on, and what it writes is not the snapshot's
     kill_all
     restore() { "$vmia" restore --root / "$@" "$image"; }
