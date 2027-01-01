@@ -48842,3 +48842,433 @@ vertex VOut vs_w154_quad_z(const device float4 *verts [[buffer(0)]], constant fl
     VOut o; o.pos = float4(p.xy, p.z, 1.0f); o.uv = p.xy * 0.5f + 0.5f; o.col = col;
     return o;
 }
+
+// =========================================================================
+// Wave 155 (+2,000 tests): 64/16/8-bit ALU, FP16/FP32 Math & Pack, TG Parallel Algos, Boundary Atomics & Multi-Stage Chains
+// =========================================================================
+kernel void cs_w155_alu(device uint *out [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    uint mode = cfg.x;
+    uint a = gid * cfg.y + cfg.z + 1u;
+    uint b = (gid ^ cfg.w) * 3u + 5u;
+    int sa = int(a) - 32;
+    int sb = int(b) - 20;
+    uint r = 0u;
+    switch (mode) {
+        case 0u: { ulong x = (ulong(a) << 20) | ulong(b); ulong y = (ulong(b) << 17) | ulong(a); r = uint(((x * y) >> 16) ^ ((x + y) >> 7)); break; }
+        case 1u: { long x = long(sa) * 100003L - 77777L; long y = long(sb) * 33331L + 12345L; r = uint(((x / (y | 1L)) ^ (x % (y | 1L))) & 0xFFFFFFFFL); break; }
+        case 2u: r = mulhi(a * 0x10203u, b * 0x40507u) ^ uint(mulhi(sa * 100000, sb * 70000)); break;
+        case 3u: r = (clz(a) << 24) | (ctz(b | 1u) << 16) | (popcount(a ^ b) << 8) | (reverse_bits(a) >> 24); break;
+        case 4u: r = extract_bits(a * 0x9E37u, (gid & 15u), 8u) | (insert_bits(a, b, (gid & 7u), 6u) & 0xFFFF00u); break;
+        case 5u: r = addsat(a << 26, b << 26) ^ subsat(a << 26, b << 27); break;
+        case 6u: r = uint(addsat(sa * 100000000, sb * 100000000)) ^ uint(subsat(sa * 100000000, sb * 100000000)); break;
+        case 7u: r = hadd(a * 17u, b * 23u) ^ rhadd(a * 19u, b * 29u) ^ absdiff(sa * 37, sb * 41); break;
+        case 8u: { ushort2 u16 = ushort2(a & 0xFFFFu, b & 0xFFFFu); short2 s16 = short2(sa * 13, sb * 17); r = uint(u16.x + u16.y) ^ (uint(ushort(s16.x - s16.y)) << 16); break; }
+        case 9u: { uchar4 u8 = uchar4(a, b, a ^ b, a + b); char4 s8 = char4(sa, sb, sa - sb, sa + sb); r = uint(u8.x) | (uint(u8.y) << 8) | (uint(uchar(s8.z)) << 16) | (uint(uchar(s8.w)) << 24); break; }
+        case 10u: { half2 h = half2(half(float(gid + 1u) * 0.125f), half(float(cfg.y & 7u) * 0.25f)); half2 h2 = fma(h, half2(1.5h, 0.75h), half2(0.25h, -0.5h)); r = as_type<uint>(h2); break; }
+        case 11u: { float f = float(sa) * 0.25f; uint bits = as_type<uint>(f); r = bits ^ as_type<uint>(clamp(f, -2.0f, 3.0f)); break; }
+        default: r = select(a + b, a ^ b, (gid & 1u) != 0u); break;
+    }
+    out[gid] = r;
+}
+
+kernel void cs_w155_math(device uint *out [[buffer(0)]], constant float4 &p [[buffer(1)]], constant uint &mode [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    float x = p.x + float(gid) * p.y;
+    float y = p.z + float((gid * 7u) & 15u) * p.w;
+    float r = 0.0f;
+    switch (mode) {
+        case 0u: r = fma(x, y, 0.35f) + rsqrt(abs(x) + 1.0f); break;
+        case 1u: r = fract(x * 1.37f + 0.031f) + fmod(x + 3.53f, 1.25f); break;
+        case 2u: { float ip = 0.0f; float fp = modf(x * 2.13f + 0.031f, ip); r = ip * 0.1f + fp; break; }
+        case 3u: { int ex = 0; float m = frexp(abs(x) + 0.53f, ex); r = ldexp(m, ex - 1); break; }
+        case 4u: r = atan2(y + 0.137f, x + 0.231f) * 0.3f; break;
+        case 5u: r = sinh(clamp(x, -1.5f, 1.5f)) * 0.2f + cosh(clamp(y, -1.5f, 1.5f)) * 0.2f + tanh(x - y); break;
+        case 6u: r = asinh(x) * 0.3f + acosh(abs(y) + 1.13f) * 0.3f + atanh(clamp(x * 0.2f, -0.8f, 0.8f)); break;
+        case 7u: r = exp2(clamp(x, -3.0f, 3.0f)) * 0.1f + log2(abs(y) + 1.03f) + powr(abs(x) + 0.53f, 1.35f) * 0.2f; break;
+        case 8u: r = copysign(abs(x), y - 0.531f) + rint(x * 2.31f + 0.07f) * 0.1f + trunc(y * 1.71f + 0.07f) * 0.1f + sign(x - y + 0.037f); break;
+        case 9u: { float3 a = normalize(float3(x + 0.23f, y + 0.31f, 1.0f)); float3 b = normalize(float3(-0.3f, 0.8f, 0.5f)); r = dot(reflect(a, b), cross(a, b)) + distance(a, b); break; }
+        case 10u: { float4 v = float4(saturate(x * 0.25f), saturate(y * 0.25f), 0.4f, 0.8f); uint pk = pack_float_to_unorm4x8(v); float4 u = unpack_unorm4x8_to_float(pk); r = dot(u, float4(0.25f)); break; }
+        case 11u: { float2 v = clamp(float2(x * 0.3f, y * 0.3f), -1.0f, 1.0f); uint pk = pack_float_to_snorm2x16(v); float2 u = unpack_snorm2x16_to_float(pk); r = u.x * 0.5f + u.y * 0.5f; break; }
+        default: { half4 h = half4(half(round(x * 8.0f) * 0.125f), half(round(y * 8.0f) * 0.125f), 0.5h, 1.0h); r = float(dot(h, h)) + smoothstep(0.0f, 2.0f, abs(x)); break; }
+    }
+    out[gid] = uint(int(round(clamp(r, -100.0f, 100.0f) * 16.0f)));
+}
+
+kernel void cs_w155_tg_scan(const device uint *in [[buffer(0)]], device uint *out [[buffer(1)]],
+                            uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup uint tmp[32];
+    tmp[tid] = in[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 1u; stride < 32u; stride <<= 1u) {
+        uint v = (tid >= stride) ? tmp[tid - stride] : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tmp[tid] += v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[tid] = tmp[tid];
+}
+
+kernel void cs_w155_tg_sort(const device uint *in [[buffer(0)]], device uint *out [[buffer(1)]],
+                            uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup uint arr[32];
+    arr[tid] = in[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 2u; k <= 32u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            uint ixj = tid ^ j;
+            if (ixj > tid) {
+                uint a = arr[tid], b = arr[ixj];
+                bool asc = ((tid & k) == 0u);
+                if ((asc && a > b) || (!asc && a < b)) { arr[tid] = b; arr[ixj] = a; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    out[tid] = arr[tid];
+}
+
+kernel void cs_w155_tg_reduce(const device uint *in [[buffer(0)]], device uint *out [[buffer(1)]],
+                              constant uint &op [[buffer(2)]], uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup uint buf[32];
+    buf[tid] = in[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            uint a = buf[tid], b = buf[tid + s];
+            if (op == 0u) buf[tid] = a + b;
+            else if (op == 1u) buf[tid] = min(a, b);
+            else if (op == 2u) buf[tid] = max(a, b);
+            else buf[tid] = a ^ b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) out[0] = buf[0];
+}
+
+kernel void cs_w155_tg_conv(const device uint *in [[buffer(0)]], device uint *out [[buffer(1)]],
+                            uint2 tid [[thread_position_in_threadgroup]]) {
+    threadgroup uint tile[8][9]; // padded for transpose + 3x3 stencil
+    tile[tid.y][tid.x] = in[tid.y * 8u + tid.x];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint xm = (tid.x > 0u) ? tid.x - 1u : 0u;
+    uint xp = (tid.x < 7u) ? tid.x + 1u : 7u;
+    uint ym = (tid.y > 0u) ? tid.y - 1u : 0u;
+    uint yp = (tid.y < 7u) ? tid.y + 1u : 7u;
+    // Transposed 3x3 weighted sum
+    out[tid.x * 8u + tid.y] = tile[tid.y][tid.x] * 4u + tile[ym][tid.x] + tile[yp][tid.x] + tile[tid.y][xm] + tile[tid.y][xp];
+}
+
+kernel void cs_w155_atom_u(device atomic_uint *dst [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    uint op = cfg.x;
+    uint val = (gid * cfg.y + cfg.z) ^ cfg.w;
+    if (op == 0u) atomic_fetch_add_explicit(&dst[0], val & 0xFFFFu, memory_order_relaxed);
+    else if (op == 1u) atomic_fetch_sub_explicit(&dst[0], val & 0xFFu, memory_order_relaxed);
+    else if (op == 2u) atomic_fetch_min_explicit(&dst[0], val, memory_order_relaxed);
+    else if (op == 3u) atomic_fetch_max_explicit(&dst[0], val, memory_order_relaxed);
+    else if (op == 4u) atomic_fetch_and_explicit(&dst[0], val | 0xFF0000FFu, memory_order_relaxed);
+    else if (op == 5u) atomic_fetch_or_explicit(&dst[0], val & 0x00FFFF00u, memory_order_relaxed);
+    else atomic_fetch_xor_explicit(&dst[0], val, memory_order_relaxed);
+}
+
+kernel void cs_w155_atom_s(device atomic_int *dst [[buffer(0)]], constant int4 &cfg [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    int op = cfg.x;
+    int val = int(gid) * cfg.y + cfg.z;
+    if (op == 0) atomic_fetch_min_explicit(&dst[0], val, memory_order_relaxed);
+    else if (op == 1) atomic_fetch_max_explicit(&dst[0], val, memory_order_relaxed);
+    else atomic_fetch_add_explicit(&dst[0], val, memory_order_relaxed);
+}
+
+kernel void cs_w155_tex_mod(texture2d<float, access::read> src [[texture(0)]],
+                            texture2d<float, access::write> dst [[texture(1)]],
+                            constant float4 &bias [[buffer(0)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    float4 c = src.read(gid);
+    dst.write(float4(saturate(c.rgb * bias.x + bias.yzw), 1.0f), gid);
+}
+
+// =========================================================================
+// Wave 156 (+2,000 tests): 4x MSAA Resolve/SampleID/SampleMask, Render-to-Mip/Slice/Cube, 20 RT Formats & Blit
+// =========================================================================
+fragment float4 fs_w156_msaa_sid(VOut in [[stage_in]], constant float4 &p [[buffer(0)]], uint sid [[sample_id]]) {
+    float s = float(sid) * 0.25f;
+    return float4(saturate(p.r + s * 0.3f), saturate(p.g + (1.0f - s) * 0.25f), saturate(p.b + p.a * s), 1.0f);
+}
+
+struct W156SmOut { float4 col [[color(0)]]; uint mask [[sample_mask]]; };
+fragment W156SmOut fs_w156_msaa_mask(VOut in [[stage_in]], constant float4 &col [[buffer(0)]], constant uint &m [[buffer(1)]]) {
+    W156SmOut o;
+    o.col = col;
+    o.mask = m;
+    return o;
+}
+
+fragment float4 fs_w156_sample_arr(VOut in [[stage_in]], texture2d_array<float> t [[texture(0)]], constant uint &sl [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    return float4(t.sample(s, in.uv, sl).rgb, 1.0f);
+}
+
+fragment float4 fs_w156_sample_mip(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant float &lod [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest, mip_filter::nearest);
+    return float4(t.sample(s, in.uv, level(lod)).rgb, 1.0f);
+}
+
+fragment float4 fs_w156_sample_cube(VOut in [[stage_in]], texturecube<float> t [[texture(0)]], constant uint &face [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 d;
+    switch (face) {
+        case 0u: d = float3( 1.0f, -p.y, -p.x); break;
+        case 1u: d = float3(-1.0f, -p.y,  p.x); break;
+        case 2u: d = float3( p.x,  1.0f,  p.y); break;
+        case 3u: d = float3( p.x, -1.0f, -p.y); break;
+        case 4u: d = float3( p.x, -p.y,  1.0f); break;
+        default: d = float3(-p.x, -p.y, -1.0f); break;
+    }
+    return float4(t.sample(s, d).rgb, 1.0f);
+}
+
+fragment float4 fs_w156_rt_f(VOut in [[stage_in]], constant float4 &c [[buffer(0)]]) {
+    return float4(saturate(c.r + in.uv.x * 0.25f), saturate(c.g + in.uv.y * 0.25f), saturate(c.b), saturate(c.a));
+}
+fragment uint4 fs_w156_rt_u(VOut in [[stage_in]], constant uint4 &c [[buffer(0)]]) {
+    uint dx = uint(in.uv.x * 4.0f), dy = uint(in.uv.y * 4.0f);
+    return uint4(c.x + dx * 17u, c.y + dy * 19u, c.z + (dx ^ dy) * 13u, c.w);
+}
+fragment int4 fs_w156_rt_s(VOut in [[stage_in]], constant int4 &c [[buffer(0)]]) {
+    int dx = int(in.uv.x * 4.0f), dy = int(in.uv.y * 4.0f);
+    return int4(c.x + dx * 11, c.y - dy * 13, c.z + (dx - dy) * 7, c.w);
+}
+
+fragment float4 fs_w156_vis_f(VOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float4 v = t.sample(s, in.uv);
+    return float4(saturate(v.rgb), 1.0f);
+}
+fragment float4 fs_w156_vis_u(VOut in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint2 p = uint2(clamp(in.uv * 8.0f, 0.0f, 7.0f));
+    uint4 v = t.read(p);
+    return float4(float(v.x & 255u) / 255.0f, float(v.y & 255u) / 255.0f, float(v.z & 255u) / 255.0f, 1.0f);
+}
+fragment float4 fs_w156_vis_s(VOut in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    uint2 p = uint2(clamp(in.uv * 8.0f, 0.0f, 7.0f));
+    int4 v = t.read(p);
+    return float4(saturate(float(v.x + 128) / 255.0f), saturate(float(v.y + 128) / 255.0f), saturate(float(v.z + 128) / 255.0f), 1.0f);
+}
+
+// =========================================================================
+// Wave 157 (+2,000 tests): AAA 3D BRDFs, SDF Raymarching/Volumetrics, POM/SSAO/VSM/HDR & Compiler Control-Flow/Derivatives
+// =========================================================================
+struct W157BrdfU { uint mode; float rough; float param1; float param2; float3 ldir; float pad; };
+fragment float4 fs_w157_brdf(VOut in [[stage_in]], constant W157BrdfU &u [[buffer(0)]]) {
+    float2 p = in.uv * 2.0f - 1.0f;
+    float r2 = dot(p, p);
+    float3 N = normalize(float3(p.x * 0.7f, p.y * 0.7f, sqrt(max(1.0f - min(r2 * 0.49f, 0.99f), 0.01f))));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+    float3 L = normalize(u.ldir);
+    float3 H = normalize(L + V);
+    float ndl = max(dot(N, L), 0.001f);
+    float ndv = max(dot(N, V), 0.001f);
+    float ndh = max(dot(N, H), 0.001f);
+    float vdh = max(dot(V, H), 0.001f);
+    float3 base = float3(0.75f, 0.28f, 0.22f);
+    float3 col = float3(0.0f);
+    if (u.mode == 0u) {
+        // Clearcoat dual-lobe GGX
+        float a2 = pow(max(u.rough, 0.08f), 4.0f);
+        float d = a2 / (3.14159f * pow(ndh * ndh * (a2 - 1.0f) + 1.0f, 2.0f));
+        float f = 0.04f + 0.96f * pow(1.0f - vdh, 5.0f);
+        float ca2 = pow(max(u.param2, 0.06f), 4.0f);
+        float cd = ca2 / (3.14159f * pow(ndh * ndh * (ca2 - 1.0f) + 1.0f, 2.0f));
+        col = base * ndl * (1.0f - f) + float3(d * f * 0.35f + cd * u.param1 * 0.25f);
+    } else if (u.mode == 1u) {
+        // Anisotropic GGX
+        float3 T = normalize(cross(float3(0.0f, 1.0f, 0.0f), N) + float3(0.001f, 0.0f, 0.0f));
+        float3 B = cross(N, T);
+        float ax = max(u.rough * (1.0f + u.param1), 0.08f);
+        float ay = max(u.rough * (1.0f - u.param1), 0.08f);
+        float th = dot(T, H) / ax;
+        float bh = dot(B, H) / ay;
+        float denom = th * th + bh * bh + ndh * ndh;
+        float d = 1.0f / (3.14159f * ax * ay * denom * denom);
+        col = base * 0.3f * ndl + float3(0.85f, 0.78f, 0.65f) * min(d * 0.25f, 2.0f) * ndl;
+    } else if (u.mode == 2u) {
+        // Charlie Sheen + Subsurface Wrap Lighting
+        float invR = 1.0f / max(u.rough, 0.1f);
+        float sin2h = max(1.0f - ndh * ndh, 0.001f);
+        float sheen = (2.0f + invR) * pow(sin2h, invR * 0.5f) / 6.28318f;
+        float wrap = saturate((dot(N, L) + u.param1) / (1.0f + u.param1));
+        float rim = pow(1.0f - ndv, 3.0f) * u.param2;
+        col = base * wrap + float3(0.95f, 0.45f, 0.35f) * rim + float3(0.9f, 0.85f, 0.95f) * min(sheen, 1.5f) * 0.35f;
+    } else {
+        // Thin-Film Iridescence
+        float opd = 2.0f * u.param1 * ndv;
+        float3 phase = float3(0.0f, 2.094f, 4.188f) + opd * 6.28318f;
+        float3 irid = 0.5f + 0.5f * cos(phase);
+        float fres = 0.04f + 0.96f * pow(1.0f - ndv, 5.0f);
+        col = mix(base * ndl, irid * (0.4f + 0.6f * ndl), saturate(fres * u.param2 + 0.25f));
+    }
+    return float4(saturate(col), 1.0f);
+}
+
+static inline float w157_smin(float a, float b, float k) {
+    float h = clamp(0.5f + 0.5f * (b - a) / k, 0.0f, 1.0f);
+    return mix(b, a, h) - k * h * (1.0f - h);
+}
+static inline float w157_sdf_scene(float3 p, float morph, float csgMode) {
+    float s = length(p - float3(-0.25f, 0.0f, 0.0f)) - (0.55f + 0.1f * morph);
+    float3 q = abs(p - float3(0.25f, 0.0f, 0.0f)) - float3(0.42f);
+    float b = length(max(q, 0.0f)) + min(max(q.x, max(q.y, q.z)), 0.0f);
+    if (csgMode < 0.5f) return w157_smin(s, b, 0.25f);
+    if (csgMode < 1.5f) return max(s, -b);
+    return max(s, b);
+}
+
+struct W157SdfU { uint mode; float morph; float csg; float density; float3 ldir; float g; };
+fragment float4 fs_w157_sdf(VOut in [[stage_in]], constant W157SdfU &u [[buffer(0)]]) {
+    float2 uv = in.uv * 2.0f - 1.0f;
+    float3 ro = float3(0.0f, 0.0f, 2.2f);
+    float3 rd = normalize(float3(uv * 0.75f, -1.0f));
+    if (u.mode == 2u) {
+        // Volumetric Ray-Box + Beer-Lambert + Henyey-Greenstein
+        float3 bmin = float3(-0.7f), bmax = float3(0.7f);
+        float3 invD = 1.0f / (rd + float3(1e-5f));
+        float3 t0 = (bmin - ro) * invD, t1 = (bmax - ro) * invD;
+        float tNear = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
+        float tFar  = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+        if (tFar <= max(tNear, 0.0f)) return float4(0.06f, 0.08f, 0.14f, 1.0f);
+        float dist = tFar - max(tNear, 0.0f);
+        float trans = exp(-dist * u.density);
+        float cosT = dot(rd, normalize(u.ldir));
+        float g2 = u.g * u.g;
+        float hg = (1.0f - g2) / (4.0f * 3.14159f * pow(max(1.0f + g2 - 2.0f * u.g * cosT, 0.05f), 1.5f));
+        float3 col = mix(float3(0.85f, 0.55f, 0.35f) * saturate(hg * 2.5f + 0.25f), float3(0.06f, 0.08f, 0.14f), trans);
+        return float4(saturate(col), 1.0f);
+    }
+    float t = 0.0f;
+    bool hit = false;
+    for (int i = 0; i < 20; ++i) {
+        float d = w157_sdf_scene(ro + rd * t, u.morph, u.csg);
+        if (d < 0.01f) { hit = true; break; }
+        t += d;
+        if (t > 5.0f) break;
+    }
+    if (!hit) return float4(0.08f, 0.12f, 0.20f, 1.0f);
+    float3 p = ro + rd * t;
+    float e = 0.01f;
+    float3 n = normalize(float3(
+        w157_sdf_scene(p + float3(e,0,0), u.morph, u.csg) - w157_sdf_scene(p - float3(e,0,0), u.morph, u.csg),
+        w157_sdf_scene(p + float3(0,e,0), u.morph, u.csg) - w157_sdf_scene(p - float3(0,e,0), u.morph, u.csg),
+        w157_sdf_scene(p + float3(0,0,e), u.morph, u.csg) - w157_sdf_scene(p - float3(0,0,e), u.morph, u.csg)
+    ));
+    float ndl = max(dot(n, normalize(u.ldir)), 0.0f);
+    float ao = 1.0f;
+    if (u.mode == 1u) {
+        float occ = 0.0f;
+        for (int j = 1; j <= 4; ++j) {
+            float hr = 0.08f * float(j);
+            occ += max(hr - w157_sdf_scene(p + n * hr, u.morph, u.csg), 0.0f);
+        }
+        ao = saturate(1.0f - occ * 2.0f);
+    }
+    return float4(saturate((n * 0.5f + 0.5f) * (0.25f + 0.75f * ndl) * ao), 1.0f);
+}
+
+struct W157FxU { uint mode; float p0; float p1; float p2; };
+fragment float4 fs_w157_fx(VOut in [[stage_in]], constant W157FxU &u [[buffer(0)]]) {
+    float2 uv = in.uv;
+    if (u.mode == 0u) {
+        // Parallax Occlusion Mapping (8-step steep raymarch + linear contact refinement)
+        float3 vdir = normalize(float3(u.p0, u.p1, 0.85f));
+        float2 dUV = vdir.xy / max(vdir.z, 0.2f) * u.p2 / 8.0f;
+        float2 cur = uv;
+        float layerD = 0.0f;
+        float prevDiff = 0.5f;
+        for (int i = 0; i < 8; ++i) {
+            float h = 0.5f + 0.25f * sin(cur.x * 12.56f) * cos(cur.y * 12.56f);
+            float diff = h - layerD;
+            if (diff <= 0.0f) {
+                float w = saturate(prevDiff / max(prevDiff - diff, 1e-4f));
+                layerD = (layerD - 0.125f) + w * 0.125f;
+                cur += dUV * (1.0f - w);
+                break;
+            }
+            prevDiff = diff;
+            cur -= dUV; layerD += 0.125f;
+        }
+        return float4(saturate(cur.x), saturate(cur.y), saturate(layerD), 1.0f);
+    } else if (u.mode == 1u) {
+        // SSAO 8-tap hemisphere occlusion with smooth depth range-check
+        float centerD = 0.4f + 0.3f * sin(uv.x * 6.28f) * sin(uv.y * 6.28f);
+        float occ = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            float ang = float(i) * 0.785398f + u.p0;
+            float2 suv = uv + float2(cos(ang), sin(ang)) * u.p1;
+            float sd = 0.4f + 0.3f * sin(suv.x * 6.28f) * sin(suv.y * 6.28f);
+            occ += 0.125f * smoothstep(u.p2 - 0.02f, u.p2 + 0.02f, centerD - sd);
+        }
+        float v = saturate(1.0f - occ);
+        return float4(v, v * 0.9f, v * 0.8f, 1.0f);
+    } else if (u.mode == 2u) {
+        // Variance Shadow Map (VSM) Chebyshev upper bound
+        float m1 = 0.3f + 0.4f * uv.x;
+        float var = max(u.p1, 0.002f);
+        float d = u.p0 + 0.5f * uv.y;
+        float pMax = 1.0f;
+        if (d > m1) {
+            float diff = d - m1;
+            pMax = var / (var + diff * diff);
+            pMax = saturate((pMax - u.p2) / max(1.0f - u.p2, 0.05f));
+        }
+        return float4(pMax, pMax * 0.85f, 0.2f + 0.6f * pMax, 1.0f);
+    } else {
+        // HDR Tone Mapping (ACES / Reinhard / Uncharted2 / AgX-approx) + Exposure
+        float3 hdr = float3(uv.x * 3.5f + 0.2f, uv.y * 3.0f + 0.15f, (uv.x + uv.y) * 1.5f) * u.p0;
+        uint tm = uint(u.p1) & 3u;
+        float3 ldr;
+        if (tm == 0u) { // ACES Filmic
+            ldr = saturate((hdr * (2.51f * hdr + 0.03f)) / (hdr * (2.43f * hdr + 0.59f) + 0.14f));
+        } else if (tm == 1u) { // Extended Reinhard
+            float wp2 = max(u.p2 * u.p2, 1.0f);
+            ldr = (hdr * (1.0f + hdr / wp2)) / (1.0f + hdr);
+        } else if (tm == 2u) { // Uncharted2 curve
+            float3 x = hdr * 2.0f;
+            ldr = ((x * (0.15f * x + 0.05f) + 0.004f) / (x * (0.15f * x + 0.50f) + 0.06f)) - 0.02f / 0.30f;
+        } else { // Lottes
+            ldr = hdr / (hdr + float3(0.5f + u.p2 * 0.2f));
+        }
+        return float4(pow(saturate(ldr), float3(1.0f / 2.2f)), 1.0f);
+    }
+}
+
+struct W157CtrlU { uint mode; uint iter; float p0; float p1; };
+fragment float4 fs_w157_ctrl(VOut in [[stage_in]], constant W157CtrlU &u [[buffer(0)]]) {
+    if (u.mode == 0u) {
+        // Screen-space derivatives: dfdx, dfdy, fwidth
+        float v = sin(in.uv.x * u.p0) * cos(in.uv.y * u.p1);
+        float dx = abs(dfdx(v)) * 2.5f;
+        float dy = abs(dfdy(v)) * 2.5f;
+        float fw = fwidth(v) * 2.0f;
+        return float4(saturate(dx), saturate(dy), saturate(fw), 1.0f);
+    } else if (u.mode == 1u) {
+        // Deep nested loops + switch + dynamic local array indexing
+        float arr[8];
+        for (int i = 0; i < 8; ++i) arr[i] = fract(in.uv.x * float(i + 1) + in.uv.y * 0.5f + u.p0);
+        float acc = 0.0f;
+        for (uint k = 0u; k < (u.iter & 7u) + 2u; ++k) {
+            uint idx = (k + uint(in.uv.x * 4.0f)) & 7u;
+            switch ((k + u.iter) & 3u) {
+                case 0u: acc += arr[idx] * 0.25f; break;
+                case 1u: acc = mix(acc, arr[idx], 0.35f); break;
+                case 2u: if (arr[idx] > 0.5f) { acc += 0.12f; continue; } acc += 0.04f; break;
+                default: acc += arr[(idx + 3u) & 7u] * 0.18f; break;
+            }
+            if (acc > 1.8f) break;
+        }
+        return float4(saturate(acc * 0.5f), saturate(arr[u.iter & 7u]), saturate(1.0f - acc * 0.3f), 1.0f);
+    } else {
+        // discard_fragment() stipple / radial cutout
+        float2 c = in.uv - float2(0.5f);
+        float d = length(c);
+        if (d > u.p0 && d < u.p1) discard_fragment();
+        return float4(saturate(in.uv.x + u.p0 * 0.4f), saturate(in.uv.y + u.p1 * 0.3f), 0.7f, 1.0f);
+    }
+}
