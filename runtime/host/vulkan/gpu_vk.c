@@ -1069,6 +1069,7 @@ typedef struct {
     PFN_vkCmdCopyQueryPoolResults cmd_copy_query_results;
     VkQueryPool occ_query_pool;
     int has_depth_clamp;
+    int has_mirror_clamp;
     int has_anisotropy;
     int has_tex_bc;
     int has_tex_etc2;
@@ -1848,6 +1849,7 @@ static void *vk_context_create(void) {
     int has_tex_bc = enabled_features[22] ? 1 : 0;
     int has_occ_precise = enabled_features[23] ? 1 : 0;
     int has_vtx_divisor = 0;
+    int has_mirror_clamp = 0;
     static const char *const kExtsBoth[2] = {"VK_EXT_vertex_attribute_divisor", "VK_KHR_sampler_mirror_clamp_to_edge"};
 #ifndef __ANDROID__
     static const char *const kExtDiv[1] = {"VK_EXT_vertex_attribute_divisor"};
@@ -1902,6 +1904,7 @@ static void *vk_context_create(void) {
 #else
     if (dev_rc == VK_SUCCESS && dev) {
         has_vtx_divisor = 1;
+        has_mirror_clamp = 1;
     } else {
         dci.pNext = &div_feats;
         dci.enabledExtensionCount = 1;
@@ -1914,7 +1917,9 @@ static void *vk_context_create(void) {
             dci.enabledExtensionCount = 1;
             dci.ppEnabledExtensionNames = kExtMirror;
             dev_rc = create_dev(chosen, &dci, NULL, &dev);
-            if (dev_rc != VK_SUCCESS || !dev) {
+            if (dev_rc == VK_SUCCESS && dev) {
+                has_mirror_clamp = 1;
+            } else {
                 dci.enabledExtensionCount = 0;
                 dci.ppEnabledExtensionNames = NULL;
                 dev_rc = create_dev(chosen, &dci, NULL, &dev);
@@ -2029,6 +2034,7 @@ static void *vk_context_create(void) {
     c->cmd_end_query = (PFN_vkCmdEndQuery)gipa(inst, "vkCmdEndQuery");
     c->cmd_copy_query_results = (PFN_vkCmdCopyQueryPoolResults)gipa(inst, "vkCmdCopyQueryPoolResults");
     c->has_depth_clamp = has_depth_clamp;
+    c->has_mirror_clamp = has_mirror_clamp;
     c->has_anisotropy = has_anisotropy;
     c->has_tex_etc2 = has_tex_etc2;
     c->has_tex_astc_ldr = has_tex_astc_ldr;
@@ -5515,10 +5521,10 @@ static void vk_pipeline_get_info(void *ctx, uint32_t kind, void *pso, VmiaGpuPip
     kernel_gpu_soft_backend.pipeline_get_info(c ? c->soft_ctx : NULL, kind, pso, info);
 }
 
-static uint32_t vk_mtl_address_mode(uint32_t mtl_mode) {
+static uint32_t vk_mtl_address_mode(const VkGpuCtx *c, uint32_t mtl_mode) {
     switch (mtl_mode) {
     case 0u: return 2u; // ClampToEdge -> VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
-    case 1u: return 4u; // MirrorClampToEdge -> VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE
+    case 1u: return (c && c->has_mirror_clamp) ? 4u : 2u; // MirrorClampToEdge requires VK_KHR_sampler_mirror_clamp_to_edge
     case 2u: return 0u; // Repeat -> VK_SAMPLER_ADDRESS_MODE_REPEAT
     case 3u: return 1u; // MirrorRepeat -> VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT
     case 4u: return 3u; // ClampToZero -> VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
@@ -5533,16 +5539,19 @@ static void *vk_sampler_create(void *ctx, const VmiaGpuSamplerDesc *d) {
     if (!s) return NULL;
     if (c && c->device && c->create_sampler && d) {
         uint32_t vk_bc = 0u; // VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
-        if (d->border_color == 1u) vk_bc = 2u;      // VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
-        else if (d->border_color == 2u) vk_bc = 4u; // VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
+        int uses_border_color = (d->s_address == 5u || d->t_address == 5u || d->r_address == 5u);
+        if (uses_border_color) {
+            if (d->border_color == 1u) vk_bc = 2u;      // VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+            else if (d->border_color == 2u) vk_bc = 4u; // VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
+        }
         VkSamplerCreateInfo sci = {
             .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter = d->mag_filter ? 1u : 0u,
             .minFilter = d->min_filter ? 1u : 0u,
             .mipmapMode = (d->mip_filter == 2u) ? 1u : 0u,
-            .addressModeU = vk_mtl_address_mode(d->s_address),
-            .addressModeV = vk_mtl_address_mode(d->t_address),
-            .addressModeW = vk_mtl_address_mode(d->r_address),
+            .addressModeU = vk_mtl_address_mode(c, d->s_address),
+            .addressModeV = vk_mtl_address_mode(c, d->t_address),
+            .addressModeW = vk_mtl_address_mode(c, d->r_address),
             .minLod = d->has_lod_clamp ? d->lod_min_clamp : 0.0f,
             .maxLod = (d->mip_filter == 0u) ? 0.0f : (d->has_lod_clamp ? d->lod_max_clamp : 16.0f),
             .anisotropyEnable = (c->has_anisotropy && d->max_anisotropy > 1u) ? 1u : 0u,
@@ -6368,17 +6377,24 @@ static uint64_t vk_hash_host_pixels(const uint8_t *p, uint32_t w, uint32_t h, ui
         uint64_t row_off = (uint64_t)y * src_stride;
         if (max_size && row_off + copy_w > max_size) break;
         const uint8_t *row = p + row_off;
-        for (uint32_t x = 0; x + 8u <= copy_w; x += x_step) {
-            uint64_t v;
-            memcpy(&v, row + x, 8);
-            hash ^= v;
-            hash *= 1099511628211ull;
-        }
-        if (x_step > 8u && copy_w >= 8u) {
-            uint64_t tail;
-            memcpy(&tail, row + copy_w - 8u, 8);
-            hash ^= tail;
-            hash *= 1099511628211ull;
+        if (copy_w < 8u) {
+            for (uint32_t x = 0; x < copy_w; ++x) {
+                hash ^= row[x];
+                hash *= 1099511628211ull;
+            }
+        } else {
+            for (uint32_t x = 0; x + 8u <= copy_w; x += x_step) {
+                uint64_t v;
+                memcpy(&v, row + x, 8);
+                hash ^= v;
+                hash *= 1099511628211ull;
+            }
+            if ((x_step > 8u || (copy_w & 7u) != 0u) && copy_w >= 8u) {
+                uint64_t tail;
+                memcpy(&tail, row + copy_w - 8u, 8);
+                hash ^= tail;
+                hash *= 1099511628211ull;
+            }
         }
         if (y + y_step >= h && y < h - 1u) {
             y = h - 1u;
@@ -6598,48 +6614,49 @@ static uint32_t vk_upload_iosurface_textures(VkGpuCtx *c, const KernelGpuContext
                         if (general_handles[gi] == bs.handle) { want_general = 1; break; }
                     }
                     uint32_t target_layout = want_general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                    if (!tex->rt_initialized && !tex->is_view && tex->sample_count <= 1u && tex->host_pixels &&
-                        tex->width > 0 && tex->height > 0) {
-                        int is_planar = (vk_is_planar_mtl_format(tex->pixel_format) && tex->plane_count >= 2u);
-                        uint32_t bpp = tex->bpp ? tex->bpp : 4u;
-                        uint32_t dst_stride = tex->width * bpp;
-                        uint32_t src_stride = tex->bytes_per_row ? tex->bytes_per_row : dst_stride;
+                    VkGpuTexture *up = (tex->is_view && tex->parent_tex) ? (VkGpuTexture *)tex->parent_tex : tex;
+                    if (up != skip_rt && !up->rt_initialized && !up->is_view && up->sample_count <= 1u &&
+                        up->host_pixels && up->width > 0 && up->height > 0) {
+                        int is_planar = (vk_is_planar_mtl_format(up->pixel_format) && up->plane_count >= 2u);
+                        uint32_t bpp = up->bpp ? up->bpp : 4u;
+                        uint32_t dst_stride = up->width * bpp;
+                        uint32_t src_stride = up->bytes_per_row ? up->bytes_per_row : dst_stride;
                         int need_upload = 1;
                         uint64_t cur_hash = 0;
                         if (!is_planar) {
-                            if (tex->has_uploaded && c->frame_gen && tex->uploaded_frame_gen == c->frame_gen) {
+                            if (up->has_uploaded && c->frame_gen && up->uploaded_frame_gen == c->frame_gen) {
                                 need_upload = 0;
                             } else {
-                                cur_hash = vk_hash_host_pixels(tex->host_pixels, tex->width, tex->height,
-                                                               bpp, src_stride, tex->host_pixels_size);
-                                if (tex->has_uploaded && cur_hash == tex->uploaded_hash) {
-                                    tex->uploaded_frame_gen = c->frame_gen;
+                                cur_hash = vk_hash_host_pixels(up->host_pixels, up->width, up->height,
+                                                               bpp, src_stride, up->host_pixels_size);
+                                if (up->has_uploaded && cur_hash == up->uploaded_hash) {
+                                    up->uploaded_frame_gen = c->frame_gen;
                                     need_upload = 0;
                                 }
                             }
                         }
                         if (!need_upload) {
-                            if (want_general) tex->rt_initialized = 1;
-                            if (vk_tex_layout(tex) != target_layout)
-                                vk_transition_image(c, cb, tex, target_layout);
+                            if (want_general) up->rt_initialized = 1;
+                            if (vk_tex_layout(up) != target_layout)
+                                vk_transition_image(c, cb, up, target_layout);
                             synced_handles[synced_n++] = bs.handle;
-                        } else if (vk_upload_single_iosurface_tex(c, cb, tex, target_layout)) {
-                            if (want_general) tex->rt_initialized = 1;
+                        } else if (vk_upload_single_iosurface_tex(c, cb, up, target_layout)) {
+                            if (want_general) up->rt_initialized = 1;
                             if (!is_planar) {
-                                tex->uploaded_hash = cur_hash;
-                                tex->uploaded_frame_gen = c->frame_gen;
-                                tex->has_uploaded = 1;
+                                up->uploaded_hash = cur_hash;
+                                up->uploaded_frame_gen = c->frame_gen;
+                                up->has_uploaded = 1;
                             }
                             if (g_vk_trace >= 3) {
                                 fprintf(stderr, "[vk-up-ios] h=%u %ux%u mtl=%u vk=%u bpp=%u planes=%u\n",
-                                        bs.handle, tex->width, tex->height, tex->pixel_format, tex->vk_format, bpp,
-                                        tex->plane_count);
+                                        bs.handle, up->width, up->height, up->pixel_format, up->vk_format, bpp,
+                                        up->plane_count);
                                 fflush(stderr);
                             }
-                            if (g_vk_trace >= 2 && tex->width == 256 && tex->height == 1) {
-                                const uint16_t *h = (const uint16_t *)tex->host_pixels;
+                            if (g_vk_trace >= 2 && up->width == 256 && up->height == 1) {
+                                const uint16_t *h = (const uint16_t *)up->host_pixels;
                                 fprintf(stderr, "[vk-ios-256x1] handle=%u fmt=%u bpp=%u h[0..7]=%04x %04x %04x %04x | %04x %04x %04x %04x h[512..515]=%04x %04x %04x %04x\n",
-                                        bs.handle, tex->pixel_format, bpp,
+                                        bs.handle, up->pixel_format, bpp,
                                         h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
                                         h[512], h[513], h[514], h[515]);
                             }
@@ -8574,12 +8591,15 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 memcpy(&bt, p, sizeof(bt));
                 VkGpuBuffer *sb = (VkGpuBuffer *)kernel_gpu_lookup(gctx, bt.buffer, VMIA_GPU_OBJ_BUFFER);
                 VkGpuTexture *dt = (VkGpuTexture *)kernel_gpu_lookup(gctx, bt.texture, VMIA_GPU_OBJ_TEXTURE);
-                uint32_t uw = bt.width ? bt.width : (dt ? dt->width : 0);
-                uint32_t uh = bt.height ? bt.height : (dt ? dt->height : 0);
+                uint32_t dmips = (dt && dt->mip_levels) ? dt->mip_levels : 1u;
+                uint32_t mw = (dt && bt.level < dmips && (dt->width >> bt.level) > 0u) ? (dt->width >> bt.level) : 1u;
+                uint32_t mh = (dt && bt.level < dmips && (dt->height >> bt.level) > 0u) ? (dt->height >> bt.level) : 1u;
+                uint32_t uw = bt.width ? bt.width : (dt ? mw : 0u);
+                uint32_t uh = bt.height ? bt.height : (dt ? mh : 0u);
                 if (sb && sb->buf && dt && dt->img &&
-                    bt.level < (dt->mip_levels ? dt->mip_levels : 1u) &&
+                    bt.level < dmips &&
                     bt.slice < (dt->array_layers ? dt->array_layers : 1u) &&
-                    uw > 0 && uh > 0 && bt.x + uw <= dt->width && bt.y + uh <= dt->height &&
+                    uw > 0 && uh > 0 && bt.x + uw <= mw && bt.y + uh <= mh &&
                     bt.buffer_offset < sb->length) {
                     if (!cb) cb = vk_begin_submit_cb(c, sub_pool, &cb_reused);
                     if (cb) {
@@ -8848,7 +8868,15 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 memcpy(&bt, p, sizeof(bt));
                 VkGpuTexture *st = (VkGpuTexture *)kernel_gpu_lookup(gctx, bt.texture, VMIA_GPU_OBJ_TEXTURE);
                 VkGpuBuffer *db = (VkGpuBuffer *)kernel_gpu_lookup(gctx, bt.buffer, VMIA_GPU_OBJ_BUFFER);
-                if (st && st->img && db && db->buf && bt.width > 0 && bt.height > 0) {
+                uint32_t smips = (st && st->mip_levels) ? st->mip_levels : 1u;
+                uint32_t smw = (st && bt.level < smips && (st->width >> bt.level) > 0u) ? (st->width >> bt.level) : 1u;
+                uint32_t smh = (st && bt.level < smips && (st->height >> bt.level) > 0u) ? (st->height >> bt.level) : 1u;
+                if (st && st->img && db && db->buf &&
+                    bt.level < smips &&
+                    bt.slice < (st->array_layers ? st->array_layers : 1u) &&
+                    bt.width > 0 && bt.height > 0 &&
+                    bt.x + bt.width <= smw && bt.y + bt.height <= smh &&
+                    bt.buffer_offset < db->length) {
                     int dst_gpu_dirty = 0;
                     for (uint32_t bi = 0; bi < blit_out_n; ++bi) if (blit_out_bufs[bi] == db) dst_gpu_dirty = 1;
                     for (uint32_t bi = 0; bi < VMIA_VK_MAX_BUFFERS; ++bi) if (cur_cbs[bi] == db) dst_gpu_dirty = 1;
