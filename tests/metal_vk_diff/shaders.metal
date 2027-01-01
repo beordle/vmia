@@ -49272,3 +49272,235 @@ fragment float4 fs_w157_ctrl(VOut in [[stage_in]], constant W157CtrlU &u [[buffe
         return float4(saturate(in.uv.x + u.p0 * 0.4f), saturate(in.uv.y + u.p1 * 0.3f), 0.7f, 1.0f);
     }
 }
+
+// =========================================================================
+// Wave 158 (+2,000 tests -> 20,311 total): Exotic Textures, Gather/Compare, Function Constants & GPU-Driven Physics/Sim
+// =========================================================================
+fragment float4 fs_w158_tex1d(VOut in [[stage_in]], texture1d<float> t [[texture(0)]], constant float2 &u [[buffer(0)]]) {
+    constexpr sampler s(address::repeat, filter::linear);
+    return float4(t.sample(s, in.uv.x * u.x + u.y).rgb, 1.0f);
+}
+fragment float4 fs_w158_tex1da(VOut in [[stage_in]], texture1d_array<float> t [[texture(0)]], constant uint &sl [[buffer(0)]], constant float &off [[buffer(1)]]) {
+    constexpr sampler s(address::repeat, filter::nearest);
+    return float4(t.sample(s, in.uv.x + off, sl).rgb, 1.0f);
+}
+fragment float4 fs_w158_tex3d(VOut in [[stage_in]], texture3d<float> t [[texture(0)]], constant float2 &u [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::linear);
+    return float4(t.sample(s, float3(in.uv.x, in.uv.y, u.x)).rgb * u.y, 1.0f);
+}
+fragment float4 fs_w158_cubea(VOut in [[stage_in]], texturecube_array<float> t [[texture(0)]], constant uint2 &u [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 d = (u.x == 0u) ? float3(1.0f, -p.y, -p.x) : ((u.x == 1u) ? float3(-1.0f, -p.y, p.x) : float3(p.x, 1.0f, p.y));
+    return float4(t.sample(s, d, u.y).rgb, 1.0f);
+}
+fragment float4 fs_w158_texbuf(VOut in [[stage_in]], texture_buffer<float, access::read> tb [[texture(0)]], constant uint &base [[buffer(0)]]) {
+    uint idx = (base + uint(in.uv.x * 8.0f) + uint(in.uv.y * 8.0f) * 8u) & 63u;
+    return float4(saturate(tb.read(idx).rgb), 1.0f);
+}
+
+fragment float4 fs_w158_gath2d(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant uint2 &u [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float2 uv = in.uv * 0.75f + 0.125f;
+    float4 g;
+    if (u.x == 0u)      g = (u.y == 0u) ? t.gather(s, uv, int2(0,0), component::x) : t.gather(s, uv, int2(1,0), component::x);
+    else if (u.x == 1u) g = (u.y == 0u) ? t.gather(s, uv, int2(0,0), component::y) : t.gather(s, uv, int2(0,1), component::y);
+    else if (u.x == 2u) g = (u.y == 0u) ? t.gather(s, uv, int2(0,0), component::z) : t.gather(s, uv, int2(-1,0), component::z);
+    else                g = (u.y == 0u) ? t.gather(s, uv, int2(0,0), component::w) : t.gather(s, uv, int2(0,-1), component::w);
+    return float4(saturate(g.rgb), 1.0f);
+}
+fragment float4 fs_w158_gath2da(VOut in [[stage_in]], texture2d_array<float> t [[texture(0)]], constant uint2 &u [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float2 uv = in.uv * 0.75f + 0.125f;
+    float4 g = (u.x == 0u) ? t.gather(s, uv, u.y, int2(0,0), component::x)
+             : ((u.x == 1u) ? t.gather(s, uv, u.y, int2(0,0), component::y)
+             : t.gather(s, uv, u.y, int2(0,0), component::z));
+    return float4(saturate(g.rgb), 1.0f);
+}
+fragment float4 fs_w158_gath_cmp(VOut in [[stage_in]], depth2d<float> d [[texture(0)]], constant float &refZ [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest, compare_func::less_equal);
+    float4 g = d.gather_compare(s, in.uv * 0.75f + 0.125f, refZ);
+    return float4(g.x, g.y, g.z, 1.0f);
+}
+
+constant bool  fc_w158_flag [[function_constant(1580)]];
+constant uint  fc_w158_mode [[function_constant(1581)]];
+constant float fc_w158_gain [[function_constant(1582)]];
+
+fragment float4 fs_w158_fc(VOut in [[stage_in]], constant float4 &base [[buffer(0)]]) {
+    float3 c = base.rgb;
+    if (fc_w158_flag) c = c.bgr;
+    if (fc_w158_mode == 0u) c *= fc_w158_gain;
+    else if (fc_w158_mode == 1u) c = saturate(c + float3(in.uv * fc_w158_gain, 0.1f));
+    else c = mix(c, float3(1.0f) - c, saturate(fc_w158_gain));
+    return float4(saturate(c), 1.0f);
+}
+
+kernel void cs_w158_fc(device uint *out [[buffer(0)]], constant uint &seed [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    uint v = gid * 7u + seed;
+    if (fc_w158_flag) v ^= 0x5A5Au;
+    if (fc_w158_mode == 0u) v += uint(fc_w158_gain * 100.0f);
+    else if (fc_w158_mode == 1u) v = (v * 3u + uint(fc_w158_gain * 50.0f)) & 0xFFFFu;
+    else v = (v + gid * 13u) ^ uint(fc_w158_gain * 200.0f);
+    out[gid] = v;
+}
+
+struct W158IndArgs { uint indexCount; uint instanceCount; uint indexStart; int baseVertex; uint baseInstance; };
+kernel void cs_w158_cull(device W158IndArgs *args [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    if (gid == 0u) {
+        args[0].indexCount = cfg.x;
+        args[0].instanceCount = cfg.y;
+        args[0].indexStart = cfg.z;
+        args[0].baseVertex = 0;
+        args[0].baseInstance = 0;
+    }
+}
+
+kernel void cs_w158_fluid(texture2d<float, access::read> src [[texture(0)]],
+                          texture2d<float, access::write> dst [[texture(1)]],
+                          constant float4 &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+    uint2 xm = uint2((gid.x + 7u) & 7u, gid.y), xp = uint2((gid.x + 1u) & 7u, gid.y);
+    uint2 ym = uint2(gid.x, (gid.y + 7u) & 7u), yp = uint2(gid.x, (gid.y + 1u) & 7u);
+    float4 c = src.read(gid);
+    float4 avg = 0.25f * (src.read(xm) + src.read(xp) + src.read(ym) + src.read(yp));
+    float4 nx = mix(c, avg, p.x) + float4(p.y, p.z, p.w, 0.0f) * 0.1f;
+    dst.write(float4(saturate(nx.rgb), 1.0f), gid);
+}
+
+kernel void cs_w158_cloth(const device float4 *posIn [[buffer(0)]], device float4 *posOut [[buffer(1)]],
+                          constant float4 &wind [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    float4 p = posIn[gid];
+    uint n = (gid + 1u) & 15u;
+    float4 pn = posIn[n];
+    float2 f = (pn.xy - p.xy) * wind.x + wind.yz * 0.05f;
+    float2 np = clamp(p.xy + f, -0.75f, 0.75f);
+    float2 qnp = round(np * 4.0f) * 0.25f;
+    posOut[gid] = float4(qnp, p.z, saturate(p.w + length(f)));
+}
+
+kernel void cs_w158_grayscott(const device float2 *inAB [[buffer(0)]], device float2 *outAB [[buffer(1)]],
+                              constant float4 &p [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    uint i = gid.y * 8u + gid.x;
+    uint xm = gid.y * 8u + ((gid.x + 7u) & 7u), xp = gid.y * 8u + ((gid.x + 1u) & 7u);
+    uint ym = ((gid.y + 7u) & 7u) * 8u + gid.x, yp = ((gid.y + 1u) & 7u) * 8u + gid.x;
+    float2 ab = inAB[i];
+    float2 lap = 0.25f * (inAB[xm] + inAB[xp] + inAB[ym] + inAB[yp]) - ab;
+    float u = ab.x, v = ab.y, uvv = u * v * v;
+    float nu = saturate(u + (p.x * lap.x - uvv + p.z * (1.0f - u)) * 0.5f);
+    float nv = saturate(v + (p.y * lap.y + uvv - (p.z + p.w) * v) * 0.5f);
+    outAB[i] = float2(nu, nv);
+}
+
+fragment float4 fs_w158_vis_gs(VOut in [[stage_in]], const device float2 *ab [[buffer(0)]]) {
+    uint x = min(uint(in.uv.x * 8.0f), 7u), y = min(uint(in.uv.y * 8.0f), 7u);
+    float2 v = ab[y * 8u + x];
+    return float4(saturate(v.x), saturate(v.y * 2.0f), saturate(1.0f - v.x), 1.0f);
+}
+
+// =========================================================================
+// Wave 159 (+2,000 tests -> 22,311 total): Matrices/Quat, Packed Structs, SIMD/Quad & GPU Algorithms
+// =========================================================================
+kernel void cs_w159_mat(device uint *out [[buffer(0)]], constant float4 &p [[buffer(1)]], constant uint &mode [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    float a = p.x + float(gid) * 0.05f;
+    float b = p.y + float((gid * 5u) & 15u) * 0.06f;
+    float res = 0.0f;
+    if (mode == 0u) {
+        float2x2 m0 = float2x2(float2(cos(a), sin(a)), float2(-sin(a), cos(a)));
+        float2x2 m1 = float2x2(float2(1.2f, p.z), float2(p.w, 0.8f));
+        float2x2 m2 = transpose(m0 * m1);
+        float2 v = m2 * float2(a, b);
+        res = v.x + v.y + determinant(m2);
+    } else if (mode == 1u) {
+        float3x3 m = float3x3(float3(1.0f, p.z, 0.2f), float3(-0.3f, cos(a), sin(a)), float3(0.1f, -sin(a), cos(a)));
+        float3 v = (transpose(m) * m) * float3(a, b, 0.5f);
+        res = dot(v, float3(0.4f, 0.35f, 0.25f)) + determinant(m);
+    } else if (mode == 2u) {
+        float3x4 m34 = float3x4(float4(1.0f, a, 0.2f, p.z), float4(0.1f, 1.0f, b, p.w), float4(-0.2f, 0.3f, 1.0f, 0.5f));
+        float4x3 m43 = transpose(m34);
+        float3x3 sq = m43 * m34;
+        res = determinant(sq) * 0.25f + sq[0][0] + sq[1][1] + sq[2][2];
+    } else if (mode == 3u) {
+        float4x4 m0 = float4x4(float4(1,0,0,p.z), float4(0,cos(a),sin(a),p.w), float4(0,-sin(a),cos(a),0), float4(0,0,0,1));
+        float4x4 m1 = float4x4(float4(cos(b),0,-sin(b),0.2f), float4(0,1,0,-0.1f), float4(sin(b),0,cos(b),0.3f), float4(0,0,0,1));
+        float4 v = (m0 * m1) * float4(0.5f, -0.3f, 0.7f, 1.0f);
+        res = dot(v, float4(0.5f, 0.3f, 0.2f, 0.1f));
+    } else {
+        // Quaternion rotation & SLERP-like normalized lerp
+        float4 q0 = normalize(float4(sin(a * 0.5f), 0.2f, 0.1f, cos(a * 0.5f)));
+        float4 q1 = normalize(float4(0.1f, sin(b * 0.5f), 0.2f, cos(b * 0.5f)));
+        float4 q = normalize(mix(q0, q1, saturate(p.z * 0.5f + 0.5f)));
+        float3 v = float3(0.6f, -0.4f, 0.5f);
+        float3 t = 2.0f * cross(q.xyz, v);
+        float3 rv = v + q.w * t + cross(q.xyz, t);
+        res = dot(rv, float3(0.5f, 0.6f, 0.7f));
+    }
+    float r0 = saturate(res * 0.1f + 0.5f);
+    float r1 = saturate(res * 0.25f + 0.5f);
+    float r2 = saturate(abs(res) * 0.2f);
+    out[gid] = uint(round(r0 * 255.0f)) | (uint(round(r1 * 255.0f)) << 8) | (uint(round(r2 * 255.0f)) << 16) | 0xFF000000u;
+}
+
+struct W159Packed {
+    packed_float3 pos;
+    packed_uchar4 col;
+    packed_short2 uv;
+    ushort flags;
+};
+kernel void cs_w159_packed(const device W159Packed *in [[buffer(0)]], device uint *out [[buffer(1)]],
+                           constant uint &strideOff [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    W159Packed e = in[(gid + strideOff) & 31u];
+    uint s0 = uint(int(round((e.pos.x + e.pos.y + e.pos.z) * 16.0f)));
+    uint s1 = uint(e.col.x) + uint(e.col.y) * 3u + uint(e.col.z) * 5u + uint(e.col.w) * 7u;
+    uint s2 = uint(int(e.uv.x) * 11 + int(e.uv.y) * 13) ^ uint(e.flags);
+    out[gid] = (s0 * 31u) ^ (s1 * 17u) ^ s2;
+}
+
+kernel void cs_w159_simd(device uint *out [[buffer(0)]], constant uint4 &cfg [[buffer(1)]],
+                         uint gid [[thread_position_in_grid]], uint lid [[thread_index_in_simdgroup]], uint sgSz [[threads_per_simdgroup]]) {
+    uint mode = cfg.x;
+    uint qLane = lid & 3u;
+    uint base = (qLane + 1u) * cfg.y + cfg.z;
+    uint r = 0u;
+    if (mode == 0u)      r = quad_sum(base);
+    else if (mode == 1u) r = quad_shuffle_xor(base, cfg.w & 3u);
+    else if (mode == 2u) r = quad_broadcast(base, cfg.w & 3u);
+    else if (mode == 3u) r = simd_shuffle_xor(base, cfg.w & 3u);
+    else if (mode == 4u) r = simd_shuffle(base, (lid & ~3u) | ((qLane + cfg.w) & 3u));
+    else if (mode == 5u) r = simd_all((base & 1u) == (cfg.w & 1u)) ? 100u : 200u;
+    else if (mode == 6u) r = simd_any(qLane == (cfg.w & 3u)) ? 300u : 400u;
+    else                 r = simd_sum(cfg.y + 1u) / sgSz;
+    out[gid] = r;
+}
+
+kernel void cs_w159_hist(const device uint *in [[buffer(0)]], device atomic_uint *bins [[buffer(1)]],
+                         constant uint &shift [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    uint b = (in[gid] >> shift) & 15u;
+    atomic_fetch_add_explicit(&bins[b], 1u, memory_order_relaxed);
+}
+
+kernel void cs_w159_compact(const device uint *in [[buffer(0)]], device uint *out [[buffer(1)]],
+                            constant uint &thresh [[buffer(2)]], uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup uint pred[32];
+    threadgroup uint scan[32];
+    uint v = in[tid];
+    uint keep = (v >= thresh) ? 1u : 0u;
+    pred[tid] = keep;
+    scan[tid] = keep;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 1u; s < 32u; s <<= 1u) {
+        uint add = (tid >= s) ? scan[tid - s] : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        scan[tid] += add;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[tid] = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (pred[tid] != 0u) out[scan[tid] - 1u] = v;
+}
+
+kernel void cs_w159_gemm4(const device float *A [[buffer(0)]], const device float *B [[buffer(1)]],
+                          device uint *C [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    float sum = 0.0f;
+    for (uint k = 0u; k < 4u; ++k) sum += A[gid.y * 4u + k] * B[k * 4u + gid.x];
+    C[gid.y * 4u + gid.x] = uint(int(round(sum * 64.0f)));
+}

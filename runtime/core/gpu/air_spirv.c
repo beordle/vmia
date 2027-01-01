@@ -15145,19 +15145,64 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     } else if (cname && strstr(cname, "quad_broadcast.")) {
                         cap_gn_quad = 1;
                         const SpvVal *v1 = (ins->op_count >= 2) ? READ_V(ins->ops[1], tv1) : NULL;
-                        uint32_t lane_c = (v1 && v1->has_const_u32) ? spv_emit_u32_const(&ctx, v1->const_u32 & 3u) : id_c_u32_zero;
-                        spv_op(&body, SPV_OP_GROUP_NON_UNIFORM_QUAD_BROADCAST, 6);
-                        spv_push(&body, dty); spv_push(&body, res); spv_push(&body, scope_sg);
-                        spv_push(&body, a0); spv_push(&body, lane_c);
+                        if (v1 && v1->has_const_u32) {
+                            uint32_t lane_c = spv_emit_u32_const(&ctx, v1->const_u32 & 3u);
+                            spv_op(&body, SPV_OP_GROUP_NON_UNIFORM_QUAD_BROADCAST, 6);
+                            spv_push(&body, dty); spv_push(&body, res); spv_push(&body, scope_sg);
+                            spv_push(&body, a0); spv_push(&body, lane_c);
+                        } else {
+                            // Dynamic quad lane: broadcast all 4 quad lanes and select by (lane & 3).
+                            uint32_t a1 = spv_as_u32(&ctx, v1, id_c_u32_zero);
+                            uint32_t c0 = id_c_u32_zero;
+                            uint32_t c1 = id_c_u32_one;
+                            uint32_t c2 = spv_emit_u32_const(&ctx, 2u);
+                            uint32_t c3 = spv_emit_u32_const(&ctx, 3u);
+                            uint32_t ln = next_id++;
+                            spv_op(&body, SPV_OP_BITWISE_AND, 5);
+                            spv_push(&body, id_u32); spv_push(&body, ln); spv_push(&body, a1); spv_push(&body, c3);
+                            uint32_t q0 = next_id++, q1 = next_id++, q2 = next_id++, q3 = next_id++;
+                            uint32_t cs[4] = {c0, c1, c2, c3};
+                            uint32_t qs[4] = {q0, q1, q2, q3};
+                            for (int qi = 0; qi < 4; ++qi) {
+                                spv_op(&body, SPV_OP_GROUP_NON_UNIFORM_QUAD_BROADCAST, 6);
+                                spv_push(&body, dty); spv_push(&body, qs[qi]); spv_push(&body, scope_sg);
+                                spv_push(&body, a0); spv_push(&body, cs[qi]);
+                            }
+                            uint32_t is1 = next_id++, is2 = next_id++, is3 = next_id++;
+                            spv_op(&body, SPV_OP_IEQUAL, 5); spv_push(&body, id_bool); spv_push(&body, is1); spv_push(&body, ln); spv_push(&body, c1);
+                            spv_op(&body, SPV_OP_IEQUAL, 5); spv_push(&body, id_bool); spv_push(&body, is2); spv_push(&body, ln); spv_push(&body, c2);
+                            spv_op(&body, SPV_OP_IEQUAL, 5); spv_push(&body, id_bool); spv_push(&body, is3); spv_push(&body, ln); spv_push(&body, c3);
+                            uint32_t s01 = next_id++, s012 = next_id++;
+                            spv_op(&body, SPV_OP_SELECT, 6); spv_push(&body, dty); spv_push(&body, s01); spv_push(&body, is1); spv_push(&body, q1); spv_push(&body, q0);
+                            spv_op(&body, SPV_OP_SELECT, 6); spv_push(&body, dty); spv_push(&body, s012); spv_push(&body, is2); spv_push(&body, q2); spv_push(&body, s01);
+                            spv_op(&body, SPV_OP_SELECT, 6); spv_push(&body, dty); spv_push(&body, res); spv_push(&body, is3); spv_push(&body, q3); spv_push(&body, s012);
+                        }
                     } else if (cname && strstr(cname, "quad_shuffle_xor.")) {
-                        cap_gn_quad = 1;
                         const SpvVal *v1 = (ins->op_count >= 2) ? READ_V(ins->ops[1], tv1) : NULL;
-                        uint32_t mask_v = (v1 && v1->has_const_u32) ? (v1->const_u32 & 3u) : 1u;
-                        uint32_t dir_v = (mask_v == 1u) ? 0u : ((mask_v == 2u) ? 1u : 2u);
-                        uint32_t dir_c = spv_emit_u32_const(&ctx, dir_v);
-                        spv_op(&body, SPV_OP_GROUP_NON_UNIFORM_QUAD_SWAP, 6);
-                        spv_push(&body, dty); spv_push(&body, res); spv_push(&body, scope_sg);
-                        spv_push(&body, a0); spv_push(&body, dir_c);
+                        if (v1 && v1->has_const_u32) {
+                            uint32_t mask_v = v1->const_u32 & 3u;
+                            if (mask_v == 0u) {
+                                res = a0;
+                            } else {
+                                cap_gn_quad = 1;
+                                uint32_t dir_v = (mask_v == 1u) ? 0u : ((mask_v == 2u) ? 1u : 2u);
+                                uint32_t dir_c = spv_emit_u32_const(&ctx, dir_v);
+                                spv_op(&body, SPV_OP_GROUP_NON_UNIFORM_QUAD_SWAP, 6);
+                                spv_push(&body, dty); spv_push(&body, res); spv_push(&body, scope_sg);
+                                spv_push(&body, a0); spv_push(&body, dir_c);
+                            }
+                        } else {
+                            // Dynamic quad XOR mask (0..3): mask to 2 bits and use Subgroup ShuffleXor.
+                            cap_gn_shuf = 1;
+                            uint32_t a1 = spv_as_u32(&ctx, v1, id_c_u32_zero);
+                            uint32_t c3 = spv_emit_u32_const(&ctx, 3u);
+                            uint32_t m2 = next_id++;
+                            spv_op(&body, SPV_OP_BITWISE_AND, 5);
+                            spv_push(&body, id_u32); spv_push(&body, m2); spv_push(&body, a1); spv_push(&body, c3);
+                            spv_op(&body, SPV_OP_GROUP_NON_UNIFORM_SHUFFLE_XOR, 6);
+                            spv_push(&body, dty); spv_push(&body, res); spv_push(&body, scope_sg);
+                            spv_push(&body, a0); spv_push(&body, m2);
+                        }
                     } else if (cname && (strstr(cname, "quad_sum.") || strstr(cname, "quad_product.") ||
                                          strstr(cname, "quad_min.") || strstr(cname, "quad_max.") ||
                                          strstr(cname, "quad_and.") || strstr(cname, "quad_or.") ||
