@@ -48662,3 +48662,105 @@ vertex VOut vs_w152_amp(constant float &shift [[buffer(0)]], uint vid [[vertex_i
     o.col = (amp_id == 0u) ? float4(0.9f, 0.25f, 0.2f, 1.0f) : float4(0.2f, 0.85f, 0.9f, 1.0f);
     return o;
 }
+
+// =========================================================================
+// Wave 153: Tessellation, Argument Buffers, VFT, ICB, Tile/Imageblock & Stress
+// =========================================================================
+struct W153TessU { float freq; float amp; float phase; float bias; };
+
+[[patch(quad, 4)]]
+vertex VOut vs_w153_quad_tess(float2 uv [[position_in_patch]], constant W153TessU &u [[buffer(0)]]) {
+    float x = uv.x * 2.0f - 1.0f;
+    float y = uv.y * 2.0f - 1.0f;
+    float h = u.amp * sin(uv.x * u.freq + u.phase) * cos(uv.y * u.freq - u.phase);
+    VOut o;
+    o.pos = float4(x, y, saturate(0.5f + h * 0.25f), 1.0f);
+    o.uv = uv;
+    o.col = float4(saturate(uv.x * 0.7f + h + u.bias), saturate(uv.y * 0.7f - h + 0.15f), saturate(0.5f + h), 1.0f);
+    return o;
+}
+
+[[patch(triangle, 3)]]
+vertex VOut vs_w153_tri_tess(float3 bary [[position_in_patch]], constant W153TessU &u [[buffer(0)]], uint iid [[instance_id]]) {
+    float2 p0 = float2(-1.5f, -1.5f);
+    float2 p1 = float2( 3.5f, -1.5f);
+    float2 p2 = float2(-1.5f,  3.5f);
+    float2 xy = p0 * bary.x + p1 * bary.y + p2 * bary.z;
+    float d = sin(bary.x * u.freq + u.phase) * sin(bary.y * u.freq) * u.amp;
+    VOut o;
+    o.pos = float4(xy, saturate(0.5f - d * 0.2f - 0.05f * float(iid)), 1.0f);
+    o.uv = saturate(xy * 0.5f + 0.5f);
+    o.col = float4(saturate(bary.x + d + 0.15f * float(iid)), saturate(bary.y + u.bias), saturate(bary.z + 0.2f), 1.0f);
+    return o;
+}
+
+struct W153ArgBuf {
+    texture2d<float> tex [[id(0)]];
+    sampler smp [[id(1)]];
+    float4 tint [[id(2)]];
+    const device float4 *extra [[id(3)]];
+};
+
+fragment float4 fs_w153_argbuf(VOut in [[stage_in]], constant W153ArgBuf &ab [[buffer(0)]]) {
+    float3 c = ab.tex.sample(ab.smp, in.uv * 1.5f - 0.25f).rgb;
+    float4 ex = ab.extra[0];
+    return float4(saturate(c * ab.tint.rgb + ex.rgb * ex.a), 1.0f);
+}
+
+[[visible]] uint w153_vft_op0(uint a, uint b) { return (a * 5u + b * 3u + 7u) & 0xFFFFu; }
+[[visible]] uint w153_vft_op1(uint a, uint b) { return ((a ^ (b << 2)) + 19u) & 0xFFFFu; }
+[[visible]] uint w153_vft_op2(uint a, uint b) { return (a * a + b * 11u + 3u) & 0xFFFFu; }
+[[visible]] uint w153_vft_op3(uint a, uint b) { return ((a + b) * 13u ^ 0x5Au) & 0xFFFFu; }
+
+kernel void cs_w153_vft(device uint *out [[buffer(0)]],
+                        constant uint4 &cfg [[buffer(1)]],
+                        visible_function_table<uint(uint, uint)> vft [[buffer(2)]],
+                        uint gid [[thread_position_in_grid]]) {
+    uint slot = (gid + cfg.x) & 3u;
+    uint a = gid * cfg.y + cfg.z;
+    uint b = (gid ^ cfg.w) + 1u;
+    out[gid] = vft[slot](a, b);
+}
+
+struct W153IcbU { float4 color; float2 scale; float2 off; };
+vertex VOut vs_w153_icb(const device float4 *verts [[buffer(0)]], constant W153IcbU &u [[buffer(1)]], uint vid [[vertex_id]]) {
+    float4 p = verts[vid];
+    VOut o;
+    o.pos = float4(p.xy * u.scale + u.off, p.z, 1.0f);
+    o.uv = p.xy * 0.5f + 0.5f;
+    o.col = u.color;
+    return o;
+}
+
+kernel void cs_w153_sync_step(device uint *buf [[buffer(0)]], constant uint4 &p [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    buf[gid] = (buf[gid] * p.x + gid * p.y + p.z) ^ p.w;
+}
+
+struct W153TilePix { float4 color [[color(0)]]; };
+struct W153TileGBuf { float4 albedo [[color(0)]]; float4 normal [[color(1)]]; };
+
+kernel void tile_w153_post(imageblock<W153TilePix> ib, constant float4 &p [[buffer(0)]], ushort2 tid [[thread_position_in_threadgroup]]) {
+    W153TilePix px = ib.read(tid);
+    float3 inv = float3(1.0f) - px.color.rgb;
+    px.color = float4(saturate(mix(px.color.rgb, inv, p.x) * p.y + p.z * float3(0.3f, 0.5f, 0.8f)), 1.0f);
+    ib.write(px, tid);
+}
+
+kernel void tile_w153_deferred(imageblock<W153TileGBuf> gb, constant float4 &light [[buffer(0)]], ushort2 tid [[thread_position_in_threadgroup]]) {
+    W153TileGBuf g = gb.read(tid);
+    float3 n = normalize(g.normal.xyz * 2.0f - 1.0f);
+    float ndl = max(dot(n, normalize(light.xyz)), 0.0f);
+    g.albedo = float4(saturate(g.albedo.rgb * (0.2f + 0.8f * ndl) + float3(light.w * 0.15f)), 1.0f);
+    gb.write(g, tid);
+}
+
+fragment float4 fs_w153_sample_view(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant float4 &tint [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    return float4(saturate(t.sample(s, in.uv).rgb * tint.rgb + tint.a * 0.1f), 1.0f);
+}
+
+kernel void cs_w153_stress_sum(const device uint *inA [[buffer(0)]], const device uint *inB [[buffer(1)]],
+                               device uint *outC [[buffer(2)]], constant uint &k [[buffer(3)]],
+                               uint gid [[thread_position_in_grid]]) {
+    outC[gid] = inA[gid] + inB[gid] * (k + 1u) + gid;
+}
