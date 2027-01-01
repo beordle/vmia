@@ -413,9 +413,34 @@ static void cache_load(const char *program, const LinuxShadowShare *settings, Ke
     if (shared.loaded < 0) shared.loaded = 0;
 }
 
+// How much of the kept file's code the instance has in the memfd, for it changed it (own_code).
+static uint64_t changed_bytes(void) {
+    uint64_t chunks = 0;
+    for (size_t bank = 0; shared.cache_fd >= 0 && bank < shared.count; ++bank)
+        for (size_t chunk = 0; chunk * OWN_BYTES < shared.cache_map[bank].size; ++chunk)
+            chunks += __atomic_load_n(&owned_chunks(bank)[chunk], __ATOMIC_RELAXED);
+    return chunks * OWN_BYTES;
+}
+
+static void trace_keep(const char *outcome) {
+    if (debug_option("shadow-trace"))
+        fprintf(stderr, "%s: translations kept in %s: %s\n", linux_shadow_share_layout.name, shared.cache, outcome);
+}
+
 void linux_shadow_share_keep(void) {
     if (!shared.base || !shared.area || !shared.keeping) return;
     shared.keeping = 0; // once
+    ShadowCacheBanks banks = cache_banks(shared.banks.area, shared_lock, shared_unlock);
+    if (!shadow_cache_outgrown(&banks, shared.loaded, changed_bytes())) {
+        trace_keep("nothing new");
+        return;
+    }
+    // Of the instances that took one file, one replaces it: what the others would add, those after
+    // them add to that one.
+    if (linux_broker_cache(LINUX_BROKER_CACHE_CLAIM, LINUX_BROKER_CACHE_SHADOW, NULL)) {
+        trace_keep(errno == ESTALE || errno == EBUSY ? "left to another instance" : "failed");
+        return;
+    }
     // No more than any budget of the directory: the broker holds the directory to its own
     // (core/util/cache_budget.h), and drops this file if it alone is larger.
     const char *setting = debug_option("translation-cache-limit");
@@ -433,9 +458,8 @@ void linux_shadow_share_keep(void) {
                     run_own_chunk(bank, chunk))
                     break;
         shared_unlock();
-        ShadowCacheBanks banks = cache_banks(shared.banks.area, shared_lock, shared_unlock);
         banks.code = shared.base;
-        saved = shadow_cache_save(&banks, shared.loaded, limit, write_all, &fd);
+        saved = shadow_cache_save(&banks, limit, write_all, &fd);
         close(fd);
     }
     LinuxBrokerCache step = saved == SHADOW_CACHE_SAVED       ? LINUX_BROKER_CACHE_KEEP
@@ -443,12 +467,9 @@ void linux_shadow_share_keep(void) {
                                                               : LINUX_BROKER_CACHE_DISCARD;
     if (linux_broker_cache(step, LINUX_BROKER_CACHE_SHADOW, NULL) && saved == SHADOW_CACHE_SAVED)
         saved = errno == EFBIG ? SHADOW_CACHE_TOO_LARGE : SHADOW_CACHE_FAILED;
-    if (debug_option("shadow-trace"))
-        fprintf(stderr, "%s: translations kept in %s: %s\n", linux_shadow_share_layout.name, shared.cache,
-                saved == SHADOW_CACHE_SAVED       ? "saved"
-                : saved == SHADOW_CACHE_UNCHANGED ? "nothing new"
-                : saved == SHADOW_CACHE_TOO_LARGE ? "too large, dropped"
-                                                  : "failed");
+    trace_keep(saved == SHADOW_CACHE_SAVED       ? "saved"
+               : saved == SHADOW_CACHE_TOO_LARGE ? "too large, dropped"
+                                                 : "failed");
 }
 
 // Maps the code and cells of `count` shared banks in the reservation at `base` from the memfds

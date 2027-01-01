@@ -88,11 +88,26 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 
 实例的第一个进程（guest pid 1）退出时存一次（实例随它结束），条件是：
 
-1. 共享开着、这个实例的索引比载入时多出至少 `X86_CACHE_GROWTH`（64）项、并且至少多出载入时的十六分之一：照旧运行的程序每次总会翻译几个块（依输入、环境、时间而走的路径），为它们重写整个文件不划算（实测 python 每次多 6–20 项，每次重写 5 MB 要几毫秒）；
+1. 共享开着，并且值得重写整个文件（`shadow_cache_outgrown`），下面两条满足一条：
+   - 这个实例的索引比载入时多出至少 `SHADOW_CACHE_GROWTH`（64）项、并且至少多出载入时的十六分之一：照旧运行的程序每次总会翻译几个块（依输入、环境、时间而走的路径），为它们重写整个文件不划算（实测 python 每次多 6–20 项，每次重写 5 MB 要几毫秒）；
+   - 这个实例改写过的文件里的代码（`own_code` 复制进 memfd 的那些 16 KB 块，27-shared-translations.md 第 17 节）至少 `SHADOW_CACHE_CHANGED`（1 MB）、并且至少是全部代码的三十二分之一（见下文“改写过的代码”）；
 2. 没有满（`full` 未置位）；
 3. 代码总量不超过整个缓存目录的预算（4.5 节）：一个文件单独就比预算大，就不存，连同旧文件删掉，下次从空开始。原来这里是每个程序一个固定上限（64 MiB），一整个安卓系统一次开机的翻译（165 MB）就超了，每次都被丢掉；现在上限是目录的，按磁盘定（4.5 节）。
 
 实例异常结束（宿主进程被杀）就不存，下次用旧文件或从空开始，都是对的。
+
+**改写过的代码。** x86-64 引擎把跳转接到目标块、学习间接跳转的目标时改写代码，改一处就要把所在的 16 KB 复制成实例自己的。原来只看索引多了几项：第二次运行翻译的新块不到十六分之一，文件就不再重写，它接好的跳转随实例丢掉，之后**每个**实例都重新接一遍、重新复制一遍。从程序启动、再恢复一个老会话的 Codex 每次都要改约 11,000 处，分散在 17 MB 里，这 17 MB 在实例活着的时候一直是它自己的，不可回收。现在这也算值得重写。跳转只会越接越多，所以下一个实例要改的更少，文件会稳定下来。Codex 0.180.0，同一个会话一次次恢复、每次 8 轮，每个实例结束前 memfd `vmia-code` 的大小（MB）：
+
+| 第几次运行 | 1（没有文件） | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 原来 | 64.4 | 21.5 | 22.0 | 21.9 | 21.7 | 未测 | 未测 | 未测 |
+| 现在 | 64.4 | 22.3 | 10.5 | 8.6 | 4.6 | 2.8 | 1.9 | 2.1 |
+
+文件稳定以后，32 个恢复老会话的 Codex 同时活着（4 核虚拟机，恢复后各 5 轮），平均每个的 PSS 从 91.1 MB 降到 70.2 MB，映射数从约 560 降到约 110。
+
+所以发布新版本时，多跑几次再正常结束，比只跑一次省内存；不预热也会在头几代实例里自己收敛。
+
+**只由一个实例重写（Linux）。** 许多实例载入同一个文件、又差不多同时结束时，各写一份几十 MB 的文件没有用，最后只留下一份。所以写之前先向 broker 要这个权利（`LINUX_BROKER_CACHE_CLAIM`）：broker 对载入的那个文件加 `flock`，到换上新文件（或放弃）为止；锁着（`EBUSY`），或者这个名字下已经不是载入的那个文件（`ESTALE`），就不写，它本来要补的由之后的实例补到新文件里。一开始没有文件时没有东西可锁，几个同时冷启动的实例仍可能各写一份，直到有了第一份。IR JIT 的文件（第 14 节）没有用这一步。
 
 `vmia stop` 也存（Linux）。原来 broker 收到 `stop` 就在宿主上 SIGKILL pid 1，由 pid 1 结束的实例（ReDroid 的 init、一切常驻服务）从来存不下。现在 broker 把 `stop` 像其余命令一样交给第一个进程：它的控制线程先存（`ControlHost.keep`，与 `exit_process` 同一个 `keep_translations`），再答复客户端，然后像 SIGKILL 那样结束 pid 1（`stop_first`），broker 照旧随 pid 1 结束实例、以 137 返回。存的时候实例的其余进程还在跑、还在翻译，与 pid 1 先于其余成员退出时一样，共享银行的锁保证存下的是一致的一份。`stop` 必须不管 guest 在做什么都结束实例：交不过去（第一个进程还在做前一个命令）时 broker 立即杀 pid 1；交过去以后 broker 等 10 秒（`STOP_PATIENCE_NS`），pid 1 还在（冻住、卡住）就自己杀。in-process broker（`--debug window`）的 `stop_instance` 同样先存。check L 的 `shadow-cache-stop`/`shadow-cache-stopped`：带名字的实例跑一个常驻 shell，`vmia stop` 之后下一次运行采用了它存的翻译（旧的 broker 上下一次运行什么都没采用）。Windows（启动器 `TerminateJobObject`）和 macOS 的 `stop` 没有改，仍然不存。
 
@@ -100,7 +115,7 @@ ReDroid 10（`tests/android/run_redroid_shadow.sh`，`VMIA_ANDROID_STATE` 保留
 
 ### 4.2 写法
 
-写到同目录的临时文件（`<名字>.tmp.<pid>`），写完 `rename` 到正式名字（Windows `MoveFileExW` 带 `MOVEFILE_REPLACE_EXISTING`）。不 `fsync`：断电后最坏是这个文件被截断或是空的，载入时大小对不上就当没有。两个实例同时存同一个文件，后 `rename` 的为准，先存的那份新增的块丢掉，下次运行再补上。
+写到同目录的临时文件（`<名字>.tmp.<pid>`），写完 `rename` 到正式名字（Windows `MoveFileExW` 带 `MOVEFILE_REPLACE_EXISTING`）。不 `fsync`：断电后最坏是这个文件被截断或是空的，载入时大小对不上就当没有。载入了同一个文件的实例只有一个重写它（4.1 节）；两个冷启动的实例同时存，后 `rename` 的为准，先存的那份新增的块丢掉，下次运行再补上。
 
 ### 4.3 文件的位置和名字
 
@@ -115,7 +130,7 @@ Linux 的 worker 在沙箱里（45-sandbox.md）：没有 Landlock 时（`--root
 - 进程表建好、broker 启动之前，worker 把缓存目录告诉 broker（`linux_broker_set_translation_cache`，`--debug no-translation-cache` 时是空）。
 - 第一个进程在 fork zygote、运行 guest 之前算出名字（第 4.3 节的哈希），用 `LINUX_BROKER_CACHE_OPEN` 报给 broker：只收一次，只收 pid 1 的宿主进程，名字必须是 16 位十六进制。broker 建目录、只读打开文件，把 fd 交回；没有文件答 `ENOENT`，这时照样会存。
 - 载入之后 `TAKEN`（broker 摸一下 mtime）或 `REFUSED`（不是这个构建能用的，broker 删掉）。
-- pid 1 退出时 `WRITE` 取一个新临时文件（`<名字>.tmp.<broker 的 pid>`）的写 fd，`shadow_cache_save` 写进去，然后按结果 `KEEP`（broker 改名换上去，再让目录合乎预算，4.5 节：这个文件单独就超过预算时也删掉它，答 `EFBIG`，跟踪里是 `too large, dropped`）、`DISCARD`（丢掉临时文件）或 `DROP`（连同旧文件一起删，超过 `--debug translation-cache-limit` 时）。pid 1 没收尾就结束时，broker 在 `end_instance` 里删掉临时文件。
+- pid 1 退出时，值得存的话先用 `CLAIM` 取得重写的权利（4.1 节），再用 `WRITE` 取一个新临时文件（`<名字>.tmp.<broker 的 pid>`）的写 fd，`shadow_cache_save` 写进去，然后按结果 `KEEP`（broker 改名换上去，再让目录合乎预算，4.5 节：这个文件单独就超过预算时也删掉它，答 `EFBIG`，跟踪里是 `too large, dropped`）、`DISCARD`（丢掉临时文件）或 `DROP`（连同旧文件一起删，超过 `--debug translation-cache-limit` 时）。pid 1 没收尾就结束时，broker 在 `end_instance` 里删掉临时文件。
 - 一个宿主进程跑整个实例时（`--debug window=...`，没有 broker 进程）同一段代码在 worker 自己里做；这时如果有 Landlock，状态目录照样打不开，缓存不取不存（没有改）。
 - **每种引擎一个文件**（`LinuxBrokerCacheFile`）：本机架构的客体的翻译归 shadow 引擎（`LINUX_BROKER_CACHE_SHADOW`，x86-64 和 AArch64 的 worker 都是，27-shared-translations.md 第 17 节），x86-64 worker 上 AArch64 客体的归 IR JIT（`LINUX_BROKER_CACHE_CROSS`，`worker/linux_x86_64.c` 的 `linux_cross_engine_*`）。broker 对每一种各收一次名字，两种不许同名（`EEXIST`）；`WRITE`、`KEEP` 等步骤带着是哪一个。原来 broker 只收一个名字，而 shadow 引擎在知道程序是哪种架构之前就报了名，IR JIT 的 `OPEN` 总是 `EPERM`；IR JIT 取不取又是按默认引擎（`chosen_engine()`，从来不是它）判断的。两处都让 AArch64 客体的翻译从来不存不取。现在第一个进程在运行客体之前给 IR JIT 的文件起名（`linux_cross_engine_name`，哈希里有 IR JIT 的标签、构建身份、根、CPU 和程序），第一个启动 IR JIT 的进程在它建好共享池之后载入（`linux_cross_engine_name`，在 `start_engine` 里，只一次），pid 1 结束时（退出或 `vmia stop`）存。
 - **IR JIT 的共享池**（`arch/ir/ir_jit_share.c`）：元数据和代码两块各保留 3 GiB 地址（块内偏移是 32 位，不能超过 4 GiB）（`MAP_NORESERVE`，写进翻译才占内存），目录的组数随元数据块的大小定（每 8 KiB 一组、每组 4 路，取 2 的幂），不再是固定的 65,536 项：ARM64 ReDroid 10 一次开机发布约 29 万个块、元数据和代码各约 550 MB，原来的 32 MiB 和 65,536 项在开机早期就满了，之后各进程退回私有翻译、各自重复翻译。文件格式因此到第 7 版（头里记的是头和目录合起来的字节数，载入的池必须同样大）。

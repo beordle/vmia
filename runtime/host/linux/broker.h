@@ -114,10 +114,12 @@ void linux_broker_set_translation_cache(const char *directory, uint64_t budget);
 // A step of the instance's first process with its file, the broker's (or, with no broker process, its
 // own): OPEN names it (`name`: 16 hexadecimal digits, once, before the guest runs) and returns a
 // descriptor that reads it; TAKEN says it was taken (it is touched), REFUSED that it could not be (it
-// goes); WRITE returns a descriptor of a new file to write in its place; KEEP puts that in its place,
-// DISCARD drops it, DROP drops it and the file. -1 with errno on failure (ENOENT: no file, or none kept;
-// EFBIG: KEEP's file alone was larger than the directory's budget, and went). ROOM is
-// linux_broker_cache_room's step.
+// goes); CLAIM asks to be the one that replaces what OPEN found, until KEEP, DISCARD or DROP (ESTALE:
+// another instance did already; EBUSY: one is doing so), so that of many instances that took one file
+// and end together one writes the next; WRITE returns a descriptor of a new file to write in its
+// place; KEEP puts that in its place, DISCARD drops it, DROP drops it and the file. -1 with errno on
+// failure (ENOENT: no file, or none kept; EFBIG: KEEP's file alone was larger than the directory's
+// budget, and went). ROOM is linux_broker_cache_room's step.
 typedef enum {
     LINUX_BROKER_CACHE_OPEN = 1,
     LINUX_BROKER_CACHE_TAKEN,
@@ -127,6 +129,7 @@ typedef enum {
     LINUX_BROKER_CACHE_DISCARD,
     LINUX_BROKER_CACHE_DROP,
     LINUX_BROKER_CACHE_ROOM,
+    LINUX_BROKER_CACHE_CLAIM,
 } LinuxBrokerCache;
 // The instance keeps a file of each, named once by the engine that makes it: the shadow engine's
 // translations (host/linux/shadow_share.c: the guests of the host's own instruction set) and the IR
