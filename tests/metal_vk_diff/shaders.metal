@@ -48404,3 +48404,261 @@ kernel void cs_w151_buf_off(const device uint *src [[buffer(0)]], device uint *d
     threadgroup_barrier(mem_flags::mem_threadgroup);
     dst[lid] = tg[31u - lid];
 }
+
+// ===== Wave 152: 3D Pipeline, Clip/Point/Depth/Builtins, PBR/Shadow/TBN/Skin, Deferred/PostFX/Layered/Amp =====
+struct W152MvpU { float ang; float pitch; uint ortho; uint revz; };
+vertex VOut vs_w152_mvp(constant W152MvpU &u [[buffer(0)]], uint vid [[vertex_id]]) {
+    // A1: 60 3D MVP perspective/ortho + standard-Z/reverse-Z tests (axis-aligned 3D depth-sorted planes)
+    float s = 0.25f + 0.0625f * float(int(u.ang * 5.0f) & 7);
+    uint quad = (vid / 6u) & 1u;
+    constexpr float2 qp[6] = {float2(-1,-1), float2(1,-1), float2(1,1), float2(-1,-1), float2(1,1), float2(-1,1)};
+    float2 q = qp[vid % 6u];
+    float2 xy = (quad == 0u) ? (q * s + float2(-0.125f, -0.125f)) : (q * s + float2(0.125f, 0.125f));
+    float z = (quad == 0u) ? (2.0f + 0.15f * sin(u.ang)) : (2.0f - 0.15f * sin(u.ang) + 0.08f * cos(u.pitch));
+    VOut o;
+    float ndcZ = saturate((z - 1.0f) / 3.0f);
+    if (u.ortho != 0u) {
+        o.pos = float4(xy, u.revz ? (1.0f - ndcZ) : ndcZ, 1.0f);
+    } else {
+        o.pos = float4(xy * z, (u.revz ? (1.0f - ndcZ) : ndcZ) * z, z);
+    }
+    o.uv = q * 0.5f + 0.5f;
+    o.col = (quad == 0u) ? float4(0.85f, 0.3f, 0.2f, 1.0f) : float4(0.2f, 0.75f, 0.9f, 1.0f);
+    return o;
+}
+
+struct W152ClipU { float p0x, p0y, p0d, p1x, p1y, p1d, r0, r1; };
+struct W152ClipOut { float4 pos [[position]]; float2 uv; float4 col; float cd [[clip_distance]] [4]; };
+vertex W152ClipOut vs_w152_clip4(constant W152ClipU &u [[buffer(0)]], uint vid [[vertex_id]]) {
+    constexpr float2 qp[6] = {float2(-0.9,-0.9), float2(0.9,-0.9), float2(0.9,0.9), float2(-0.9,-0.9), float2(0.9,0.9), float2(-0.9,0.9)};
+    float2 p = qp[vid % 6u];
+    W152ClipOut o;
+    o.pos = float4(p, 0.5f, 1.0f);
+    o.uv = p * 0.5f + 0.5f;
+    o.col = float4(o.uv, 0.6f, 1.0f);
+    o.cd[0] = p.x * u.p0x + p.y * u.p0y + u.p0d;
+    o.cd[1] = p.x * u.p1x + p.y * u.p1y + u.p1d;
+    o.cd[2] = u.r0 - p.x;
+    o.cd[3] = u.r1 - p.y;
+    return o;
+}
+
+struct W152PtU { float psize; uint mode; float ox; float oy; };
+struct W152PtOut { float4 pos [[position]]; float psize [[point_size]]; float4 col; };
+vertex W152PtOut vs_w152_pts(constant W152PtU &u [[buffer(0)]], uint vid [[vertex_id]]) {
+    constexpr float2 pts[4] = {float2(-0.45,-0.45), float2(0.45,-0.45), float2(0.45,0.45), float2(-0.45,0.45)};
+    W152PtOut o;
+    o.pos = float4(pts[vid & 3u] + float2(u.ox, u.oy), 0.5f, 1.0f);
+    o.psize = u.psize;
+    o.col = float4(0.25f * float(vid + 1u), 1.0f - 0.2f * float(vid), 0.7f, 1.0f);
+    return o;
+}
+fragment float4 fs_w152_ptcoord(W152PtOut in [[stage_in]], float2 pc [[point_coord]], constant W152PtU &u [[buffer(0)]]) {
+    float d = length(pc - 0.5f);
+    if (u.mode == 1u && d > 0.42f) discard_fragment();
+    if (u.mode == 2u) return float4(in.col.rg, 0.5f, 1.0f);
+    return float4(saturate(in.col.rgb * (1.0f - d * 0.35f)), 1.0f);
+}
+
+struct W152DepthAnyOut  { float4 col [[color(0)]]; float d [[depth(any)]]; };
+struct W152DepthLessOut { float4 col [[color(0)]]; float d [[depth(less)]]; };
+struct W152DepthGrtrOut { float4 col [[color(0)]]; float d [[depth(greater)]]; };
+fragment W152DepthAnyOut fs_w152_depth_any(VOut in [[stage_in]], constant float &bz [[buffer(0)]]) {
+    float r = length(in.uv - 0.5f);
+    W152DepthAnyOut o; o.d = saturate(bz + r * 0.6f); o.col = float4(0.9f, 0.4f, 0.1f, 1.0f); return o;
+}
+fragment W152DepthLessOut fs_w152_depth_less(VOut in [[stage_in]], constant float &bz [[buffer(0)]]) {
+    float r = length(in.uv - 0.5f);
+    W152DepthLessOut o; o.d = min(in.pos.z, saturate(bz + r * 0.4f)); o.col = float4(0.1f, 0.9f, 0.4f, 1.0f); return o;
+}
+fragment W152DepthGrtrOut fs_w152_depth_grtr(VOut in [[stage_in]], constant float &bz [[buffer(0)]]) {
+    float r = length(in.uv - 0.5f);
+    W152DepthGrtrOut o; o.d = max(in.pos.z, saturate(bz + r * 0.5f)); o.col = float4(0.9f, 0.8f, 0.1f, 1.0f); return o;
+}
+
+fragment float4 fs_w152_ff(VOut in [[stage_in]], bool ff [[front_facing]]) {
+    return ff ? float4(0.95f, 0.25f, 0.2f, 1.0f) : float4(0.2f, 0.85f, 0.95f, 1.0f);
+}
+fragment float4 fs_w152_bary(VOut in [[stage_in]], float3 b [[barycentric_coord]]) {
+    return float4(saturate(b), 1.0f);
+}
+struct W152FlatOut { float4 pos [[position]]; uint fid [[flat]]; float2 np [[center_no_perspective]]; float2 sm; };
+vertex W152FlatOut vs_w152_flat_np(constant uint &m [[buffer(0)]], uint vid [[vertex_id]], uint iid [[instance_id]], uint bi [[base_instance]]) {
+    constexpr float2 tp[3] = {float2(-0.85,-0.85), float2(0.85,-0.85), float2(0.0,0.85)};
+    float2 p = tp[vid % 3u] * (iid == 0u ? 1.0f : 0.5f);
+    W152FlatOut o;
+    o.pos = float4(p, 0.5f, (vid == 2u) ? 2.0f : 1.0f);
+    o.fid = m + iid + bi;
+    o.np = p * 0.5f + 0.5f;
+    o.sm = p * 0.5f + 0.5f;
+    return o;
+}
+fragment float4 fs_w152_flat_np(W152FlatOut in [[stage_in]], constant uint &m [[buffer(0)]]) {
+    if ((m & 1u) != 0u) return float4(in.np, float(in.fid & 7u) / 7.0f, 1.0f);
+    return float4(in.sm, float(in.fid & 7u) / 7.0f, 1.0f);
+}
+
+struct W152PbrU { float rough; float metal; float lx; float ly; float lz; float ar; float ag; float ab; };
+fragment float4 fs_w152_pbr(VOut in [[stage_in]], constant W152PbrU &p [[buffer(0)]]) {
+    float2 q = in.uv * 2.0f - 1.0f;
+    float r2 = dot(q, q);
+    if (r2 > 0.95f) return float4(0.08f, 0.08f, 0.12f, 1.0f);
+    float3 N = normalize(float3(q, sqrt(max(1.0f - r2, 0.001f))));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+    float3 L = normalize(float3(p.lx, p.ly, p.lz));
+    float3 H = normalize(V + L);
+    float NdotL = max(dot(N, L), 0.0f);
+    float NdotV = max(dot(N, V), 0.001f);
+    float NdotH = max(dot(N, H), 0.0f);
+    float VdotH = max(dot(V, H), 0.0f);
+    float a = p.rough * p.rough;
+    float a2 = a * a;
+    float denom = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+    float D = a2 / (3.14159f * denom * denom + 1e-5f);
+    float k = (p.rough + 1.0f) * (p.rough + 1.0f) * 0.125f;
+    float G = (NdotV / (NdotV * (1.0f - k) + k)) * (NdotL / (NdotL * (1.0f - k) + k));
+    float3 albedo = float3(p.ar, p.ag, p.ab);
+    float3 F0 = mix(float3(0.04f), albedo, p.metal);
+    float3 F = F0 + (1.0f - F0) * pow(1.0f - VdotH, 5.0f);
+    float3 spec = (D * G * F) / (4.0f * NdotV * NdotL + 0.001f);
+    float3 diff = (1.0f - F) * (1.0f - p.metal) * albedo / 3.14159f;
+    float3 col = (diff + spec) * NdotL * 2.5f + albedo * 0.08f;
+    return float4(saturate(col / (col + 1.0f)), 1.0f);
+}
+
+struct W152ShadU { float recvZ; float bias; uint pcfMode; float uvScale; };
+fragment float4 fs_w152_shadow_pcf(VOut in [[stage_in]], depth2d<float> sm [[texture(0)]], constant W152ShadU &p [[buffer(0)]]) {
+    constexpr sampler sc(address::clamp_to_edge, filter::linear, compare_func::less);
+    float2 uv = (in.uv - 0.5f) * p.uvScale + 0.5f;
+    float dref = p.recvZ - p.bias;
+    float vis = 0.0f;
+    if (p.pcfMode == 0u) {
+        vis = sm.sample_compare(sc, uv, dref);
+    } else if (p.pcfMode == 1u) {
+        float4 g = sm.gather_compare(sc, uv, dref);
+        vis = (g.x + g.y + g.z + g.w) * 0.25f;
+    } else {
+        vis = (sm.sample_compare(sc, uv, dref, int2(-1, 0)) + sm.sample_compare(sc, uv, dref, int2(1, 0))
+             + sm.sample_compare(sc, uv, dref, int2(0, -1)) + sm.sample_compare(sc, uv, dref, int2(0, 1))) * 0.25f;
+    }
+    return float4(vis * 0.85f + 0.1f, vis * 0.7f + 0.15f, 0.25f, 1.0f);
+}
+
+struct W152TbnU { float nscale; float lx; float ly; float refl; };
+fragment float4 fs_w152_tbn_ibl(VOut in [[stage_in]], texturecube<float> env [[texture(0)]], constant W152TbnU &p [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::linear);
+    float3 tn = normalize(float3(sin(in.uv.x * 6.283f) * p.nscale, cos(in.uv.y * 6.283f) * p.nscale, 1.0f));
+    float3 L = normalize(float3(p.lx, p.ly, 0.7f));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+    float3 R = reflect(-V, tn);
+    float3 ibl = env.sample(s, R).rgb;
+    float diff = max(dot(tn, L), 0.0f);
+    return float4(saturate(mix(float3(diff * 0.8f, diff * 0.6f, 0.2f), ibl, p.refl)), 1.0f);
+}
+
+struct W152SkinU { float ang0, ang1, tx, ty; };
+vertex VOut vs_w152_skin(constant W152SkinU &u [[buffer(0)]], uint vid [[vertex_id]]) {
+    constexpr float2 qp[6] = {float2(-0.5,-0.5), float2(0.5,-0.5), float2(0.5,0.5), float2(-0.5,-0.5), float2(0.5,0.5), float2(-0.5,0.5)};
+    float2 p = qp[vid % 6u];
+    float w0 = saturate(p.x + 0.5f), w1 = 1.0f - w0;
+    float s0 = 0.75f + 0.2f * cos(u.ang0), s1 = 0.75f + 0.2f * cos(u.ang1);
+    float2 p0 = p * s0 + float2(u.tx, u.ty);
+    float2 p1 = p * s1 - float2(u.tx * 0.5f, u.ty * 0.5f);
+    float2 pf = p0 * w0 + p1 * w1;
+    float2 qpf = round(pf * 8.0f) * 0.125f;
+    VOut o; o.pos = float4(qpf, 0.5f, 1.0f); o.uv = p * 0.5f + 0.5f; o.col = float4(saturate(pf * 0.5f + 0.5f), w0, 1.0f); return o;
+}
+
+struct W152DefU { float lx; float ly; uint viz; float tint; };
+struct W152GBufOut { float4 g0 [[color(0)]]; float4 g1 [[color(1)]]; float2 g2 [[color(2)]]; float g3 [[color(3)]]; };
+fragment W152GBufOut fs_w152_gbuf4(VOut in [[stage_in]], constant W152DefU &p [[buffer(0)]]) {
+    W152GBufOut o;
+    o.g0 = float4(in.uv.x, in.uv.y, saturate(p.tint), 1.0f);
+    o.g1 = float4(normalize(float3(in.uv * 2.0f - 1.0f, 1.0f)) * 0.5f + 0.5f, 1.0f);
+    o.g2 = float2(in.uv.x * 0.8f + 0.1f, in.uv.y);
+    o.g3 = 0.2f + 0.6f * in.uv.x;
+    return o;
+}
+fragment float4 fs_w152_deferred(VOut in [[stage_in]], texture2d<float> g0 [[texture(0)]], texture2d<float> g1 [[texture(1)]],
+                                 texture2d<float> g2 [[texture(2)]], texture2d<float> g3 [[texture(3)]], constant W152DefU &p [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float3 alb = g0.sample(s, in.uv).rgb;
+    float3 nrm = normalize(g1.sample(s, in.uv).rgb * 2.0f - 1.0f);
+    float2 rm  = g2.sample(s, in.uv).rg;
+    float  dep = g3.sample(s, in.uv).r;
+    if (p.viz == 0u) return float4(alb, 1.0f);
+    if (p.viz == 1u) return float4(nrm * 0.5f + 0.5f, 1.0f);
+    float ndl = max(dot(nrm, normalize(float3(p.lx, p.ly, 0.8f))), 0.0f);
+    if (p.viz == 2u) return float4(float3(ndl * (1.0f - rm.x * 0.4f)), 1.0f);
+    return float4(saturate(alb * (0.2f + ndl) * (1.0f - dep * 0.3f)), 1.0f);
+}
+
+struct W152PbU { uint mode; float alpha; };
+fragment float4 fs_w152_prog_blend(VOut in [[stage_in]], float4 dst [[color(0)]], constant W152PbU &p [[buffer(0)]]) {
+    float3 s = float3(in.uv.x * 0.9f, in.uv.y * 0.8f, 0.5f);
+    float3 d = dst.rgb;
+    float3 r = s;
+    switch (p.mode) {
+        case 0u: r = s * d; break;
+        case 1u: r = 1.0f - (1.0f - s) * (1.0f - d); break;
+        case 2u: r = select(1.0f - 2.0f * (1.0f - s) * (1.0f - d), 2.0f * s * d, d < 0.5f); break;
+        case 3u: r = abs(d - s); break;
+        case 4u: r = d + s - 2.0f * d * s; break;
+        case 5u: r = min(s, d); break;
+        case 6u: r = max(s, d); break;
+        case 7u: r = saturate(d + s - 1.0f); break;
+        case 8u: r = saturate(d / max(1.0f - s, 0.05f)); break;
+        default: r = mix(d, s, 0.5f); break;
+    }
+    return float4(saturate(mix(d, r, p.alpha)), 1.0f);
+}
+
+fragment float4 fs_w152_hdr_scene(VOut in [[stage_in]]) {
+    return float4(in.uv.x * 3.0f, in.uv.y * 2.5f, (1.0f - in.uv.x) * 2.0f, 1.0f);
+}
+struct W152FxU { uint fx; float strength; };
+fragment float4 fs_w152_postfx(VOut in [[stage_in]], texture2d<float> hdr [[texture(0)]], constant W152FxU &p [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::linear);
+    float3 c = hdr.sample(s, in.uv).rgb * p.strength;
+    if (p.fx == 0u) c = c / (c + 1.0f); // Reinhard
+    else if (p.fx == 1u) c = saturate((c * (2.51f * c + 0.03f)) / (c * (2.43f * c + 0.59f) + 0.14f)); // ACES
+    else if (p.fx == 2u) c = 1.0f - exp(-c); // Exposure
+    else if (p.fx == 3u) c = (hdr.sample(s, in.uv, int2(-1,0)).rgb + hdr.sample(s, in.uv, int2(1,0)).rgb + hdr.sample(s, in.uv, int2(0,-1)).rgb + hdr.sample(s, in.uv, int2(0,1)).rgb) * 0.125f;
+    else if (p.fx == 4u) { float3 gx = hdr.sample(s, in.uv, int2(1,0)).rgb - hdr.sample(s, in.uv, int2(-1,0)).rgb; c = abs(gx) * 2.0f; }
+    else if (p.fx == 5u) { float v = saturate(1.0f - dot(in.uv - 0.5f, in.uv - 0.5f) * p.strength); c = (c / (c + 1.0f)) * v; }
+    else if (p.fx == 6u) c = float3(hdr.sample(s, in.uv + float2(0.03f, 0.0f)).r, hdr.sample(s, in.uv).g, hdr.sample(s, in.uv - float2(0.03f, 0.0f)).b) * 0.4f;
+    else c = pow(saturate(c / (c + 1.0f)), float3(1.0f / 2.2f));
+    return float4(saturate(c), 1.0f);
+}
+
+vertex VOut vs_w152_inst_tri(uint vid [[vertex_id]], uint iid [[instance_id]], uint bi [[base_instance]]) {
+    constexpr float2 qp[6] = {float2(-0.3,-0.3), float2(0.3,-0.3), float2(0.3,0.3), float2(-0.3,-0.3), float2(0.3,0.3), float2(-0.3,0.3)};
+    float2 off = float2((float(iid & 1u) - 0.5f) * 0.8f, (float((iid >> 1u) & 1u) - 0.5f) * 0.8f);
+    VOut o; o.pos = float4(qp[vid % 6u] + off, 0.5f, 1.0f); o.uv = qp[vid % 6u] + 0.5f;
+    o.col = float4(0.25f * float((iid + bi) & 3u) + 0.2f, 0.8f - 0.15f * float(iid), 0.5f, 1.0f); return o;
+}
+
+struct W152LayOut { float4 pos [[position]]; float2 uv; float4 col; uint layer [[render_target_array_index]]; };
+vertex W152LayOut vs_w152_layered(constant uint &seed [[buffer(0)]], uint vid [[vertex_id]], uint iid [[instance_id]]) {
+    constexpr float2 tp[3] = {float2(-0.7,-0.7), float2(0.7,-0.7), float2(0.0,0.7)};
+    W152LayOut o;
+    o.pos = float4(tp[vid % 3u] * (0.4f + 0.15f * float(iid)), 0.5f, 1.0f);
+    o.uv = tp[vid % 3u] * 0.5f + 0.5f;
+    o.col = float4(float((iid + seed) & 3u) / 3.0f, float(iid) / 3.0f, 1.0f - float(iid) / 3.0f, 1.0f);
+    o.layer = iid & 3u;
+    return o;
+}
+fragment float4 fs_w152_vis_layers(VOut in [[stage_in]], texture2d_array<float> ta [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    uint sl = ((in.uv.x >= 0.5f) ? 1u : 0u) + ((in.uv.y >= 0.5f) ? 2u : 0u);
+    float2 uv = float2(fract(in.uv.x * 2.0f), fract(in.uv.y * 2.0f));
+    return float4(ta.sample(s, uv, sl).rgb, 1.0f);
+}
+
+vertex VOut vs_w152_amp(constant float &shift [[buffer(0)]], uint vid [[vertex_id]], ushort amp_id [[amplification_id]]) {
+    constexpr float2 tp[3] = {float2(-0.6,-0.6), float2(0.6,-0.6), float2(0.0,0.6)};
+    float dx = (amp_id == 0u) ? -shift : shift;
+    VOut o; o.pos = float4(tp[vid % 3u] + float2(dx, 0.0f), 0.5f, 1.0f); o.uv = tp[vid % 3u] * 0.5f + 0.5f;
+    o.col = (amp_id == 0u) ? float4(0.9f, 0.25f, 0.2f, 1.0f) : float4(0.2f, 0.85f, 0.9f, 1.0f);
+    return o;
+}
