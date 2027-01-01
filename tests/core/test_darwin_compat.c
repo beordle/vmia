@@ -23,6 +23,7 @@
 #include "personality/darwin/trustd.h"
 #include "personality/darwin/xpc.h"
 #include "personality/darwin/xpc_launch.h"
+#include "personality/darwin/internal.h"
 #include "personality/darwin/shared.h"
 
 #include <stdint.h>
@@ -1404,6 +1405,30 @@ static void test_darwin_clonefile_and_sendfile(void) {
     kernel_current = NULL;
 }
 
+static void test_darwin_psynch_fairshare_pregrants(void) {
+    TestInstance test;
+    darwin_instance_start(&test, 42);
+    KernelTask *task = &test.task;
+    CHECK_EQ(kernel_darwin_attach(task->process), 0);
+    DarwinHost host = {0};
+    const uint64_t mutex_addr = 0x100000;
+    const uint64_t fair_share = 0x40;
+    // Two concurrent unlocks reach the kernel before either waiter enters psynch_mutexwait:
+    // drop 1 grants ticket 0x100 (ugen=0x000 + 0x100), drop 2 grants ticket 0x200 (ugen=0x100 + 0x100).
+    uint64_t drop1[8] = {mutex_addr, 0x200, 0x000, 0, fair_share, 0, 0, 0};
+    uint64_t drop2[8] = {mutex_addr, 0x300, 0x100, 0, fair_share, 0, 0, 0};
+    CHECK_EQ(darwin_mutex_wait_or_drop(task, &host, drop1, 1), 0);
+    CHECK_EQ(darwin_mutex_wait_or_drop(task, &host, drop2, 1), 0);
+    // Earlier waiter (ticket 0x100) must immediately match its preserved pre-grant instead of sleeping forever.
+    uint64_t wait1[8] = {mutex_addr, 0x100, 0x000, 0, fair_share, 0, 0, 0};
+    uint64_t wait2[8] = {mutex_addr, 0x200, 0x100, 0, fair_share, 0, 0, 0};
+    CHECK_EQ(darwin_mutex_wait_or_drop(task, &host, wait1, 0), (int64_t)(0x100 | 3));
+    CHECK_EQ(darwin_mutex_wait_or_drop(task, &host, wait2, 0), (int64_t)(0x200 | 3));
+    kernel_darwin_detach(task->process);
+    kernel_local_instance_destroy(&test.local);
+    kernel_current = NULL;
+}
+
 int main(void) {
     test_guarded_fd_and_replace();
     test_darwin_iflist();
@@ -1418,5 +1443,6 @@ int main(void) {
     test_darwin_xpc_bundle_discovery();
     test_darwin_trustd();
     test_darwin_clonefile_and_sendfile();
+    test_darwin_psynch_fairshare_pregrants();
     return check_result();
 }

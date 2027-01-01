@@ -125,17 +125,42 @@ int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *darwin, co
             kernel_blocker_signal(ready->blocker, 0);
         } else {
             // The unlock can reach the kernel before the userspace waiter enters it.
-            queue->grant = next;
-            ++queue->grants;
+            // Preserve every pending fair-share ticket instead of overwriting a single
+            // scalar grant, otherwise concurrent pre-drops strand the earlier waiter forever.
+            if (queue->grant_count < DARWIN_MUTEX_GRANTS_MAX)
+                queue->grant_tickets[queue->grant_count++] = next;
+            else
+                ++queue->extra_grants;
         }
-        if (!queue->waiters && !queue->grants) mutex_slot_clear(slots, nslots, queue_idx);
+        if (!queue->waiters && !queue->grant_count && !queue->extra_grants)
+            mutex_slot_clear(slots, nslots, queue_idx);
         return 0;
     }
 
-    if (queue->grants && (policy == PSYNCH_FIRST_FIT || generation == queue->grant)) {
-        --queue->grants;
-        if (!queue->waiters && !queue->grants) mutex_slot_clear(slots, nslots, queue_idx);
-        return generation | LOCKED;
+    if (queue->grant_count || queue->extra_grants) {
+        int matched = 0;
+        if (policy == PSYNCH_FIRST_FIT) {
+            if (queue->grant_count) --queue->grant_count;
+            else --queue->extra_grants;
+            matched = 1;
+        } else {
+            for (uint32_t g = 0; g < queue->grant_count; ++g) {
+                if (queue->grant_tickets[g] == generation) {
+                    queue->grant_tickets[g] = queue->grant_tickets[--queue->grant_count];
+                    matched = 1;
+                    break;
+                }
+            }
+            if (!matched && queue->extra_grants) {
+                --queue->extra_grants;
+                matched = 1;
+            }
+        }
+        if (matched) {
+            if (!queue->waiters && !queue->grant_count && !queue->extra_grants)
+                mutex_slot_clear(slots, nslots, queue_idx);
+            return generation | LOCKED;
+        }
     }
     KernelThreadBlocker *mblocker = darwin_task_blocker(task);
     if (!mblocker) return -LINUX_ENOMEM;
@@ -150,7 +175,8 @@ int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *darwin, co
         DarwinMutexWait **entry = &queue->waiters;
         while (*entry != &wait) entry = &(*entry)->next;
         *entry = wait.next;
-        if (!queue->waiters && !queue->grants) mutex_slot_clear(slots, nslots, queue_idx);
+        if (!queue->waiters && !queue->grant_count && !queue->extra_grants)
+            mutex_slot_clear(slots, nslots, queue_idx);
     }
     return wait.result ? (int64_t)wait.result : status;
 }

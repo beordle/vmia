@@ -353,10 +353,13 @@ typedef struct {
     uint16_t active_channel_pos; // 1-based index in state->active_channel_ports (0 = not tracked)
 } DarwinPort;
 
+enum { DARWIN_MUTEX_GRANTS_MAX = 16 };
+
 typedef struct {
     uint64_t address;
     struct DarwinMutexWait *waiters;
-    uint32_t grant, grants;
+    uint32_t grant_tickets[DARWIN_MUTEX_GRANTS_MAX];
+    uint32_t grant_count, extra_grants;
 } DarwinMutexQueue;
 
 typedef struct {
