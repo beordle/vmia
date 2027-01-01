@@ -1,0 +1,7 @@
+print(("hello world"):gsub("o","0")) print(("key = value"):match("^(%w+)%s*=%s*(%w+)$"))
+print(("abc"):byte(1,-1)) print(string.char(72,105)) print(("x"):rep(5,"-")) print(("Hello"):upper(),("Hello"):lower(),("Hello"):reverse())
+print(string.format("%5d|%-5d|%05d|%x|%X|%o|%c|%q|%s|%10s|%-10s|",42,42,42,255,255,8,65,"a\nb",nil,"hi","hi"))
+print(("one two three"):find("two"),("a.b"):find(".",1,true)) print(#"abc",("abc"):sub(2),("abc"):sub(-2,-1))
+for w in ("a,b,,c"):gmatch("([^,]*)") do io.write("[",w,"]") end print()
+print(("%d+"):len(),tostring(nil),tostring(true)) print(("abc"):gsub("%w","%0%0")) print(("hello"):gsub("l",{l="L"})) print(("hello"):gsub(".",function(c) if c=="e" then return "E" end end))
+print(string.pack("<i4",100):byte(1,-1)) print(string.unpack("<i4",string.pack("<i4",-2))) print(utf8.char(20013,25991),utf8.len("中文"))

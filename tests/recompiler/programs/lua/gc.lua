@@ -1,0 +1,2 @@
+local n=0 for i=1,2000 do local t=setmetatable({},{__gc=function() n=n+1 end}) end collectgarbage() print(n>=1999) print(collectgarbage("count")>0) local w=setmetatable({},{__mode="k"}) w[{}]=1 collectgarbage() print(next(w))
+local t={} for i=1,20000 do t["k"..i]=i end for i=1,20000,2 do t["k"..i]=nil end local c=0 for _ in pairs(t) do c=c+1 end print(c) collectgarbage("generational") for i=1,20000 do local x={i} end collectgarbage("incremental") print("ok")
