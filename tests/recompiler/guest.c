@@ -484,6 +484,19 @@ __asm__(".text\n.globl chooses_unchecked\nchooses_unchecked:\n jmp *unchecked(,%
         "2: lea 9(%rdi), %rax\n ret\n"
         ".section .rodata\n.balign 8\nunchecked: .quad 1b, 2b, 1b, by_case\n.text\n");
 
+// Functions that only jump to another: what that one is handed in a vector register and on the stack
+// is handed to the one that jumps, and the vector it gives is that one's result.
+u64 whole_part(double v), seventh(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g);
+__asm__(".text\n.globl jumps_with_vector\njumps_with_vector:\n jmp 7f\n"
+        ".globl doubles\ndoubles:\n7: addsd %xmm0, %xmm0\n ret\n"
+        ".globl whole_part\nwhole_part:\n push %rbx\n call jumps_with_vector\n call doubles\n cvttsd2si %xmm0, %rax\n pop %rbx\n ret\n"
+        ".globl jumps_with_stack\njumps_with_stack:\n jmp 8f\n"
+        ".globl seventh\nseventh:\n8: mov 8(%rsp), %rax\n add %rdi, %rax\n ret\n");
+u64 jumps_with_stack(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g);
+__attribute__((noinline)) static u32 through_jumps(u32 k) { // 0
+    return (u32)whole_part((double)k) - 4 * k + (u32)jumps_with_stack(k, 0, 0, 0, 0, 0, 5) - (u32)seventh(k, 0, 0, 0, 0, 0, 5);
+}
+
 __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
     u32 s = 1;
     for (u32 k = 0; k < ROUNDS; k++) {
@@ -504,6 +517,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         s += (u32)byte_after(s >> 5) + (u32)half_after(s >> 9 & 0xffff);
         s += telling(s, s >> 7) + counting(s >> 2);
         s += (u32)chooses(k >> 30) + (u32)chooses_unchecked(k >> 30) - 6;
+        s += through_jumps(k);
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);
