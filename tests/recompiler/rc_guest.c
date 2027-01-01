@@ -50,6 +50,7 @@
 #include "recompiler/stack.h"
 #include "recompiler/types.h"
 #include "recompiler/values.h"
+#include "rc_pages.h"
 #include "rc_reading.h"
 #include "../arch/helper_touch.h"
 
@@ -423,7 +424,10 @@ static uint64_t system_call(void) {
         map_top += len;
         return at;
     }
-    case SYS_mprotect: case SYS_munmap: case SYS_rt_sigaction: case SYS_rt_sigprocmask: case SYS_madvise: return 0;
+    case SYS_munmap: // its addresses are not given again; its pages go back to the host (not in a run that is gone back from)
+        if (!pages_begun() && a >= MAPS && a + b > a && a + b <= map_top) madvise((void *)(uintptr_t)a, (b + 4095) & ~UINT64_C(4095), MADV_DONTNEED);
+        return 0;
+    case SYS_mprotect: case SYS_rt_sigaction: case SYS_rt_sigprocmask: case SYS_madvise: return 0;
     case SYS_mremap: return (uint64_t)-ENOMEM;
     case SYS_arch_prctl:
         if (a != 0x1002) return (uint64_t)-EINVAL; // ARCH_SET_FS
@@ -452,12 +456,14 @@ static size_t regions(Region r[4]) {
     return 4;
 }
 
-static void copy_out(unsigned char *to, const Region *r, size_t n) {
-    for (size_t i = 0; i < n; to += r[i].size, ++i) memcpy(to, (void *)(uintptr_t)r[i].at, r[i].size);
-}
+// The lowest address of the stack a comparison looks at.
+static uint64_t stack_low(uint64_t sp) { return sp > STACK + STACK_SLACK ? sp - STACK_SLACK : STACK; }
 
-static void copy_in(const unsigned char *from, const Region *r, size_t n) {
-    for (size_t i = 0; i < n; from += r[i].size, ++i) memcpy((void *)(uintptr_t)r[i].at, from, r[i].size);
+static void keep(PagesImage *image) {
+    if (pages_keep(image)) die("out of memory", pages_written());
+}
+static void complete(PagesImage *image) {
+    if (pages_complete(image)) die("out of memory", pages_written());
 }
 
 static int in_function(const RcEmitted *f, uint64_t pc) {
@@ -576,6 +582,7 @@ static volatile int trial_signal;
 static void *volatile trial_address; // of the failed access, or of the instruction
 static void *volatile trial_pc;      // where the host was
 static void trial_broke(int sig, siginfo_t *info, void *context) {
+    if (sig == SIGSEGV && info && pages_fault(info->si_addr)) return;
     trial_signal = sig, trial_address = info ? info->si_addr : NULL;
     trial_pc = context ? (void *)(uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP] : NULL;
     if (trial_armed) siglongjmp(trial_out, 1);
@@ -592,27 +599,18 @@ static void trial_watch(void) {
     for (size_t i = 0; i < sizeof signals / sizeof *signals; ++i) sigaction(signals[i], &sa, NULL);
 }
 
-typedef struct Trial {
-    const Region *r;
-    size_t n;
-    const unsigned char *before; // the regions' bytes and the state the trial starts from
-    unsigned char *after;
-    unsigned char *other; // after the run with the other poison
-    const X86CpuState *cpu0;
-} Trial;
-
-// Runs the function's compiled code from the trial's state and memory, and the interpreter from the
-// same, both with guest memory ending at `limit`: an access at or above it fails. 0 when they left
+// Runs the function's compiled code from the state `cpu0` and memory as pages_begin found it, and the
+// interpreter from the same, both with guest memory ending at `limit`: an access at or above it fails. 0 when they left
 // the same way with the same state and memory. Either way the interpreter's are left.
-static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exit) {
+static int trial(const RcEmitted *f, const X86CpuState *cpu0, uint64_t limit, IrExit *exit) {
     X86CpuState cpu1;
-    uint64_t pc = t->cpu0->rip;
+    uint64_t pc = cpu0->rip;
     RcEnv env;
     if (!elided && (!(elided = calloc(ELIDED, sizeof *elided)) || !(elided_used = calloc(ELIDED, sizeof *elided_used)))) die("out of memory", 0);
     while (n_elided_used) elided[elided_used[--n_elided_used]].addr = 0;
     elided_on = 1, elided_full = 0;
-    copy_in(t->before, t->r, t->n);
-    cpu = *t->cpu0;
+    pages_restore();
+    cpu = *cpu0;
     // Compiled code that is wrong may never end, or fail in the host: both are a difference, not
     // the end of this process.
     volatile int broke = 0;
@@ -629,7 +627,8 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
     elided_on = 0;
     setitimer(ITIMER_REAL, &off, NULL);
     cpu1 = cpu;
-    copy_out(t->after, t->r, t->n);
+    PagesImage after, other = {0, NULL};
+    keep(&after);
     // With what nobody is said to read made something else: what then differs is not compared, and
     // nothing else may differ, how it left included.
     X86CpuState cpu2 = cpu1;
@@ -637,8 +636,8 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
     volatile int depends = 0;
     if (!broke && env.poisoned) {
         n_poisoned_runs++;
-        copy_in(t->before, t->r, t->n);
-        cpu = *t->cpu0;
+        pages_restore();
+        cpu = *cpu0;
         poison_now = ~RC_POISON;
         trial_armed = 1;
         if (sigsetjmp(trial_out, 1)) {
@@ -651,26 +650,32 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
         setitimer(ITIMER_REAL, &off, NULL);
         poison_now = RC_POISON;
         cpu2 = cpu;
-        copy_out(t->other, t->r, t->n);
+        keep(&other);
         if (!depends && (env2.exit.kind != env.exit.kind || env2.exit.pc != env.exit.pc || env2.exit.trap != env.exit.trap ||
                          env2.exit.fault != env.exit.fault || env2.exit.info != env.exit.info))
             depends = 1;
     }
-    copy_in(t->before, t->r, t->n);
-    cpu = *t->cpu0;
+    pages_restore();
+    cpu = *cpu0;
     memory.limit = limit;
     RcEnv mirror = {.budget = TRIAL_CALLS};
     interpret_run(f, &mirror, exit);
     memory.limit = WINDOW;
+    complete(&after);
+    const uint64_t low = stack_low(cpu0->gpr[X86_RSP]);
     if (!broke && env.poisoned && !depends) { // what differed between the two poisons is the interpreter's
-        size_t total = 0;
+        complete(&other);
         for (size_t i = 0; i < sizeof cpu; ++i)
             if (((unsigned char *)&cpu1)[i] != ((unsigned char *)&cpu2)[i]) ((unsigned char *)&cpu1)[i] = ((unsigned char *)&cpu)[i], n_poison_bytes++;
-        for (size_t i = 0; i < t->n; total += t->r[i].size, ++i)
-            for (size_t o = 0; o < t->r[i].size; ++o)
-                if (t->after[total + o] != t->other[total + o])
-                    t->after[total + o] = ((const unsigned char *)(uintptr_t)t->r[i].at)[o], n_poison_bytes++;
+        for (size_t o = 0; o < after.n * PAGE_BYTES; ++o) {
+            if (!(o % PAGE_BYTES) && !memcmp(after.bytes + o, other.bytes + o, PAGE_BYTES)) o += PAGE_BYTES - 1;
+            else if (after.bytes[o] != other.bytes[o]) {
+                uint64_t at = pages_at(o / PAGE_BYTES) + o % PAGE_BYTES;
+                after.bytes[o] = *(const unsigned char *)(uintptr_t)at, n_poison_bytes += at < STACK || at >= STACK + STACK_SIZE || at >= low;
+            }
+        }
     }
+    free(other.bytes);
     const char *what = NULL;
     size_t where = 0;
     uint64_t ours = 0, theirs = 0; // the 8 bytes around the first difference
@@ -696,30 +701,32 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
     } else {
         // A store the compiled code did not make: where the interpreter's memory holds what it
         // would have stored, that is the whole difference there.
-        unsigned char *q = t->after;
-        for (size_t i = 0; i < t->n; q += t->r[i].size, ++i)
-            for (uint32_t u = 0; u < n_elided_used; ++u) {
-                uint32_t k = elided_used[u];
-                uint64_t addr = elided[k].addr;
-                if (!addr || addr < t->r[i].at || addr >= t->r[i].at + t->r[i].size) continue;
-                // By the byte: a later store both runs made may lie over part of it.
-                const unsigned char *theirs = (const unsigned char *)(uintptr_t)addr;
-                unsigned char *ours = q + (addr - t->r[i].at);
-                int was = *ours != *theirs && *theirs == (unsigned char)elided[k].value;
-                if (was) *ours = *theirs;
-                n_elided_seen += (uint64_t)was;
-            }
+        for (uint32_t u = 0; u < n_elided_used; ++u) {
+            uint32_t k = elided_used[u];
+            uint64_t addr = elided[k].addr;
+            size_t i = addr ? pages_find(addr) : SIZE_MAX;
+            if (i == SIZE_MAX) continue;
+            // By the byte: a later store both runs made may lie over part of it.
+            const unsigned char *theirs = (const unsigned char *)(uintptr_t)addr;
+            unsigned char *ours = after.bytes + i * PAGE_BYTES + addr % PAGE_BYTES;
+            int was = *ours != *theirs && *theirs == (unsigned char)elided[k].value;
+            if (was) *ours = *theirs;
+            n_elided_seen += (uint64_t)was;
+        }
         if (elided_full) what = "the stores it did not make: too many to hold";
-        const unsigned char *p = t->after;
-        for (size_t i = 0; i < t->n && !what; p += t->r[i].size, ++i) {
-            if (!memcmp(p, (void *)(uintptr_t)t->r[i].at, t->r[i].size)) continue;
-            what = "memory";
-            while (p[where] == ((const unsigned char *)(uintptr_t)t->r[i].at)[where]) where++;
-            memcpy(&ours, p + (where & ~(size_t)7), 8);
-            memcpy(&theirs, (const unsigned char *)(uintptr_t)t->r[i].at + (where & ~(size_t)7), 8);
-            where += t->r[i].at;
+        for (size_t i = 0; i < after.n && !what; ++i) {
+            const unsigned char *p = after.bytes + i * PAGE_BYTES, *now = (const unsigned char *)(uintptr_t)pages_at(i);
+            if (!memcmp(p, now, PAGE_BYTES)) continue;
+            uint64_t at = pages_at(i);
+            size_t o = at >= STACK && at < low ? (low - at < PAGE_BYTES ? (size_t)(low - at) : PAGE_BYTES) : 0; // too far below the stack pointer
+            while (o < PAGE_BYTES && p[o] == now[o]) o++;
+            if (o == PAGE_BYTES) continue;
+            what = "memory", where = at + o;
+            memcpy(&ours, p + (o & ~(size_t)7), 8);
+            memcpy(&theirs, now + (o & ~(size_t)7), 8);
         }
     }
+    free(after.bytes);
     n_compared++;
     if (exit->kind == IR_EXIT_FAULT) n_faulted++;
     if (!what) return 0;
@@ -739,23 +746,13 @@ static int trial(const RcEmitted *f, const Trial *t, uint64_t limit, IrExit *exi
 // the stack around the stack pointer, at the heap and at the mappings. Then with all of it, which
 // is the run the guest goes on from.
 static int compare(const RcEmitted *f, IrExit *exit) {
-    Region r[4];
-    size_t n = regions(r), total = 0;
-    for (size_t i = 0; i < n; ++i) total += r[i].size;
-    unsigned char *before = malloc(total), *after = malloc(total);
-    if (!before || !after) die("out of memory", total);
-    X86CpuState cpu0 = cpu;
-    unsigned char *other = malloc(total);
-    if (!other) die("out of memory", total);
-    Trial t = {r, n, before, after, other, &cpu0};
+    const X86CpuState cpu0 = cpu;
     uint64_t sp = cpu.gpr[X86_RSP];
     const uint64_t limits[] = {data0, sp & ~UINT64_C(4095), sp, sp + 8, sp + 64, HEAP, MAPS, WINDOW};
     int differs = 0;
-    copy_out(before, r, n);
-    for (size_t i = 0; i < sizeof limits / sizeof *limits; ++i) differs |= trial(f, &t, limits[i], exit);
-    free(before);
-    free(after);
-    free(other);
+    pages_begin();
+    for (size_t i = 0; i < sizeof limits / sizeof *limits; ++i) differs |= trial(f, &cpu0, limits[i], exit);
+    pages_end();
     return differs;
 }
 
@@ -810,12 +807,7 @@ enum { SYS_CALLS = 64 }; // of one call tried; one that makes more is not compar
 // A call tried while another is (a function the tried one calls): each has the system calls made
 // since it began, so they are kept until the outermost ends. And each keeps what the heap and the
 // mappings held above where they ended as it began, before a system call of it made them reach there.
-typedef struct ReadFrame {
-    uint64_t brk0, map0, brk1, map1; // as the call began; how far they reached since
-    unsigned char *heap, *maps;
-} ReadFrame;
 enum { READ_DEPTH = 48 };
-static ReadFrame *read_frames[READ_DEPTH];
 static unsigned read_depth;
 static uint32_t read_compare; // calls of each function that are tried
 static SysCall *sys_calls;
@@ -829,12 +821,33 @@ static void sys_clear(void) {
     sys_n = sys_at = sys_neffects = 0;
 }
 
-// What the system calls a guest here makes write: how many bytes at which argument (0: as many as the result says).
-static const struct { uint16_t number; uint8_t arg; uint16_t bytes; } sys_writes[] = {
-    {SYS_stat, 1, sizeof(struct stat)}, {SYS_lstat, 1, sizeof(struct stat)}, {SYS_fstat, 1, sizeof(struct stat)}, {SYS_newfstatat, 2, sizeof(struct stat)},
-    {SYS_read, 1, 0}, {SYS_pread64, 1, 0}, {SYS_getcwd, 0, 0}, {SYS_readlink, 1, 0}, {SYS_getrandom, 0, 0},
-    {SYS_clock_gettime, 1, sizeof(struct timespec)}, {SYS_gettimeofday, 0, sizeof(struct timeval)},
+// What the system calls a guest here makes write: how many bytes at which argument. 0: as many as the
+// result says, and no more than argument `most`.
+static const struct { uint16_t number; uint8_t arg; uint16_t bytes; uint8_t most; } sys_writes[] = {
+    {SYS_stat, 1, sizeof(struct stat), 0}, {SYS_lstat, 1, sizeof(struct stat), 0}, {SYS_fstat, 1, sizeof(struct stat), 0}, {SYS_newfstatat, 2, sizeof(struct stat), 0},
+    {SYS_read, 1, 0, 2}, {SYS_pread64, 1, 0, 2}, {SYS_getcwd, 0, 0, 1}, {SYS_readlink, 1, 0, 2}, {SYS_getrandom, 0, 0, 1},
+    {SYS_clock_gettime, 1, sizeof(struct timespec), 0}, {SYS_gettimeofday, 0, sizeof(struct timeval), 0},
 };
+
+// Lets the system call about to be made write to the guest's memory, which the kernel would not
+// (pages_begin): where the call is known to write, else wherever its arguments lead.
+static void sys_reach(const SysCall *c) {
+    int known = 0;
+    for (size_t k = 0; k < sizeof sys_writes / sizeof *sys_writes; ++k) {
+        if (sys_writes[k].number != c->number) continue;
+        pages_touch(c->args[sys_writes[k].arg], sys_writes[k].bytes ? sys_writes[k].bytes : c->args[sys_writes[k].most]);
+        known = 1;
+    }
+    for (int k = 0; !known && k < 6; ++k) {
+        uint64_t a = c->args[k];
+        pages_touch(a, SYS_REACH);
+        for (int j = 0; j < SYS_SLOTS && mapped_address(a + (uint64_t)j) && mapped_address(a + (uint64_t)j + 7); j += 8) {
+            uint64_t w;
+            memcpy(&w, (const void *)(uintptr_t)(a + (uint64_t)j), 8);
+            pages_touch(w, SYS_REACH);
+        }
+    }
+}
 
 // One more effect of the system call being made: `size` bytes as they are now.
 static SysEffect *sys_effect(uint64_t at, uint32_t size) {
@@ -858,24 +871,27 @@ static void sys_make(void) {
         if (!sys_calls) die("out of memory", sys_calls_room);
     }
     SysCall *c = &sys_calls[sys_n++];
-    Region rg[4];
-    size_t n = regions(rg), total = 0;
-    for (size_t i = 0; i < n; ++i) total += rg[i].size;
-    unsigned char *was = malloc(total);
-    if (!was) die("out of memory", total);
-    copy_out(was, rg, n);
     *c = (SysCall){.number = cpu.gpr[X86_RAX], .args = {cpu.gpr[X86_RDI], cpu.gpr[X86_RSI], cpu.gpr[X86_RDX], cpu.gpr[10], cpu.gpr[8], cpu.gpr[9]}, .effects = sys_neffects};
-    cpu.gpr[X86_RAX] = c->result = system_call();
-    const unsigned char *p = was;
-    for (size_t i = 0; i < n; p += rg[i].size, ++i)
-        for (uint64_t o = 0; o < rg[i].size; ++o) {
-            const unsigned char *now = (const unsigned char *)(uintptr_t)rg[i].at;
+    sys_reach(c);
+    PagesImage was;
+    keep(&was);
+    c->result = system_call();
+    if (c->result == (uint64_t)-EFAULT) { // a place nothing told of: with all of memory open
+        Region all[4];
+        for (size_t i = 0, n = regions(all); i < n; ++i) pages_touch(all[i].at, all[i].size);
+        complete(&was);
+        c->result = system_call();
+    }
+    cpu.gpr[X86_RAX] = c->result;
+    for (size_t i = 0; i < was.n; ++i)
+        for (uint64_t o = 0; o < PAGE_BYTES; ++o) {
+            const unsigned char *p = was.bytes + i * PAGE_BYTES, *now = (const unsigned char *)(uintptr_t)pages_at(i);
             if (p[o] == now[o]) continue;
             uint64_t end = o + 1, same = 0;
-            for (uint64_t q = end; q < rg[i].size && same < 16; ++q) // one effect across short runs it left as they were
+            for (uint64_t q = end; q < PAGE_BYTES && same < 16; ++q) // one effect across short runs it left as they were
                 if (p[q] != now[q]) end = q + 1, same = 0;
                 else same++;
-            SysEffect *e = sys_effect(rg[i].at + o, (uint32_t)(end - o));
+            SysEffect *e = sys_effect(pages_at(i) + o, (uint32_t)(end - o));
             for (int k = 0; e->at >= STACK && e->at < STACK + STACK_SIZE && k < 6; ++k) {
                 uint64_t a = c->args[k];
                 if (a <= e->at && e->at - a < e->off) e->arg = (int8_t)k, e->slot = -1, e->off = (uint32_t)(e->at - a);
@@ -897,23 +913,7 @@ static void sys_make(void) {
         e->arg = (int8_t)sys_writes[k].arg, e->off = 0;
     }
     c->neffects = sys_neffects - c->effects;
-    free(was);
-    // Memory the call added: what was there before the guest writes it.
-    for (unsigned d = 0; d < read_depth; ++d) {
-        ReadFrame *f = read_frames[d];
-        if (brk_top > f->brk1) {
-            f->heap = realloc(f->heap, brk_top - f->brk0);
-            if (!f->heap) die("out of memory", brk_top - f->brk0);
-            memcpy(f->heap + (f->brk1 - f->brk0), (const void *)(uintptr_t)f->brk1, brk_top - f->brk1);
-            f->brk1 = brk_top;
-        }
-        if (map_top > f->map1) {
-            f->maps = realloc(f->maps, map_top - f->map0);
-            if (!f->maps) die("out of memory", map_top - f->map0);
-            memcpy(f->maps + (f->map1 - f->map0), (const void *)(uintptr_t)f->map1, map_top - f->map1);
-            f->map1 = map_top;
-        }
-    }
+    free(was.bytes);
 }
 
 static int read_frame_ours(uint64_t a) { return (a >= read_host0 && a < read_host1) || (a >= read_kept0 && a < read_kept1); }
@@ -990,7 +990,8 @@ static int read_run(const RcReadingRun *r, const X86CpuState *from, uint64_t oth
         // Below the stack pointer the guest's stack is the called function's frame to come: the
         // reading form's frames are elsewhere, so what it reads there (through an address made
         // of the frame's place) is what nobody keeps, as the other value says.
-        uint64_t sp = from->gpr[X86_RSP], low = sp > STACK + STACK_SLACK ? sp - STACK_SLACK : STACK;
+        uint64_t sp = from->gpr[X86_RSP], low = stack_low(sp);
+        pages_touch(low, sp - low);
         for (uint64_t at = low & ~UINT64_C(7); at + 8 <= sp; at += 8) memcpy((void *)(uintptr_t)at, &other, 8);
         volatile char *room = alloca(lower + 16);
         room[0] = 0;
@@ -1008,20 +1009,14 @@ static int read_run(const RcReadingRun *r, const X86CpuState *from, uint64_t oth
 // not compared, and after READ_TRIES of those the function is left alone.
 static void read_trial(const RcReadingRun *r, IrExit *exit) {
     size_t ri = (size_t)(r - reading);
-    Region rg[6];
-    size_t n = regions(rg), total = 0;
-    for (size_t i = 0; i < n; ++i) total += rg[i].size;
     const X86CpuState cpu0 = cpu;
-    const uint64_t brk0 = brk_top, map0 = map_top, started = n_interpreted;
-    ReadFrame frame = {brk0, map0, brk0, map0, NULL, NULL};
+    const uint64_t started = n_interpreted;
     if (!read_depth) sys_clear();
     const size_t sys0 = sys_n;
     uint64_t sp = cpu.gpr[X86_RSP], ret, dead = sp + 8;
     memcpy(&ret, (const void *)(uintptr_t)sp, 8);
-    unsigned char *before = malloc(total), *after;
-    if (!before) die("out of memory", total);
-    copy_out(before, rg, n);
-    read_frames[read_depth++] = &frame;
+    pages_begin();
+    read_depth++;
     int returned = 0, after_call = 0;
     while (n_interpreted - started < READ_BLOCKS) {
         uint64_t pc = cpu.rip;
@@ -1058,24 +1053,14 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
         } else n_read_other++; // a system call, or it left some other way
         if (++read_gave_up[ri] < READ_TRIES) read_times[ri]--;
         else read_times[ri] = UINT32_MAX;
-        free(before), free(frame.heap), free(frame.maps);
+        pages_end();
         return;
     }
-    // With what the call's system calls added to the heap and to the mappings, as it was before.
-    rg[n++] = (Region){brk0, frame.brk1 - brk0};
-    rg[n++] = (Region){map0, frame.map1 - map0};
-    before = realloc(before, total + (frame.brk1 - brk0) + (frame.map1 - map0) + 1);
-    if (!before) die("out of memory", total);
-    if (frame.brk1 > brk0) memcpy(before + total, frame.heap, frame.brk1 - brk0);
-    if (frame.map1 > map0) memcpy(before + total + (frame.brk1 - brk0), frame.maps, frame.map1 - map0);
-    total += (frame.brk1 - brk0) + (frame.map1 - map0);
-    free(frame.heap), free(frame.maps);
     sys_from = sys0, sys_to = sys_n;
-    after = malloc(total + 1);
-    if (!after) die("out of memory", total);
     const X86CpuState cpu1 = cpu;
-    copy_out(after, rg, n);
-    copy_in(before, rg, n);
+    PagesImage after;
+    keep(&after);
+    pages_restore();
     unsigned char result[16] = {0};
     // The reading form's frames are the host's: an address of one, stored or given where the
     // interpreter has an address of its own frames (below where the caller's begin), is the same
@@ -1088,12 +1073,12 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
     if (broke != 2 && rc_reading_poisoned()) {
         // A function it called read a register as it was entered with it: again with another
         // value there, and what then differs, or fails, depends on what is not there.
-        unsigned char *mine = malloc(total), result2[16] = {0};
+        PagesImage mine;
+        unsigned char result2[16] = {0};
         char wrong1[sizeof sys_wrong];
-        if (!mine) die("out of memory", total);
         snprintf(wrong1, sizeof wrong1, "%s", broke == 3 ? sys_wrong : "");
-        copy_out(mine, rg, n);
-        copy_in(before, rg, n);
+        keep(&mine);
+        pages_restore();
         int broke2 = read_run(r, &cpu0, ~RC_POISON, 0, result2), depends = broke || broke2 || memcmp(result, result2, r->bytes) != 0;
         // Asking for the same wrong system call with either value is no dependence on the value:
         // it is what the reading form does, and is held against it below.
@@ -1104,12 +1089,15 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
                          : broke2 == 2 ? read_needs
                          : broke2 ? "whether it runs at all: with the other value it fails in the host"
                          : depends ? "its result" : "what it stores";
-        const unsigned char *q = mine;
+        complete(&mine);
         uint64_t stored = 0;
-        for (size_t i = 0; i < n && !depends; q += rg[i].size, ++i)
-            for (uint64_t o = 0; o < rg[i].size && !depends; ++o)
-                if (!(rg[i].at + o >= STACK && rg[i].at + o < dead) && !read_argument(r, rg[i].at + o) && q[o] != *(const unsigned char *)(uintptr_t)(rg[i].at + o)) depends = 1, stored = rg[i].at + o;
-        free(mine);
+        for (size_t i = 0; i < mine.n && !depends; ++i) {
+            const uint64_t page = pages_at(i);
+            if (!memcmp(mine.bytes + i * PAGE_BYTES, (const void *)(uintptr_t)page, PAGE_BYTES)) continue;
+            for (uint64_t o = 0; o < PAGE_BYTES && !depends; ++o)
+                if (!(page + o >= STACK && page + o < dead) && !read_argument(r, page + o) && mine.bytes[i * PAGE_BYTES + o] != *(const unsigned char *)(uintptr_t)(page + o)) depends = 1, stored = page + o;
+        }
+        free(mine.bytes);
         n_read_twice++;
         if (same_failure) depends = 0;
         if (depends) broke = 2, read_needs = "a register nobody keeps: as a called function was entered with it, or as a call left it";
@@ -1135,35 +1123,35 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
         else what = "its result", had = ours, wanted = theirs;
     }
     if (!broke && !what) {
-        const unsigned char *p = after;
-        for (size_t i = 0; i < n && !what; p += rg[i].size, ++i)
-            for (uint64_t o = 0; o < rg[i].size; ++o) {
-                uint64_t at = rg[i].at + o;
+        complete(&after);
+        for (size_t i = 0; i < after.n && !what; ++i) {
+            const unsigned char *p = after.bytes + i * PAGE_BYTES;
+            const uint64_t page = pages_at(i);
+            if (!memcmp(p, (const void *)(uintptr_t)page, PAGE_BYTES)) continue;
+            for (uint64_t o = 0; o < PAGE_BYTES; ++o) {
+                uint64_t at = page + o;
                 if ((at >= STACK && at < dead) || read_argument(r, at)) continue; // the frame, and what is below it; its arguments
                 if (p[o] == *(const unsigned char *)(uintptr_t)at) continue;
                 uint64_t ours, theirs, word = at & ~UINT64_C(7);
-                if (word >= rg[i].at && word + 8 <= rg[i].at + rg[i].size) {
-                    memcpy(&ours, (const void *)(uintptr_t)word, 8), memcpy(&theirs, p + (word - rg[i].at), 8);
-                    if (((ours >= host0 && ours < host1) || (ours >= kept0 && ours < kept1)) && theirs >= STACK && theirs < dead) {
-                        n_read_addresses++;
-                        o = word + 7 - rg[i].at;
-                        continue;
-                    }
+                memcpy(&ours, (const void *)(uintptr_t)word, 8), memcpy(&theirs, p + (word - page), 8);
+                if (((ours >= host0 && ours < host1) || (ours >= kept0 && ours < kept1)) && theirs >= STACK && theirs < dead) {
+                    n_read_addresses++;
+                    o = word + 7 - page;
+                    continue;
                 }
-                what = "memory", where = at;
-                if (word >= rg[i].at && word + 8 <= rg[i].at + rg[i].size)
-                    memcpy(&had, (const void *)(uintptr_t)word, 8), memcpy(&wanted, p + (word - rg[i].at), 8);
+                what = "memory", where = at, had = ours, wanted = theirs;
                 break;
             }
+        }
     }
     if (what && (!broke || broke == 3)) {
         // Before it is held against the function: the same again with its frames elsewhere. What
         // then differs from the first time (an address of a frame aside) is a number made of
         // such an address, which the interpreter's frames, being elsewhere again, cannot give.
-        unsigned char *mine = malloc(total), result2[16] = {0};
-        if (!mine) die("out of memory", total);
-        copy_out(mine, rg, n);
-        copy_in(before, rg, n);
+        PagesImage mine;
+        unsigned char result2[16] = {0};
+        keep(&mine);
+        pages_restore();
         // (And with the other value in what nobody keeps, which is also what the stacks kept for
         // called functions hold where nobody wrote: bytes read there through an address made of
         // a frame's place are then other bytes. A register that mattered was found above.)
@@ -1171,32 +1159,38 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
         uint64_t a = 0, b = 0;
         memcpy(&a, result, r->bytes < 8 ? r->bytes : 8), memcpy(&b, result2, r->bytes < 8 ? r->bytes : 8);
         moved |= a != b && !(read_frame_ours(a) && read_frame_ours(b));
-        const unsigned char *q = mine;
-        for (size_t i = 0; i < n && !moved; q += rg[i].size, ++i)
-            for (uint64_t o = 0; o + 8 <= rg[i].size && !moved; o += 8) {
-                if ((rg[i].at + o >= STACK && rg[i].at + o < dead) || read_argument(r, rg[i].at + o)) continue;
-                memcpy(&a, q + o, 8), memcpy(&b, (const void *)(uintptr_t)(rg[i].at + o), 8);
+        complete(&mine);
+        for (size_t i = 0; i < mine.n && !moved; ++i) {
+            const uint64_t page = pages_at(i);
+            if (!memcmp(mine.bytes + i * PAGE_BYTES, (const void *)(uintptr_t)page, PAGE_BYTES)) continue;
+            for (uint64_t o = 0; o < PAGE_BYTES && !moved; o += 8) {
+                if ((page + o >= STACK && page + o < dead) || read_argument(r, page + o)) continue;
+                memcpy(&a, mine.bytes + i * PAGE_BYTES + o, 8), memcpy(&b, (const void *)(uintptr_t)(page + o), 8);
                 moved = a != b && !(read_frame_ours(a) && read_frame_ours(b));
             }
+        }
         // And the same with other bytes in what no statement gave a value.
         int unset = 0;
         if (!moved && reading_unset) {
             unsigned char result3[16] = {0};
-            copy_in(before, rg, n);
+            pages_restore();
             rc_reading_functions(reading_unset, reading_count, reading_passing, reading_npassing, reading_unwritten, reading_nunwritten);
             unset = read_run(&reading_unset[ri], &cpu0, RC_POISON, 0, result3) != broke;
             rc_reading_functions(reading, reading_count, reading_passing, reading_npassing, reading_unwritten, reading_nunwritten);
             memcpy(&a, result, r->bytes < 8 ? r->bytes : 8), memcpy(&b, result3, r->bytes < 8 ? r->bytes : 8);
             unset |= a != b && !(read_frame_ours(a) && read_frame_ours(b));
-            q = mine;
-            for (size_t i = 0; i < n && !unset; q += rg[i].size, ++i)
-                for (uint64_t o = 0; o + 8 <= rg[i].size && !unset; o += 8) {
-                    if ((rg[i].at + o >= STACK && rg[i].at + o < dead) || read_argument(r, rg[i].at + o)) continue;
-                    memcpy(&a, q + o, 8), memcpy(&b, (const void *)(uintptr_t)(rg[i].at + o), 8);
+            complete(&mine);
+            for (size_t i = 0; i < mine.n && !unset; ++i) {
+                const uint64_t page = pages_at(i);
+                if (!memcmp(mine.bytes + i * PAGE_BYTES, (const void *)(uintptr_t)page, PAGE_BYTES)) continue;
+                for (uint64_t o = 0; o < PAGE_BYTES && !unset; o += 8) {
+                    if ((page + o >= STACK && page + o < dead) || read_argument(r, page + o)) continue;
+                    memcpy(&a, mine.bytes + i * PAGE_BYTES + o, 8), memcpy(&b, (const void *)(uintptr_t)(page + o), 8);
                     unset = a != b && !(read_frame_ours(a) && read_frame_ours(b));
                 }
+            }
         }
-        free(mine);
+        free(mine.bytes);
         if (moved) broke = 2, what = NULL, read_needs = "where its frames are: an address of one is used as a number";
         if (unset) broke = 2, what = NULL, read_needs = read_unset;
     }
@@ -1224,9 +1218,11 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
     }
     // One that keeps running to its watch has shown what it does; each more costs TRIAL_SECONDS.
     if (broke == 1 && ++read_gave_up[ri] >= READ_TRIES) read_times[ri] = UINT32_MAX;
-    copy_in(after, rg, n);
+    complete(&after);
+    pages_put(&after);
+    pages_end();
+    free(after.bytes);
     cpu = cpu1;
-    free(before), free(after);
 }
 
 // ---- running -----------------------------------------------------------------------------------
@@ -2133,7 +2129,51 @@ static void emit_functions(const char *dir) {
     rc_program_destroy(&p);
 }
 
+// rc_guest pages: the page tracker by itself (rc_pages.h). 0, or the line that did not hold.
+static int pages_test(void) {
+#define HOLDS(x) do { if (!(x)) return __LINE__; } while (0)
+    unsigned char *m = mmap(NULL, 8 * PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    HOLDS(m != MAP_FAILED);
+    volatile unsigned char *v = m;
+    const uint64_t at = (uint64_t)(uintptr_t)m, ranges[][2] = {{at, at + 3 * PAGE_BYTES}, {at + 4 * PAGE_BYTES, at + 8 * PAGE_BYTES}};
+    HOLDS(!pages_init(ranges, 2));
+    trial_watch();
+    for (size_t i = 0; i < 8; ++i) v[i * PAGE_BYTES] = (unsigned char)(i + 1);
+    pages_begin();
+    v[0] = 10, v[1] = 11, v[5 * PAGE_BYTES] = 15;
+    HOLDS(pages_written() == 2 && pages_at(0) == at && pages_before(0)[0] == 1 && pages_find(at + 5 * PAGE_BYTES + 9) == 1 && pages_find(at + PAGE_BYTES) == SIZE_MAX);
+    pages_begin(); // an inner one, over a page the outer one wrote and one it did not
+    v[0] = 20, v[PAGE_BYTES] = 22;
+    HOLDS(pages_written() == 2 && pages_before(0)[0] == 10 && pages_before(1)[0] == 2);
+    PagesImage left;
+    HOLDS(!pages_keep(&left));
+    pages_restore();
+    HOLDS(v[0] == 10 && v[1] == 11 && v[PAGE_BYTES] == 2 && v[5 * PAGE_BYTES] == 15);
+    v[6 * PAGE_BYTES] = 26;
+    HOLDS(!pages_complete(&left) && left.n == 3 && left.bytes[2 * PAGE_BYTES] == 7);
+    pages_put(&left);
+    HOLDS(v[0] == 20 && v[PAGE_BYTES] == 22 && v[6 * PAGE_BYTES] == 7);
+    free(left.bytes);
+    pages_end(); // what it wrote is the outer one's
+    HOLDS(pages_written() == 4 && v[0] == 20 && pages_before(pages_find(at))[0] == 1);
+    pages_touch(at + 7 * PAGE_BYTES - 1, 2); // as a system call would write, over two pages
+    HOLDS(pages_written() == 5);
+    pages_restore();
+    for (size_t i = 0; i < 8; ++i) HOLDS(v[i * PAGE_BYTES] == i + 1);
+    HOLDS(v[1] == 0);
+    pages_end();
+    v[2 * PAGE_BYTES] = 9;
+    HOLDS(!pages_begun() && v[2 * PAGE_BYTES] == 9);
+#undef HOLDS
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "pages")) {
+        int line = pages_test();
+        if (line) fprintf(stderr, "rc_guest: the page tracker is wrong: rc_guest.c:%d\n", line);
+        return line != 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "skips")) { // stdin, a function of the reading form, through rc_skips
         static char text[1 << 16];
         size_t n = fread(text, 1, sizeof text - 1, stdin);
@@ -2238,7 +2278,11 @@ int main(int argc, char **argv) {
             if (reading[i].entry >= text0 && reading[i].entry < text1) reading_of[reading[i].entry - text0] = (uint32_t)i + 1;
     }
     run_compare = compare_runs;
-    if (compare_runs) trial_watch();
+    if (compare_runs) {
+        const uint64_t ranges[][2] = {{data0 & ~UINT64_C(4095), (data1 + 4095) & ~UINT64_C(4095)}, {HEAP, HEAP + HEAP_SIZE}, {MAPS, MAPS + MAPS_SIZE}, {STACK, STACK + STACK_SIZE}};
+        if (pages_init(ranges, sizeof ranges / sizeof *ranges)) die("out of memory", 0);
+        trial_watch();
+    }
     run(compare_runs);
     return 0;
 }

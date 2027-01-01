@@ -41,8 +41,11 @@ fi
 . "$runtime/tools/sources.sh"
 # shellcheck disable=SC2046 # one flag or path per word; paths contain no spaces
 "$cc" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -UNDEBUG -rdynamic -I "$runtime" \
-    $(runtime_target_cflags "$runtime" recompiler-tests) "$here/rc_guest.c" "$here/rc_reading.c" \
+    $(runtime_target_cflags "$runtime" recompiler-tests) "$here/rc_guest.c" "$here/rc_pages.c" "$here/rc_reading.c" \
     $(runtime_target_sources "$runtime" recompiler-tests) -lm -ldl -o "$out/rc_guest"
+
+# What a run writes, by pages (rc_pages.h): what every comparison goes back from and looks at.
+"$out/rc_guest" pages || { echo "recompiler: the page tracker failed" >&2; exit 1; }
 
 # A conditional jump that only skips what follows is written as the conditional (skips.h): to the
 # label in its block, and to the one reached when its block ends; not out of a loop, and not where
