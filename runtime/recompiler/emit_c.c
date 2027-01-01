@@ -3219,20 +3219,28 @@ static void terminator(const Ctx *c) {
                 // is a case that goes there.
                 int cases = t->hint == IR_HINT_NONE && c->structure && rc_structure_switch(c->structure, c->bi);
                 int others = 0;
+                // The cases are all there are (switch.h), and each is here: nothing is left to jump to.
+                const RcJump *by_table = t->hint == IR_HINT_NONE ? rc_func_jump(c->f, c->b->pc) : NULL;
+                int whole = c->structure && by_table && by_table->all;
+                for (size_t k = 0; whole && k < by_table->n; ++k) whole = rc_func_block(c->f, by_table->at[k]) != NULL;
                 for (uint32_t e = c->f->out[c->bi]; t->hint == IR_HINT_NONE && c->structure && e < c->f->out[c->bi + 1]; ++e)
-                    others += c->f->edges[e].kind == RC_EDGE_SEEN && !(cases && c->structure->is_case[c->f->edges[e].to]);
+                    others += c->f->edges[e].kind == RC_EDGE_ADDRESS && !(cases && c->structure->is_case[c->f->edges[e].to]);
                 if (cases || others) {
                     fputs("switch (", out);
                     lo(c, t->target);
                     fputs(") {\n    default: ", out);
                 }
-                fprintf(out, "%s%s(", t->hint == IR_HINT_CALL ? "rc_call" : reading_out(c)[0] ? (reading_out(c)[7] ? "return (void *)rc_jump" : "return rc_jump") : "rc_jump",
-                        t->hint != IR_HINT_CALL && reading_vector(c) ? "_vector" : "");
-                lo(c, t->target);
-                fputs((cases || others) && !reading_out(c)[0] ? "); return;" : ");", out);
+                if (whole && (cases || others)) {
+                    fputs("rc_never();", out);
+                } else {
+                    fprintf(out, "%s%s(", t->hint == IR_HINT_CALL ? "rc_call" : reading_out(c)[0] ? (reading_out(c)[7] ? "return (void *)rc_jump" : "return rc_jump") : "rc_jump",
+                            t->hint != IR_HINT_CALL && reading_vector(c) ? "_vector" : "");
+                    lo(c, t->target);
+                    fputs((cases || others) && !reading_out(c)[0] ? "); return;" : ");", out);
+                }
                 for (uint32_t e = c->f->out[c->bi]; others && e < c->f->out[c->bi + 1]; ++e) {
                     const RcEdge *g = &c->f->edges[e];
-                    if (g->kind != RC_EDGE_SEEN || (cases && c->structure->is_case[g->to])) continue;
+                    if (g->kind != RC_EDGE_ADDRESS || (cases && c->structure->is_case[g->to])) continue;
                     uint64_t pc = c->f->blocks[g->to]->pc;
                     RcGo how = rc_structure_go(c->structure, c->bi, g->to, c->reading);
                     fprintf(out, "\n    case UINT64_C(0x%" PRIx64 "): ", pc);

@@ -1771,7 +1771,7 @@ static void find_functions(const RcSource *source, const uint64_t *ran, size_t n
 
 static void emit_functions(const char *dir) {
     const RcRange image = {image0, image1};
-    RcSource source = {.lift = lift, .jump_targets = jump_targets, .call_targets = call_targets, .image = &image, .images = 1};
+    RcSource source = {.lift = lift, .jump_targets = jump_targets, .call_targets = call_targets, .constant = fact_read, .image = &image, .images = 1};
     RcProgram p;
     size_t written = 0, changed = 0, refused = 0, nblocks = 0, nentries = 0, outside = 0, nflows = 0, upward = 0, largest = 0;
     char name[4096];

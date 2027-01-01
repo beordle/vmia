@@ -213,7 +213,7 @@ static void place(Build *x, uint32_t b) {
             if (x->at[c] != UINT32_MAX) continue;
             for (uint32_t j = x->in[c]; j < x->in[c + 1]; ++j) {
                 uint32_t e = x->by_to[j], from = x->ways[e].from;
-                if (from == b && x->ways[e].kind == RC_EDGE_SEEN) seen = 1; // where b's jump by address was seen to go: its cases
+                if (from == b && x->ways[e].kind == RC_EDGE_ADDRESS) seen = 1; // where b's jump by address was seen to go: its cases
                 if (x->back[e]) continue;
                 if (x->at[from] == UINT32_MAX) ready = 0;
                 else if (x->at[from] >= last && near < 0xffff) near++;
@@ -326,7 +326,7 @@ int rc_structure_build(RcStructure *s, const RcFunc *f, const uint8_t *copied) {
         while (end + 1 < n) {
             uint32_t c = s->order[end + 1], seen = 0;
             for (uint32_t j = x.in[c]; x.idom[c] == b && j < x.in[c + 1]; ++j)
-                seen |= x.ways[x.by_to[j]].from == b && x.ways[x.by_to[j]].kind == RC_EDGE_SEEN;
+                seen |= x.ways[x.by_to[j]].from == b && x.ways[x.by_to[j]].kind == RC_EDGE_ADDRESS;
             if (!seen) break;
             s->is_case[c] = 1, end += x.size[c];
         }

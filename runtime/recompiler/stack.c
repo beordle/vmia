@@ -318,7 +318,7 @@ static int function(RcStack *s, size_t fi) {
         int tail_ind = t->kind == IR_TERM_JUMP_IND && t->hint == IR_HINT_NONE;
         // An indirect jump seen to go to the function's own blocks is one of its switches, not a leave.
         for (size_t e = 0; tail_ind && e < f->nedges; ++e)
-            if (f->edges[e].from == i && f->edges[e].kind == RC_EDGE_SEEN) tail_ind = 0;
+            if (f->edges[e].from == i && f->edges[e].kind == RC_EDGE_ADDRESS) tail_ind = 0;
         if (!tail && !tail_ind && !(t->kind == IR_TERM_JUMP_IND && t->hint == IR_HINT_RETURN)) continue;
         uint32_t callee = tail ? rc_program_func(p, t->pc) : RC_NO_FUNC;
         RcSp by = tail || tail_ind ? returns_of(s, callee) : (RcSp){RC_SP_PLUS, 0, 0};

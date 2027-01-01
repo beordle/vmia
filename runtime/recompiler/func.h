@@ -29,6 +29,9 @@ typedef struct RcSource {
     // Where the indirect jump that ends the block at `pc` was seen to go (a jump, not a call or a
     // return: a jump table's cases, a tail call): the number of addresses, at *targets. NULL: none known.
     size_t (*jump_targets)(void *ctx, uint64_t pc, const uint64_t **targets);
+    // The bytes at addr of the program as it is loaded, where nothing it does can change them (its
+    // constants): how many of the n there are. What a switch's table holds (switch.h). NULL: none known.
+    size_t (*constant)(void *ctx, uint64_t addr, unsigned char *buf, size_t n);
     // The same of the indirect call that ends the block at `pc`: the functions it was seen to call.
     size_t (*call_targets)(void *ctx, uint64_t pc, const uint64_t **targets);
     // Whether a run saw the register at state `offset` hold something that is no address (neither
@@ -75,7 +78,7 @@ typedef enum {
     RC_EDGE_EXIT_IF,       // the EXIT_IF to an address at operation `op`, taken
     RC_EDGE_AFTER_CALL,    // where the guest goes on when the block's call returns
     RC_EDGE_AFTER_SYSCALL, // and its system call
-    RC_EDGE_SEEN,          // where a run saw the block's indirect jump go (RcSource.jump_targets)
+    RC_EDGE_ADDRESS,       // where the block's indirect jump goes (RcJump)
 } RcEdgeKind;
 
 typedef struct RcEdge {
@@ -94,6 +97,16 @@ typedef struct RcCall {
     size_t nseen;
 } RcCall;
 
+// An indirect jump a block ends with that is neither a call nor a return, and where it goes: where a
+// run saw it go (RcSource.jump_targets) and where its table says (switch.h), other functions'
+// entries among them. `all`: there is nowhere else, by the function's own code.
+typedef struct RcJump {
+    uint64_t pc; // of the block
+    uint8_t all;
+    uint64_t *at;
+    size_t n;
+} RcJump;
+
 typedef struct RcFunc {
     const IrGuest *guest;
     uint64_t entry;
@@ -108,21 +121,27 @@ typedef struct RcFunc {
     size_t nedges;
     RcCall *calls; // by block
     size_t ncalls;
-    // An indirect jump that is neither a call nor a return may go where no run saw it go: the
-    // function can be left to code nobody knows.
+    RcJump *jumps; // by pc
+    size_t njumps;
+    // An indirect jump may go where nobody knows (RcJump.all is 0): the function can be left to
+    // code nobody knows.
     int open;
 } RcFunc;
 
 // Builds the function at `entry`: at most max_blocks blocks. `entries` (sorted; NULL: none) are
 // the entries of the program's functions: a direct jump to one that is not its own, and an
 // indirect jump seen to go to one, leaves the function there. 0, or -1 when the entry itself does
-// not lift or memory ran out (the function is then empty and needs no rc_func_destroy).
+// not lift or memory ran out (the function is then empty and needs no rc_func_destroy). `own`: where
+// the function's code lies, for a switch whose table nothing says the length of (switch.h); NULL:
+// from its entry to the next of `entries` that is no guess, when they are given.
 int rc_func_build(RcFunc *f, const IrGuest *guest, uint64_t entry, const RcSource *source, const uint64_t *entries, size_t nentries,
-                  size_t max_blocks);
+                  const RcRange *own, size_t max_blocks);
 void rc_func_destroy(RcFunc *f);
 
 // The block that starts at pc, or NULL.
 const IrBlock *rc_func_block(const RcFunc *f, uint64_t pc);
+// Where the indirect jump of the block at pc goes, or NULL when it has none that is neither a call nor a return.
+const RcJump *rc_func_jump(const RcFunc *f, uint64_t pc);
 // Its index in blocks[], or UINT32_MAX.
 uint32_t rc_func_block_index(const RcFunc *f, uint64_t pc);
 

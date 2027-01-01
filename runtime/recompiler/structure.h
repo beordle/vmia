@@ -51,7 +51,7 @@ typedef struct RcStructure {
     // way to it or from it is part of the structure, and a jump to it is RC_GO_NEVER.
     uint8_t *copied;
     // By block: it is a case of the switch around it: a block the switch's jump by address was seen
-    // to go to (RC_EDGE_SEEN).
+    // to go to (RC_EDGE_ADDRESS).
     uint8_t *is_case;
     RcScope *scopes; // a scope before those inside it
     size_t n;

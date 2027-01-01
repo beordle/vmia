@@ -79,7 +79,7 @@ static int functions(RcProgram *p, const uint64_t *entries, size_t nentries, con
             failed = 1;
             break;
         }
-        if (rc_func_build(f, p->guest, pc, source, NULL, 0, max_blocks)) {
+        if (rc_func_build(f, p->guest, pc, source, NULL, 0, NULL, max_blocks)) {
             free(f);
             p->refused++;
             continue;
@@ -113,7 +113,7 @@ static int functions(RcProgram *p, const uint64_t *entries, size_t nentries, con
     for (size_t i = 0; i < p->nfuncs; ++i) all[i] = p->funcs[i]->entry;
     for (size_t i = 0; i < p->nfuncs && !failed; ++i) {
         RcFunc again;
-        if (rc_func_build(&again, p->guest, all[i], source, all, p->nfuncs, max_blocks)) failed = 1;
+        if (rc_func_build(&again, p->guest, all[i], source, all, p->nfuncs, NULL, max_blocks)) failed = 1;
         else rc_func_destroy(p->funcs[i]), *p->funcs[i] = again;
     }
     free(all);
@@ -122,7 +122,7 @@ static int functions(RcProgram *p, const uint64_t *entries, size_t nentries, con
 
 // ---- The call graph -----------------------------------------------------------------------------
 
-static int call_graph(RcProgram *p, const RcSource *source) {
+static int call_graph(RcProgram *p) {
     size_t n = 0;
     for (size_t i = 0; i < p->nfuncs; ++i)
         for (size_t k = 0; k < p->funcs[i]->ncalls; ++k) n += p->funcs[i]->calls[k].indirect ? p->funcs[i]->calls[k].nseen : 1;
@@ -158,7 +158,8 @@ static int call_graph(RcProgram *p, const RcSource *source) {
             size_t ntargets = 0;
             if (t->hint == IR_HINT_CALL || t->hint == IR_HINT_RETURN) continue;
             if (t->kind == IR_TERM_JUMP) targets = &t->pc, ntargets = 1;
-            else if (t->kind == IR_TERM_JUMP_IND && source->jump_targets) ntargets = source->jump_targets(source->ctx, f->blocks[k]->pc, &targets);
+            const RcJump *by_address = t->kind == IR_TERM_JUMP_IND ? rc_func_jump(f, f->blocks[k]->pc) : NULL;
+            if (by_address) targets = by_address->at, ntargets = by_address->n;
             for (size_t x = 0; x < ntargets; ++x) {
                 uint32_t callee = rc_func_block(f, targets[x]) ? RC_NO_FUNC : rc_program_func(p, targets[x]);
                 if (callee == RC_NO_FUNC) continue;
@@ -334,7 +335,7 @@ int rc_program_build(RcProgram *p, const IrGuest *guest, const uint64_t *entries
         memcpy(p->image, source->image, source->images * sizeof *p->image);
         p->images = source->images;
     }
-    if (functions(p, entries, nentries, source, max_funcs, max_blocks) || call_graph(p, source) || components(p) || summaries(p)) {
+    if (functions(p, entries, nentries, source, max_funcs, max_blocks) || call_graph(p) || components(p) || summaries(p)) {
         rc_program_destroy(p);
         return -1;
     }
@@ -406,6 +407,11 @@ void rc_program_print(const RcProgram *p, const RcFacts *facts, FILE *out) {
         const RcSummary *s = &p->summary[i];
         fprintf(out, "function %" PRIx64 ": component %" PRIu32 ", %zu blocks, %zu edges, %zu calls%s\n", f->entry, p->scc[i],
                 f->nblocks, f->nedges, f->ncalls, f->open ? ", open" : "");
+        for (size_t j = 0; j < f->njumps; ++j) {
+            fprintf(out, "  by address at %" PRIx64 "%s:", f->jumps[j].pc, f->jumps[j].all ? ", nowhere else" : "");
+            for (size_t k = 0; k < f->jumps[j].n; ++k) fprintf(out, " %" PRIx64, f->jumps[j].at[k]);
+            fputc('\n', out);
+        }
         if (facts && facts->found) fprintf(out, "  found by: %s\n", rc_found_by(facts->found(facts->ctx, f->entry)));
         if (facts && facts->times_called) fprintf(out, "  called in the runs: %" PRIu64 " times\n", facts->times_called(facts->ctx, f->entry));
         if (callers_of && callers) {

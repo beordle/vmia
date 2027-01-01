@@ -113,7 +113,12 @@ static int add(Search *s, uint64_t at, uint8_t how) {
     Found x = {.at = at, .how = known ? s->found[i].how : how, .end = at};
     x.f = malloc(sizeof *x.f);
     if (!x.f) return -1;
-    if (rc_func_build(x.f, s->guest, at, s->source, NULL, 0, s->max_blocks)) free(x.f), x.f = NULL;
+    RcRange own = {at, UINT64_MAX};
+    if (extent(s, at)) own = *extent(s, at);
+    else
+        for (size_t k = i + known; k < s->n && own.to == UINT64_MAX; ++k)
+            if (sure(&s->found[k])) own.to = s->found[k].at;
+    if (rc_func_build(x.f, s->guest, at, s->source, NULL, 0, &own, s->max_blocks)) free(x.f), x.f = NULL;
     else if (RC_FOUND_GUESS(how) && !plausible(s, x.f)) rc_func_destroy(x.f), free(x.f), x.f = NULL;
     for (size_t k = x.f ? rc_func_block_index(x.f, at) : 0; x.f && k < x.f->nblocks && x.f->blocks[k]->pc <= x.end; ++k) {
         uint64_t end = block_end(x.f->blocks[k]);
@@ -218,8 +223,7 @@ static int by_address(const void *a, const void *b) {
 static int among(const Words *w, uint64_t at) { return w->n && bsearch(&at, w->at, w->n, sizeof at, by_address) != NULL; }
 
 // The guesses: addresses of code among the constants of the functions found, and among the data.
-// A function that jumps by address and holds the address of a table of places in its own code has
-// a switch there: those are its blocks (`cases`: the words of such tables).
+// Where a function found jumps by address (RcJump) is a case of its switch, not a function.
 static int guess(Search *s, int *more) {
     Words constants = {0}, cases = {0};
     int failed = 0;
@@ -232,26 +236,16 @@ static int guess(Search *s, int *more) {
     }
     if (!failed) qsort(constants.at, constants.n, sizeof *constants.at, by_address);
     for (size_t i = 0; i < s->n && !failed; ++i) {
-        const Found x = s->found[i];
-        if (!x.f || !x.f->open) continue;
-        const RcRange *own = extent(s, x.at);
-        size_t next = i + 1;
-        while (next < s->n && !sure(&s->found[next])) ++next;
-        uint64_t end = own ? own->to : next < s->n ? s->found[next].at : UINT64_MAX;
-        for (size_t k = 0; k < x.f->nblocks && !failed; ++k)
-            for (uint32_t o = 0; o < x.f->blocks[k]->nops && !failed; ++o) {
-                const IrOp *op = &x.f->blocks[k]->ops[o];
-                if (op->op != IR_CONST || !in_ranges(s->where->data, s->where->ndata, op->imm)) continue;
-                uint64_t to;
-                for (uint64_t at = op->imm; !failed && word_at(s, at, &to) && to > x.at && to < end; at += 8) failed = keep(&cases, at);
-            }
+        const RcFunc *f = s->found[i].f;
+        for (size_t k = 0; f && k < f->njumps && !failed; ++k)
+            for (size_t t = 0; t < f->jumps[k].n && !failed; ++t) failed = keep(&cases, f->jumps[k].at[t]);
     }
     if (!failed) qsort(cases.at, cases.n, sizeof *cases.at, by_address);
     for (size_t i = 0; i < constants.n && !failed; ++i)
         if ((!i || constants.at[i] != constants.at[i - 1]) && unknown(s, constants.at[i])) failed = add(s, constants.at[i], RC_FOUND_CODE);
     for (size_t d = 0; d < s->where->ndata && !failed; ++d)
         for (uint64_t at = (s->where->data[d].from + 7) & ~UINT64_C(7), to; at + 8 <= s->where->data[d].to && !failed; at += 8)
-            if (word_at(s, at, &to) && in_code(s, to) && !among(&cases, at) && unknown(s, to)) failed = add(s, to, RC_FOUND_DATA);
+            if (word_at(s, at, &to) && in_code(s, to) && !among(&cases, to) && unknown(s, to)) failed = add(s, to, RC_FOUND_DATA);
     *more |= s->n != before;
     free(constants.at), free(cases.at);
     return failed ? -1 : 0;

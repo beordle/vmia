@@ -161,7 +161,7 @@ int rc_values_build(RcValues *v, const RcProgram *p, int flags_at_fault) {
             for (size_t k = 0; v->funcs[i].return_shows && !all_return && k < fn->nblocks; ++k) {
                 const IrTerm *t = &fn->blocks[k]->term;
                 int away = t->kind == IR_TERM_JUMP_IND && t->hint == IR_HINT_NONE; // one of its switches is not
-                for (uint32_t e = fn->out[k]; away && e < fn->out[k + 1]; ++e) away = fn->edges[e].kind != RC_EDGE_SEEN;
+                for (uint32_t e = fn->out[k]; away && e < fn->out[k + 1]; ++e) away = fn->edges[e].kind != RC_EDGE_ADDRESS;
                 if (away) all_return = 1, changed = 1;
             }
         }

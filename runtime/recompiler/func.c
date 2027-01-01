@@ -1,5 +1,7 @@
 #include "func.h"
 
+#include "switch.h"
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -18,18 +20,27 @@ const IrBlock *rc_func_block(const RcFunc *f, uint64_t pc) {
     return i < f->nblocks && f->blocks[i]->pc == pc ? f->blocks[i] : NULL;
 }
 
-void rc_func_destroy(RcFunc *f) {
-    for (size_t i = 0; i < f->nblocks; ++i) {
-        ir_block_destroy(f->blocks[i]);
-        free(f->blocks[i]);
-    }
+// The edges and the calls, which are made of the blocks.
+static void disconnect(RcFunc *f) {
     for (size_t i = 0; i < f->ncalls; ++i) free(f->calls[i].seen);
-    free(f->blocks);
     free(f->edges);
     free(f->out);
     free(f->in);
     free(f->by_to);
     free(f->calls);
+    f->edges = NULL, f->out = f->in = f->by_to = NULL, f->calls = NULL;
+    f->nedges = f->ncalls = 0;
+}
+
+void rc_func_destroy(RcFunc *f) {
+    for (size_t i = 0; i < f->nblocks; ++i) {
+        ir_block_destroy(f->blocks[i]);
+        free(f->blocks[i]);
+    }
+    disconnect(f);
+    for (size_t i = 0; i < f->njumps; ++i) free(f->jumps[i].at);
+    free(f->jumps);
+    free(f->blocks);
     memset(f, 0, sizeof *f);
 }
 
@@ -76,7 +87,7 @@ static int other(const Others *o, uint64_t pc) {
 
 // The block's successors inside its function, appended to w. A jump to another function's entry
 // is none: the function is left there, as by a call that does not come back (a tail call).
-static int successors(const IrBlock *b, const RcSource *source, const Others *others, Targets *w) {
+static int successors(const RcFunc *f, const IrBlock *b, const Others *others, Targets *w) {
     for (uint32_t i = 0; i < b->nops; ++i) {
         const IrOp *op = &b->ops[i];
         if (op->op == IR_EXIT_IF && op->aux == IR_TRAP_NONE && push(w, RC_EDGE_EXIT_IF, op->imm, i)) return -1;
@@ -90,10 +101,9 @@ static int successors(const IrBlock *b, const RcSource *source, const Others *ot
         return push(w, RC_EDGE_TAKEN, t->pc, b->nops) || push(w, RC_EDGE_NOT_TAKEN, t->pc_false, b->nops) ? -1 : 0;
     case IR_TERM_JUMP_IND: {
         if (t->hint == IR_HINT_CALL) return push(w, RC_EDGE_AFTER_CALL, rc_block_end(b), b->nops);
-        const uint64_t *targets = NULL;
-        size_t n = t->hint == IR_HINT_NONE && source->jump_targets ? source->jump_targets(source->ctx, b->pc, &targets) : 0;
-        for (size_t i = 0; i < n; ++i)
-            if (!other(others, targets[i]) && push(w, RC_EDGE_SEEN, targets[i], b->nops)) return -1;
+        const RcJump *j = rc_func_jump(f, b->pc);
+        for (size_t i = 0; j && i < j->n; ++i)
+            if (!other(others, j->at[i]) && push(w, RC_EDGE_ADDRESS, j->at[i], b->nops)) return -1;
         return 0;
     }
     case IR_TERM_SYSCALL:
@@ -108,6 +118,34 @@ uint32_t rc_func_block_index(const RcFunc *f, uint64_t pc) {
     return i < f->nblocks && f->blocks[i]->pc == pc ? (uint32_t)i : UINT32_MAX;
 }
 
+const RcJump *rc_func_jump(const RcFunc *f, uint64_t pc) {
+    size_t lo = 0, hi = f->njumps;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (f->jumps[mid].pc < pc) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < f->njumps && f->jumps[lo].pc == pc ? &f->jumps[lo] : NULL;
+}
+
+// The jump of the block at pc, which is new: where a run saw it go. 0, or -1 without memory.
+static int jump(RcFunc *f, const RcSource *source, uint64_t pc) {
+    size_t at = 0;
+    while (at < f->njumps && f->jumps[at].pc < pc) ++at;
+    RcJump *p = realloc(f->jumps, (f->njumps + 1) * sizeof *p);
+    if (!p) return -1;
+    f->jumps = p;
+    const uint64_t *seen = NULL;
+    size_t n = source->jump_targets ? source->jump_targets(source->ctx, pc, &seen) : 0;
+    RcJump j = {.pc = pc, .n = n, .at = malloc((n ? n : 1) * sizeof *j.at)};
+    if (!j.at) return -1;
+    if (n) memcpy(j.at, seen, n * sizeof *seen);
+    memmove(p + at + 1, p + at, (f->njumps - at) * sizeof *p);
+    p[at] = j;
+    f->njumps++;
+    return 0;
+}
+
 // The edges and the calls of the function's blocks, which are all there. 0, or -1 without memory.
 static int connect(RcFunc *f, const RcSource *source, const Others *others) {
     Targets w = {0};
@@ -119,7 +157,7 @@ static int connect(RcFunc *f, const RcSource *source, const Others *others) {
         const IrBlock *b = f->blocks[i];
         const IrTerm *t = &b->term;
         w.n = 0;
-        if (successors(b, source, others, &w)) return free(w.at), -1;
+        if (successors(f, b, others, &w)) return free(w.at), -1;
         f->out[i] = (uint32_t)f->nedges;
         for (size_t k = 0; k < w.n; ++k) {
             uint32_t to = rc_func_block_index(f, w.at[k].pc);
@@ -132,7 +170,6 @@ static int connect(RcFunc *f, const RcSource *source, const Others *others) {
             }
             f->edges[f->nedges++] = (RcEdge){(uint32_t)i, to, w.at[k].op, w.at[k].kind};
         }
-        if (t->kind == IR_TERM_JUMP_IND && t->hint == IR_HINT_NONE) f->open = 1;
         if ((t->kind == IR_TERM_JUMP || t->kind == IR_TERM_JUMP_IND) && t->hint == IR_HINT_CALL) ncalls++;
     }
     free(w.at);
@@ -168,18 +205,10 @@ static int connect(RcFunc *f, const RcSource *source, const Others *others) {
     return 0;
 }
 
-int rc_func_build(RcFunc *f, const IrGuest *guest, uint64_t entry, const RcSource *source, const uint64_t *entries, size_t nentries,
-                  size_t max_blocks) {
-    Targets w = {0};
-    const Others others = {entries, entries ? nentries : 0, entry};
-    int failed = 0;
-    memset(f, 0, sizeof *f);
-    f->guest = guest;
-    f->entry = entry;
-    f->guessed = source->guessed && source->guessed(source->ctx, entry);
-    if (push(&w, RC_EDGE_JUMP, entry, 0)) failed = 1;
-    while (!failed && w.n) {
-        uint64_t pc = w.at[--w.n].pc;
+// The blocks the work reaches, and what it gives rise to. 0, or -1.
+static int reach(RcFunc *f, const RcSource *source, const Others *others, Targets *w, size_t max_blocks) {
+    while (w->n) {
+        uint64_t pc = w->at[--w->n].pc;
         size_t at = lower_bound(f, pc);
         if (at < f->nblocks && f->blocks[at]->pc == pc) continue;
         if (f->nblocks >= max_blocks) {
@@ -187,18 +216,15 @@ int rc_func_build(RcFunc *f, const IrGuest *guest, uint64_t entry, const RcSourc
             continue;
         }
         IrBlock *b = malloc(sizeof *b);
-        if (!b) {
-            failed = 1;
-            break;
-        }
-        ir_block_init(b, guest);
+        if (!b) return -1;
+        ir_block_init(b, f->guest);
         if (source->lift(source->ctx, b, pc) || b->oom) {
             // Nothing the front end lifts there: an edge to it leaves the function, and whoever runs
             // the guest finds out what is there. The entry must lift.
             int oom = b->oom;
             ir_block_destroy(b);
             free(b);
-            if (oom || pc == entry) failed = 1;
+            if (oom || pc == f->entry) return -1;
             continue;
         }
         if (f->nblocks == f->cap) {
@@ -207,8 +233,7 @@ int rc_func_build(RcFunc *f, const IrGuest *guest, uint64_t entry, const RcSourc
             if (!p) {
                 ir_block_destroy(b);
                 free(b);
-                failed = 1;
-                break;
+                return -1;
             }
             f->blocks = p;
             f->cap = cap;
@@ -216,10 +241,66 @@ int rc_func_build(RcFunc *f, const IrGuest *guest, uint64_t entry, const RcSourc
         memmove(f->blocks + at + 1, f->blocks + at, (f->nblocks - at) * sizeof *f->blocks);
         f->blocks[at] = b;
         f->nblocks++;
-        if (successors(b, source, &others, &w)) failed = 1;
+        if (b->term.kind == IR_TERM_JUMP_IND && b->term.hint == IR_HINT_NONE && jump(f, source, pc)) return -1;
+        if (successors(f, b, others, w)) return -1;
     }
+    return 0;
+}
+
+static int has(const uint64_t *at, size_t n, uint64_t pc) {
+    for (size_t i = 0; i < n; ++i)
+        if (at[i] == pc) return 1;
+    return 0;
+}
+
+// Where the function's indirect jumps go by their tables, by the edges there are (switch.h): what is
+// new is more work, and may lead to more ways to a jump. 0, or -1 without memory.
+static int tables(RcFunc *f, const RcSource *source, const Others *others, const RcRange *own, Targets *w) {
+    for (size_t i = 0; i < f->njumps; ++i) {
+        RcJump *j = &f->jumps[i];
+        uint64_t *at = NULL;
+        size_t n = 0;
+        int all = rc_switch_targets(f, rc_func_block_index(f, j->pc), source, own, &at, &n), failed = all < 0;
+        // Gone where the table does not say: the table is not all there is.
+        for (size_t k = 0; k < j->n; ++k) all = all && has(at, n, j->at[k]);
+        j->all = (uint8_t)(all > 0);
+        for (size_t k = 0; k < n && !failed; ++k) {
+            if (has(j->at, j->n, at[k])) continue;
+            uint64_t *p = realloc(j->at, (j->n + 1) * sizeof *p);
+            if (!p) {
+                failed = 1;
+                break;
+            }
+            j->at = p;
+            p[j->n++] = at[k];
+            if (!other(others, at[k])) failed = push(w, RC_EDGE_ADDRESS, at[k], 0) != 0;
+        }
+        free(at);
+        if (failed) return -1;
+    }
+    return 0;
+}
+
+int rc_func_build(RcFunc *f, const IrGuest *guest, uint64_t entry, const RcSource *source, const uint64_t *entries, size_t nentries,
+                  const RcRange *own, size_t max_blocks) {
+    Targets w = {0};
+    const Others others = {entries, entries ? nentries : 0, entry};
+    memset(f, 0, sizeof *f);
+    f->guest = guest;
+    f->entry = entry;
+    f->guessed = source->guessed && source->guessed(source->ctx, entry);
+    RcRange to_next = {entry, UINT64_MAX};
+    for (size_t i = 0; i < others.n && !own && to_next.to == UINT64_MAX; ++i)
+        if (others.at[i] > entry && !(source->guessed && source->guessed(source->ctx, others.at[i]))) to_next.to = others.at[i];
+    if (!own && others.n) own = &to_next;
+    int failed = push(&w, RC_EDGE_JUMP, entry, 0);
+    while (!failed) {
+        failed = reach(f, source, &others, &w, max_blocks) || connect(f, source, &others) || tables(f, source, &others, own, &w);
+        if (failed || !w.n) break;
+        disconnect(f);
+    }
+    for (size_t i = 0; i < f->njumps; ++i) f->open |= !f->jumps[i].all;
     free(w.at);
-    if (!failed && connect(f, source, &others)) failed = 1;
     if (failed) {
         rc_func_destroy(f);
         return -1;

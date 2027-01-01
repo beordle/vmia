@@ -578,6 +578,7 @@ arch/ir/wasm.c
 # architecture, no host, no runtime.
 [recompiler]
 recompiler/func.c
+recompiler/switch.c
 recompiler/unwind.c
 recompiler/entries.c
 recompiler/slots.c

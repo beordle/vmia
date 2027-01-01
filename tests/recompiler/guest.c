@@ -469,10 +469,20 @@ __asm__(".text\n.globl by_jump\nby_jump:\n lea 9(%rdi), %rax\n ret\n int3\n int3
         ".globl by_guess\nby_guess:\n lea 6(%rdi), %rax\n ret\n int3\n"
         ".globl in_data\nin_data:\n push %rbx\n lea in_code(%rip), %rbx\n call by_guess\n mov %rax, %rdi\n call *%rbx\n pop %rbx\n ret\n");
 // And a switch of which the run takes one way: the other cases, whose addresses are in the data and
-// which nobody was seen to reach, are its blocks and no functions.
+// which nobody was seen to reach, are its blocks and no functions, and what one of them calls is a
+// function. The check before the jump says that the table has four words: the fifth is none of its, though
+// it is a place in the function.
 u64 chooses(u64 v);
-__asm__(".text\n.globl chooses\nchooses:\n cmp $3, %rdi\n ja 9f\n jmp *chosen(,%rdi,8)\n1: lea 2(%rdi), %rax\n ret\n2: lea 3(%rdi), %rax\n jmp 9f\n"
-        "3: imul $5, %rdi, %rax\n ret\n9: xor %eax, %eax\n ret\n.section .rodata\n.balign 8\nchosen: .quad 1b, 2b, 3b, 2b\n.text\n");
+__asm__(".text\n.globl chooses\nchooses:\n cmp $3, %rdi\n ja 9f\n jmp *chosen(,%rdi,8)\n1: lea 2(%rdi), %rax\n ret\n"
+        "2: call by_case\n jmp 9f\n3: imul $5, %rdi, %rax\n ret\n9: xor %eax, %eax\n ret\n"
+        ".globl by_case\nby_case:\n lea 3(%rdi), %rax\n ret\n"
+        ".section .rodata\n.balign 8\nchosen: .quad 1b, 2b, 3b, 2b, 9b\n.text\n");
+// The same without the check, as a compiler leaves it out where the program says there is no other
+// case: the table is as long as it holds the function's own code, and may have more.
+u64 chooses_unchecked(u64 v);
+__asm__(".text\n.globl chooses_unchecked\nchooses_unchecked:\n jmp *unchecked(,%rdi,8)\n1: lea 6(%rdi), %rax\n ret\n"
+        "2: lea 9(%rdi), %rax\n ret\n"
+        ".section .rodata\n.balign 8\nunchecked: .quad 1b, 2b, 1b, by_case\n.text\n");
 
 __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
     u32 s = 1;
@@ -493,7 +503,7 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void) {
         s += (u32)ones_after(s >> 3);
         s += (u32)byte_after(s >> 5) + (u32)half_after(s >> 9 & 0xffff);
         s += telling(s, s >> 7) + counting(s >> 2);
-        s += (u32)chooses(k >> 30);
+        s += (u32)chooses(k >> 30) + (u32)chooses_unchecked(k >> 30) - 6;
         print(k, s);
     }
     for (;;) sys3(231, 0, 0, 0);
