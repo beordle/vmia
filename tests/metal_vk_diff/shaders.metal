@@ -47737,3 +47737,61 @@ kernel void cs_w145_tex2d_fmax_cas(texture2d<uint, access::read_write> t [[textu
         if (t.atomic_compare_exchange_weak(p, &exp, uint4(as_type<uint>(cand)))) break;
     }
 }
+
+
+// ==================== Wave 146 (P5 #24): Integer MSAA (texture2d_ms<uint/int>), Depth Blit, 1D/1DArray, DepthBias ====================
+fragment uint fs_w146_write_r32u(W128VOut in [[stage_in]]) { return 210u; }
+
+fragment float4 fs_w146_read_ms_u32(W128VOut in [[stage_in]], texture2d_ms<uint> ms [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.col.x * 64.0f), 63u), min(uint(in.col.y * 64.0f), 63u));
+    uint ns = ms.get_num_samples();
+    uint acc = 0u;
+    for (uint i = 0u; i < ns; ++i) acc += ms.read(p, i).x;
+    float v = float(acc) / (float(max(ns, 1u)) * 255.0f);
+    return float4(saturate(v), float(ns) / 8.0f, 0.35f, 1.0f);
+}
+
+fragment int fs_w146_write_r32s(W128VOut in [[stage_in]]) { return 80; }
+
+fragment float4 fs_w146_read_ms_s32(W128VOut in [[stage_in]], texture2d_ms<int> ms [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.col.x * 64.0f), 63u), min(uint(in.col.y * 64.0f), 63u));
+    uint ns = ms.get_num_samples();
+    int acc = 0;
+    for (uint i = 0u; i < ns; ++i) acc += ms.read(p, i).x;
+    float v = (float(acc) / float(max(ns, 1u)) + 64.0f) / 192.0f;
+    return float4(saturate(v), 0.25f, 0.75f - saturate(v) * 0.5f, 1.0f);
+}
+
+fragment uint4 fs_w146_write_rgba8u(W128VOut in [[stage_in]]) { return uint4(220u, 140u, 60u, 255u); }
+
+fragment float4 fs_w146_read_ms_rgba8u(W128VOut in [[stage_in]], texture2d_ms<uint> ms [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.col.x * 64.0f), 63u), min(uint(in.col.y * 64.0f), 63u));
+    uint ns = ms.get_num_samples();
+    float3 acc = float3(0.0f);
+    for (uint i = 0u; i < ns; ++i) acc += float3(ms.read(p, i).rgb);
+    acc /= (float(max(ns, 1u)) * 255.0f);
+    return float4(saturate(acc), 1.0f);
+}
+
+fragment float4 fs_w146_vis_depth(W128VOut in [[stage_in]], depth2d<float> dt [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float d = dt.sample(s, in.col.xy);
+    return float4(d, 1.0f - d, 0.4f, 1.0f);
+}
+
+fragment float4 fs_w146_tex1d(W128VOut in [[stage_in]], texture1d<float> t1 [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    if (in.col.y < 0.5f) {
+        return float4(t1.sample(s, in.col.x).rgb, 1.0f);
+    }
+    uint w = t1.get_width();
+    uint idx = min(uint(in.col.x * float(w)), w - 1u);
+    return float4(t1.read(idx).rgb, 1.0f);
+}
+
+fragment float4 fs_w146_tex1da(W128VOut in [[stage_in]], texture1d_array<float> t1a [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    uint n = t1a.get_array_size();
+    uint slice = min(uint(in.col.y * float(n)), n - 1u);
+    return float4(t1a.sample(s, in.col.x, slice).rgb, 1.0f);
+}
