@@ -173,6 +173,8 @@ resize)
     volume /mnt 16M >/dev/null
     comes_to 16384
     : >"$servers/down"
+    # The guest may be waiting for a piece with nothing to commit: a new file waits for none.
+    "$vmia" exec "$name" /bin/sh -c 'echo more >/mnt/more' || fail "no new file while the servers are away"
     wait_for "$store.err" 'cannot commit, and tries again'
     # Its answer waits for nothing, and what is only here stays.
     volume /mnt 1M | awk 'NR == 2 { exit !($1 == 1048576 && $2 > $1 && $3 > 0) }' || fail "$(volume)"
