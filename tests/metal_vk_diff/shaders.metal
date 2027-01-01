@@ -47870,3 +47870,91 @@ kernel void cs_w147_resolve_ms_arr(texture2d_ms_array<float> src [[texture(0)]],
     acc /= float(max(ns, 1u));
     dst.write(float4(saturate(acc), 1.0f), gid);
 }
+
+// ===== Wave 148: depth2d_array/depthcube/int2d_array gather & gather_compare with ConstOffset =====
+fragment float4 fs_w148_depth2da_gather_off(VOut in [[stage_in]], depth2d_array<float> da [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    uint sl = (in.uv.x < 0.5f) ? 0u : 1u;
+    float2 uv = float2(fract(in.uv.x * 2.0f), in.uv.y);
+    float4 g = da.gather(s, uv, sl, int2(1, -1));
+    float avg = (g.x + g.y + g.z + g.w) * 0.25f;
+    return float4(avg, g.x, g.z, 1.0f);
+}
+
+fragment float4 fs_w148_depth2da_gcmp_off(VOut in [[stage_in]], depth2d_array<float> da [[texture(0)]]) {
+    constexpr sampler sc(address::clamp_to_edge, filter::linear, compare_func::less);
+    uint sl = (in.uv.x < 0.5f) ? 0u : 1u;
+    float2 uv = float2(fract(in.uv.x * 2.0f), in.uv.y);
+    float4 g = da.gather_compare(sc, uv, sl, 0.5f, int2(1, -1));
+    float vis = (g.x + g.y + g.z + g.w) * 0.25f;
+    return float4(vis, g.y, g.w, 1.0f);
+}
+
+fragment float4 fs_w148_depthcube_gather(VOut in [[stage_in]], depthcube<float> dc [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    int face = min(int(in.uv.x * 6.0f), 5);
+    float3 dir;
+    if (face == 0) dir = float3(1.0f, 0.0f, 0.0f);
+    else if (face == 1) dir = float3(-1.0f, 0.0f, 0.0f);
+    else if (face == 2) dir = float3(0.0f, 1.0f, 0.0f);
+    else if (face == 3) dir = float3(0.0f, -1.0f, 0.0f);
+    else if (face == 4) dir = float3(0.0f, 0.0f, 1.0f);
+    else dir = float3(0.0f, 0.0f, -1.0f);
+    float4 g = dc.gather(s, dir);
+    float avg = (g.x + g.y + g.z + g.w) * 0.25f;
+    return float4(avg, 1.0f - avg, 0.35f, 1.0f);
+}
+
+fragment float4 fs_w148_2da_uint_gather(VOut in [[stage_in]], texture2d_array<uint> ta [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    uint sl = (in.uv.x < 0.5f) ? 0u : 1u;
+    float2 uv = float2(fract(in.uv.x * 2.0f), in.uv.y);
+    uint4 gx = ta.gather(s, uv, sl, int2(1, -1), component::x);
+    uint4 gy = ta.gather(s, uv, sl, int2(1, -1), component::y);
+    float rx = float(gx.x + gx.y + gx.z + gx.w) / (4.0f * 255.0f);
+    float ry = float(gy.x + gy.y + gy.z + gy.w) / (4.0f * 255.0f);
+    return float4(saturate(rx), saturate(ry), 0.25f + 0.5f * float(sl), 1.0f);
+}
+
+fragment float4 fs_w148_2da_sint_gather(VOut in [[stage_in]], texture2d_array<int> ta [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    uint sl = (in.uv.x < 0.5f) ? 0u : 1u;
+    float2 uv = float2(fract(in.uv.x * 2.0f), in.uv.y);
+    int4 gx = ta.gather(s, uv, sl, int2(-1, 1), component::x);
+    int4 gy = ta.gather(s, uv, sl, int2(-1, 1), component::y);
+    float rx = (float(gx.x + gx.y + gx.z + gx.w) * 0.25f + 128.0f) / 256.0f;
+    float ry = (float(gy.x + gy.y + gy.z + gy.w) * 0.25f + 128.0f) / 256.0f;
+    return float4(saturate(rx), saturate(ry), 0.4f, 1.0f);
+}
+
+fragment float4 fs_w148_2da_float_gather(VOut in [[stage_in]], texture2d_array<float> ta [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    uint sl = (in.uv.x < 0.5f) ? 0u : 1u;
+    float2 uv = float2(fract(in.uv.x * 2.0f), in.uv.y);
+    float4 gz = ta.gather(s, uv, sl, int2(2, -1), component::z);
+    float4 gx = ta.gather(s, uv, sl, int2(2, -1), component::x);
+    return float4((gx.x + gx.z) * 0.5f, (gz.x + gz.y + gz.z + gz.w) * 0.25f, 0.3f, 1.0f);
+}
+
+fragment float4 fs_w148_depth2da_scmp_off(VOut in [[stage_in]], depth2d_array<float> da [[texture(0)]]) {
+    constexpr sampler sc(address::clamp_to_edge, filter::linear, compare_func::less);
+    uint sl = (in.uv.x < 0.5f) ? 0u : 1u;
+    float2 uv = float2(fract(in.uv.x * 2.0f), in.uv.y);
+    float v = da.sample_compare(sc, uv, sl, 0.5f, int2(1, -1));
+    return float4(v, 1.0f - v, 0.2f + 0.5f * float(sl), 1.0f);
+}
+
+kernel void cs_w148_2da_gather(texture2d_array<uint> ua [[texture(0)]],
+                               depth2d_array<float> da [[texture(1)]],
+                               texture2d<float, access::write> dst [[texture(2)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 64u || gid.y >= 64u) return;
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    uint sl = (gid.x < 32u) ? 0u : 1u;
+    float2 uv = float2((float(gid.x & 31u) + 0.5f) / 32.0f, (float(gid.y) + 0.5f) / 64.0f);
+    uint4 gu = ua.gather(s, uv, sl, int2(1, -1), component::x);
+    float4 gd = da.gather(s, uv, sl, int2(1, -1));
+    float r = float(gu.x + gu.y + gu.z + gu.w) / (4.0f * 255.0f);
+    float g = (gd.x + gd.y + gd.z + gd.w) * 0.25f;
+    dst.write(float4(saturate(r), saturate(g), 0.35f, 1.0f), gid);
+}
