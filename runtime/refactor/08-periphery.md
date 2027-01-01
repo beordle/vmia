@@ -50,7 +50,7 @@ Linux worker 跑一个静态 hello 的测法是 `perf stat -r 200`，在 4 核�
 - **新实例的共享内存是零，零就是空**（`core/instance.h`）。
   - `KernelInstanceShared` 来自新的匿名共享映射（Windows 上是新 section），本来就是零。各表的 `*_format` 只写不为零的头部和计数，不再清整张表，所以只碰到用到的页。
   - 复用内存的路径自己清零：快照恢复（`core/snapshot/snapshot.c`）用 `calloc`，macOS 的 `instance_jobs.c` 也一样。
-  - 进程表记下用过的槽数（`KernelPidTable.used`），查找和遍历只走用过的槽。所以 4096 个槽的表在启动时只碰头一页。
+  - 进程表记下用过的槽数（`KernelPidTable.used`），查找和遍历只走用过的槽。所以 4096 个槽的表在启动时只碰头一页。新记录总放在编号最小的空槽里，碰过的页不归还，所以表占的内存只随同时存在的进程和线程数走，不随累计启动过多少个走。
 - **宿主的 CPU 每个实例只读一次**（`abi/cpu_model.h` 的 `GuestHostCpu`）。
   - 记录的内容是模型、XSAVE 布局、`xstate_aligned` 和不变 TSC。
   - 实例格式化时探测一次，结果放进共享内存。同一实例的每个 worker 经 `guest_host_cpu_adopt` 收养这份记录，不再各自执行 CPUID。

@@ -24,6 +24,8 @@ void kernel_observe_bind(KernelTask *task) {
     kernel_observe_exit(task, KERNEL_EXIT_SIGNAL | KERNEL_EXIT_STATE);
 }
 
+void kernel_observe_unbind(KernelTask *task) { task->work = &task->own_work; }
+
 void kernel_observe_mark(KernelTask *task) {
     if (task->work) atomic_fetch_or_explicit(task->work, KERNEL_WORK_REFRESH, memory_order_release);
 }

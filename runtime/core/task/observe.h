@@ -61,6 +61,9 @@ static inline uint32_t kernel_observe_work(const KernelTask *task) {
 // none (no process table), and has it look again: what a thread does whenever its tid changes or it
 // joins a process (kernel_task_set_tid, kernel_task_link).
 void kernel_observe_bind(KernelTask *task);
+// The thread's record is about to go, and its slot to the next thread of any process: what is left of
+// this one marks its own word.
+void kernel_observe_unbind(KernelTask *task);
 // Something of the thread's own process changed what its calls have to do: it looks again.
 void kernel_observe_mark(KernelTask *task);
 // Each thread of the process looks again (its own threads and those of the vfork children it runs).
