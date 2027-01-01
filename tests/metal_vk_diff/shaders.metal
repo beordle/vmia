@@ -49396,3 +49396,111 @@ fragment float4 fs_w158_vis_gs(VOut in [[stage_in]], const device float2 *ab [[b
     float2 v = ab[y * 8u + x];
     return float4(saturate(v.x), saturate(v.y * 2.0f), saturate(1.0f - v.x), 1.0f);
 }
+
+// =========================================================================
+// Wave 159 (+2,000 tests -> 22,311 total): Matrices/Quat, Packed Structs, SIMD/Quad & GPU Algorithms
+// =========================================================================
+kernel void cs_w159_mat(device uint *out [[buffer(0)]], constant float4 &p [[buffer(1)]], constant uint &mode [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    float a = p.x + float(gid) * 0.05f;
+    float b = p.y + float((gid * 5u) & 15u) * 0.06f;
+    float res = 0.0f;
+    if (mode == 0u) {
+        float2x2 m0 = float2x2(float2(cos(a), sin(a)), float2(-sin(a), cos(a)));
+        float2x2 m1 = float2x2(float2(1.2f, p.z), float2(p.w, 0.8f));
+        float2x2 m2 = transpose(m0 * m1);
+        float2 v = m2 * float2(a, b);
+        res = v.x + v.y + determinant(m2);
+    } else if (mode == 1u) {
+        float3x3 m = float3x3(float3(1.0f, p.z, 0.2f), float3(-0.3f, cos(a), sin(a)), float3(0.1f, -sin(a), cos(a)));
+        float3 v = (transpose(m) * m) * float3(a, b, 0.5f);
+        res = dot(v, float3(0.4f, 0.35f, 0.25f)) + determinant(m);
+    } else if (mode == 2u) {
+        float3x4 m34 = float3x4(float4(1.0f, a, 0.2f, p.z), float4(0.1f, 1.0f, b, p.w), float4(-0.2f, 0.3f, 1.0f, 0.5f));
+        float4x3 m43 = transpose(m34);
+        float3x3 sq = m43 * m34;
+        res = determinant(sq) * 0.25f + sq[0][0] + sq[1][1] + sq[2][2];
+    } else if (mode == 3u) {
+        float4x4 m0 = float4x4(float4(1,0,0,p.z), float4(0,cos(a),sin(a),p.w), float4(0,-sin(a),cos(a),0), float4(0,0,0,1));
+        float4x4 m1 = float4x4(float4(cos(b),0,-sin(b),0.2f), float4(0,1,0,-0.1f), float4(sin(b),0,cos(b),0.3f), float4(0,0,0,1));
+        float4 v = (m0 * m1) * float4(0.5f, -0.3f, 0.7f, 1.0f);
+        res = dot(v, float4(0.5f, 0.3f, 0.2f, 0.1f));
+    } else {
+        // Quaternion rotation & SLERP-like normalized lerp
+        float4 q0 = normalize(float4(sin(a * 0.5f), 0.2f, 0.1f, cos(a * 0.5f)));
+        float4 q1 = normalize(float4(0.1f, sin(b * 0.5f), 0.2f, cos(b * 0.5f)));
+        float4 q = normalize(mix(q0, q1, saturate(p.z * 0.5f + 0.5f)));
+        float3 v = float3(0.6f, -0.4f, 0.5f);
+        float3 t = 2.0f * cross(q.xyz, v);
+        float3 rv = v + q.w * t + cross(q.xyz, t);
+        res = dot(rv, float3(0.5f, 0.6f, 0.7f));
+    }
+    float r0 = saturate(res * 0.1f + 0.5f);
+    float r1 = saturate(res * 0.25f + 0.5f);
+    float r2 = saturate(abs(res) * 0.2f);
+    out[gid] = uint(round(r0 * 255.0f)) | (uint(round(r1 * 255.0f)) << 8) | (uint(round(r2 * 255.0f)) << 16) | 0xFF000000u;
+}
+
+struct W159Packed {
+    packed_float3 pos;
+    packed_uchar4 col;
+    packed_short2 uv;
+    ushort flags;
+};
+kernel void cs_w159_packed(const device W159Packed *in [[buffer(0)]], device uint *out [[buffer(1)]],
+                           constant uint &strideOff [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    W159Packed e = in[(gid + strideOff) & 31u];
+    uint s0 = uint(int(round((e.pos.x + e.pos.y + e.pos.z) * 16.0f)));
+    uint s1 = uint(e.col.x) + uint(e.col.y) * 3u + uint(e.col.z) * 5u + uint(e.col.w) * 7u;
+    uint s2 = uint(int(e.uv.x) * 11 + int(e.uv.y) * 13) ^ uint(e.flags);
+    out[gid] = (s0 * 31u) ^ (s1 * 17u) ^ s2;
+}
+
+kernel void cs_w159_simd(device uint *out [[buffer(0)]], constant uint4 &cfg [[buffer(1)]],
+                         uint gid [[thread_position_in_grid]], uint lid [[thread_index_in_simdgroup]], uint sgSz [[threads_per_simdgroup]]) {
+    uint mode = cfg.x;
+    uint qLane = lid & 3u;
+    uint base = (qLane + 1u) * cfg.y + cfg.z;
+    uint r = 0u;
+    if (mode == 0u)      r = quad_sum(base);
+    else if (mode == 1u) r = quad_shuffle_xor(base, cfg.w & 3u);
+    else if (mode == 2u) r = quad_broadcast(base, cfg.w & 3u);
+    else if (mode == 3u) r = simd_shuffle_xor(base, cfg.w & 3u);
+    else if (mode == 4u) r = simd_shuffle(base, (lid & ~3u) | ((qLane + cfg.w) & 3u));
+    else if (mode == 5u) r = simd_all((base & 1u) == (cfg.w & 1u)) ? 100u : 200u;
+    else if (mode == 6u) r = simd_any(qLane == (cfg.w & 3u)) ? 300u : 400u;
+    else                 r = simd_sum(cfg.y + 1u) / sgSz;
+    out[gid] = r;
+}
+
+kernel void cs_w159_hist(const device uint *in [[buffer(0)]], device atomic_uint *bins [[buffer(1)]],
+                         constant uint &shift [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    uint b = (in[gid] >> shift) & 15u;
+    atomic_fetch_add_explicit(&bins[b], 1u, memory_order_relaxed);
+}
+
+kernel void cs_w159_compact(const device uint *in [[buffer(0)]], device uint *out [[buffer(1)]],
+                            constant uint &thresh [[buffer(2)]], uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup uint pred[32];
+    threadgroup uint scan[32];
+    uint v = in[tid];
+    uint keep = (v >= thresh) ? 1u : 0u;
+    pred[tid] = keep;
+    scan[tid] = keep;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 1u; s < 32u; s <<= 1u) {
+        uint add = (tid >= s) ? scan[tid - s] : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        scan[tid] += add;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[tid] = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (pred[tid] != 0u) out[scan[tid] - 1u] = v;
+}
+
+kernel void cs_w159_gemm4(const device float *A [[buffer(0)]], const device float *B [[buffer(1)]],
+                          device uint *C [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    float sum = 0.0f;
+    for (uint k = 0u; k < 4u; ++k) sum += A[gid.y * 4u + k] * B[k * 4u + gid.x];
+    C[gid.y * 4u + gid.x] = uint(int(round(sum * 64.0f)));
+}
