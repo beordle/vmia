@@ -49566,3 +49566,56 @@ kernel void cs_w160_itex_s(texture2d<int> t2 [[texture(0)]], texture2d_array<int
         out[gid] = uint(v.x * 7 - v.y * 9 + v.z * 13);
     }
 }
+
+// =========================================================================
+// Wave 161 (+2,000 tests -> 26,311 total): 3-Cascade CSM, Weighted OIT, RevZ/Clamp/Wireframe, Multi-VP & Shadow Volumes
+// =========================================================================
+vertex float4 vs_w161_csm_depth(const device float4 *verts [[buffer(0)]], constant float4 &off [[buffer(1)]], uint vid [[vertex_id]]) {
+    float4 p = verts[vid];
+    return float4(p.xy * off.x + off.yz, p.z + off.w, 1.0f);
+}
+
+fragment float4 fs_w161_csm_lit(VOut in [[stage_in]], depth2d_array<float> csm [[texture(0)]], constant float4 &u [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest, compare_func::less_equal);
+    uint casc = (in.uv.x < 0.34f) ? 0u : ((in.uv.x < 0.67f) ? 1u : 2u);
+    float recvZ = u.x + in.uv.y * u.y;
+    float sh = 0.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            sh += csm.sample_compare(s, in.uv + float2(float(dx), float(dy)) * 0.0625f, casc, recvZ);
+        }
+    }
+    sh /= 9.0f;
+    float3 tint = (casc == 0u) ? float3(0.9f, 0.5f, 0.4f) : ((casc == 1u) ? float3(0.4f, 0.85f, 0.5f) : float3(0.45f, 0.6f, 0.95f));
+    return float4(saturate(tint * (0.25f + 0.75f * sh)), 1.0f);
+}
+
+struct W161OitOut { float4 accum [[color(0)]]; float reveal [[color(1)]]; };
+fragment W161OitOut fs_w161_oit_layer(VOut in [[stage_in]], constant float4 &col [[buffer(0)]], constant float &z [[buffer(1)]]) {
+    float a = col.a;
+    float w = a * max(0.01f, 1.0f - z * 0.7f);
+    W161OitOut o;
+    o.accum = float4(col.rgb * a, a) * w;
+    o.reveal = a;
+    return o;
+}
+fragment float4 fs_w161_oit_resolve(VOut in [[stage_in]], texture2d<float> accumT [[texture(0)]], texture2d<float> revT [[texture(1)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float4 acc = accumT.sample(s, in.uv);
+    float rev = revT.sample(s, in.uv).r;
+    float3 avg = acc.rgb / max(acc.a, 1e-4f);
+    float3 bg = float3(0.1f, 0.15f, 0.25f);
+    return float4(saturate(mix(avg, bg, saturate(rev))), 1.0f);
+}
+
+struct W161VpOut { float4 pos [[position]]; float2 uv; float4 col; uint vp [[viewport_array_index]]; };
+vertex W161VpOut vs_w161_multivp(constant float4 &seed [[buffer(0)]], uint vid [[vertex_id]], uint iid [[instance_id]]) {
+    constexpr float2 q[6] = {float2(-1,-1), float2(1,-1), float2(1,1), float2(-1,-1), float2(1,1), float2(-1,1)};
+    W161VpOut o;
+    o.pos = float4(q[vid % 6u], 0.5f, 1.0f);
+    o.uv = q[vid % 6u] * 0.5f + 0.5f;
+    float f = float(iid & 3u) * 0.25f;
+    o.col = float4(saturate(seed.x + f), saturate(seed.y + 0.75f - f), saturate(seed.z + f * 0.5f), 1.0f);
+    o.vp = iid & 3u;
+    return o;
+}
