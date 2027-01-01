@@ -15,6 +15,10 @@
 //                                            DIR/program.txt. A file whose text would not change
 //                                            is left as it is, so that only what changed compiles
 //                                            again (a library a function: DIR/f_ENTRY.so)
+//                                            With a reading form, also the guest's data and the
+//                                            linker's options for it, DIR/alone_data.c and
+//                                            DIR/alone.flags: what rc_alone.c needs to make
+//                                            the text a program of its own
 //   rc_guest run DIR COMPARE ELF [ARG...]    run with the compiled functions DIR/functions.txt
 //                                            names; compare the first COMPARE runs that start at
 //                                            each block
@@ -151,8 +155,7 @@ static const RcReadingRun *reading; // DIR/reading.so's table
 // holds other bytes than in reading.so. Where the two then do different things, what the text
 // does there depends on what it never set (in the guest: on what the stack happened to hold).
 static const RcReadingRun *reading_unset;
-static const uint32_t *reading_passing, *reading_unwritten;
-static size_t reading_npassing, reading_nunwritten;
+static const RcReadingProgram *reading_program, *reading_unset_program;
 static size_t reading_count;
 static uint32_t *reading_of;        // by address: 1 + the function of the table entered there
 static uint32_t *read_times;        // by function: calls compared
@@ -214,7 +217,8 @@ static Seen calls; // of its indirect call
 static Seen syscalls; // of a block that ends in a system call: the numbers it asked for
 static uint64_t image0, image1; // the file's addresses
 // The program as loaded, before it ran: its segments' bytes, and where its unwind tables' header is.
-static struct { uint64_t at, size; unsigned char *bytes; } loaded[32];
+static struct { uint64_t at, size, reserved; int writable; unsigned char *bytes; } loaded[32];
+static uint64_t entry, headers, nheaders; // of the guest's file
 static size_t nloaded;
 static uint64_t unwind_header;
 static uint32_t *times;         // by address: calls that entered there
@@ -793,6 +797,12 @@ static int syscall_arity(uint64_t number) {
         {SYS_clock_gettime, 2}, {SYS_exit_group, 1}, {SYS_tkill, 2}, {SYS_openat, 4}, {SYS_newfstatat, 4}, {SYS_getrandom, 3},
         {SYS_pread64, 4}, {SYS_pwrite64, 4}, {SYS_fsync, 1}, {SYS_fdatasync, 1}, {SYS_ftruncate, 2}, {SYS_geteuid, 0}, {SYS_fchown, 3},
         {SYS_mkdir, 2}, {SYS_rmdir, 1}, {SYS_fchmod, 2}, {SYS_utimes, 2},
+        {SYS_chdir, 1}, {SYS_chmod, 2}, {SYS_chown, 3}, {SYS_link, 2}, {SYS_symlink, 2}, {SYS_truncate, 2}, {SYS_umask, 1}, {SYS_utimensat, 4},
+        {SYS_getdents64, 3}, {SYS_pipe, 1}, {SYS_pipe2, 2}, {SYS_dup3, 3}, {SYS_poll, 3}, {SYS_select, 5}, {SYS_getuid, 0}, {SYS_getgid, 0},
+        {SYS_getegid, 0}, {SYS_getppid, 0}, {SYS_setuid, 1}, {SYS_setgid, 1}, {SYS_wait4, 4}, {SYS_execve, 3}, {SYS_vfork, 0}, {SYS_fork, 0},
+        {SYS_times, 1}, {SYS_getrusage, 2}, {SYS_sched_yield, 0}, {SYS_clock_nanosleep, 4}, {SYS_clock_getres, 2}, {SYS_setitimer, 3},
+        {SYS_sigaltstack, 2}, {SYS_rt_sigsuspend, 2}, {SYS_rt_sigreturn, 0}, {SYS_tgkill, 3}, {SYS_unlinkat, 3}, {SYS_renameat, 4}, {SYS_mkdirat, 3},
+        {SYS_readlinkat, 4}, {SYS_faccessat, 3}, {SYS_prlimit64, 4}, {SYS_statx, 5}, {SYS_socket, 3}, {SYS_connect, 3}, {SYS_statfs, 2}, {SYS_fstatfs, 2},
     };
     for (size_t i = 0; i < sizeof of / sizeof *of; ++i)
         if (of[i].number == number) return of[i].arguments;
@@ -1086,16 +1096,18 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
     rc_reading_stacks(&kept0, &kept1);
     read_host0 = host0, read_host1 = host1, read_kept0 = kept0, read_kept1 = kept1, read_dead = dead;
     int broke = read_run(r, &cpu0, RC_POISON, 0, result);
-    if (broke != 2 && rc_reading_poisoned()) {
+    const uint64_t others[] = {~RC_POISON, 0};
+    for (size_t again = 0; again < 2 && broke != 2 && rc_reading_poisoned(); ++again) {
         // A function it called read a register as it was entered with it: again with another
-        // value there, and what then differs, or fails, depends on what is not there.
+        // value there, and what then differs, or fails, depends on what is not there. And again
+        // with none: what only asks whether there is something sees no difference between the two.
         PagesImage mine;
         unsigned char result2[16] = {0};
         char wrong1[sizeof sys_wrong];
         snprintf(wrong1, sizeof wrong1, "%s", broke == 3 ? sys_wrong : "");
         keep(&mine);
         pages_restore();
-        int broke2 = read_run(r, &cpu0, ~RC_POISON, 0, result2), depends = broke || broke2 || memcmp(result, result2, r->bytes) != 0;
+        int broke2 = read_run(r, &cpu0, others[again], 0, result2), depends = broke || broke2 || memcmp(result, result2, r->bytes) != 0;
         // Asking for the same wrong system call with either value is no dependence on the value:
         // it is what the reading form does, and is held against it below.
         int same_failure = broke == 3 && broke2 == 3 && !strcmp(wrong1, sys_wrong);
@@ -1190,9 +1202,9 @@ static void read_trial(const RcReadingRun *r, IrExit *exit) {
         if (!moved && reading_unset) {
             unsigned char result3[16] = {0};
             pages_restore();
-            rc_reading_functions(reading_unset, reading_count, reading_passing, reading_npassing, reading_unwritten, reading_nunwritten);
+            rc_reading_functions(reading_unset_program);
             unset = read_run(&reading_unset[ri], &cpu0, RC_POISON, 0, result3) != broke;
-            rc_reading_functions(reading, reading_count, reading_passing, reading_npassing, reading_unwritten, reading_nunwritten);
+            rc_reading_functions(reading_program);
             memcpy(&a, result, r->bytes < 8 ? r->bytes : 8), memcpy(&b, result3, r->bytes < 8 ? r->bytes : 8);
             unset |= a != b && !(read_frame_ours(a) && read_frame_ours(b));
             complete(&mine);
@@ -1318,6 +1330,29 @@ static void run(uint32_t compare_runs) {
     }
 }
 
+// The guest's data as C (DIR/alone_data.c), each segment in a section of its own, and the linker's
+// options that put them at the guest's addresses (DIR/alone.flags): what the reading form as a
+// program of its own needs besides its text (rc_alone.c). A segment of code is not among them.
+static void alone_data(const char *dir) {
+    char name[4096];
+    snprintf(name, sizeof name, "%s/alone_data.c", dir);
+    FILE *out = fopen(name, "w");
+    snprintf(name, sizeof name, "%s/alone.flags", dir);
+    FILE *flags = fopen(name, "w");
+    if (!out || !flags) die("cannot write the guest's data", 0);
+    fputs("// The program's data where its file puts it; none of its code.\n#include <stdint.h>\n", out);
+    for (size_t i = 0; i < nloaded; ++i) {
+        fprintf(out, "__attribute__((section(\"guest_%" PRIx64 "\"), used, aligned(16))) %sunsigned char data_%" PRIx64 "[%" PRIu64 "] = {", loaded[i].at,
+                loaded[i].writable ? "" : "const ", loaded[i].at, loaded[i].reserved);
+        for (uint64_t k = 0; k < loaded[i].size; ++k) fprintf(out, "%s%u,", k % 32 ? "" : "\n    ", loaded[i].bytes[k]);
+        fputs("\n};\n", out);
+        fprintf(flags, "-Wl,--section-start=guest_%" PRIx64 "=0x%" PRIx64 "\n", loaded[i].at, loaded[i].at);
+    }
+    fprintf(out, "const uint64_t rc_alone_entry = UINT64_C(0x%" PRIx64 "), rc_alone_headers = UINT64_C(0x%" PRIx64 "), rc_alone_nheaders = %" PRIu64 ";\n", entry,
+            headers, nheaders);
+    if (ferror(out) | ferror(flags) | fclose(out) | fclose(flags)) die("writing the guest's data failed", 0);
+}
+
 static void load(const char *path, int argc, char **argv) {
     FILE *elf = fopen(path, "rb");
     Elf64_Ehdr h;
@@ -1332,6 +1367,7 @@ static void load(const char *path, int argc, char **argv) {
         if (ph[i].p_vaddr + ph[i].p_memsz > hi) hi = ph[i].p_vaddr + ph[i].p_memsz;
     }
     lo &= ~UINT64_C(4095);
+    entry = h.e_entry, headers = lo + h.e_phoff, nheaders = h.e_phnum;
     hi = (hi + 4095) & ~UINT64_C(4095);
     image0 = lo, image1 = hi;
     int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, rw = PROT_READ | PROT_WRITE;
@@ -1347,11 +1383,12 @@ static void load(const char *path, int argc, char **argv) {
         if (fseek(elf, (long)p->p_offset, SEEK_SET) ||
             fread((void *)(uintptr_t)p->p_vaddr, 1, p->p_filesz, elf) != p->p_filesz)
             die("the file is short", p->p_offset);
-        if (!(p->p_flags & PF_X) && p->p_filesz) {
-            unsigned char *bytes = malloc(p->p_filesz);
+        if (!(p->p_flags & PF_X) && p->p_memsz) { // one of zeros alone has no bytes in the file
+            unsigned char *bytes = malloc(p->p_filesz + 1);
             if (!bytes) die("out of memory", p->p_filesz);
             memcpy(bytes, (const void *)(uintptr_t)p->p_vaddr, p->p_filesz);
-            loaded[nloaded].at = p->p_vaddr, loaded[nloaded].size = p->p_filesz, loaded[nloaded++].bytes = bytes;
+            loaded[nloaded].at = p->p_vaddr, loaded[nloaded].size = p->p_filesz,
+            loaded[nloaded].reserved = p->p_memsz, loaded[nloaded].writable = (p->p_flags & PF_W) != 0, loaded[nloaded++].bytes = bytes;
         }
         if (p->p_flags & PF_X) text0 = p->p_vaddr, text1 = p->p_vaddr + p->p_memsz;
         if (p->p_flags & PF_W) data0 = p->p_vaddr, data1 = p->p_vaddr + p->p_memsz;
@@ -1422,6 +1459,9 @@ static int in_model(const RcProgram *p, uint64_t from, uint64_t to, unsigned hin
             for (uint32_t e = p->calls_of[i]; e < p->calls_of[i + 1] && !found; ++e)
                 found = f->calls[p->calls[e].site].block == b && p->funcs[p->calls[e].callee]->entry == to;
         } else {
+            const RcJump *jump = rc_func_jump(f, from);
+            for (size_t k = 0; jump && jump->back && k < p->nfuncs && !found; ++k) // where a call returns to
+                for (size_t c = 0; c < p->funcs[k]->ncalls && !found; ++c) found = p->funcs[k]->calls[c].ret == to;
             for (uint32_t e = f->out[b]; e < f->out[b + 1] && !found; ++e) found = f->blocks[f->edges[e].to]->pc == to;
             for (uint32_t e = p->jumps_of[i]; e < p->jumps_of[i + 1] && !found; ++e) // into another function
                 found = p->jumps[e].block == b && p->funcs[p->jumps[e].callee]->entry == to;
@@ -1457,6 +1497,12 @@ static uint64_t fact_times(void *ctx, uint64_t entry) {
 
 static size_t fact_syscalls(void *ctx, uint64_t pc, const uint64_t **numbers);
 // RcSource.syscall_arguments: the most arguments any system call the run made at the block reads.
+static int syscall_reads(void *ctx, uint64_t number, const uint64_t *second) {
+    (void)ctx;
+    if (number != SYS_futex) return syscall_arity(number);
+    int op = second ? (int)(*second & 127) : -1; // FUTEX_WAIT 0, FUTEX_WAKE 1: no address and number after them
+    return op == 0 ? 4 : op == 1 ? 3 : op < 0 ? -1 : 6;
+}
 static int syscall_arguments(void *ctx, uint64_t pc) {
     const uint64_t *numbers;
     size_t n = fact_syscalls(ctx, pc, &numbers);
@@ -1509,13 +1555,14 @@ static Entered *entered_find(uint64_t target, int add) {
 // ---- what a function depends on (RcSource.depends) ----------------------------------------------
 //
 // A call the interpreter is about to make is first made aside: from the same registers and memory
-// until it returns, and once more for each register with that register alone another value. What
+// until it returns, and once more for each register with that register alone another value, and as 0. What
 // then differs (a register as it returns, memory that is not the returned function's dead stack,
 // how it left) the function computed from that register: it read it and used it. Memory is
 // reached through callbacks that keep every access inside the guest's own memory and log every
 // store, so a call aside leaves nothing behind, whatever address the other value made.
 
-#define ASK_CALLS 4       // calls of one function that are asked
+#define ASK_CALLS 12      // calls of one function that are asked
+#define ASK_FIRST 4       // of them, the first ones in a row
 #define ASK_BLOCKS 4096   // blocks a call asked may run
 #define ASK_LOG (1 << 16) // bytes it may store
 
@@ -1610,8 +1657,9 @@ static int ask_run(AskLog *log, uint64_t ret, uint64_t sp_called, uint64_t budge
 
 // The state is at the entry of function `e`, called from a block that goes on at `ret`.
 static void ask(Entered *e, uint64_t ret) {
-    static const uint64_t other[ASK_CALLS] = {1, UINT64_C(0xa5a5a5a5a5a5a5a5), 0x100, ~UINT64_C(0)};
-    if (asking || e->asked + e->declined >= ASK_CALLS) return;
+    static const uint64_t other[] = {1, UINT64_C(0xa5a5a5a5a5a5a5a5), 0x100, ~UINT64_C(0)};
+    // The first ones, and then one in twice as many each time: what comes late in a run is another case.
+    if (asking || e->asked + e->declined >= ASK_CALLS || (e->n > ASK_FIRST && (e->n & (e->n - 1)))) return;
     if (!ask_base && (!(ask_base = malloc(sizeof *ask_base)) || !(ask_other = malloc(sizeof *ask_other)))) die("out of memory", 0);
     const X86CpuState cpu0 = cpu;
     const IrMemory memory0 = memory;
@@ -1622,10 +1670,13 @@ static void ask(Entered *e, uint64_t ret) {
         e->declined++, n_ask_declined++;
     } else {
         const X86CpuState base = cpu;
-        uint64_t which = other[e->asked++];
+        uint64_t other_bits = other[e->asked++ % (sizeof other / sizeof *other)];
         n_asked++;
-        for (int r = 0; r < 16; ++r) {
-            if (r == X86_RSP) continue;
+        for (int k = 0; k < 2 * 16; ++k) {
+            // Once as another value, and once as 0, which is all a check of whether there is one sees.
+            const int r = k / 2;
+            const uint64_t which = k % 2 ? cpu0.gpr[r] : other_bits;
+            if (r == X86_RSP || !which) continue;
             cpu = cpu0;
             cpu.gpr[r] ^= which;
             if (!ask_run(ask_other, ret, sp_called, 4 * ASK_BLOCKS)) {
@@ -1874,7 +1925,7 @@ static void emit_functions(const char *dir) {
     FILE *list = fopen(name, "w");
     if (!list) die("cannot write the list of functions", 0);
     RcStack stack;
-    if (rc_stack_build(&stack, &values, &(RcSource){.depends = depends, .syscall_arguments = syscall_arguments})) die("out of memory", 0);
+    if (rc_stack_build(&stack, &values, &(RcSource){.depends = depends, .syscall_arguments = syscall_arguments, .syscall_reads = syscall_reads})) die("out of memory", 0);
     {   // What the run says of the signatures (stack.h): the calls asked, and what they saw used.
         size_t asked = 0, takes = 0, confirmed = 0, by_run = 0, maybe = 0;
         for (size_t i = 0; i < p.nfuncs; ++i) {
@@ -1955,6 +2006,7 @@ static void emit_functions(const char *dir) {
         if (!(out = fopen(name, "w"))) die("cannot write the reading form's addresses", 0);
         rc_globals_place(&globals, out);
         if (ferror(out) | fclose(out)) die("writing the reading form's addresses failed", 0);
+        alone_data(dir);
         free(written);
     }
     if (fclose(list)) die("cannot write the list of functions", 0);
@@ -2322,25 +2374,18 @@ int main(int argc, char **argv) {
         read_dir = argv[2];
         snprintf(path, sizeof path, "%s/reading.so", argv[2]);
         void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        const size_t *count = lib ? dlsym(lib, "rc_reading_run_count") : NULL;
-        reading = lib ? dlsym(lib, "rc_reading_run") : NULL;
-        if (!reading || !count) {
+        reading_program = lib ? dlsym(lib, "rc_reading_program") : NULL;
+        if (!reading_program) {
             fprintf(stderr, "rc_guest: %s does not load or has no table: %s\n", path, lib ? "no table" : dlerror());
             _exit(125);
         }
-        reading_count = *count;
-        const uint32_t *passing = dlsym(lib, "rc_reading_passing");
-        const size_t *npassing = dlsym(lib, "rc_reading_passing_count");
-        const uint32_t *unwritten = dlsym(lib, "rc_reading_unwritten");
-        const size_t *nunwritten = dlsym(lib, "rc_reading_unwritten_count");
-        if (!passing || !npassing || !unwritten || !nunwritten) die("the reading form's library does not say where arguments are passed", 0);
-        reading_passing = passing, reading_npassing = *npassing, reading_unwritten = unwritten, reading_nunwritten = *nunwritten;
-        rc_reading_functions(reading, reading_count, passing, *npassing, unwritten, *nunwritten);
+        reading = reading_program->run, reading_count = reading_program->nrun;
+        rc_reading_functions(reading_program);
         rc_reading_helpers(x86_ir_guest.helpers, x86_ir_guest.helper_count);
         snprintf(path, sizeof path, "%s/reading_unset.so", argv[2]);
         void *other = access(path, F_OK) ? NULL : dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        const size_t *other_count = other ? dlsym(other, "rc_reading_run_count") : NULL;
-        reading_unset = other_count && *other_count == reading_count ? dlsym(other, "rc_reading_run") : NULL;
+        reading_unset_program = other ? dlsym(other, "rc_reading_program") : NULL;
+        reading_unset = reading_unset_program && reading_unset_program->nrun == reading_count ? reading_unset_program->run : NULL;
         if (!access(path, F_OK) && !reading_unset) die("the reading form's second library does not load or is of another text", 0);
         rc_reading_syscalls(read_syscall);
         reading_of = calloc((size_t)(text1 - text0), sizeof *reading_of);

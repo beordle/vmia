@@ -18,21 +18,18 @@ static int poisoned;
 static char first[160]; // the first thing read that nobody keeps
 static char vectors[64]; // a vector register read as a called function was entered with it: where, in words
 static void (*needed)(const char *what);
-static const RcReadingRun *functions;
-static size_t nfunctions, npassing, nunwritten;
+static const RcReadingProgram *program;
 static uint32_t result_at; // where the program's functions give their result: the first register any of them does
-static const uint32_t *passing_at, *unwritten_at;
-void rc_reading_functions(const RcReadingRun *table, size_t n, const uint32_t *passing, size_t count, const uint32_t *unwritten, size_t nu) {
-    functions = table, nfunctions = n, passing_at = passing, npassing = count, unwritten_at = unwritten, nunwritten = nu;
-    result_at = UINT32_MAX;
-    for (size_t i = 0; i < n; ++i)
-        if (table[i].result < result_at) result_at = table[i].result;
+void rc_reading_functions(const RcReadingProgram *of) {
+    program = of, result_at = UINT32_MAX;
+    for (size_t i = 0; i < of->nrun; ++i)
+        if (of->run[i].result < result_at) result_at = of->run[i].result;
 }
 // A register no function of the program writes is, in a function called by another, what it was
 // when the first one was entered.
 static int unwritten(uint32_t offset) {
-    for (size_t i = 0; i < nunwritten; ++i)
-        if (unwritten_at[i] == offset) return 1;
+    for (size_t i = 0; i < program->nunwritten; ++i)
+        if (program->unwritten[i] == offset) return 1;
     return 0;
 }
 // How many functions of the reading form are running: 1 in the one that was called from the state.
@@ -64,6 +61,8 @@ void __cyg_profile_func_enter(void *fn, void *site) {
 }
 void __cyg_profile_func_exit(void *fn, void *site) { (void)fn, (void)site, depth--; }
 
+// Where the function called from the state returns to is the guest's own; a mark is its caller's here.
+static uint64_t back_at;
 unsigned char *const st = entered;
 RcEnv *const env = &no_env;
 
@@ -72,6 +71,7 @@ void rc_reading_enter(const unsigned char *state, size_t size, uint32_t sp_offse
     memset(&no_env, 0, sizeof no_env);
     sp_at = sp_offset;
     sp_entered = rc_run_u64(state, sp_offset);
+    back_at = mem64(sp_entered);
     poison = other, poisoned = 0, first[0] = 0, vectors[0] = 0;
     depth = 0;
     needed = needs;
@@ -170,12 +170,19 @@ IrV128 rc_given_v128(const char *name) {
 // arguments in the registers arguments are passed in. What the function takes besides (a register
 // past the arguments given, one arguments are not passed in, the stack) is kept nowhere, like a
 // register a called function reads as entered: it is the chosen value, and the call is run twice.
+// Its arguments in vector registers, said just before it.
+static IrV128 handed[8];
+static unsigned nhanded;
+void rc_hand_vectors(unsigned n, const IrV128 *vectors) {
+    nhanded = n < 8 ? n : 8;
+    memcpy(handed, vectors, nhanded * sizeof *handed);
+}
 uint64_t rc_call_n(uint64_t pc, unsigned n, ...) {
     static size_t last;
-    size_t i = last < nfunctions && functions[last].entry == pc ? last : 0;
-    while (i < nfunctions && functions[i].entry != pc) i++;
-    if (i == nfunctions) needed("a call by address of what is no function of the program");
-    const RcReadingRun *f = &functions[last = i];
+    size_t i = last < program->nrun && program->run[last].entry == pc ? last : 0;
+    while (i < program->nrun && program->run[i].entry != pc) i++;
+    if (i == program->nrun) needed("a call by address of what is no function of the program");
+    const RcReadingRun *f = &program->run[last = i];
     _Alignas(16) unsigned char state[sizeof entered];
     for (size_t o = 0; o + 8 <= sizeof state; o += 8) memcpy(state + o, &poison, 8);
     // Its arguments on the stack are words of that value, where its stack pointer says.
@@ -187,21 +194,40 @@ uint64_t rc_call_n(uint64_t pc, unsigned n, ...) {
     va_start(args, n);
     for (unsigned k = 0; k < n; ++k) {
         uint64_t x = va_arg(args, uint64_t);
-        if (k < npassing) memcpy(state + passing_at[k], &x, 8);
+        if (k < program->npassing) memcpy(state + program->passing[k], &x, 8);
     }
     va_end(args);
+    const unsigned nvectors = nhanded;
+    for (unsigned k = 0; k < nhanded && k < program->nvectors; ++k) memcpy(state + program->vectors[k], &handed[k], sizeof handed[k]);
+    nhanded = 0;
     uint64_t given = n >= 32 ? ~UINT64_C(0) : (UINT64_C(1) << n) - 1;
-    if (f->others || (f->passing & ~given)) nobodys("an argument not given to the function called by address", NULL, pc);
+    if (f->others || (f->passing & ~given) || f->vectors >> nvectors) nobodys("an argument not given to the function called by address", NULL, pc);
     unsigned char result[16];
     memcpy(result, &poison, 8), memcpy(result + 8, &poison, 8);
-    if (!f->bytes || f->result != result_at) nobodys("the result of a function called by address that gives none,", NULL, pc);
+    size_t vector = 0; // the vector register its result is in, if it is
+    while (vector < program->nvectors && program->vectors[vector] != f->result) ++vector;
+    if (vector == program->nvectors && (!f->bytes || f->result != result_at)) nobodys("the result of a function called by address that gives none,", NULL, pc);
     f->run(state, result);
+    if (vector < program->nvectors) { // said as rc_given_vector() asks for it
+        IrV128 x;
+        memcpy(&x, result, sizeof x);
+        rc_give_v128(program->vector_names[vector], x);
+    }
     uint64_t r = poison;
     if (f->result != result_at) return r;
     memcpy(&r, result, 8);
     return r;
 }
 uint64_t rc_stack(unsigned n) { return (void)n, needed("the stack at a call"), 0; }
+void rc_back_is(uint64_t back) { back_at = back, ((rc_mark *)(uintptr_t)back)->depth = (uint64_t)depth; }
+uint64_t rc_back(void) { return back_at; }
+_Noreturn void rc_go_back(uint64_t back, uint64_t value) {
+    uint64_t here = (uint64_t)(uintptr_t)__builtin_frame_address(0);
+    if (back < here || back - here > (UINT64_C(1) << 26)) needed("a going back to a call that is not this one's");
+    ((rc_mark *)(uintptr_t)back)->value = value;
+    depth = (int)((rc_mark *)(uintptr_t)back)->depth;
+    longjmp(((rc_mark *)(uintptr_t)back)->there, 1);
+}
 uint64_t rc_jump(uint64_t pc) { return (void)pc, needed("a jump by address"), 0; }
 IrV128 rc_jump_vector(uint64_t pc) { return (void)pc, needed("a jump by address"), (IrV128){0, 0}; }
 _Noreturn void rc_never(void) {

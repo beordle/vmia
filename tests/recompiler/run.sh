@@ -39,10 +39,12 @@ if ! command -v "$zig" >/dev/null 2>&1; then
 fi
 
 . "$runtime/tools/sources.sh"
-# shellcheck disable=SC2046 # one flag or path per word; paths contain no spaces
-"$cc" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -UNDEBUG -rdynamic -I "$runtime" \
-    $(runtime_target_cflags "$runtime" recompiler-tests) "$here/rc_guest.c" "$here/rc_pages.c" "$here/rc_reading.c" \
-    $(runtime_target_sources "$runtime" recompiler-tests) -lm -ldl -o "$out/rc_guest"
+flags="-std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -UNDEBUG -I $runtime $(runtime_target_cflags "$runtime" recompiler-tests)"
+mkdir -p "$out/runtime"
+# shellcheck disable=SC2046,SC2086 # one flag or path per word; paths contain no spaces
+(cd "$out/runtime" && "$cc" $flags -c $(runtime_target_sources "$runtime" recompiler-tests))
+# shellcheck disable=SC2086
+"$cc" $flags -rdynamic "$here/rc_guest.c" "$here/rc_pages.c" "$here/rc_reading.c" "$out"/runtime/*.o -lm -ldl -o "$out/rc_guest"
 
 # What a run writes, by pages (rc_pages.h): what every comparison goes back from and looks at.
 "$out/rc_guest" pages || { echo "recompiler: the page tracker failed" >&2; exit 1; }
@@ -174,7 +176,7 @@ for level in "$@"; do
             # an array is counted from the array (section 0.78).
             tells=$(nm "$out/guest" | sed -n 's/^0*\([0-9a-f]*\) . tells_on$/\1/p')
             grep -q "^uint32_t f_$tells(uint32_t p_rdi, uint64_t stack_args, \.\.\.) {\$" "$dir/reading.c" &&
-                grep -q '(p_rdi, r_rax_2, stack_args, p_rsi, p_rdx, p_rcx, p_r8, p_r9);$' "$dir/reading.c" ||
+                grep -q '(p_rdi, r_rax_2, stack_args, 0, p_rsi, p_rdx, p_rcx, p_r8, p_r9);$' "$dir/reading.c" ||
                 { echo "recompiler: a jump to a function of a variable number of arguments does not hand them on" >&2; exit 1; }
             grep -q 'mem8((addr(frame_40) + r_rax_2 - 1ull)) = 0x2dull;$' "$dir/reading.c" ||
                 { echo "recompiler: an index counted from before its array is not written against the array" >&2; exit 1; }
@@ -215,11 +217,11 @@ for level in "$@"; do
             # is called with as many as each call wrote (one, three, and the five of six that are
             # in registers), with where its caller put those on the stack, and is compared.
             several=$(nm "$out/guest" | sed -n 's/^0*\([0-9a-f]*\) . several$/\1/p')
-            grep -q "^uint32_t f_$several(uint32_t a_rdi, uint8_t a_rax, uint64_t stack_args, \.\.\.) {\$" "$dir/reading.c" &&
+            grep -q "^uint32_t f_$several(uint32_t a_rdi, uint8_t a_rax, uint64_t stack_args, int vectors, \.\.\.) {\$" "$dir/reading.c" &&
                 [ "$(sed -n "/ f_$several(.*{\$/,/^}/p" "$dir/reading.c" | grep -c ' = va_arg(rest, uint64_t);$')" = 5 ] &&
-                [ "$(grep -c " = f_$several([a-z0-9_]*, [a-z0-9_]*, r_rsp[0-9_]* + 8ull, [a-z0-9_]*);\$" "$dir/reading.c")" = 1 ] &&
-                [ "$(grep -c " = f_$several([a-z0-9_]*, [a-z0-9_]*, r_rsp[0-9_]* + 8ull, [a-z0-9_]*, [a-z0-9_]*, [a-z0-9_]*);\$" "$dir/reading.c")" = 1 ] &&
-                [ "$(grep -c " = f_$several([a-z0-9_]*, [a-z0-9_]*, r_rsp[0-9_]* + 8ull, [a-z0-9_]*, [a-z0-9_]*, [a-z0-9_]*, [a-z0-9_]*, [a-z0-9_]*);\$" "$dir/reading.c")" = 1 ] &&
+                [ "$(grep -c " = f_$several([a-z0-9_]*, [a-z0-9_]*, r_rsp[0-9_]* + 8ull, 0, [a-z0-9_]*);\$" "$dir/reading.c")" = 1 ] &&
+                [ "$(grep -c " = f_$several([a-z0-9_]*, [a-z0-9_]*, r_rsp[0-9_]* + 8ull, 0, [a-z0-9_]*, [a-z0-9_]*, [a-z0-9_]*);\$" "$dir/reading.c")" = 1 ] &&
+                [ "$(grep -c " = f_$several([a-z0-9_]*, [a-z0-9_]*, r_rsp[0-9_]* + 8ull, 0, [a-z0-9_]*, [a-z0-9_]*, [a-z0-9_]*, [a-z0-9_]*, [a-z0-9_]*);\$" "$dir/reading.c")" = 1 ] &&
                 grep -q "^function $several: .*; a variable number of arguments, in rcx rdx rsi r8 r9; " "$dir/stack.txt" &&
                 grep -q "^function $several: 20 calls compared, 0 differ\$" "$dir/reading_run.txt" ||
                 { echo "recompiler: the function with a variable number of arguments is not read as one, or was not compared" >&2; exit 1; }
@@ -460,7 +462,7 @@ for level in "$@"; do
             # is an object of the frame (not where a register is saved), the store is written, and
             # the callee is handed the address itself (a known address of the frame is written as
             # that, whichever register holds it).
-            grep -A1 '^ *frame_16 = r_rsi;$' "$dir/reading.c" | grep -q ' = f_[0-9a-f]*(addr(frame_16));$' ||
+            grep -A1 '^ *frame_16.f_0 = r_rsi;$' "$dir/reading.c" | grep -q ' = f_[0-9a-f]*(addr(frame_16));$' ||
                 { echo "recompiler: the reading form loses the store to the frame's cell whose address a callee is given, or the address" >&2; exit 1; }
             # relink_move's loop starts at its first instruction: what the loop starts with is an
             # argument (stack.c, loop_starts_with), in the signature and where it is called.
@@ -600,12 +602,12 @@ for level in "$@"; do
     grep -q '^function [0-9a-f]*: .*; takes rsi rdi; gives rax[ ;].* calls asked: seen to use rsi rdi$' "$dir/stack.txt" ||
         { echo "recompiler: level $level: handed_on does not take what the function it calls by address takes" >&2; exit 1; }
     # What the run saw the functions depend on (rc_guest.c, ask): handed_in only stores its second
-    # argument in its frame, for a callee that is handed the address; called with another value
-    # there it returned another, so it takes it, on the run's word alone.
-    grep -q '^function [0-9a-f]*: .*; takes rsi; gives rax; .*; [1-9][0-9]* calls asked: seen to use rsi, on that alone rsi$' "$dir/stack.txt" ||
-        { echo "recompiler: level $level: the run did not say that handed_in takes its second argument" >&2; exit 1; }
-    # (The others are several()'s and fills()'s arguments after their named one: the code leaves them a "may use".)
-    grep -q " signatures: [1-9][0-9]* of 107 functions were asked what they depend on .* 14 more are taken on the run's word alone; " \
+    # argument in its frame, for a callee that is handed the address. By the code it takes it
+    # (stack.h, placed), and called with another value there it returned another.
+    grep -q '^function [0-9a-f]*: .*; takes rsi; gives rax; .*; [1-9][0-9]* calls asked: seen to use rsi$' "$dir/stack.txt" ||
+        { echo "recompiler: level $level: handed_in does not take its second argument" >&2; exit 1; }
+    # (On the run's word alone: what tells_on hands on to a function of a variable number of arguments.)
+    grep -q " signatures: [1-9][0-9]* of 107 functions were asked what they depend on .* 5 more are taken on the run's word alone; " \
         "$out/emit.$level.log" || { grep ' signatures: ' "$out/emit.$level.log" >&2; exit 1; }
     # The frames (recompiler/frame.h): cells nobody else can see are found, saved registers among
     # them, and no call of the run changed one.
@@ -668,6 +670,35 @@ for level in "$@"; do
     sed -n "s/^rc_guest: /recompiler: level $level: /p" "$out/emit.$level.log" "$out/run.$level.log"
 done
 }
+
+# The reading form as a program of its own (section 0.79): alone.c, which has a C library, emitted
+# by one run, compiled with rc_alone.c and run without the runner prints what it prints natively,
+# also with arguments the run that emitted it did not have.
+check_alone() {
+    dir=$out/alone
+    mkdir -p "$dir"
+    "$zig" cc -target x86_64-linux-musl -mcpu=x86_64 -O2 -fno-sanitize=all -Wall -Wextra -Werror \
+        -static -fno-pie -no-pie -Wl,--image-base=0x1000000 "$here/alone.c" -o "$dir/native"
+    "$out/rc_guest" emit 9 "$dir" "$dir/native" one 'two words' >"$dir/emit.out" 2>"$dir/emit.log" || [ $? = 3 ] ||
+        { echo "recompiler: alone: the run that emits it failed" >&2; cat "$dir/emit.log" >&2; exit 1; }
+    alone_flags="-std=c11 -D_GNU_SOURCE -O1 -DRC_ALONE -fno-strict-aliasing -fwrapv -ffp-contract=off -fno-pie -fno-builtin -I $runtime -I $runtime/host/posix"
+    # shellcheck disable=SC2086,SC2046 # one flag per word
+    (cd "$dir" && "$cc" $alone_flags -Wall -Wextra -Werror -URC_ALONE -c "$here/rc_alone.c" &&
+        "$cc" $alone_flags -Wno-int-conversion -Wno-incompatible-pointer-types -c reading_run.c alone_data.c &&
+        "$cc" -no-pie $(cat alone.flags) rc_alone.o reading_run.o alone_data.o reading.ld "$out"/runtime/*.o -lm -o alone) ||
+        { echo "recompiler: alone: the text does not build" >&2; exit 1; }
+    for n in 0 2 3; do
+        set --
+        [ "$n" -lt 2 ] || set -- one 'two words'
+        [ "$n" -lt 3 ] || set -- "$@" three
+        want=0 got=0
+        "$dir/native" "$@" >"$dir/native.out" 2>&1 || want=$?
+        "$dir/alone" "$@" >"$dir/alone.out" 2>&1 || got=$?
+        [ "$want" = 3 ] && [ "$got" = 3 ] && cmp "$dir/native.out" "$dir/alone.out" ||
+            { echo "recompiler: alone: with $n arguments it is not the native program (exit status $got, native $want)" >&2; diff "$dir/native.out" "$dir/alone.out" | head -20 >&2; exit 1; }
+    done
+    echo "recompiler: alone: the C text by itself prints what the program does"
+}
 # As many at once as there are processors, each every so manieth level, from the last one down
 # (the highest take the longest). What each says is printed whole, in turn.
 lanes=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
@@ -687,10 +718,11 @@ while [ "$lane" -lt "$lanes" ]; do
     lane=$((lane + 1))
 done
 failed=0
+(check_alone) || failed=1
 lane=0
 for pid in $pids; do
     wait "$pid" || failed=1
     cat "$out/lane.$lane.log"
     lane=$((lane + 1))
 done
-[ "$failed" = 0 ] || { echo "recompiler: a level failed (above)" >&2; exit 1; }
+[ "$failed" = 0 ] || { echo "recompiler: a check failed (above)" >&2; exit 1; }

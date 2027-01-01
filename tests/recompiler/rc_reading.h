@@ -36,11 +36,9 @@ const char *rc_reading_first(void); // the first such read of the last run, in w
 // form stores outside a frame is an address of a frame.
 void rc_reading_stacks(uint64_t *from, uint64_t *to);
 
-// The functions of the reading form (its table), so that a call by address finds the one called,
-// and where in a state the registers arguments are passed in are, in their order.
-struct RcReadingRun;
-// `unwritten`: where the registers no function of the program writes are.
-void rc_reading_functions(const struct RcReadingRun *table, size_t n, const uint32_t *passing, size_t count, const uint32_t *unwritten,
-                          size_t nunwritten);
+// The reading form's table (emitted.h), so that a call by address finds the one called and where its
+// arguments go.
+struct RcReadingProgram;
+void rc_reading_functions(const struct RcReadingProgram *of);
 
 #endif

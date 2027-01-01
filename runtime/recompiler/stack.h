@@ -83,14 +83,25 @@ typedef struct RcFuncStack {
     // stores the address of where its caller's words on the stack are (`above`): the two halves of
     // what such a function keeps to walk its arguments by. `rest` (NULL: it is none) are those of
     // the registers arguments are passed in, when the function has a parameter that is none of
-    // them: the arguments after its named ones, as many of them as a call wrote. They stay in `maybe`; one a run saw used is in `takes` as well.
+    // them: the arguments after its named ones, as many of them as a call wrote. They stay in `maybe`, also
+    // where a run saw one used.
     // Its caller's words on the stack are then arguments after the named ones too, reached by their
     // address (rc_stack_words) and not each by its place: `stack_takes` has none. A function that
     // leaves by a jump to such a one with some of those registers as it was entered with them has
     // them, and the words, as that one does. (`stored`: as `saved`, but loaded by the function too,
     // which counts where the function is such a one: it may read the first of them by their place.)
-    uint64_t *saved, *stored, *rest;
+    // `placed`: put in the frame other than by a push, with or without a constant added, and not
+    // loaded there: for who the function hands the address to. Such a register is taken.
+    uint64_t *saved, *stored, *rest, *placed;
+    // And the vector registers such a function keeps so, in the order their places in the state
+    // have (that arguments are passed in): numbers after the named ones, apart from the others.
+    uint32_t rest_vectors[8];
+    uint8_t nrest_vectors;
+    uint32_t vectors_in; // the register that says how many: by it alone the function decides to keep them; or UINT32_MAX
     uint8_t above;
+    // The function keeps the address it returns to somewhere that is not its frame: whoever finds
+    // it there may go back to it once more (rc_stack_goes_back), long after the function returned.
+    uint8_t again;
     // By block, for a function that makes system calls (else NULL): 1 + how many arguments the
     // system call that ends the block reads (RcSource.syscall_arguments), 0 where that is not said.
     uint8_t *syscalls;
@@ -111,6 +122,7 @@ typedef struct RcStack {
     // count (the register of its number, and of its first n arguments). NULL: the guest does not say.
     uint64_t *syscall_wants;
     uint64_t *registers; // what some function holds as 8 bytes of its own, the flags aside
+    uint64_t *results;  // what some function gives
     uint64_t *ambient;  // what no function of the program writes: it passes between none of them
     // Every register (its offset), in the order arguments are read in: first those some function
     // takes and callees do not keep, the most taken first (`passing` of them), then the rest by
@@ -144,6 +156,20 @@ typedef struct RcLeave {
 // *site runs over the function's calls: 0 before its first block, and the blocks in order.
 // Whether a path of the function reaches the block: not what only follows a call of a function
 // that never returns. And whether a function of the program is one that never returns.
+// Whether the block ends with a jump by address whose stack pointer was loaded from memory that is
+// not the function's frame: a going back into some function that is still to return, and no
+// leaving for a caller or a callee. A function all of whose leaves are so never returns.
+int rc_stack_goes_back(const RcStack *s, size_t fi, size_t block);
+// How many numbers in vector registers the end of `block` of function fi, which goes to `callee`, says
+// it hands on after the named arguments (rest_vectors, vectors_in). Negative: it does not say.
+int rc_stack_vectors_said(const RcStack *s, size_t fi, size_t block, uint32_t callee);
+// Whether the function itself put the value there: computed it, or was given it (`takes`), and it is
+// not what an earlier call left.
+int rc_stack_fresh(const RcStack *s, size_t fi, RcValue w);
+// Or the result a function called before is said to give.
+int rc_stack_fresh_or_given(const RcStack *s, size_t fi, RcValue w);
+// The vector registers functions take, in the order arguments are passed in them: how many.
+size_t rc_stack_vectors(const RcStack *s, uint32_t at[8]);
 int rc_stack_reached(const RcStack *s, size_t fi, size_t block);
 int rc_stack_never_returns(const RcStack *s, uint32_t callee);
 int rc_stack_leave(const RcStack *s, size_t fi, size_t block, size_t *site, RcLeave *leave);

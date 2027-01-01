@@ -56,6 +56,10 @@ typedef struct RcSource {
     // made one there, or made one whoever answers does not know. NULL: nobody says. Without it a
     // system call is handed the registers as somebody unknown is (stack.h).
     int (*syscall_arguments)(void *ctx, uint64_t pc);
+    // How many arguments the system call `number` reads, which the kernel knows without a run: asked
+    // where the code itself says the number. Some read more or fewer by what another argument is:
+    // `second` is the second one where the code says it too, else NULL. Negative, or NULL: nobody says.
+    int (*syscall_reads)(void *ctx, uint64_t number, const uint64_t *second);
     // Where the program itself lies as it is loaded, its code and its data: `images` ranges. A
     // constant that is an address there is where something is, not a distance (rc_program_address).
     // None: nobody says.
@@ -99,10 +103,12 @@ typedef struct RcCall {
 
 // An indirect jump a block ends with that is neither a call nor a return, and where it goes: where a
 // run saw it go (RcSource.jump_targets) and where its table says (switch.h), other functions'
-// entries among them. `all`: there is nowhere else, by the function's own code.
+// entries among them. `all`: there is nowhere else, by the function's own code. `back`: the block
+// leaves with a stack pointer it read from memory: it goes back into some function that is still to
+// return, to where a call of that one returns to; `at` is empty, for that is no place of its own.
 typedef struct RcJump {
     uint64_t pc; // of the block
-    uint8_t all;
+    uint8_t all, back;
     uint64_t *at;
     size_t n;
 } RcJump;

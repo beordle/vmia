@@ -276,7 +276,17 @@ static int index_of(const RcStack *s, size_t fi, size_t block, IrValue k, int64_
     for (int n = 0; n < 2 && op->op == IR_ADD; ++n) {
         IrValue base = n ? op->b : op->a, other = n ? op->a : op->b;
         if (!rc_sp_frame(s, of[base]) || rc_sp_frame(s, of[k]) || ir_is_plain_const(&b->ops[other])) continue;
-        return *at = of[base].plus, *index = other, 1;
+        *at = of[base].plus;
+        // `fp + (x - 64)` is the place fp - 64 as well, with x added.
+        for (const IrOp *add = &b->ops[other]; (add->op == IR_ADD || add->op == IR_SUB) && add->ty == IR_I64 && add->a != IR_NONE && add->b != IR_NONE;
+             add = &b->ops[other]) {
+            int first = add->op == IR_ADD && ir_is_plain_const(&b->ops[add->a]);
+            if (!first && !ir_is_plain_const(&b->ops[add->b])) break;
+            int64_t by = (int64_t)b->ops[first ? add->a : add->b].imm;
+            *at += add->op == IR_ADD ? by : -by;
+            other = first ? add->b : add->a;
+        }
+        return *index = other, 1;
     }
     if (!ir_is_plain_const(&b->ops[op->b]) || !index_of(s, fi, block, op->a, at, index)) return 0;
     *at += op->op == IR_ADD ? (int64_t)b->ops[op->b].imm : -(int64_t)b->ops[op->b].imm;
@@ -361,7 +371,10 @@ static int scan_frame(RcFrames *fr, size_t fi, Scan *scan) {
             // (Nor where the register is kept over it: it holds what it held, an address or not.)
             lost[d] = ssa->defs[d].kind == RC_DEF_AFTER && ever[ssa->defs[d].slot] && st->of[nops + d].kind == RC_SP_NOT &&
                       !rc_stack_carried(s, fi, &ssa->defs[d]) &&
-                      !(ssa->defs[d].after == RC_AFTER_CALL && never[ssa->defs[d].block]);
+                      !(ssa->defs[d].after == RC_AFTER_CALL && never[ssa->defs[d].block]) &&
+                      // A result is an address of the frame only when the callee was handed one,
+                      // or found one that was stored: of an object others can reach already.
+                      !(ssa->defs[d].after != RC_AFTER_HELPER && rc_stack_bit(s->results, fv->slots.slots[ssa->defs[d].slot].offset));
         free(never);
         for (int more = 1; more;) { // and whichever of several writers may be one
             more = 0;
@@ -482,7 +495,9 @@ static int frame(RcFrames *fr, size_t fi, const Scan *scans) {
         else if (c->at > -8 && c->at < 8) c->kind = RC_CELL_ARGUMENT, out->whole = 0; // across the return address
         // Not where a function with a variable number of arguments stores those after its named
         // ones (stack.h): whoever walks them reads that cell, and nothing restores the register from it.
-        else if (c->saved < UINT32_MAX - 1 && bit(st->keeps, c->saved) && !(st->rest && bit(st->rest, c->saved))) c->kind = RC_CELL_SAVED;
+        // And only of a register functions keep, where that is known: an argument still in its
+        // register as the function returns may have been stored as a field of something.
+        else if (c->saved < UINT32_MAX - 1 && bit(st->keeps, c->saved) && (s->guess.kind != RC_SP_PLUS || bit(s->guess_keeps, c->saved)) && !(st->rest && bit(st->rest, c->saved))) c->kind = RC_CELL_SAVED;
         else c->kind = RC_CELL_LOCAL;
         if (c->kind != RC_CELL_SAVED) c->saved = UINT32_MAX;
     }

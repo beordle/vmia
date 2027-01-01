@@ -128,7 +128,7 @@ const RcCell *rc_frame_variable(const RcFrames *fr, size_t fi, int64_t at);
 // The object of function fi that has the byte at `at`, or NULL; and the cell that starts there.
 // Whether operation k of the block adds something that is no constant (*index, a value of the block)
 // to a place of the frame (*at), constants added to the sum counted into the place: `x + fp` and
-// -64 added to that is the place fp - 64 with x added. *less is what the place is short of the
+// -64 added to that is the place fp - 64 with x added, and so is fp + (x - 64). *less is what the place is short of the
 // object meant: one counted from before its start (`a[i - 1]`) can come to lie where a call the
 // function makes leaves its return address, where nothing of the function's is, and is then of
 // what starts above. The address is *at - *less + the index.

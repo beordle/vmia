@@ -4,6 +4,7 @@
 // What the reading form of the recompiler's C (emit_c.h, RcEmitC.reading) is written against: the
 // guest's memory at its own addresses, and by name what the function does not hold in C yet.
 
+#include <setjmp.h>
 #include <stdarg.h>
 
 #include "recompiler/emitted.h"
@@ -41,6 +42,30 @@ uint64_t rc_entry_u64(uint32_t offset);
 IrV128 rc_entry_v128(uint32_t offset);
 #define rc_entry(name, offset) rc_entry_u64(offset)
 #define rc_entry_vector(name, offset) rc_entry_v128(offset)
+// The stack pointer, of a function whose frame is not known whole: it works below it. Where the
+// text is a program of its own there is no stack but C's, and the function has room there.
+#ifdef RC_ALONE
+#include <alloca.h>
+uint64_t rc_alone_stack(void); // the first stack, for the program's entry; 0 from then on
+enum { RC_ALONE_ROOM = 1 << 16 };
+static inline uint64_t rc_alone_top(uint64_t room) { return (room + RC_ALONE_ROOM - 1024) & ~(uint64_t)15; }
+#define rc_entry_stack(name, offset) \
+    __extension__({ uint64_t first = rc_alone_stack(); first ? first : rc_alone_top((uint64_t)(uintptr_t)alloca(RC_ALONE_ROOM)) - 8; })
+#else
+#define rc_entry_stack(name, offset) rc_entry_u64(offset)
+#endif
+// The number in the low half of a vector register, as it is passed among a variable number of
+// arguments, and a register that holds one.
+static inline double rc_double(IrV128 x) {
+    double d;
+    memcpy(&d, &x.lo, sizeof d);
+    return d;
+}
+static inline IrV128 rc_of_double(double d) {
+    IrV128 x = {0, 0};
+    memcpy(&x.lo, &d, sizeof d);
+    return x;
+}
 
 // What the call or the system call just made left in a register that is not its result and that
 // it is not known to keep.
@@ -67,11 +92,28 @@ IrV128 rc_given_v128(const char *name);
 uint64_t rc_call_n(uint64_t pc, unsigned n, ...);
 #define RC_COUNT_(zero, a, b, c, d, e, f, g, h, n, ...) n
 #define rc_call(pc, ...) rc_call_n(pc, RC_COUNT_(0, ##__VA_ARGS__, 8, 7, 6, 5, 4, 3, 2, 1, 0), ##__VA_ARGS__)
+// The same with arguments in vector registers, which are said first: rc_call_vectors(pc,
+// rc_vectors(x, y), ...). A result in a vector register is rc_given_vector's after the call.
+void rc_hand_vectors(unsigned n, const IrV128 *vectors);
+#define rc_vectors(...) sizeof((IrV128[]){__VA_ARGS__}) / sizeof(IrV128), (IrV128[]){__VA_ARGS__}
+#define rc_call_vectors(pc, vectors, ...) (rc_hand_vectors(vectors), rc_call(pc, ##__VA_ARGS__))
 uint64_t rc_stack(unsigned n);     // the n-th word on the stack at a call, where the frame is not known
 uint64_t rc_jump(uint64_t pc);
 // Where a call that does not return would return to: nothing is written from there on.
 _Noreturn void rc_never(void);
 IrV128 rc_jump_vector(uint64_t pc);
+// A function that may be gone back to (RcFuncStack.again) keeps where it returns to, `back`: a mark
+// of its caller's, which going back there finds again with the value the call then has. What the
+// caller's variables hold then is what they held at the call, or what was put in them since.
+typedef struct rc_mark {
+    jmp_buf there;
+    uint64_t value;
+    uint64_t depth; // for who runs the text: what it has to find again there
+} rc_mark;
+#define rc_again(mark, call) (setjmp((mark)->there) ? (mark)->value : (rc_back_is(addr(*(mark))), (call)))
+void rc_back_is(uint64_t back);
+uint64_t rc_back(void);
+_Noreturn void rc_go_back(uint64_t back, uint64_t value);
 // A system call: its number, then the arguments the function gave it, and its result.
 // (rc_syscall_n is the same with their count, so that it can be run.)
 uint64_t rc_syscall_n(unsigned n, ...);

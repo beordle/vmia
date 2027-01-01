@@ -165,8 +165,8 @@ __asm__(".text\n.globl relink_move\nrelink_move:\n1: test %rdi, %rdi\n je 2f\n m
 // handed_on calls what its first argument points to and never touches its second, which that
 // function reads, and returns with what that function left. Who it calls is not in the code: a run
 // saw it. handed_in only stores its second argument in its frame and hands the address of that to
-// the function that reads it (as a function of variable arguments does): the code does not say
-// that it takes it; a run that calls it with another value there does.
+// the function that reads it (as a function of variable arguments does): that it
+// takes it is seen in who the address goes to, and in a run that calls it with another value there.
 u64 handed_on(u64 (*f)(void *, u64, u64), u64 v);
 u64 handed_in(u64 unused, u64 v);
 // jumped_to is a function (it is called). jumps_on ends with a jump to it in place of a return, and

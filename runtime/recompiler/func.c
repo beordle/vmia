@@ -128,16 +128,25 @@ const RcJump *rc_func_jump(const RcFunc *f, uint64_t pc) {
     return lo < f->njumps && f->jumps[lo].pc == pc ? &f->jumps[lo] : NULL;
 }
 
+// Whether the block leaves with a stack pointer it read from memory (RcJump.back).
+static int other_stack(const RcFunc *f, const IrBlock *b) {
+    int loaded = 0;
+    for (uint32_t k = 0; f->guest->stack_offset_count && k < b->nops; ++k)
+        if (b->ops[k].op == IR_PUT && b->ops[k].imm == f->guest->stack_offsets[0] && b->ops[k].a != IR_NONE) loaded = b->ops[b->ops[k].a].op == IR_LOAD;
+    return loaded;
+}
+
 // The jump of the block at pc, which is new: where a run saw it go. 0, or -1 without memory.
-static int jump(RcFunc *f, const RcSource *source, uint64_t pc) {
+static int jump(RcFunc *f, const RcSource *source, const IrBlock *b, uint64_t pc) {
     size_t at = 0;
     while (at < f->njumps && f->jumps[at].pc < pc) ++at;
     RcJump *p = realloc(f->jumps, (f->njumps + 1) * sizeof *p);
     if (!p) return -1;
     f->jumps = p;
     const uint64_t *seen = NULL;
-    size_t n = source->jump_targets ? source->jump_targets(source->ctx, pc, &seen) : 0;
-    RcJump j = {.pc = pc, .n = n, .at = malloc((n ? n : 1) * sizeof *j.at)};
+    const int back = other_stack(f, b);
+    size_t n = source->jump_targets && !back ? source->jump_targets(source->ctx, pc, &seen) : 0;
+    RcJump j = {.pc = pc, .back = (uint8_t)back, .n = n, .at = malloc((n ? n : 1) * sizeof *j.at)};
     if (!j.at) return -1;
     if (n) memcpy(j.at, seen, n * sizeof *seen);
     memmove(p + at + 1, p + at, (f->njumps - at) * sizeof *p);
@@ -241,7 +250,7 @@ static int reach(RcFunc *f, const RcSource *source, const Others *others, Target
         memmove(f->blocks + at + 1, f->blocks + at, (f->nblocks - at) * sizeof *f->blocks);
         f->blocks[at] = b;
         f->nblocks++;
-        if (b->term.kind == IR_TERM_JUMP_IND && b->term.hint == IR_HINT_NONE && jump(f, source, pc)) return -1;
+        if (b->term.kind == IR_TERM_JUMP_IND && b->term.hint == IR_HINT_NONE && jump(f, source, b, pc)) return -1;
         if (successors(f, b, others, w)) return -1;
     }
     return 0;
