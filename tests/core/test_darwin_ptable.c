@@ -153,16 +153,16 @@ static void check_darwin_jetsam_tiers(void) {
     CHECK_EQ(kernel_ptable_darwin_memorystatus_managed(&table, rb, app_bg4, 1, &managed), 0);
     CHECK_EQ(kernel_ptable_darwin_memorystatus_managed(&table, rb, app_bg9, 1, &managed), 0);
     CHECK_EQ(kernel_ptable_darwin_memorystatus_managed(&table, rb, app_fg, 1, &managed), 0);
-    CHECK_EQ(kernel_ptable_darwin_set_jetsam_priority(&table, rb, app_bg4, 4, t0), 0);
-    CHECK_EQ(kernel_ptable_darwin_set_jetsam_priority(&table, rb, app_bg9, 9, t0 + 100), 0);
-    CHECK_EQ(kernel_ptable_darwin_set_jetsam_priority(&table, rb, app_fg, 10, t0 + 200), 0);
+    CHECK_EQ(kernel_ptable_darwin_set_jetsam_priority(&table, rb, app_bg4, 40, t0), 0);
+    CHECK_EQ(kernel_ptable_darwin_set_jetsam_priority(&table, rb, app_bg9, 90, t0 + 100), 0);
+    CHECK_EQ(kernel_ptable_darwin_set_jetsam_priority(&table, rb, app_fg, 100, t0 + 200), 0);
     // live_count = 8 >= bg_cap (7): within grace period, nothing evicted yet.
     CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t0 + UINT64_C(100000000)), 0);
-    // After grace period: Tier 3 evicts lowest-priority non-foreground (app_bg4, prio 4), then app_bg9 (prio 9).
+    // After grace period: Tier 3 evicts lowest-priority non-foreground (app_bg4, prio 40), then app_bg9 (prio 90).
     uint64_t t1 = t0 + UINT64_C(3000000000);
     CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t1), app_bg4);
     CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t1), app_bg9);
-    // Foreground app (prio 10) is NEVER evicted.
+    // Foreground app (JETSAM_PRIORITY_FOREGROUND = 100) is NEVER evicted.
     CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t1), 0);
     free(records);
 }
