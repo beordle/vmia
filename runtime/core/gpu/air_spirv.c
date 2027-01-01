@@ -11769,11 +11769,13 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     out->translated_insts++;
                 } else if (ik == AIR_INTRIN_TEX_ATOMIC && has_stimg && id_ptr_img_u32 && id_ptr_img_i32) {
                     // Metal 3.1+ texture atomics:
-                    // air.atomic_fetch_{add,sub,min,max,or,and,xor}_explicit_texture_{2d,2d_array,3d}.{u,s}.v4i32
-                    // air.atomic_exchange_explicit_texture_{2d,2d_array,3d}.{u,s}.v4i32
+                    // air.atomic_{load,store,exchange,compare_exchange_weak,fetch_{add,sub,min,max,or,and,xor}}_explicit_texture_{2d,2d_array,3d}.{u,s}.v4i32
                     int is_signed = (cname && strstr(cname, ".s.") != NULL);
                     int is_3d = (cname && strstr(cname, "_texture_3d") != NULL);
                     int is_2da = (cname && (strstr(cname, "_texture_2d_array") != NULL || strstr(cname, "_texture_1d_array") != NULL));
+                    int is_load = (cname && strstr(cname, "atomic_load_") != NULL);
+                    int is_store = (cname && strstr(cname, "atomic_store_") != NULL);
+                    int is_cas = (cname && strstr(cname, "atomic_compare_exchange") != NULL);
                     uint32_t stimg_var = 0u;
                     if (ins->op_count >= 1) {
                         const SpvVal *tv = READ_V(ins->ops[0], tv0);
@@ -11783,12 +11785,13 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         }
                     }
                     uint32_t res_v4 = id_c_vec4_zero;
+                    uint32_t cas_ok = 0u;
                     if (stimg_var) {
+                        uint32_t coord_op_idx = is_store ? 2u : 1u;
                         uint32_t coord_id = 0u;
-                        uint32_t val_op_idx = is_2da ? 4u : 3u;
                         if (is_2da && id_uvec3) {
-                            const SpvVal *xyv = (ins->op_count >= 2) ? READ_V(ins->ops[1], tv0) : NULL;
-                            const SpvVal *slv = (ins->op_count >= 3) ? READ_V(ins->ops[2], tv1) : NULL;
+                            const SpvVal *xyv = (ins->op_count > coord_op_idx) ? READ_V(ins->ops[coord_op_idx], tv0) : NULL;
+                            const SpvVal *slv = (ins->op_count > coord_op_idx + 1u) ? READ_V(ins->ops[coord_op_idx + 1u], tv1) : NULL;
                             uint32_t xy_u2 = spv_as_int_vec(&ctx, xyv, 2u, 0);
                             uint32_t cx = next_id++, cy = next_id++;
                             uint32_t cz = spv_as_u32(&ctx, slv, id_c_u32_zero);
@@ -11799,50 +11802,136 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             spv_push(&body, id_uvec3); spv_push(&body, coord_id);
                             spv_push(&body, cx); spv_push(&body, cy); spv_push(&body, cz);
                         } else if (is_3d && id_uvec3) {
-                            const SpvVal *xyzv = (ins->op_count >= 2) ? READ_V(ins->ops[1], tv0) : NULL;
+                            const SpvVal *xyzv = (ins->op_count > coord_op_idx) ? READ_V(ins->ops[coord_op_idx], tv0) : NULL;
                             coord_id = spv_as_int_vec(&ctx, xyzv, 3u, 0);
                         } else if (id_uvec2) {
-                            const SpvVal *xyv = (ins->op_count >= 2) ? READ_V(ins->ops[1], tv0) : NULL;
+                            const SpvVal *xyv = (ins->op_count > coord_op_idx) ? READ_V(ins->ops[coord_op_idx], tv0) : NULL;
                             coord_id = spv_as_int_vec(&ctx, xyv, 2u, 0);
                         }
                         if (coord_id) {
-                            const SpvVal *dv = (ins->op_count > val_op_idx) ? READ_V(ins->ops[val_op_idx], tv2) : NULL;
                             uint32_t elem_ty = is_signed ? id_i32 : id_u32;
                             uint32_t ptr_ty = is_signed ? id_ptr_img_i32 : id_ptr_img_u32;
                             uint32_t vec4_ty = is_signed ? id_ivec4 : id_uvec4;
                             uint32_t z_val = is_signed ? id_c_i32_zero : id_c_u32_zero;
-                            uint32_t val_v4 = spv_as_int_vec(&ctx, dv, 4u, is_signed);
-                            uint32_t val_s = next_id++;
-                            spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
-                            spv_push(&body, elem_ty); spv_push(&body, val_s); spv_push(&body, val_v4); spv_push(&body, 0u);
                             uint32_t tptr = next_id++;
                             spv_op(&body, SPV_OP_IMAGE_TEXEL_POINTER, 6);
                             spv_push(&body, ptr_ty); spv_push(&body, tptr);
                             spv_push(&body, stimg_var); spv_push(&body, coord_id); spv_push(&body, id_c_u32_zero);
-                            uint16_t aop = SPV_OP_ATOMIC_IADD;
-                            if (cname && strstr(cname, "atomic_fetch_sub")) aop = SPV_OP_ATOMIC_ISUB;
-                            else if (cname && strstr(cname, "atomic_fetch_min")) aop = is_signed ? SPV_OP_ATOMIC_SMIN : SPV_OP_ATOMIC_UMIN;
-                            else if (cname && strstr(cname, "atomic_fetch_max")) aop = is_signed ? SPV_OP_ATOMIC_SMAX : SPV_OP_ATOMIC_UMAX;
-                            else if (cname && strstr(cname, "atomic_fetch_and")) aop = SPV_OP_ATOMIC_AND;
-                            else if (cname && strstr(cname, "atomic_fetch_or")) aop = SPV_OP_ATOMIC_OR;
-                            else if (cname && strstr(cname, "atomic_fetch_xor")) aop = SPV_OP_ATOMIC_XOR;
-                            else if (cname && strstr(cname, "atomic_exchange")) aop = SPV_OP_ATOMIC_EXCHANGE;
-                            uint32_t old_v = next_id++;
-                            spv_op(&body, aop, 7);
-                            spv_push(&body, elem_ty); spv_push(&body, old_v);
-                            spv_push(&body, tptr); spv_push(&body, id_c_u32_one); spv_push(&body, id_c_u32_zero);
-                            spv_push(&body, val_s);
-                            uint32_t res_i4 = next_id++;
-                            spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 7);
-                            spv_push(&body, vec4_ty); spv_push(&body, res_i4);
-                            spv_push(&body, old_v); spv_push(&body, z_val); spv_push(&body, z_val); spv_push(&body, z_val);
-                            res_v4 = next_id++;
-                            spv_op(&body, SPV_OP_BITCAST, 4);
-                            spv_push(&body, id_vec4); spv_push(&body, res_v4); spv_push(&body, res_i4);
+                            if (is_load) {
+                                uint32_t old_v = next_id++;
+                                spv_op(&body, SPV_OP_ATOMIC_LOAD, 6);
+                                spv_push(&body, elem_ty); spv_push(&body, old_v);
+                                spv_push(&body, tptr); spv_push(&body, id_c_u32_one); spv_push(&body, id_c_u32_zero);
+                                uint32_t res_i4 = next_id++;
+                                spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 7);
+                                spv_push(&body, vec4_ty); spv_push(&body, res_i4);
+                                spv_push(&body, old_v); spv_push(&body, z_val); spv_push(&body, z_val); spv_push(&body, z_val);
+                                res_v4 = next_id++;
+                                spv_op(&body, SPV_OP_BITCAST, 4);
+                                spv_push(&body, id_vec4); spv_push(&body, res_v4); spv_push(&body, res_i4);
+                            } else if (is_store) {
+                                const SpvVal *dv = (ins->op_count >= 2) ? READ_V(ins->ops[1], tv2) : NULL;
+                                uint32_t val_v4 = spv_as_int_vec(&ctx, dv, 4u, is_signed);
+                                uint32_t val_s = next_id++;
+                                spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
+                                spv_push(&body, elem_ty); spv_push(&body, val_s); spv_push(&body, val_v4); spv_push(&body, 0u);
+                                spv_op(&body, SPV_OP_ATOMIC_STORE, 5);
+                                spv_push(&body, tptr); spv_push(&body, id_c_u32_one); spv_push(&body, id_c_u32_zero);
+                                spv_push(&body, val_s);
+                            } else if (is_cas) {
+                                uint32_t exp_op_idx = is_2da ? 4u : 3u;
+                                uint32_t des_op_idx = is_2da ? 5u : 4u;
+                                const SpvVal *ev = (ins->op_count > exp_op_idx) ? READ_V(ins->ops[exp_op_idx], tv1) : NULL;
+                                const SpvVal *dv = (ins->op_count > des_op_idx) ? READ_V(ins->ops[des_op_idx], tv2) : NULL;
+                                uint32_t exp_var = 0u;
+                                SpvValKind exp_k = SPV_VAL_VEC4;
+                                uint32_t exp_s = z_val;
+                                if (ev && ev->res_slot == -3 && ev->spv_id != 0) {
+                                    exp_var = ev->spv_id;
+                                    exp_k = (SpvValKind)ev->fn_var_kind;
+                                    uint32_t lv = next_id++;
+                                    spv_op(&body, SPV_OP_LOAD, 4);
+                                    spv_push(&body, spv_kind_type_id(&ctx, exp_k));
+                                    spv_push(&body, lv);
+                                    spv_push(&body, exp_var);
+                                    SpvVal lval = {.kind = exp_k, .spv_id = lv};
+                                    uint32_t ev4 = spv_as_int_vec(&ctx, &lval, 4u, is_signed);
+                                    exp_s = next_id++;
+                                    spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
+                                    spv_push(&body, elem_ty); spv_push(&body, exp_s); spv_push(&body, ev4); spv_push(&body, 0u);
+                                } else if (ev) {
+                                    uint32_t ev4 = spv_as_int_vec(&ctx, ev, 4u, is_signed);
+                                    exp_s = next_id++;
+                                    spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
+                                    spv_push(&body, elem_ty); spv_push(&body, exp_s); spv_push(&body, ev4); spv_push(&body, 0u);
+                                }
+                                uint32_t des_v4 = spv_as_int_vec(&ctx, dv, 4u, is_signed);
+                                uint32_t des_s = next_id++;
+                                spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
+                                spv_push(&body, elem_ty); spv_push(&body, des_s); spv_push(&body, des_v4); spv_push(&body, 0u);
+                                uint32_t orig = next_id++;
+                                spv_op(&body, SPV_OP_ATOMIC_COMPARE_EXCHANGE, 9);
+                                spv_push(&body, elem_ty); spv_push(&body, orig); spv_push(&body, tptr);
+                                spv_push(&body, id_c_u32_one); spv_push(&body, id_c_u32_zero); spv_push(&body, id_c_u32_zero);
+                                spv_push(&body, des_s); spv_push(&body, exp_s);
+                                if (exp_var) {
+                                    if (exp_k == SPV_VAL_VEC4) {
+                                        uint32_t r_i4 = next_id++, r_f4 = next_id++;
+                                        spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 7);
+                                        spv_push(&body, vec4_ty); spv_push(&body, r_i4);
+                                        spv_push(&body, orig); spv_push(&body, z_val); spv_push(&body, z_val); spv_push(&body, z_val);
+                                        spv_op(&body, SPV_OP_BITCAST, 4);
+                                        spv_push(&body, id_vec4); spv_push(&body, r_f4); spv_push(&body, r_i4);
+                                        spv_op(&body, SPV_OP_STORE, 3); spv_push(&body, exp_var); spv_push(&body, r_f4);
+                                    } else {
+                                        uint32_t st_v = orig;
+                                        uint32_t dst_ty = spv_kind_type_id(&ctx, exp_k);
+                                        if (dst_ty != elem_ty) {
+                                            st_v = next_id++;
+                                            spv_op(&body, SPV_OP_BITCAST, 4); spv_push(&body, dst_ty); spv_push(&body, st_v); spv_push(&body, orig);
+                                        }
+                                        spv_op(&body, SPV_OP_STORE, 3); spv_push(&body, exp_var); spv_push(&body, st_v);
+                                    }
+                                }
+                                cas_ok = next_id++;
+                                spv_op(&body, SPV_OP_IEQUAL, 5);
+                                spv_push(&body, id_bool); spv_push(&body, cas_ok); spv_push(&body, orig); spv_push(&body, exp_s);
+                            } else {
+                                uint32_t val_op_idx = is_2da ? 4u : 3u;
+                                const SpvVal *dv = (ins->op_count > val_op_idx) ? READ_V(ins->ops[val_op_idx], tv2) : NULL;
+                                uint32_t val_v4 = spv_as_int_vec(&ctx, dv, 4u, is_signed);
+                                uint32_t val_s = next_id++;
+                                spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
+                                spv_push(&body, elem_ty); spv_push(&body, val_s); spv_push(&body, val_v4); spv_push(&body, 0u);
+                                uint16_t aop = SPV_OP_ATOMIC_IADD;
+                                if (cname && strstr(cname, "atomic_fetch_sub")) aop = SPV_OP_ATOMIC_ISUB;
+                                else if (cname && strstr(cname, "atomic_fetch_min")) aop = is_signed ? SPV_OP_ATOMIC_SMIN : SPV_OP_ATOMIC_UMIN;
+                                else if (cname && strstr(cname, "atomic_fetch_max")) aop = is_signed ? SPV_OP_ATOMIC_SMAX : SPV_OP_ATOMIC_UMAX;
+                                else if (cname && strstr(cname, "atomic_fetch_and")) aop = SPV_OP_ATOMIC_AND;
+                                else if (cname && strstr(cname, "atomic_fetch_or")) aop = SPV_OP_ATOMIC_OR;
+                                else if (cname && strstr(cname, "atomic_fetch_xor")) aop = SPV_OP_ATOMIC_XOR;
+                                else if (cname && strstr(cname, "atomic_exchange")) aop = SPV_OP_ATOMIC_EXCHANGE;
+                                uint32_t old_v = next_id++;
+                                spv_op(&body, aop, 7);
+                                spv_push(&body, elem_ty); spv_push(&body, old_v);
+                                spv_push(&body, tptr); spv_push(&body, id_c_u32_one); spv_push(&body, id_c_u32_zero);
+                                spv_push(&body, val_s);
+                                uint32_t res_i4 = next_id++;
+                                spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 7);
+                                spv_push(&body, vec4_ty); spv_push(&body, res_i4);
+                                spv_push(&body, old_v); spv_push(&body, z_val); spv_push(&body, z_val); spv_push(&body, z_val);
+                                res_v4 = next_id++;
+                                spv_op(&body, SPV_OP_BITCAST, 4);
+                                spv_push(&body, id_vec4); spv_push(&body, res_v4); spv_push(&body, res_i4);
+                            }
                         }
                     }
-                    cur_vec4 = res_v4;
-                    PUB_V(this_val, SPV_VAL_VEC4, res_v4);
+                    if (is_cas) {
+                        PUB_V(this_val, SPV_VAL_BOOL, cas_ok ? cas_ok : id_c_false);
+                    } else if (!is_store) {
+                        cur_vec4 = res_v4;
+                        PUB_V(this_val, SPV_VAL_VEC4, res_v4);
+                    }
                     out->lowered_intrinsics++;
                     out->translated_insts++;
                 } else if (ik == AIR_INTRIN_QUERY_LOD && has_tex && stage == AIR_FUNC_FRAGMENT) {
