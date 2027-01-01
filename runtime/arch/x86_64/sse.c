@@ -1118,6 +1118,17 @@ static unsigned uses(X86SseOp op) {
     // Every byte of the result is the source's.
     case X86_SSE_MOV128: case X86_SSE_MOVSS_LOAD: case X86_SSE_MOVSD_LOAD: case X86_SSE_MOVD_ZX: case X86_SSE_MOVQ_ZX:
     case X86_SSE_MOVDDUP: case X86_SSE_MOVSHDUP: case X86_SSE_MOVSLDUP:
+    case X86_SSE_PABSB: case X86_SSE_PABSW: case X86_SSE_PABSD: case X86_SSE_PHMINPOSUW:
+    case X86_SSE_PSLLWI: case X86_SSE_PSLLDI: case X86_SSE_PSLLQI: case X86_SSE_PSRLWI: case X86_SSE_PSRLDI: case X86_SSE_PSRLQI:
+    case X86_SSE_PSRAWI: case X86_SSE_PSRADI: case X86_SSE_PSLLDQ: case X86_SSE_PSRLDQ:
+    case X86_SSE_PSHUFD: case X86_SSE_PSHUFLW: case X86_SSE_PSHUFHW: case X86_SSE_PERMILPSI: case X86_SSE_PERMILPDI:
+    case X86_SSE_PMOVSXBW: case X86_SSE_PMOVSXBD: case X86_SSE_PMOVSXBQ: case X86_SSE_PMOVSXWD: case X86_SSE_PMOVSXWQ:
+    case X86_SSE_PMOVSXDQ: case X86_SSE_PMOVZXBW: case X86_SSE_PMOVZXBD: case X86_SSE_PMOVZXBQ: case X86_SSE_PMOVZXWD:
+    case X86_SSE_PMOVZXWQ: case X86_SSE_PMOVZXDQ:
+    case X86_SSE_SQRTPS: case X86_SSE_SQRTPD: case X86_SSE_RCPPS: case X86_SSE_RSQRTPS: case X86_SSE_ROUNDPS: case X86_SSE_ROUNDPD:
+    case X86_SSE_CVTPS2PD: case X86_SSE_CVTPD2PS: case X86_SSE_CVTDQ2PS: case X86_SSE_CVTDQ2PD: case X86_SSE_CVTPS2DQ:
+    case X86_SSE_CVTTPS2DQ: case X86_SSE_CVTPD2DQ: case X86_SSE_CVTTPD2DQ: case X86_SSE_CVTPH2PS: case X86_SSE_CVTPS2PH:
+    case X86_SSE_AESIMC: case X86_SSE_AESKEYGENASSIST:
         return WRITES_DST;
     // The result goes to a general register or the flags: of the source alone,
     case X86_SSE_PEXTRB: case X86_SSE_PEXTRW: case X86_SSE_PEXTRD: case X86_SSE_PEXTRQ: case X86_SSE_EXTRACTPS:
@@ -1157,7 +1168,7 @@ static int low_part(X86SseOp op, int w, unsigned *from, unsigned *into, unsigned
     case X86_SSE_CVTSI2SS: return *from = w ? 8 : 4, *makes = 4, *into = 0, 1;
     case X86_SSE_CVTSI2SD: return *from = w ? 8 : 4, *makes = 8, *into = 0, 1;
     case X86_SSE_MOVSS_LOAD: case X86_SSE_MOVD_ZX: return *from = 4, *makes = 16, *into = 0, 1;
-    case X86_SSE_MOVSD_LOAD: case X86_SSE_MOVQ_ZX: return *from = 8, *makes = 16, *into = 0, 1;
+    case X86_SSE_MOVSD_LOAD: case X86_SSE_MOVQ_ZX: case X86_SSE_CVTPS2PD: case X86_SSE_CVTDQ2PD: return *from = 8, *makes = 16, *into = 0, 1;
     case X86_SSE_UCOMISS: case X86_SSE_COMISS: return *from = *into = 4, *makes = 0, 1;
     case X86_SSE_UCOMISD: case X86_SSE_COMISD: return *from = *into = 8, *makes = 0, 1;
     case X86_SSE_CVTSS2SI: case X86_SSE_CVTTSS2SI: case X86_SSE_MOVD_OUT: return *from = 4, *into = *makes = 0, 1;
