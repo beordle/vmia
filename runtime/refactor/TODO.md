@@ -66,3 +66,33 @@
 - 建进程是最慢的：fork 约为原生的 10 倍，fork+exec 约 20 倍（AGENTS.md "Known sharp edges"）。shell 密集场景下最明显，优化需用 `tests/perf/` 交替跑出与原生的比值。
 - **macOS 宿主的文件访问**（要 Mac）。`c74e836dc` 丢掉的另一部分：叠加层上打开普通文件只与 broker 往返一次、应答只发用到的字节（`8643675df`），上层没有遮盖时直接用下层的文件（`a841d1456`），空闲时少做的轮询（`dd99be60a`）。先对照 main 现在的 `host/darwin/rootfs.c` 看哪些还适用，再在 Mac 上交替测量。
 - **AArch64 影子引擎**（要 Apple 芯片的 Mac，前两项也可用 AArch64 的 Linux）。同一次合并丢掉的：进出系统调用不取锁的快路径（`cdcb7e331`）、两路组相联的翻译查找表（`2abb32663`）、macOS 上可信的可写可执行页的写入重放（`30eedb5db`）。还没有逐行核对是否适用于 main 现在的引擎。
+
+## 7. 高密部署和 cloudfs
+
+一台机器上跑很多个 coding agent（先考虑 Codex）：每个实例从预热好的快照起，会话数据放在 cloudfs 里，真身在对象存储和元数据引擎。代码都已在 main 上，只支持 Linux x86-64 宿主。先读 [63-cloudfs.md](63-cloudfs.md)（会话数据）、[11-snapshot.md](11-snapshot.md)「从一个文件起许多实例」、[30-persistent-translations.md](30-persistent-translations.md)（实例之间共享翻译）和 [31-cli.md](31-cli.md) 5.4 节（`vmia wait`）。下面按重要程度排。
+
+- **接真实的腾讯云 COS 和元数据代理**（要一个测试桶和它的凭证、元数据代理的接口说明和测试地址）。
+  - 现状：对象存储只在模拟的 S3、moto 和本机的 Versity S3 Gateway 上跑过，元数据只在参考实现 `tests/linux/cloudfs_servers.py` 上跑过。元数据的三个 JSON 请求（63-cloudfs.md 第 8 节）是这边自己定的，真实代理的接口可能不同。
+  - 先做 COS：设 `VMIA_TEST_S3_URL` 等变量（`tests/linux/cloudfs_s3.py` 开头）跑 `tests/linux/cloudfs.sh` 的 `s3` 一项，它的元数据仍是模拟的。本机实现测不出限流、临时密钥过期和跨地域，要在真实的桶上看。
+  - 再做代理：先核对它能否做到 `core/fs/cloudfs/backend.h` 里 `CloudfsMetadata` 的全部要求，尤其是旧任期的提交一律拒绝、同一个提交重发得到同样的结果、返回成功即已落盘。请求的格式不同就改 `core/fs/cloudfs/http_store.c`，提交协议（`remote.c`）不用动。测试现在没有指向真实代理的入口，要照 `VMIA_TEST_S3_URL` 的样子加一个。
+  - 做完的标准：桶和代理都是真的时，`cloudfs.sh` 里 `servers`、`moved`、`s3` 所查的都成立（换机器接着跑不丢已 `fsync` 的数据，被接管的实例以 `taken-over` 结束，服务停一阵再恢复后接着提交）；63-cloudfs.md 第 6、8 节写上结果和实测的延迟。
+- **用真实会话和真实模型重新量一遍**（要模型的访问权限和一批真实会话；对象存储那部分最好在上一项之后）。
+  - 现状：文档里 Codex 的数字都来自本地假模型和造出来的会话。内容重复多，压缩率（约 1/18）偏乐观，每分钟一轮的频率是假设的。
+  - 要量：会话的大小和增长速度、每轮间隔、每个实例的内存、CPU 和本机占用、压缩率、上传的字节数和请求数、换机器恢复要多久。对照 63-cloudfs.md 第 4、9 节和 11-snapshot.md「从一个文件起许多实例」的表。
+  - 做完的标准：这些表换成或补上真实的数字，写明机器、Codex 版本和轮数；并据此确认默认的提交间隔（30 秒或 8 MiB）和建议的 `SIZE` 是否合适。
+- **在现在的 main 上重跑 100 个实例的长时间测试**（本机，4 核、16 GB 左右的 Linux）。
+  - 现状：2027-01-01 用假模型跑过 4 小时，100 个 Codex，1420 次强杀、换机和接管，28 次存储或代理故障，已 `fsync` 的记录没有丢，没有卡死。之后合入的三处改动没有经过它：进程表总用最小的空格子（`23b37a2ac`）、`vmia wait` 和打开时一直重试（`59e54d3d0`）、翻译文件的重写（`e815e0d46`）。
+  - 驱动脚本没有进仓库，接手时向维护者要，或按这里的断言重写：让 agent 每轮往账本写一行，部分 `fsync`；随机强杀、换 `STORE`、让另一个实例接管、停服务；每次恢复后核对已 `fsync` 的行都在，原地恢复时一行不少，回合没有空洞，SQLite 和 JSONL 完好。
+  - 做完的标准：同样的规模和时长，没有丢失和卡死；常驻实例的内存在几百轮后走平（上次从 82 MB 到 103 MB，其中约 8 MB 来自进程表，应当不再有）。
+- **启动立即失败时，上层拿不到原因**（本机）。
+  - 现状：`vmia wait NAME` 要先连上控制通道。实例在客户端连上之前就结束的话（例如凭证不对、快照和会话不匹配），它只说没有这个实例，原因只在标准错误里，`vmia run` 自己的退出码是 125。会话被接管不受影响，只要上层一直连着。
+  - 要做：让启动失败的原因也能可靠地交给启动它的一方，不必去解析日志。方案没有定；原因已经只在一处产生（worker 的 `end_start`，格式是 `core/instance/control.h` 的 `ControlEnd`），应当沿用它，不要再加一套退出码。
+  - 做完的标准：`cloudfs.sh` 的 `ends` 加一项，不管客户端多晚来，卷打不开时都能得到 `not-started` 和原因；31-cli.md 5.4 节同步。
+- **`vmia wait` 只有 Linux 有**（macOS 要 Mac，Windows 要 Windows 机器）。macOS 和 Windows 答复不认识这个命令，Linux 上 `--debug window` 的实例也没有。从 `core/instance/control.h`、`host/linux/broker.c` 的 `end_instance` 看起，另两边的控制通道在 `host/darwin/instance_control.c` 和 `host/win32/control.c`。做完的标准：同样的情形（自己退出、被信号结束、`vmia stop`、启动失败）在三种宿主上得到同样的 `STATUS REASON`。
+- **翻译文件重写的改动没有在 Mac 上验证**（要 Apple 芯片的 Mac）。`e815e0d46` 改了 `host/darwin/fixed_native.c` 的 `darwin_shared_cache_keep`，判断改用共用的 `shadow_cache_outgrown`；合入前只编译过。做完的标准：`moon run vmia:live-macos` 通过，并看到同一个程序第二次运行用上了留存的翻译、没有新翻译时不重写文件。
+- **CI 不跑 `shadow-cloudfs-s3`**（CI 机器，要能取 Go 模块）。没有 `VMIA_TEST_VERSITYGW` 和 `VMIA_TEST_S3_URL` 时检查 L 跳过它。`tests/linux/versitygw.sh DIR` 能编译一个固定版本、核对过摘要的服务器；在 CI 里编译并缓存它，设好变量即可。做完的标准：日志里这一项是通过，不是跳过。
+- **恢复老会话的实例比从快照起的新会话多占约 11 MB**（本机，可选）。Codex 0.180.0、32 个同时活着，平均每个 70 MB 对 59 MB（轮数不同，差距是近似值）。剩下的主要是 Codex 启动时自己生成的数据：从快照起的实例能共享一部分，从程序启动的各有一份。没有定方案，先确认真实负载下值得做。
+
+**发布新版本时**，先让预热的实例正常跑完并退出约 5 次，翻译文件才稳定，之后的实例才最省内存（30-persistent-translations.md）；被强杀的实例不留下翻译。
+
+**不在 vmia 里做的，归上层**：模板（快照）的清理、会话的删除和总大小上限（怎么删见 63-cloudfs.md 第 12 节）、整机的磁盘和内存配额、会话在哪台机器上运行和何时休眠、实例结束以后怎么处理。vmia 只守每个实例自己的上限。对象存储的并行上传和下载也已决定不做。
