@@ -7768,8 +7768,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                        hdr.size >= sizeof(VmiaGpuCmdBindBytes)) {
                 VmiaGpuCmdBindBytes bb;
                 memcpy(&bb, p, sizeof(bb));
-                uint32_t max_bi = (hdr.op == VMIA_GPU_CMD_SET_VERTEX_BYTES) ? 32u : VMIA_VK_MAX_BUFFERS;
-                if (bb.index < max_bi && bb.byte_length > 0 && sizeof(bb) + bb.byte_length <= hdr.size) {
+                if (bb.index < 32u && bb.byte_length > 0 && sizeof(bb) + bb.byte_length <= hdr.size) {
                     uint32_t aligned = (bb.byte_length + 255u) & ~255u;
                     uint32_t inline_off = 0u;
                     VkInlinePage *ipage = vk_inline_alloc(c, &inline_page_idx, &inline_cursor, aligned, &inline_off);
@@ -7783,9 +7782,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                            : ((hdr.op == VMIA_GPU_CMD_SET_COMPUTE_BYTES || hdr.op == VMIA_GPU_CMD_SET_TILE_BYTES)
                                                   ? VMIA_VK_SET_COMPUTE
                                                   : VMIA_VK_SET_FRAGMENT);
-                        if (bb.index < VMIA_VK_MAX_BUFFERS) {
-                            stage_bufs[set][bb.index] = (VkDescriptorBufferInfo){ipage->buf, inline_off, aligned};
-                            vk_pc_set_sub_words(&pc, set, bb.index, 0u);
+                        uint32_t bslot = (set == VMIA_VK_SET_VERTEX) ? bb.index : (bb.index & 15u);
+                        if (bslot < VMIA_VK_MAX_BUFFERS) {
+                            stage_bufs[set][bslot] = (VkDescriptorBufferInfo){ipage->buf, inline_off, aligned};
+                            vk_pc_set_sub_words(&pc, set, bslot, 0u);
                             desc_dirty[set] = 1;
                             pc_dirty = 1;
                         }
@@ -7810,20 +7810,21 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VkGpuBuffer *buf = (VkGpuBuffer *)kernel_gpu_lookup(gctx, bb.handle, VMIA_GPU_OBJ_BUFFER);
                 uint32_t set = (hdr.op == VMIA_GPU_CMD_SET_COMPUTE_BUFFER || hdr.op == VMIA_GPU_CMD_SET_TILE_BUFFER)
                                    ? VMIA_VK_SET_COMPUTE : VMIA_VK_SET_FRAGMENT;
-                if (buf && buf->buf && bb.index < VMIA_VK_MAX_BUFFERS && bb.offset < buf->length) {
+                if (buf && buf->buf && bb.index < 32u && bb.offset < buf->length) {
+                    uint32_t bslot = bb.index & 15u;
                     vk_sync_buffer_host_to_dev(c, buf);
-                    if (set == VMIA_VK_SET_COMPUTE) cur_cbs[bb.index] = buf;
-                    else cur_fbs[bb.index] = buf;
-                    cur_stage_boffs[set][bb.index] = bb.offset;
+                    if (set == VMIA_VK_SET_COMPUTE) cur_cbs[bslot] = buf;
+                    else cur_fbs[bslot] = buf;
+                    cur_stage_boffs[set][bslot] = bb.offset;
                     int rb_dup = 0;
                     for (uint32_t ri = 0; ri < readback_buf_n; ++ri)
                         if (readback_bufs[ri] == buf) { rb_dup = 1; break; }
                     if (!rb_dup && readback_buf_n < 64u) readback_bufs[readback_buf_n++] = buf;
                     uint64_t aligned_off = bb.offset & ~255ull;
                     uint32_t sub_words = (uint32_t)((bb.offset - aligned_off) >> 2);
-                    stage_bufs[set][bb.index] =
+                    stage_bufs[set][bslot] =
                         (VkDescriptorBufferInfo){buf->buf, aligned_off, buf->length - aligned_off};
-                    vk_pc_set_sub_words(&pc, set, bb.index, sub_words);
+                    vk_pc_set_sub_words(&pc, set, bslot, sub_words);
                     desc_dirty[set] = 1;
                     pc_dirty = 1;
                 }
@@ -7834,16 +7835,17 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 memcpy(&bb, p, sizeof(bb));
                 uint32_t set = (hdr.op == VMIA_GPU_CMD_SET_COMPUTE_BUFFER_OFFSET || hdr.op == VMIA_GPU_CMD_SET_TILE_BUFFER_OFFSET)
                                    ? VMIA_VK_SET_COMPUTE : VMIA_VK_SET_FRAGMENT;
-                VkGpuBuffer *buf = (bb.index < VMIA_VK_MAX_BUFFERS)
-                                       ? (set == VMIA_VK_SET_COMPUTE ? cur_cbs[bb.index] : cur_fbs[bb.index])
+                uint32_t bslot = bb.index & 15u;
+                VkGpuBuffer *buf = (bb.index < 32u)
+                                       ? (set == VMIA_VK_SET_COMPUTE ? cur_cbs[bslot] : cur_fbs[bslot])
                                        : NULL;
                 if (buf && buf->buf && bb.offset < buf->length) {
-                    cur_stage_boffs[set][bb.index] = bb.offset;
+                    cur_stage_boffs[set][bslot] = bb.offset;
                     uint64_t aligned_off = bb.offset & ~255ull;
                     uint32_t sub_words = (uint32_t)((bb.offset - aligned_off) >> 2);
-                    stage_bufs[set][bb.index] =
+                    stage_bufs[set][bslot] =
                         (VkDescriptorBufferInfo){buf->buf, aligned_off, buf->length - aligned_off};
-                    vk_pc_set_sub_words(&pc, set, bb.index, sub_words);
+                    vk_pc_set_sub_words(&pc, set, bslot, sub_words);
                     desc_dirty[set] = 1;
                     pc_dirty = 1;
                 }
@@ -7858,14 +7860,15 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                    : ((hdr.op == VMIA_GPU_CMD_SET_COMPUTE_TEXTURE || hdr.op == VMIA_GPU_CMD_SET_TILE_TEXTURE)
                                           ? VMIA_VK_SET_COMPUTE
                                           : VMIA_VK_SET_FRAGMENT);
-                if (bs.index < VMIA_VK_MAX_TEXTURES) {
+                if (bs.index < 128u) {
+                    uint32_t tslot = air_vk_tex_slot(bs.index);
                     if (tex && tex->view) {
                         uint32_t img_lay = (vk_tex_layout(tex) == VK_IMAGE_LAYOUT_GENERAL)
                                                ? VK_IMAGE_LAYOUT_GENERAL
                                                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                         VkImageView sample_v = tex->depth_sample_view ? tex->depth_sample_view : tex->view;
-                        stage_imgs[set][bs.index] = (VkDescriptorImageInfo){0, sample_v, img_lay};
-                        cur_stage_texs[set][bs.index] = tex;
+                        stage_imgs[set][tslot] = (VkDescriptorImageInfo){0, sample_v, img_lay};
+                        cur_stage_texs[set][tslot] = tex;
                         if (bs.index < VMIA_VK_MAX_STORAGE_IMAGES && tex->has_storage_usage) {
                             stage_simgs[set][bs.index] =
                                 (VkDescriptorImageInfo){0, tex->storage_view ? tex->storage_view : tex->view, VK_IMAGE_LAYOUT_GENERAL};
@@ -7874,9 +7877,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             cur_comp_texs[bs.index] = NULL;
                         }
                     } else {
-                        stage_imgs[set][bs.index] =
+                        stage_imgs[set][tslot] =
                             (VkDescriptorImageInfo){0, c->dummy_img_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                        cur_stage_texs[set][bs.index] = NULL;
+                        cur_stage_texs[set][tslot] = NULL;
                         if (bs.index < VMIA_VK_MAX_STORAGE_IMAGES) {
                             stage_simgs[set][bs.index] = (VkDescriptorImageInfo){0, 0, 0};
                             if (set == VMIA_VK_SET_COMPUTE) cur_comp_texs[bs.index] = NULL;

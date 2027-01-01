@@ -335,10 +335,14 @@ static inline uint32_t air_vk_stage_set(AirFuncType stage) {
     return VMIA_VK_SET_FRAGMENT;
 }
 
+static inline uint32_t air_vk_tex_slot(uint32_t metal_index) {
+    return (metal_index < 16u) ? metal_index : ((metal_index + (metal_index >> 4)) & 15u);
+}
+
 static inline uint32_t air_vk_binding(AirFuncType stage, AirResourceKind kind, uint32_t metal_index) {
     if (kind == AIR_RES_BUFFER) return VMIA_VK_BIND_BUF_BASE + (metal_index & 15u);
     if (kind == AIR_RES_TEXTURE_2D || kind == AIR_RES_TEXTURE_CUBE)
-        return VMIA_VK_BIND_TEX_BASE + (metal_index & 15u);
+        return VMIA_VK_BIND_TEX_BASE + air_vk_tex_slot(metal_index);
     if (kind == AIR_RES_STORAGE_IMAGE_2D) {
         if (stage == AIR_FUNC_KERNEL) return VMIA_VK_BIND_COMP_IMG_BASE + (metal_index & 7u);
         if (stage == AIR_FUNC_FRAGMENT) return VMIA_VK_BIND_FRAG_IMG_BASE + (metal_index & 7u);

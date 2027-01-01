@@ -210,8 +210,264 @@ static void run_coreimage_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, co
         [f setValue:@0.9 forKey:kCIInputIntensityKey];
         renderCI("ci_14_unsharp_mask", [f.outputImage imageByCroppingToRect:CGRectMake(0, 0, W, H)]);
     }
+    // 15. Multi-pass chain: GaussianBlur -> SepiaTone -> Vignette
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CIGaussianBlur"];
+        [f1 setValue:[srcImg imageByClampingToExtent] forKey:kCIInputImageKey];
+        [f1 setValue:@2.0 forKey:kCIInputRadiusKey];
+        CIFilter *f2 = [CIFilter filterWithName:@"CISepiaTone"];
+        [f2 setValue:[f1.outputImage imageByCroppingToRect:CGRectMake(0, 0, W, H)] forKey:kCIInputImageKey];
+        [f2 setValue:@0.75 forKey:kCIInputIntensityKey];
+        CIFilter *f3 = [CIFilter filterWithName:@"CIVignette"];
+        [f3 setValue:f2.outputImage forKey:kCIInputImageKey];
+        [f3 setValue:@1.4 forKey:kCIInputIntensityKey];
+        [f3 setValue:@1.8 forKey:kCIInputRadiusKey];
+        renderCI("ci_15_chain_blur_sepia_vig", f3.outputImage);
+    }
+    // 16. Multi-pass chain: SharpenLuminance -> Bloom -> ColorControls
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CISharpenLuminance"];
+        [f1 setValue:[srcImg imageByClampingToExtent] forKey:kCIInputImageKey];
+        [f1 setValue:@0.8 forKey:kCIInputSharpnessKey];
+        CIFilter *f2 = [CIFilter filterWithName:@"CIBloom"];
+        [f2 setValue:f1.outputImage forKey:kCIInputImageKey];
+        [f2 setValue:@3.0 forKey:kCIInputRadiusKey];
+        [f2 setValue:@0.6 forKey:kCIInputIntensityKey];
+        CIFilter *f3 = [CIFilter filterWithName:@"CIColorControls"];
+        [f3 setValue:[f2.outputImage imageByCroppingToRect:CGRectMake(0, 0, W, H)] forKey:kCIInputImageKey];
+        [f3 setValue:@1.25 forKey:kCIInputSaturationKey];
+        [f3 setValue:@1.15 forKey:kCIInputContrastKey];
+        renderCI("ci_16_chain_sharp_bloom_cc", f3.outputImage);
+    }
+    // 17. Multi-pass chain: CIEdges -> ColorInvert -> ColorMonochrome
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CIEdges"];
+        [f1 setValue:[srcImg imageByClampingToExtent] forKey:kCIInputImageKey];
+        [f1 setValue:@2.5 forKey:kCIInputIntensityKey];
+        CIFilter *f2 = [CIFilter filterWithName:@"CIColorInvert"];
+        [f2 setValue:[f1.outputImage imageByCroppingToRect:CGRectMake(0, 0, W, H)] forKey:kCIInputImageKey];
+        CIFilter *f3 = [CIFilter filterWithName:@"CIColorMonochrome"];
+        [f3 setValue:f2.outputImage forKey:kCIInputImageKey];
+        [f3 setValue:[CIColor colorWithRed:0.3 green:0.7 blue:0.95 alpha:1.0] forKey:kCIInputColorKey];
+        [f3 setValue:@0.85 forKey:kCIInputIntensityKey];
+        renderCI("ci_17_chain_edges_inv_mono", f3.outputImage);
+    }
+    // 18. Color space tone curve: sRGB -> Linear -> sRGB roundtrip
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CISRGBToneCurveToLinear"];
+        [f1 setValue:srcImg forKey:kCIInputImageKey];
+        CIFilter *f2 = [CIFilter filterWithName:@"CILinearToSRGBToneCurve"];
+        [f2 setValue:f1.outputImage forKey:kCIInputImageKey];
+        renderCI("ci_18_srgb_linear_roundtrip", f2.outputImage);
+    }
+    // 19. CIColorMatrix (4x4 affine color transform + bias)
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIColorMatrix"];
+        [f setValue:srcImg forKey:kCIInputImageKey];
+        [f setValue:[CIVector vectorWithX:0.7 Y:0.3 Z:0.0 W:0.0] forKey:@"inputRVector"];
+        [f setValue:[CIVector vectorWithX:0.1 Y:0.8 Z:0.1 W:0.0] forKey:@"inputGVector"];
+        [f setValue:[CIVector vectorWithX:0.0 Y:0.2 Z:0.9 W:0.0] forKey:@"inputBVector"];
+        [f setValue:[CIVector vectorWithX:0.05 Y:-0.02 Z:0.08 W:0.0] forKey:@"inputBiasVector"];
+        renderCI("ci_19_color_matrix", f.outputImage);
+    }
+    // 20. CIColorPosterize
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIColorPosterize"];
+        [f setValue:srcImg forKey:kCIInputImageKey];
+        [f setValue:@6.0 forKey:@"inputLevels"];
+        renderCI("ci_20_color_posterize", f.outputImage);
+    }
+    // 21. CIExposureAdjust + CIVibrance
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CIExposureAdjust"];
+        [f1 setValue:srcImg forKey:kCIInputImageKey];
+        [f1 setValue:@0.65 forKey:kCIInputEVKey];
+        CIFilter *f2 = [CIFilter filterWithName:@"CIVibrance"];
+        [f2 setValue:f1.outputImage forKey:kCIInputImageKey];
+        [f2 setValue:@0.75 forKey:@"inputAmount"];
+        renderCI("ci_21_exposure_vibrance", f2.outputImage);
+    }
+    // 22. CITemperatureAndTint
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CITemperatureAndTint"];
+        [f setValue:srcImg forKey:kCIInputImageKey];
+        [f setValue:[CIVector vectorWithX:6500 Y:0] forKey:@"inputNeutral"];
+        [f setValue:[CIVector vectorWithX:4200 Y:15] forKey:@"inputTargetNeutral"];
+        renderCI("ci_22_temperature_tint", f.outputImage);
+    }
+    // 23. CIFalseColor
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIFalseColor"];
+        [f setValue:srcImg forKey:kCIInputImageKey];
+        [f setValue:[CIColor colorWithRed:0.10 green:0.05 blue:0.35 alpha:1.0] forKey:@"inputColor0"];
+        [f setValue:[CIColor colorWithRed:0.98 green:0.85 blue:0.25 alpha:1.0] forKey:@"inputColor1"];
+        renderCI("ci_23_false_color", f.outputImage);
+    }
+    // 24. CIConvolution5X5 (Emboss / Edge-enhance)
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIConvolution5X5"];
+        [f setValue:[srcImg imageByClampingToExtent] forKey:kCIInputImageKey];
+        CGFloat w25[25] = {
+            -1, -1,  0,  0,  0,
+            -1,  0,  0,  0,  0,
+             0,  0,  1,  0,  0,
+             0,  0,  0,  0,  1,
+             0,  0,  0,  1,  1
+        };
+        [f setValue:[CIVector vectorWithValues:w25 count:25] forKey:@"inputWeights"];
+        [f setValue:@0.25 forKey:@"inputBias"];
+        renderCI("ci_24_conv5x5_emboss", [f.outputImage imageByCroppingToRect:CGRectMake(0, 0, W, H)]);
+    }
+    // 25. CIMorphologyMaximum (Dilate)
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIMorphologyMaximum"];
+        [f setValue:[srcImg imageByClampingToExtent] forKey:kCIInputImageKey];
+        [f setValue:@2.0 forKey:kCIInputRadiusKey];
+        renderCI("ci_25_morphology_dilate", [f.outputImage imageByCroppingToRect:CGRectMake(0, 0, W, H)]);
+    }
+    // 26. CIMorphologyMinimum (Erode)
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIMorphologyMinimum"];
+        [f setValue:[srcImg imageByClampingToExtent] forKey:kCIInputImageKey];
+        [f setValue:@2.0 forKey:kCIInputRadiusKey];
+        renderCI("ci_26_morphology_erode", [f.outputImage imageByCroppingToRect:CGRectMake(0, 0, W, H)]);
+    }
+    // 27. CITwirlDistortion
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CITwirlDistortion"];
+        [f setValue:[srcImg imageByClampingToExtent] forKey:kCIInputImageKey];
+        [f setValue:[CIVector vectorWithX:32 Y:32] forKey:kCIInputCenterKey];
+        [f setValue:@28.0 forKey:kCIInputRadiusKey];
+        [f setValue:@2.2 forKey:kCIInputAngleKey];
+        renderCI("ci_27_twirl_distortion", [f.outputImage imageByCroppingToRect:CGRectMake(0, 0, W, H)]);
+    }
+    // 28. CIBumpDistortion
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIBumpDistortion"];
+        [f setValue:[srcImg imageByClampingToExtent] forKey:kCIInputImageKey];
+        [f setValue:[CIVector vectorWithX:32 Y:32] forKey:kCIInputCenterKey];
+        [f setValue:@26.0 forKey:kCIInputRadiusKey];
+        [f setValue:@0.65 forKey:kCIInputScaleKey];
+        renderCI("ci_28_bump_distortion", [f.outputImage imageByCroppingToRect:CGRectMake(0, 0, W, H)]);
+    }
+    // 29. CIPerspectiveTransform
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIPerspectiveTransform"];
+        [f setValue:srcImg forKey:kCIInputImageKey];
+        [f setValue:[CIVector vectorWithX:6 Y:60] forKey:@"inputTopLeft"];
+        [f setValue:[CIVector vectorWithX:58 Y:54] forKey:@"inputTopRight"];
+        [f setValue:[CIVector vectorWithX:62 Y:4] forKey:@"inputBottomRight"];
+        [f setValue:[CIVector vectorWithX:2 Y:8] forKey:@"inputBottomLeft"];
+        renderCI("ci_29_perspective_xform", [f.outputImage imageByCroppingToRect:CGRectMake(0, 0, W, H)]);
+    }
+    // 30. RadialGradient + CIOverlayBlendMode -> CIScreenBlendMode
+    {
+        CIFilter *rg = [CIFilter filterWithName:@"CIRadialGradient"];
+        [rg setValue:[CIVector vectorWithX:32 Y:32] forKey:kCIInputCenterKey];
+        [rg setValue:@4.0 forKey:@"inputRadius0"];
+        [rg setValue:@42.0 forKey:@"inputRadius1"];
+        [rg setValue:[CIColor colorWithRed:1.0 green:0.9 blue:0.4 alpha:1.0] forKey:@"inputColor0"];
+        [rg setValue:[CIColor colorWithRed:0.1 green:0.2 blue:0.6 alpha:1.0] forKey:@"inputColor1"];
+        CIImage *grad = [rg.outputImage imageByCroppingToRect:CGRectMake(0, 0, W, H)];
+        CIFilter *ov = [CIFilter filterWithName:@"CIOverlayBlendMode"];
+        [ov setValue:srcImg forKey:kCIInputImageKey];
+        [ov setValue:grad forKey:kCIInputBackgroundImageKey];
+        CIFilter *sc = [CIFilter filterWithName:@"CIScreenBlendMode"];
+        [sc setValue:ov.outputImage forKey:kCIInputImageKey];
+        [sc setValue:grad forKey:kCIInputBackgroundImageKey];
+        renderCI("ci_30_blend_overlay_screen", sc.outputImage);
+    }
+    // 31. CIDifferenceBlendMode + CISoftLightBlendMode
+    {
+        CIFilter *lg = [CIFilter filterWithName:@"CILinearGradient"];
+        [lg setValue:[CIVector vectorWithX:0 Y:64] forKey:@"inputPoint0"];
+        [lg setValue:[CIVector vectorWithX:64 Y:0] forKey:@"inputPoint1"];
+        [lg setValue:[CIColor colorWithRed:0.9 green:0.2 blue:0.5 alpha:1.0] forKey:@"inputColor0"];
+        [lg setValue:[CIColor colorWithRed:0.1 green:0.8 blue:0.7 alpha:1.0] forKey:@"inputColor1"];
+        CIImage *grad = [lg.outputImage imageByCroppingToRect:CGRectMake(0, 0, W, H)];
+        CIFilter *df = [CIFilter filterWithName:@"CIDifferenceBlendMode"];
+        [df setValue:srcImg forKey:kCIInputImageKey];
+        [df setValue:grad forKey:kCIInputBackgroundImageKey];
+        CIFilter *sl = [CIFilter filterWithName:@"CISoftLightBlendMode"];
+        [sl setValue:df.outputImage forKey:kCIInputImageKey];
+        [sl setValue:srcImg forKey:kCIInputBackgroundImageKey];
+        renderCI("ci_31_blend_diff_softlight", sl.outputImage);
+    }
+    // 32. CIKaleidoscope + CIDotScreen
+    {
+        CIFilter *kal = [CIFilter filterWithName:@"CIKaleidoscope"];
+        [kal setValue:[srcImg imageByClampingToExtent] forKey:kCIInputImageKey];
+        [kal setValue:@6 forKey:@"inputCount"];
+        [kal setValue:[CIVector vectorWithX:32 Y:32] forKey:kCIInputCenterKey];
+        [kal setValue:@0.35 forKey:kCIInputAngleKey];
+        CIFilter *dot = [CIFilter filterWithName:@"CIDotScreen"];
+        [dot setValue:[kal.outputImage imageByCroppingToRect:CGRectMake(0, 0, W, H)] forKey:kCIInputImageKey];
+        [dot setValue:[CIVector vectorWithX:32 Y:32] forKey:kCIInputCenterKey];
+        [dot setValue:@6.0 forKey:kCIInputWidthKey];
+        [dot setValue:@0.65 forKey:kCIInputSharpnessKey];
+        renderCI("ci_32_kaleidoscope_halftone", [dot.outputImage imageByCroppingToRect:CGRectMake(0, 0, W, H)]);
+    }
+    // 33. Custom CIColorKernel (runtime compiled CoreImage kernel)
+    {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        CIColorKernel *ck = [CIColorKernel kernelWithString:
+            @"kernel vec4 vmiaTint(__sample s, float gain) {\n"
+             "  vec3 c = s.rgb;\n"
+             "  float lum = dot(c, vec3(0.299, 0.587, 0.114));\n"
+             "  vec3 outc = mix(vec3(lum), c.bgr, gain);\n"
+             "  return vec4(clamp(outc * 1.1, 0.0, 1.0), s.a);\n"
+             "}\n"];
+#pragma clang diagnostic pop
+        if (ck) {
+            CIImage *outImg = [ck applyWithExtent:CGRectMake(0, 0, W, H) arguments:@[srcImg, @0.65]];
+            renderCI("ci_33_custom_color_kernel", outImg);
+        }
+    }
     CGColorSpaceRelease(cs);
 }
+
+// Minimal MPSCNNConvolutionDataSource for real MPSCNNConvolution differential test.
+@interface VmiaTestConvDS : NSObject <MPSCNNConvolutionDataSource> {
+@public
+    MPSCNNConvolutionDescriptor *_desc;
+    float _weights[4 * 3 * 3 * 4];
+    float _bias[4];
+}
+@end
+@implementation VmiaTestConvDS
+- (instancetype)init {
+    if ((self = [super init])) {
+        _desc = [MPSCNNConvolutionDescriptor cnnConvolutionDescriptorWithKernelWidth:3
+                                                                        kernelHeight:3
+                                                                inputFeatureChannels:4
+                                                               outputFeatureChannels:4];
+        [_desc setFusedNeuronDescriptor:[MPSNNNeuronDescriptor cnnNeuronDescriptorWithType:MPSCNNNeuronTypeReLU a:0.0f]];
+        for (int o = 0; o < 4; ++o) {
+            _bias[o] = 0.05f * (float)(o + 1);
+            for (int y = 0; y < 3; ++y) {
+                for (int x = 0; x < 3; ++x) {
+                    for (int i = 0; i < 4; ++i) {
+                        int idx = (((o * 3 + y) * 3 + x) * 4 + i);
+                        float v = (x == 1 && y == 1 && o == i) ? 0.65f
+                                : ((o == i) ? 0.06f : -0.02f * (float)((o + i + x + y) & 3));
+                        _weights[idx] = v;
+                    }
+                }
+            }
+        }
+    }
+    return self;
+}
+- (MPSDataType)dataType { return MPSDataTypeFloat32; }
+- (MPSCNNConvolutionDescriptor *)descriptor { return _desc; }
+- (void *)weights { return _weights; }
+- (float *)biasTerms { return _bias; }
+- (BOOL)load { return YES; }
+- (void)purge {}
+- (NSString *)label { return @"VmiaTestConvDS"; }
+- (id)copyWithZone:(NSZone *)zone { (void)zone; return self; }
+@end
 
 // =========================================================================
 // Suite 2: Apple MetalPerformanceShaders (MPS real precompiled compute kernels)
@@ -328,6 +584,261 @@ static void run_mps_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const ch
             outPx[i*4+0] = q; outPx[i*4+1] = q; outPx[i*4+2] = q; outPx[i*4+3] = 255;
         }
         write_raw(out_dir, "mps_07_softmax_32x32", outPx, sizeof(outPx), "u8x4");
+    }
+    // Helper: MPSImage 4-channel float16 CNN input/output
+    MPSImageDescriptor *cnnDesc = [MPSImageDescriptor imageDescriptorWithChannelFormat:MPSImageFeatureChannelFormatUnorm8
+                                                                                 width:W height:H featureChannels:4];
+    cnnDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    MPSImage *cnnSrc = [[MPSImage alloc] initWithTexture:srcTex featureChannels:4];
+    MPSImage *cnnDst = [[MPSImage alloc] initWithDevice:dev imageDescriptor:cnnDesc];
+
+    // 8. MPSCNNConvolution (3x3, 4->4 channels + fused ReLU)
+    {
+        VmiaTestConvDS *ds = [VmiaTestConvDS new];
+        MPSCNNConvolution *conv = [[MPSCNNConvolution alloc] initWithDevice:dev weights:ds];
+        conv.edgeMode = MPSImageEdgeModeClamp;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [conv encodeToCommandBuffer:cb sourceImage:cnnSrc destinationImage:cnnDst];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "mps_08_cnn_conv3x3_relu", cnnDst.texture, W, H);
+    }
+    // 9. MPSCNNPoolingMax (2x2 stride 2 -> 32x32)
+    {
+        MPSImageDescriptor *halfDesc = [MPSImageDescriptor imageDescriptorWithChannelFormat:MPSImageFeatureChannelFormatUnorm8
+                                                                                      width:32 height:32 featureChannels:4];
+        halfDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        MPSImage *halfDst = [[MPSImage alloc] initWithDevice:dev imageDescriptor:halfDesc];
+        MPSCNNPoolingMax *pool = [[MPSCNNPoolingMax alloc] initWithDevice:dev kernelWidth:2 kernelHeight:2 strideInPixelsX:2 strideInPixelsY:2];
+        pool.edgeMode = MPSImageEdgeModeClamp;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [pool encodeToCommandBuffer:cb sourceImage:cnnSrc destinationImage:halfDst];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "mps_09_cnn_pool_max2x2", halfDst.texture, 32, 32);
+    }
+    // 10. MPSCNNPoolingAverage (3x3 stride 1)
+    {
+        MPSCNNPoolingAverage *pool = [[MPSCNNPoolingAverage alloc] initWithDevice:dev kernelWidth:3 kernelHeight:3 strideInPixelsX:1 strideInPixelsY:1];
+        pool.edgeMode = MPSImageEdgeModeClamp;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [pool encodeToCommandBuffer:cb sourceImage:cnnSrc destinationImage:cnnDst];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "mps_10_cnn_pool_avg3x3", cnnDst.texture, W, H);
+    }
+    // 11. MPSCNNNeuronSigmoid
+    {
+        MPSNNNeuronDescriptor *nd = [MPSNNNeuronDescriptor cnnNeuronDescriptorWithType:MPSCNNNeuronTypeSigmoid];
+        MPSCNNNeuron *act = [[MPSCNNNeuron alloc] initWithDevice:dev neuronDescriptor:nd];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [act encodeToCommandBuffer:cb sourceImage:cnnSrc destinationImage:cnnDst];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "mps_11_cnn_neuron_sigmoid", cnnDst.texture, W, H);
+    }
+    // 12. MPSCNNNeuronTanH
+    {
+        MPSNNNeuronDescriptor *nd = [MPSNNNeuronDescriptor cnnNeuronDescriptorWithType:MPSCNNNeuronTypeTanH a:1.0f b:1.0f];
+        MPSCNNNeuron *act = [[MPSCNNNeuron alloc] initWithDevice:dev neuronDescriptor:nd];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [act encodeToCommandBuffer:cb sourceImage:cnnSrc destinationImage:cnnDst];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "mps_12_cnn_neuron_tanh", cnnDst.texture, W, H);
+    }
+    // 13. MPSCNNCrossChannelNormalization
+    {
+        MPSCNNCrossChannelNormalization *norm = [[MPSCNNCrossChannelNormalization alloc] initWithDevice:dev kernelSize:3];
+        norm.alpha = 0.5f; norm.beta = 0.75f; norm.delta = 1.0f;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [norm encodeToCommandBuffer:cb sourceImage:cnnSrc destinationImage:cnnDst];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "mps_13_cnn_cross_norm", cnnDst.texture, W, H);
+    }
+    // 14. MPSImageHistogram (256-bin RGBA histogram)
+    {
+        MPSImageHistogramInfo info = {
+            .numberOfHistogramEntries = 256,
+            .histogramForAlpha = YES,
+            .minPixelValue = {0.0f, 0.0f, 0.0f, 0.0f},
+            .maxPixelValue = {1.0f, 1.0f, 1.0f, 1.0f},
+        };
+        MPSImageHistogram *hist = [[MPSImageHistogram alloc] initWithDevice:dev histogramInfo:&info];
+        size_t hBytes = [hist histogramSizeForSourceFormat:srcTex.pixelFormat];
+        id<MTLBuffer> hBuf = [dev newBufferWithLength:hBytes options:MTLResourceStorageModeShared];
+        memset(hBuf.contents, 0, hBytes);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [hist encodeToCommandBuffer:cb sourceTexture:srcTex histogram:hBuf histogramOffset:0];
+        [cb commit]; [cb waitUntilCompleted];
+        // Pack 256 RGBA histogram bins into 256x4 u8x4 (clamped count)
+        uint8_t outPx[256 * 4];
+        const uint32_t *bins = (const uint32_t *)hBuf.contents;
+        for (int i = 0; i < 256; ++i) {
+            for (int c = 0; c < 4; ++c) {
+                uint32_t v = bins[c * 256 + i];
+                outPx[i * 4 + c] = (uint8_t)(v > 255u ? 255u : v);
+            }
+        }
+        write_raw(out_dir, "mps_14_histogram_256", outPx, sizeof(outPx), "u8x4");
+    }
+    // 15. MPSImageDilate (3x3)
+    {
+        float probe[9] = {0.1f, 0.0f, 0.1f, 0.0f, 0.0f, 0.0f, 0.1f, 0.0f, 0.1f};
+        MPSImageDilate *k = [[MPSImageDilate alloc] initWithDevice:dev kernelWidth:3 kernelHeight:3 values:probe];
+        k.edgeMode = MPSImageEdgeModeClamp;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [k encodeToCommandBuffer:cb sourceTexture:srcTex destinationTexture:dstTex];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "mps_15_dilate_3x3", dstTex, W, H);
+    }
+    // 16. MPSImageErode (3x3)
+    {
+        float probe[9] = {0.1f, 0.0f, 0.1f, 0.0f, 0.0f, 0.0f, 0.1f, 0.0f, 0.1f};
+        MPSImageErode *k = [[MPSImageErode alloc] initWithDevice:dev kernelWidth:3 kernelHeight:3 values:probe];
+        k.edgeMode = MPSImageEdgeModeClamp;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [k encodeToCommandBuffer:cb sourceTexture:srcTex destinationTexture:dstTex];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "mps_16_erode_3x3", dstTex, W, H);
+    }
+    // 17. MPSImageMedian (3x3)
+    {
+        MPSImageMedian *k = [[MPSImageMedian alloc] initWithDevice:dev kernelDiameter:3];
+        k.edgeMode = MPSImageEdgeModeClamp;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [k encodeToCommandBuffer:cb sourceTexture:srcTex destinationTexture:dstTex];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "mps_17_median_3x3", dstTex, W, H);
+    }
+    // 18. MPSImageBilinearScale (64->40->64)
+    {
+        id<MTLTexture> midTex = make_rgba8_tex(dev, 40, 40, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        MPSImageBilinearScale *k1 = [[MPSImageBilinearScale alloc] initWithDevice:dev];
+        MPSImageBilinearScale *k2 = [[MPSImageBilinearScale alloc] initWithDevice:dev];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [k1 encodeToCommandBuffer:cb sourceTexture:srcTex destinationTexture:midTex];
+        [k2 encodeToCommandBuffer:cb sourceTexture:midTex destinationTexture:dstTex];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "mps_18_bilinear_scale", dstTex, W, H);
+    }
+    // 19. MPSImageLaplacian
+    {
+        MPSImageLaplacian *k = [[MPSImageLaplacian alloc] initWithDevice:dev];
+        k.edgeMode = MPSImageEdgeModeClamp;
+        k.bias = 0.5f;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [k encodeToCommandBuffer:cb sourceTexture:srcTex destinationTexture:dstTex];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "mps_19_laplacian", dstTex, W, H);
+    }
+    // 20. MPSImageThresholdToZero
+    {
+        MPSImageThresholdToZero *k = [[MPSImageThresholdToZero alloc] initWithDevice:dev thresholdValue:0.42f linearGrayColorTransform:NULL];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [k encodeToCommandBuffer:cb sourceTexture:srcTex destinationTexture:dstTex];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "mps_20_threshold_to_zero", dstTex, W, H);
+    }
+    // 21. MPSImageGuidedFilter (edge-preserving guided filter: R8Unorm source + RGBA8Unorm guidance)
+    {
+        MTLTextureDescriptor *r8d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:W height:H mipmapped:NO];
+        r8d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        r8d.storageMode = MTLStorageModeShared;
+        id<MTLTexture> gSrc = [dev newTextureWithDescriptor:r8d];
+        id<MTLTexture> gDst = [dev newTextureWithDescriptor:r8d];
+        uint8_t srcGray[W * H];
+        for (NSUInteger y = 0; y < H; ++y)
+            for (NSUInteger x = 0; x < W; ++x)
+                srcGray[y * W + x] = (uint8_t)(((x * 3 + y * 5) & 255) ^ ((x > 20 && x < 44 && y > 16 && y < 48) ? 180 : 0));
+        [gSrc replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:srcGray bytesPerRow:W];
+
+        MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
+        cd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        cd.storageMode = MTLStorageModeShared;
+        id<MTLTexture> coefTex = [dev newTextureWithDescriptor:cd];
+
+        MPSImageGuidedFilter *gf = [[MPSImageGuidedFilter alloc] initWithDevice:dev kernelDiameter:5];
+        gf.epsilon = 0.02f;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [gf encodeRegressionToCommandBuffer:cb sourceTexture:gSrc guidanceTexture:srcTex weightsTexture:nil destinationCoefficientsTexture:coefTex];
+        [gf encodeReconstructionToCommandBuffer:cb guidanceTexture:srcTex coefficientsTexture:coefTex destinationTexture:gDst];
+        [cb commit]; [cb waitUntilCompleted];
+        uint8_t dstGray[W * H];
+        [gDst getBytes:dstGray bytesPerRow:W fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        uint8_t outPx[W * H * 4];
+        for (NSUInteger i = 0; i < W * H; ++i) {
+            outPx[i*4+0] = dstGray[i]; outPx[i*4+1] = dstGray[i]; outPx[i*4+2] = dstGray[i]; outPx[i*4+3] = 255;
+        }
+        write_raw(out_dir, "mps_21_guided_filter", outPx, sizeof(outPx), "u8x4");
+    }
+    // 22. MPSMatrixVectorMultiplication (64x64 * 64)
+    {
+        enum { N = 64 };
+        NSUInteger rowBytes = N * sizeof(float);
+        id<MTLBuffer> bM = [dev newBufferWithLength:N * rowBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bX = [dev newBufferWithLength:N * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bY = [dev newBufferWithLength:N * sizeof(float) options:MTLResourceStorageModeShared];
+        float *pM = (float *)bM.contents, *pX = (float *)bX.contents;
+        for (NSUInteger r = 0; r < N; ++r) {
+            pX[r] = cosf((float)r * 0.17f);
+            for (NSUInteger c = 0; c < N; ++c)
+                pM[r * N + c] = sinf((float)(r * 5 + c * 3) * 0.11f) * 0.1f;
+        }
+        memset(bY.contents, 0, N * sizeof(float));
+        MPSMatrixDescriptor *md = [MPSMatrixDescriptor matrixDescriptorWithRows:N columns:N rowBytes:rowBytes dataType:MPSDataTypeFloat32];
+        MPSVectorDescriptor *vd = [MPSVectorDescriptor vectorDescriptorWithLength:N dataType:MPSDataTypeFloat32];
+        MPSMatrix *mM = [[MPSMatrix alloc] initWithBuffer:bM descriptor:md];
+        MPSVector *vX = [[MPSVector alloc] initWithBuffer:bX descriptor:vd];
+        MPSVector *vY = [[MPSVector alloc] initWithBuffer:bY descriptor:vd];
+        MPSMatrixVectorMultiplication *mv = [[MPSMatrixVectorMultiplication alloc] initWithDevice:dev transpose:NO rows:N columns:N alpha:1.0 beta:0.0];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [mv encodeToCommandBuffer:cb inputMatrix:mM inputVector:vX resultVector:vY];
+        [cb commit]; [cb waitUntilCompleted];
+        uint8_t outPx[N * 4];
+        const float *pY = (const float *)bY.contents;
+        for (NSUInteger i = 0; i < N; ++i) {
+            float v = pY[i] * 0.25f + 0.5f;
+            if (v < 0.0f) v = 0.0f; if (v > 1.0f) v = 1.0f;
+            uint8_t q = (uint8_t)(v * 255.0f + 0.5f);
+            outPx[i*4+0] = q; outPx[i*4+1] = q; outPx[i*4+2] = q; outPx[i*4+3] = 255;
+        }
+        write_raw(out_dir, "mps_22_matvec_64", outPx, sizeof(outPx), "u8x4");
+    }
+    // 23. MPSMatrixDecompositionLU + MPSMatrixSolveLU (16x16 linear system Ax = b)
+    {
+        enum { N = 16 };
+        NSUInteger rowBytes = N * sizeof(float);
+        id<MTLBuffer> bA = [dev newBufferWithLength:N * rowBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bLU = [dev newBufferWithLength:N * rowBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bPiv = [dev newBufferWithLength:N * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bB = [dev newBufferWithLength:N * rowBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bX = [dev newBufferWithLength:N * rowBytes options:MTLResourceStorageModeShared];
+        float *pA = (float *)bA.contents, *pB = (float *)bB.contents;
+        for (NSUInteger r = 0; r < N; ++r) {
+            for (NSUInteger c = 0; c < N; ++c) {
+                // Diagonally dominant matrix so LU is well-conditioned
+                pA[r * N + c] = (r == c) ? 4.0f : (0.15f * sinf((float)(r * 7 + c * 3)));
+                pB[r * N + c] = cosf((float)(r * 3 + c * 5) * 0.25f);
+            }
+        }
+        MPSMatrixDescriptor *md = [MPSMatrixDescriptor matrixDescriptorWithRows:N columns:N rowBytes:rowBytes dataType:MPSDataTypeFloat32];
+        MPSMatrixDescriptor *pd = [MPSMatrixDescriptor matrixDescriptorWithRows:1 columns:N rowBytes:N * sizeof(uint32_t) dataType:MPSDataTypeUInt32];
+        MPSMatrix *mA = [[MPSMatrix alloc] initWithBuffer:bA descriptor:md];
+        MPSMatrix *mLU = [[MPSMatrix alloc] initWithBuffer:bLU descriptor:md];
+        MPSMatrix *mPiv = [[MPSMatrix alloc] initWithBuffer:bPiv descriptor:pd];
+        MPSMatrix *mB = [[MPSMatrix alloc] initWithBuffer:bB descriptor:md];
+        MPSMatrix *mX = [[MPSMatrix alloc] initWithBuffer:bX descriptor:md];
+        MPSMatrixDecompositionLU *lu = [[MPSMatrixDecompositionLU alloc] initWithDevice:dev rows:N columns:N];
+        MPSMatrixSolveLU *solve = [[MPSMatrixSolveLU alloc] initWithDevice:dev transpose:NO order:N numberOfRightHandSides:N];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [lu encodeToCommandBuffer:cb sourceMatrix:mA resultMatrix:mLU pivotIndices:mPiv status:nil];
+        [solve encodeToCommandBuffer:cb sourceMatrix:mLU rightHandSideMatrix:mB pivotIndices:mPiv solutionMatrix:mX];
+        [cb commit]; [cb waitUntilCompleted];
+        uint8_t outPx[N * N * 4];
+        const float *pX = (const float *)bX.contents;
+        for (NSUInteger i = 0; i < N * N; ++i) {
+            float v = pX[i] * 1.5f + 0.5f;
+            if (v < 0.0f) v = 0.0f; if (v > 1.0f) v = 1.0f;
+            uint8_t q = (uint8_t)(v * 255.0f + 0.5f);
+            outPx[i*4+0] = q; outPx[i*4+1] = q; outPx[i*4+2] = q; outPx[i*4+3] = 255;
+        }
+        write_raw(out_dir, "mps_23_lu_decomp_solve_16x16", outPx, sizeof(outPx), "u8x4");
     }
 }
 
