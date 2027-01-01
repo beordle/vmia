@@ -3925,6 +3925,9 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
             t->array_layers = (d->array_length > 1u && d->array_length <= 256u) ? d->array_length : 1u;
             view_type = 5u; // VK_IMAGE_VIEW_TYPE_2D_ARRAY
             if (t->array_layers >= 6u && t->width == t->height) img_flags = 0x10u; // VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT
+        } else if (d->texture_type == 8u) { // MTLTextureType2DMultisampleArray
+            t->array_layers = (d->array_length > 1u && d->array_length <= 256u) ? d->array_length : 1u;
+            view_type = 5u; // VK_IMAGE_VIEW_TYPE_2D_ARRAY
         } else if (d->texture_type == 7u) { // MTLTextureType3D
             t->array_layers = 1u;
             img_type = 2u;  // VK_IMAGE_TYPE_3D
