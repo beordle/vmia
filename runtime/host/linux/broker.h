@@ -14,7 +14,7 @@
 // pid 1 did. When the broker ends, the members end the same way.
 
 #include "core/instance/instance.h"
-#include "host/posix/control.h"
+#include "host/linux/instance_control.h"
 #include "host/posix/host_file.h"
 #include <stdint.h>
 #include <sys/types.h>
@@ -27,12 +27,12 @@
 // broker lays out the personality's part after core's.
 // `egress` is the instance's egress setting (RunSpec.egress), which may hold a proxy's credentials:
 // the broker wipes its copy of the text once it has read it.
-// `control` is the instance's name, when it has one (NULL otherwise): the broker answers at it
+// `control` is what the instance has of its name, which outlives the broker: the broker answers at it
 // (core/instance/control.h). It ends the instance for `stop` itself, and hands every other command
 // to the first process, which takes them at linux_broker_control(). The name is removed as the
 // instance ends.
 void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host, char *egress,
-                        PosixControlName *control);
+                        LinuxInstanceControl *control);
 
 // The broker as a thread of this host process (the in-process transport, refactor/13-broker.md,
 // section 13), where every guest process of the instance runs in it (guest windows with in-process

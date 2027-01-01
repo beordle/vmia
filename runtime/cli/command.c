@@ -15,6 +15,7 @@ const char vmia_usage[] =
     "       vmia trace waits FILE --chain TID [--json]\n"
     "       vmia ps [-a]\n"
     "       vmia stop NAME...\n"
+    "       vmia wait NAME   until it ends, and prints why: STATUS REASON [MESSAGE]\n"
     "       vmia rm [-f] NAME...\n"
     "       vmia snapshot [--exit | --hold [--defer-sync]] [--same-cpu] [--mappable] NAME FILE\n"
     "       vmia volume NAME [GUEST SIZE]   what its cloudfs volumes take here; at most SIZE from now on\n"
@@ -27,7 +28,7 @@ const char vmia_usage[] =
     "       vmia images | commit | device ...\n"
     "\n"
     "Options of run and shell (restore takes those that describe the host, not the program):\n"
-    "  --name NAME                 the name exec, volume, snapshot and stop find the instance by\n"
+    "  --name NAME                 the name exec, volume, snapshot, stop and wait find the instance by\n"
     "  -i, -t, -d, --rm            standard input, a terminal, in the background, remove when it ends\n"
     "  --tty-size COLUMNSxROWS     the size of the terminal -t gives, where vmia makes it (the browser's)\n"
     "  --standby SHA256|-          wait for a grant, with - read the digest after pinning the pack\n"
@@ -571,6 +572,12 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
         command->force = found & 1;
         if (at == argc) return wrong(&report, "%s needs an instance's name", word);
         return take_rest(&report, argc, argv, at, &command->names);
+    }
+    if (!strcmp(word, "wait")) {
+        command->kind = VMIA_WAIT;
+        if (take_flags(&report, word, (const char *[]){NULL}, argc, argv, &at, &found)) return -1;
+        if (argc - at != 1) return wrong(&report, "wait needs an instance's name");
+        return run_strings_add(&command->names, argv[at]) ? no_memory(&report) : 0;
     }
     if (!strcmp(word, "volume")) {
         command->kind = VMIA_VOLUME;

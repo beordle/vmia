@@ -61,6 +61,10 @@ static int check_mount(const SnapshotMount *mount, const RunMount *target) {
     int dir = !strcmp(kind, "dir"), overlay = !strcmp(kind, "overlay");
     const char lower[] = "tmpfs:/,imagefs:";
     int pack = !strcmp(kind, "imagefs") || (overlay && !strncmp(id, lower, sizeof(lower) - 1));
+    if (!strcmp(kind, "cloudfs")) {
+        printf("UNVERIFIED a new session begins as %s\n", id);
+        return 1;
+    }
     if (!dir && !pack) {
         puts(overlay ? "UNVERIFIED external or unknown overlay layers" : "UNVERIFIED unknown mount kind");
         return 1;

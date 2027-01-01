@@ -290,6 +290,8 @@ static int carry_out(int argc, char **argv) {
     }
     case VMIA_STOP:
         return request_each(state_dir, &command.names, "stop", NULL);
+    case VMIA_WAIT:
+        return request_each(state_dir, &command.names, "wait", NULL);
     case VMIA_EXEC:
         return exec_in(&command.spec, command.names.items[0], state_dir);
     case VMIA_DEVICE: {

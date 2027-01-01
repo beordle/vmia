@@ -424,6 +424,7 @@ host/common/gdb_rsp_host.c
 # and signals.
 [host-linux-services]
 host/linux/broker.c
+host/linux/instance_control.c
 host/posix/control.c
 host/linux/host_process.c
 host/linux/sandbox.c

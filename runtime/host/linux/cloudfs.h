@@ -31,9 +31,10 @@ typedef struct LinuxCloudfs LinuxCloudfs;
 // first process part (linux_broker_start), both of which have it then. `limit`: the bytes the
 // files may take here, until linux_cloudfs_control changes it. `guest`, where the guest sees them, stays the caller's.
 // `base`: the template (linux_cloudfs_template) that the session is to begin as, which then has no version yet; or NULL.
-// NULL with why in `message`.
-LinuxCloudfs *linux_cloudfs_open(const char *store, const char *guest, uint64_t limit, const char *base, char *message,
-                                 size_t capacity);
+// While its servers are away this waits for them, as a volume that is open does; what would fail again fails at once:
+// NULL with why in `message`, and in *taken_over whether it is that another instance has opened the session meanwhile.
+LinuxCloudfs *linux_cloudfs_open(const char *store, const char *guest, uint64_t limit, const char *base, int *taken_over,
+                                 char *message, size_t capacity);
 
 // ---- In the instance's processes ----------------------------------------------------------------
 
@@ -54,13 +55,15 @@ InstanceWorkspace linux_cloudfs_workspace(LinuxCloudfs *volume);
 int linux_cloudfs_template(LinuxCloudfs *volume, char *message, size_t capacity);
 
 // ---- In the broker's process --------------------------------------------------------------------
+//
+// Which opens the volumes before it has any other.
 
 // Starts committing every volume that was opened, once the process has forked the first member. `end`, called
 // from any thread, ends the instance: once another has opened one of its sessions.
 void linux_cloudfs_start(KernelProcessTable *processes, void (*end)(void));
 
 // Answers `line` when it is a command about volumes (core/instance/control.h), without waiting for what it starts:
-// whether it was one.
+// whether it was one. From any thread, also while linux_cloudfs_open opens a volume.
 int linux_cloudfs_control(const ControlStream *stream, const char *line);
 
 typedef enum {
@@ -68,8 +71,9 @@ typedef enum {
     CLOUDFS_LEFT_HERE,  // some of it is on this machine alone, for the next opening here
     CLOUDFS_TAKEN_OVER, // another instance has opened a session: what was not committed is lost
 } CloudfsEnd;
-// Once every member has ended: commits what is left, and says on standard error what it could not.
-CloudfsEnd linux_cloudfs_finish(void);
+// Once every member has ended: commits what is left, and says on standard error what it could not, and in `message`
+// of which volume, or "".
+CloudfsEnd linux_cloudfs_finish(char *message, size_t capacity);
 
 extern const DebugOptionInfo linux_cloudfs_debug_options[];
 

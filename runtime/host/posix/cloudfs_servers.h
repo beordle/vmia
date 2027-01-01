@@ -38,6 +38,11 @@ const char *cloudfs_servers_why(const CloudfsServers *servers);
 CloudfsMetadata cloudfs_servers_metadata(CloudfsServers *servers);
 CloudfsObjects cloudfs_servers_objects(CloudfsServers *servers);
 
+// From now on a request that fails for what may pass is made again until it does not, however long that takes, rather
+// than a few times. `away` hears of it: the error, each time it still fails after those few, and 0 after every
+// request that was answered. NULL: a few times, as at first.
+void cloudfs_servers_persist(CloudfsServers *servers, void (*away)(void *context, int error), void *context);
+
 // Closes the connections and forgets what they shared, before a fork: neither is the child's.
 void cloudfs_servers_rest(CloudfsServers *servers);
 

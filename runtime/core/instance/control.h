@@ -34,9 +34,12 @@
 //                   after one of column names: LIMIT USED PENDING STATE GUEST. The first three are bytes: what the
 //                   files may take on this machine, what they take, and what was written and is not uploaded yet.
 //                   STATE is ok, over (more is used than the limit says, and is being let go of), failing
-//                   (the store is away) or lost (another instance has the session). GUEST, the path, is the rest
+//                   (the store is away) or lost (another instance has the session); before the instance runs,
+//                   opening, or waiting (the same, and the store is away). GUEST, the path, is the rest
 //   volume-limit BYTES GUEST   sets the limit of the volume at GUEST, and answers as `volumes` does without waiting
 //                   for it to hold. Nothing that is not uploaded is lost to it
+//   wait            the reply comes when the instance ends, and says why (ControlEnd): one CONTROL_DATA frame, the
+//                   line `STATUS REASON [MESSAGE]`. Linux alone has it so far
 //   anything else   is the host's (ControlHost.other): devices, for one
 
 #include <stddef.h>
@@ -121,6 +124,26 @@ void kernel_control_serve_command(const ControlStream *stream, const char *line,
 int kernel_control_send_data(const ControlStream *stream, const void *data, size_t size);
 // The last frame of a reply: CONTROL_DONE when `error` is 0, else CONTROL_FAILED with `message`.
 void kernel_control_answer(const ControlStream *stream, int error, const char *message);
+
+// Why an instance ended, for who takes care of it: what to do about it is theirs. The words are of the protocol, and
+// stay what they are; `message` is for people.
+typedef enum {
+    CONTROL_ENDED_EXITED,      // "exited": its first process did
+    CONTROL_ENDED_KILLED,      // "killed": a signal ended that
+    CONTROL_ENDED_STOPPED,     // "stopped": somebody asked with `stop`
+    CONTROL_ENDED_NOT_STARTED, // "not-started": it cannot, as it was asked to
+    CONTROL_ENDED_TAKEN_OVER,  // "taken-over": another instance has a session of its
+    CONTROL_ENDED_UNSAVED,     // "unsaved": it ended, and some of what it wrote is on this machine alone
+} ControlEndReason;
+typedef struct {
+    ControlEndReason reason;
+    int status; // what a shell reports of the instance: its exit status, or 128 plus the signal
+    const char *message;
+} ControlEnd;
+
+int kernel_control_is_wait(const char *line);
+// The whole reply to `wait`. 0, or a negative Linux errno.
+int kernel_control_tell_end(const ControlStream *stream, const ControlEnd *end);
 
 // Where a client puts a snapshot.
 typedef struct {

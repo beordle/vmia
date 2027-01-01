@@ -62,6 +62,26 @@ int kernel_control_read_command(const ControlStream *stream, char *line) {
 
 int kernel_control_is_stop(const char *line) { return !strcmp(line, "stop"); }
 
+int kernel_control_is_wait(const char *line) { return !strcmp(line, "wait"); }
+
+int kernel_control_tell_end(const ControlStream *stream, const ControlEnd *end) {
+    static const char *const words[] = {
+        [CONTROL_ENDED_EXITED] = "exited",           [CONTROL_ENDED_KILLED] = "killed",
+        [CONTROL_ENDED_STOPPED] = "stopped",         [CONTROL_ENDED_NOT_STARTED] = "not-started",
+        [CONTROL_ENDED_TAKEN_OVER] = "taken-over",   [CONTROL_ENDED_UNSAVED] = "unsaved",
+    };
+    char line[CONTROL_LINE_BYTES];
+    const char *message = end->message ? end->message : "";
+    int size = snprintf(line, sizeof(line) - 1, "%d %s%s%s", end->status, words[end->reason], *message ? " " : "", message);
+    if (size < 0) return -LINUX_EINVAL;
+    if ((size_t)size > sizeof(line) - 2) size = sizeof(line) - 2;
+    for (int i = 0; i < size; ++i)
+        if (line[i] == '\n') line[i] = ' '; // one line, whatever the message is
+    line[size] = '\n';
+    int error = send_frame(stream, CONTROL_DATA, line, (size_t)size + 1);
+    return error ? error : send_frame(stream, CONTROL_DONE, NULL, 0);
+}
+
 void kernel_control_serve(const ControlStream *stream, const ControlHost *host) {
     char line[CONTROL_LINE_BYTES];
     if (!kernel_control_read_command(stream, line)) kernel_control_serve_command(stream, line, host);

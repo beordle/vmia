@@ -15,6 +15,7 @@ typedef enum {
     VMIA_EXEC,     // one more process in a running instance
     VMIA_PS,
     VMIA_STOP,
+    VMIA_WAIT,     // until an instance has ended, and why it did
     VMIA_RM,
     VMIA_VOLUME,   // what the volumes of a running instance take of this machine, and how much they may
     VMIA_SNAPSHOT, // a running instance into a file
@@ -45,7 +46,7 @@ typedef struct {
     // (vmia_restore_remote_host).
     bool yes;
 
-    // exec, snapshot, volume: the one instance. stop, rm: one or more.
+    // exec, snapshot, volume, wait: the one instance. stop, rm: one or more.
     RunStrings names;
     bool all;   // ps -a
     bool force; // rm -f

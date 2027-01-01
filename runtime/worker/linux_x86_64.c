@@ -399,7 +399,7 @@ static struct {
     GuestCpuModel cpu; // what the guest is shown of its CPU (configure_engine)
     GuestCpuAux cpu_aux;
     char cpu_features[1024];
-    PosixControlName control_name; // --name, until the broker has it (take_name)
+    LinuxInstanceControl control; // --name, and who is at it, until the broker has them (take_name)
     int test_hooks;        // --debug test-hooks: the test-only operation (HostTask.test_handle) answers
     int attach_kick;       // --debug attach-kick: each guest thread is kicked once attached (run_on_dispatch_stack)
     WorkerProcess *restoring_process; // active target during kernel_snapshot_restore for mapped_file_handle
@@ -429,15 +429,21 @@ static struct {
 
 static KernelProcessTable *processes(void) { return &worker.instance.processes; }
 
-static _Noreturn void fail(const char *message) {
-    fprintf(stderr, "vmia: %s\n", message);
+// The instance ends before it ran anything, or its first process does: says so, also to who waits at its name when
+// this process is the one that answers there (until the broker does).
+static _Noreturn void end_start(ControlEndReason reason, const char *what, const char *message) {
+    fprintf(stderr, "vmia: %s%s%s\n", what, *what ? ": " : "", message);
+    linux_instance_control_opened(&worker.control);
+    posix_control_release(&worker.control.name);
+    linux_instance_control_tell(&worker.control, &(ControlEnd){reason, EXIT_WORKER_FAILURE, message});
     _exit(EXIT_WORKER_FAILURE);
 }
 
+static _Noreturn void fail(const char *message) { end_start(CONTROL_ENDED_NOT_STARTED, "", message); }
+
 // As fail, for a setting that is wrong: `what` names it as the user wrote it.
 static _Noreturn void fail_setting(const char *what, const char *message) {
-    fprintf(stderr, "vmia: %s: %s\n", what, message);
-    _exit(EXIT_WORKER_FAILURE);
+    end_start(CONTROL_ENDED_NOT_STARTED, what, message);
 }
 
 // The process's locks are core's, in fine mode as the Windows x64 worker's (core/event/kernel_lock.h):
@@ -1485,19 +1491,23 @@ static void cloudfs_template(const RunSpec *spec, const char *guest, char *ident
 
 // Opens the sessions of the cloudfs= mounts, before the broker's process and the guest's part.
 static void open_cloudfs(const RunSpec *spec) {
+    int answering = 0; // at the instance's name, as this may take long
     worker.volumes = spec->mount_count ? calloc(spec->mount_count, sizeof(*worker.volumes)) : NULL;
     if (spec->mount_count && !worker.volumes) fail("cannot allocate the mounts");
     for (size_t i = 0; i < spec->mount_count; ++i) {
         if (!spec->mounts[i].cloudfs) continue;
         // Its commits are made in the broker's process, which a window's instance does not have.
         if (worker.multi) fail_setting("-v", "cloudfs= does not go with --debug window");
+        if (!answering++ && linux_instance_control_opening(&worker.control)) fail("cannot start a thread");
         char message[PATH_MAX + 128];
+        int taken_over;
         char base[sizeof(((KernelFsSnapshot *)0)->identity)];
         if (spec->restore) cloudfs_template(spec, spec->mounts[i].guest, base, sizeof(base));
         worker.volumes[i].cloudfs = linux_cloudfs_open(spec->mounts[i].host, spec->mounts[i].guest, spec->mounts[i].cloudfs,
-                                                       spec->restore ? base : NULL, message, sizeof(message));
-        if (!worker.volumes[i].cloudfs) fail_setting("-v", message);
+                                                       spec->restore ? base : NULL, &taken_over, message, sizeof(message));
+        if (!worker.volumes[i].cloudfs) end_start(taken_over ? CONTROL_ENDED_TAKEN_OVER : CONTROL_ENDED_NOT_STARTED, "-v", message);
     }
+    linux_instance_control_opened(&worker.control);
 }
 
 // The host directory of mount `index` that the instance's processes work in.
@@ -1542,7 +1552,7 @@ static void open_instance(WorkerProcess *self) {
         for (size_t i = 0; i < spec->mount_count; ++i)
             linux_broker_add_mount(mount_directory(i), spec->mounts[i].read_only || spec->mounts[i].immutable);
         linux_broker_start(shared, &linux_process_table_host, (char *)worker.spec->egress,
-                           worker.control_name.listener >= 0 ? &worker.control_name : NULL);
+                           &worker.control);
     }
     worker.process_host =
         (LinuxProcessHost){.instance = &worker.instance.instance, .blocking_syscall = blocking_syscall};
@@ -1740,7 +1750,7 @@ static _Noreturn void exit_process(WorkerProcess *self, int status) {
         keep_translations();
     linux_cross_engine_dump_counts();
     // The in-process broker's name goes with the host process (the broker process removes its own).
-    posix_control_release(&worker.control_name);
+    posix_control_release(&worker.control.name);
     kernel_builtin_exit(&worker.mounts.vfs);
     kernel_tmpfs_rights_exit(&worker.instance.instance);
     posix_pty_bridge_flush();
@@ -3832,7 +3842,7 @@ static int take_mappable_snapshot(void *host, int same_cpu, int (*emit)(void *co
 static void resume_snapshot(void *host, int end) {
     if (wasm32_guest_is_active()) {
         if (end) {
-            posix_control_release(&worker.control_name);
+            posix_control_release(&worker.control.name);
             wasm32_guest_resume_snapshot(1);
             _exit(0);
         }
@@ -3846,7 +3856,7 @@ static void resume_snapshot(void *host, int end) {
                 atomic_load_explicit(&coord->state, memory_order_acquire) != SNAPSHOT_COORD_IDLE;
     if (end) {
         if (multi) posix_snapshot_leader_commit(inst);
-        posix_control_release(&worker.control_name); // the in-process broker's name (take_name)
+        posix_control_release(&worker.control.name); // the in-process broker's name (take_name)
         _exit(0);
     }
     if (multi) posix_snapshot_leader_abort(inst, coord->member_count);
@@ -3865,7 +3875,7 @@ static void keep_on_stop(void *host) {
 // as SIGKILL ends pid 1. The client has its answer.
 static void stop_instance(void *host) {
     (void)host;
-    posix_control_release(&worker.control_name);
+    posix_control_release(&worker.control.name);
     _exit(137);
 }
 
@@ -3977,10 +3987,9 @@ static void *control_main(void *argument) {
 // (host/linux/broker.h).
 static void take_name(void) {
     const RunSpec *spec = worker.spec;
-    worker.control_name = (PosixControlName){.listener = -1, .directory = -1};
     if (!spec->name) return;
     char message[256];
-    if (posix_control_listen(spec->state_dir, spec->name, &worker.control_name, message, sizeof(message)))
+    if (posix_control_listen(spec->state_dir, spec->name, &worker.control.name, message, sizeof(message)))
         fail_setting("--name", message);
 }
 
@@ -4019,7 +4028,7 @@ static void *control_client_main(void *argument) {
 static void *control_listen_main(void *argument) {
     WorkerProcess *self = argument;
     for (;;) {
-        int fd = posix_control_accept(worker.control_name.listener);
+        int fd = posix_control_accept(worker.control.name.listener);
         if (fd < 0) {
             if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN) continue;
             if (errno != EMFILE && errno != ENFILE) return NULL;
@@ -4051,7 +4060,7 @@ static void start_control(WorkerProcess *self) {
     if (self->restored_peer) return;
     void *(*serve)(void *) = control_main;
     self->control = linux_broker_control();
-    if (worker.multi && worker.control_name.listener >= 0) serve = control_listen_main;
+    if (worker.multi && worker.control.name.listener >= 0) serve = control_listen_main;
     else if (self->control < 0) return;
     sigset_t all, previous;
     sigfillset(&all);
@@ -4860,6 +4869,7 @@ static void open_handoff(const RunSpec *spec) {
 }
 
 int instance_run(const RunSpec *spec) {
+    linux_instance_control_init(&worker.control);
     // Before any thread: what the host C library may open of its own once caged (syscall_filter.h).
     linux_syscall_filter_prepare_libc();
     if (spec->engine && strcmp(spec->engine, "hv") == 0)
