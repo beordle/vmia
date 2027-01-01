@@ -27,6 +27,13 @@
 // of the callee. `depth` is how many such calls are open, for whoever answers to bound the host's
 // stack; `budget` and `ctx` are that one's own.
 typedef struct RcEnv RcEnv;
+
+// What emitted code seldom does, in one place rather than wherever it is written.
+#if defined(__GNUC__)
+#define RC_ASIDE __attribute__((noinline, cold, unused)) static
+#else
+#define RC_ASIDE static inline
+#endif
 typedef void (*RcCode)(RcEnv *env, uint64_t pc);
 
 struct RcEnv {
@@ -63,9 +70,10 @@ static inline uint64_t rc_helper_call(RcEnv *env, uint32_t id, uint64_t a, uint6
 // chooses. Nothing the code does that anybody sees may depend on it: run twice with two values, it
 // differs only where nobody looks. RC_POISON is a value that is no address.
 #define RC_POISON UINT64_C(0xdead5ca1ab1edead)
-static inline uint64_t rc_poison(RcEnv *env) {
-    env->poisoned++;
-    return env->poison;
+// The 8 bytes of the state at each of the n offsets are given it.
+RC_ASIDE void rc_poison(RcEnv *env, const uint32_t *at, unsigned n) {
+    env->poisoned += n;
+    for (unsigned i = 0; i < n; ++i) memcpy(env->state + at[i], &env->poison, 8);
 }
 
 // One emitted function: where it is entered by a call, its code, and the addresses of its blocks
@@ -124,10 +132,39 @@ static inline void rc_elided(RcEnv *env, uint64_t addr, uint64_t value, unsigned
     if (env->elided) env->elided(env, addr, value, bytes);
 }
 
+RC_ASIDE void rc_check_failed(RcEnv *env, uint64_t pc) {
+    if (!env->checks_failed++) env->check_failed_pc = pc;
+}
 static inline void rc_check(RcEnv *env, int holds, uint64_t pc) {
     env->checks++;
-    if (!holds && !env->checks_failed++) env->check_failed_pc = pc;
+    if (!holds) rc_check_failed(env, pc);
 }
+// What emitted code says of nearly every statement, short. Names it has there: `leave`, where the
+// function is left from; `st`, the state; and, of the reading form's variables beside the
+// registers (emit_c.c), `w` and `known`.
+#define RC_FAULT(fault, write, stack, pc, addr)                        \
+    do {                                                               \
+        rc_leave_fault(env, fault, write, stack, UINT64_C(pc), addr);  \
+        goto leave;                                                    \
+    } while (0)
+// The access whose host bytes are p (rc_mem) fails where there are none. _UNREAD: and nobody reads
+// the flags then (RcEnv.flags_unspecified).
+#define RC_MAPPED(p, write, stack, pc, addr)                           \
+    do {                                                               \
+        if (!p) RC_FAULT(IR_FAULT_MAPERR, write, stack, pc, addr);     \
+    } while (0)
+#define RC_MAPPED_UNREAD(p, write, stack, pc, addr)                    \
+    do {                                                               \
+        if (p) break;                                                  \
+        env->flags_unspecified = 1;                                    \
+        RC_FAULT(IR_FAULT_MAPERR, write, stack, pc, addr);             \
+    } while (0)
+#define RC_NAME(n, value) (w[n] = (uint64_t)(value), known[n] = 1)
+#define RC_NAMED(n, value, pc)                                         \
+    do {                                                               \
+        if (known[n]) rc_check(env, w[n] == (uint64_t)(value), UINT64_C(pc)); \
+    } while (0)
+#define RC_KEPT(offset, value, pc) rc_check(env, rc_load(st + offset, 8) == value, UINT64_C(pc))
 
 static inline void rc_leave(RcEnv *env, IrExitKind kind, uint64_t pc) {
     env->exit.kind = (uint8_t)kind;
@@ -135,7 +172,7 @@ static inline void rc_leave(RcEnv *env, IrExitKind kind, uint64_t pc) {
     memcpy(env->state + env->guest->pc_offset, &pc, sizeof pc);
 }
 
-static inline void rc_leave_fault(RcEnv *env, int fault, int write, int stack, uint64_t pc, uint64_t addr) {
+RC_ASIDE void rc_leave_fault(RcEnv *env, int fault, int write, int stack, uint64_t pc, uint64_t addr) {
     env->exit.fault = (uint8_t)fault;
     env->exit.write = (uint8_t)write;
     env->exit.stack = (uint8_t)stack;
@@ -143,7 +180,7 @@ static inline void rc_leave_fault(RcEnv *env, int fault, int write, int stack, u
     rc_leave(env, IR_EXIT_FAULT, pc);
 }
 
-static inline void rc_leave_trap(RcEnv *env, int trap, uint64_t pc, uint64_t info) {
+RC_ASIDE void rc_leave_trap(RcEnv *env, int trap, uint64_t pc, uint64_t info) {
     env->exit.trap = (uint8_t)trap;
     env->exit.info = info;
     rc_leave(env, IR_EXIT_TRAP, pc);

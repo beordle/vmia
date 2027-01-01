@@ -1285,25 +1285,19 @@ static void flags_write(const Ctx *c, uint32_t i, FILE *out) {
         if (fb->mark[k] & (IR_FLAGS_ONLY | IR_FLAGS_PUT)) operation(&in, k);
 }
 
-// What a leave at the operation being written starts with, inside its braces: the state whole.
-static const char *out_(const Ctx *c) {
-    if (!c->slots) return "";
-    if (c->reading) return "";
-    if (c->whole) return "RC_FRAME_OUT(); RC_OUT(); ";
-    if (!c->plan) return "RC_OUT(); ";
+// The statements that write the flags as they are at the operation being written, where the block
+// has made them by then; else "".
+static const char *flags_here(const Ctx *c) {
+    if (!c->plan || flags_from_entry(c, c->at)) return "";
     Prelude *p = c->pre;
     if (p->b == c->b && p->at == c->at) return p->text;
     char *text = NULL;
     size_t size = 0;
     FILE *out = open_memstream(&text, &size);
     if (!out) return "#error out of memory\n";
-    if (flags_from_entry(c, c->at)) {
-        fprintf(out, "RC_OUT(); if (fl) rc_flags_%" PRIx64 "(st, fl, fl0, fl1); ", c->f->entry);
-    } else {
-        fputs("\n", out);
-        flags_write(c, c->at, out);
-        fputs("    RC_OUT(); ", out);
-    }
+    fputs("\n", out);
+    flags_write(c, c->at, out);
+    fputs("    ", out);
     if (fclose(out)) return "#error out of memory\n";
     free(p->text);
     p->text = text;
@@ -1312,10 +1306,41 @@ static const char *out_(const Ctx *c) {
     return text;
 }
 
+// The state made whole at the operation being written, by a function that goes on.
+static void state_out(const Ctx *c) {
+    if (!c->slots) return;
+    if (c->whole) {
+        fputs("RC_FRAME_OUT(); RC_OUT(); ", c->out);
+        return;
+    }
+    fprintf(c->out, "%sRC_OUT(); ", flags_here(c));
+    if (c->plan && flags_from_entry(c, c->at)) fprintf(c->out, "if (fl) rc_flags_%" PRIx64 "(st, fl, fl0, fl1); ", c->f->entry);
+}
+
+// What a leave at the operation being written starts with, inside its braces. It then says how it
+// leaves and goes to `leave`, which makes the state whole, once for the function (leave_here).
+static void leave_out(const Ctx *c) {
+    if (!c->slots || c->whole || !c->plan || flags_from_entry(c, c->at)) return;
+    fprintf(c->out, "%sfl = 0; ", flags_here(c));
+}
+
+// The end of the function: where it is left from everywhere. `leave_frame`: the state is another's
+// already (a callee's), and only the cells held in variables are still to be written.
+static void leave_here(const Ctx *c) {
+    fputs("leave:\n", c->out);
+    if (c->slots) fputs("    RC_OUT();\n", c->out);
+    if (c->slots && c->plan && !c->whole) fprintf(c->out, "    if (fl) rc_flags_%" PRIx64 "(st, fl, fl0, fl1);\n", c->f->entry);
+    if (c->whole) fputs("leave_frame:\n    RC_FRAME_OUT();\n", c->out);
+    fputs("    return;\n", c->out);
+}
+
 // Before an operation that reads or writes the state on its own, and after it.
 static void barrier_before(const Ctx *c) {
     if (c->reading) return; // helper_before
-    if (c->slots) fprintf(c->out, "    { %s%s}\n", c->reading ? "RC_OUT(); " : out_(c), c->plan && flags_from_entry(c, c->at) ? "fl = 0; " : "");
+    if (!c->slots) return;
+    fputs("    { ", c->out);
+    state_out(c);
+    fputs(c->plan && flags_from_entry(c, c->at) ? "fl = 0; }\n" : "}\n", c->out);
 }
 
 static void barrier_after(const Ctx *c) {
@@ -2419,9 +2444,10 @@ static void go(const Ctx *c, uint64_t pc, unsigned hint) {
         fputs(" }", c->out);
         return;
     }
-    fprintf(c->out, "{ %s", out_(c));
+    fputs("{ ", c->out);
+    leave_out(c);
     if (hint) fprintf(c->out, "env->exit.hint = %u; ", hint);
-    fprintf(c->out, "rc_leave(env, IR_EXIT_JUMP, UINT64_C(0x%" PRIx64 ")); return; }", pc);
+    fprintf(c->out, "rc_leave(env, IR_EXIT_JUMP, UINT64_C(0x%" PRIx64 ")); goto leave; }", pc);
 }
 
 // The block ends with a direct call to `target`, which is not a block of the function (emitted.h):
@@ -2465,7 +2491,7 @@ static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
     // (the frame was given up before a jump to another function; a push that was taken back) is
     // where the callee's own frame goes: it is written before, and no longer held. Where the stack
     // pointer there is not known, that is every cell.
-    const char *frame_out = c->whole ? "RC_FRAME_OUT(); " : "";
+    const char *out_of_it = c->whole ? "goto leave_frame;" : "return;"; // the state is whole, or the callee's
     if (c->whole) {
         RcSp end = c->own->end[c->bi];
         int known_end = end.kind == RC_SP_PLUS && end.base == c->f->guest->stack_offsets[0];
@@ -2475,8 +2501,11 @@ static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
             if (!known_end || cell->at < end.plus) fprintf(c->out, "RC_CELL_OUT_%u(); ", n);
         fputs("}\n    ", c->out);
     }
-    fprintf(c->out, "{ %sRcCode callee = env->resolve ? env->resolve(env, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64
-                    ")) : 0;\n", c->whole ? "RC_OUT(); " : out_(c), target, ret);
+    fputs("{ ", c->out);
+    if (c->whole) fputs("RC_OUT(); ", c->out);
+    else state_out(c);
+    fprintf(c->out, "RcCode callee = env->resolve ? env->resolve(env, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64
+                    ")) : 0;\n", target, ret);
     uint32_t known = c->signatures ? rc_program_func(c->stack->v->p, target) : RC_NO_FUNC;
     const uint64_t *callee_keeps = NULL;
     if (known != RC_NO_FUNC) { // the callee starts with nothing but what it is said to take
@@ -2484,21 +2513,21 @@ static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
         int guess;
         const RcFuncStack *fs = &c->stack->funcs[known];
         callee_keeps = rc_stack_call(c->stack, target, &returns, &guess);
-        fputs("     ", c->out);
+        unsigned n = 0;
         for (uint32_t o = next_register(c, c->stack->registers, 0); o != UINT32_MAX; o = next_register(c, c->stack->registers, o + 8))
             if (o != c->f->guest->stack_offsets[0] && !rc_stack_bit(fs->takes, o) && !rc_stack_bit(fs->through, o) && !rc_stack_bit(fs->maybe, o) &&
                 !rc_stack_bit(callee_keeps, o) && !rc_stack_bit(c->stack->guess_keeps, o) && !rc_stack_bit(c->stack->ambient, o))
-                fprintf(c->out, " rc_store(st + %" PRIu32 ", rc_poison(env), 8);", o);
-        fputs("\n", c->out);
+                fprintf(c->out, "%s%" PRIu32, n++ ? ", " : "      { static const uint32_t unsaid[] = {", o);
+        if (n) fprintf(c->out, "}; rc_poison(env, unsaid, %u); }\n", n);
     }
-    fprintf(c->out, "      if (!callee) { %s%senv->exit.hint = %u; rc_leave(env, IR_EXIT_JUMP, UINT64_C(0x%" PRIx64 ")); return; }\n",
-            frame_out, stale(c, LEAVE_CALL), (unsigned)IR_HINT_CALL, target);
+    fprintf(c->out, "      if (!callee) { %senv->exit.hint = %u; rc_leave(env, IR_EXIT_JUMP, UINT64_C(0x%" PRIx64 ")); %s }\n",
+            stale(c, LEAVE_CALL), (unsigned)IR_HINT_CALL, target, out_of_it);
     fprintf(c->out, "      env->depth++; callee(env, UINT64_C(0x%" PRIx64 ")); env->depth--;\n", target);
     if (!rc_func_block(c->f, ret)) {
-        fprintf(c->out, "      %sreturn; }", frame_out);
+        fprintf(c->out, "      %s }", out_of_it);
         return;
     }
-    fprintf(c->out, "      if (env->exit.kind != IR_EXIT_JUMP || env->exit.pc != UINT64_C(0x%" PRIx64 ")) { %sreturn; }\n", ret, frame_out);
+    fprintf(c->out, "      if (env->exit.kind != IR_EXIT_JUMP || env->exit.pc != UINT64_C(0x%" PRIx64 ")) %s\n", ret, out_of_it);
     if (c->stack) { // the callee did what it is taken to do: the state against the variables, which are as at the call
         RcSp returns;
         int guess;
@@ -2511,17 +2540,17 @@ static void call_direct(const Ctx *c, uint64_t target, uint64_t ret) {
                 fprintf(c->out, "      rc_check(env, rc_load(st + %" PRIu32 ", 8) == %s + UINT64_C(%" PRId64 "), UINT64_C(0x%" PRIx64 "));\n",
                         s->offset, s->name, returns.plus, ret);
             else if (s->offset != sp && (rc_stack_bit(keeps, s->offset) || (c->signatures && rc_stack_bit(c->stack->guess_keeps, s->offset))))
-                fprintf(c->out, "      rc_check(env, rc_load(st + %" PRIu32 ", 8) == %s, UINT64_C(0x%" PRIx64 "));\n", s->offset, s->name, ret);
+                fprintf(c->out, "      RC_KEPT(%" PRIu32 ", %s, 0x%" PRIx64 ");\n", s->offset, s->name, ret);
         }
     }
     if (known != RC_NO_FUNC) { // and it comes back with nothing but what it is said to give
         const RcFuncStack *fs = &c->stack->funcs[known];
-        fputs("     ", c->out);
+        unsigned n = 0;
         for (uint32_t o = next_register(c, c->stack->registers, 0); o != UINT32_MAX; o = next_register(c, c->stack->registers, o + 8))
             if (o != c->f->guest->stack_offsets[0] && !rc_stack_bit(fs->gives, o) && !rc_stack_bit(callee_keeps, o) && !rc_stack_bit(c->stack->guess_keeps, o) &&
                 !rc_stack_bit(c->stack->ambient, o))
-                fprintf(c->out, " rc_store(st + %" PRIu32 ", rc_poison(env), 8);", o);
-        fputs("\n", c->out);
+                fprintf(c->out, "%s%" PRIu32, n++ ? ", " : "      { static const uint32_t unsaid[] = {", o);
+        if (n) fprintf(c->out, "}; rc_poison(env, unsaid, %u); }\n", n);
     }
     fprintf(c->out, "      memset(&env->exit, 0, sizeof env->exit); env->flags_unspecified = 0; %s%s", c->slots ? "RC_IN(); " : "",
             c->plan ? "fl = 0; " : "");
@@ -2573,15 +2602,24 @@ static void access(const Ctx *c, uint32_t k, unsigned bytes, int write, int writ
     if (op->aux & IR_MEM_ALIGNED) {
         fputs("    if (", c->out);
         lo(c, op->a);
-        fprintf(c->out, " & %uu) { %s%src_leave_fault(env, IR_FAULT_GENERAL, %d, %d, UINT64_C(0x%" PRIx64 "), ", bytes - 1,
-                out_(c), stale(c, LEAVE_FAULT), write, stack, pc);
+        fprintf(c->out, " & %uu) { ", bytes - 1);
+        leave_out(c);
+        fprintf(c->out, "%sRC_FAULT(IR_FAULT_GENERAL, %d, %d, 0x%" PRIx64 ", ", stale(c, LEAVE_FAULT), write, stack, pc);
         lo(c, op->a);
-        fputs("); return; }\n", c->out);
+        fputs("); }\n", c->out);
     }
-    fprintf(c->out, "    if (!p%" PRIu32 ") { %s%src_leave_fault(env, IR_FAULT_MAPERR, %d, %d, UINT64_C(0x%" PRIx64 "), ", vn(c, k),
-            out_(c), stale(c, LEAVE_FAULT), write_outside, stack, pc);
+    const char *unread = stale(c, LEAVE_FAULT);
+    if (!c->slots || c->whole || !c->plan || flags_from_entry(c, c->at)) { // leave_out writes nothing
+        fprintf(c->out, "    %s(p%" PRIu32 ", %d, %d, 0x%" PRIx64 ", ", *unread ? "RC_MAPPED_UNREAD" : "RC_MAPPED", vn(c, k), write_outside, stack, pc);
+        lo(c, op->a);
+        fputs(");\n", c->out);
+        return;
+    }
+    fprintf(c->out, "    if (!p%" PRIu32 ") { ", vn(c, k));
+    leave_out(c);
+    fprintf(c->out, "%sRC_FAULT(IR_FAULT_MAPERR, %d, %d, 0x%" PRIx64 ", ", unread, write_outside, stack, pc);
     lo(c, op->a);
-    fputs("); return; }\n", c->out);
+    fputs("); }\n", c->out);
 }
 
 // The reading form: what the load at k reads, as an expression: an argument on the stack, an
@@ -2789,11 +2827,13 @@ static void operation(const Ctx *c, uint32_t k) {
         fputs(") ", out);
         if (op->aux == IR_TRAP_NONE) {
             go(c, op->imm, 0);
+        } else if (c->reading) {
+            fprintf(out, "{ rc_trap(%u, UINT64_C(0x%" PRIx64 ")); }", (unsigned)op->aux, c->b->insn_pc[op->insn]);
         } else {
-            if (c->reading) fprintf(out, "{ rc_trap(%u, UINT64_C(0x%" PRIx64 ")); }", (unsigned)op->aux, c->b->insn_pc[op->insn]);
-            else
-            fprintf(out, "{ %s%src_leave_trap(env, %u, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64 ")); return; }",
-                    out_(c), stale(c, LEAVE_FAULT), (unsigned)op->aux, c->b->insn_pc[op->insn], op->imm);
+            fputs("{ ", out);
+            leave_out(c);
+            fprintf(out, "%src_leave_trap(env, %u, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64 ")); goto leave; }",
+                    stale(c, LEAVE_FAULT), (unsigned)op->aux, c->b->insn_pc[op->insn], op->imm);
         }
         fputs("\n", out);
         return;
@@ -2981,7 +3021,7 @@ static int vector_at(const RcStack *st, uint32_t offset);
 // The reading form names a register's values by variables (webs_build): which writers are one
 // variable, which variable only copies another and is that one, which is written nowhere but where
 // its value is computed. The code that runs keeps a register a variable; beside it, it keeps what
-// each of the reading form's variables would hold (`w_N`, and `wv_N`: it was given a value in this
+// each of the reading form's variables would hold (`w[N]`, and `known[N]`: it was given a value in this
 // run of the function), written exactly where the reading form's text writes the variable, and at
 // each read of a register tests that the variable the reading form names there holds what the
 // register does (rc_check). A wrong variable then counts, as a wrong callee does.
@@ -2994,7 +3034,7 @@ static void names_read(const Ctx *c, uint32_t k) {
     const IrOp *op = &c->b->ops[k];
     const Slot *s = op->op == IR_GET ? slot_local(c, op) : NULL;
     uint32_t n = name_of(c, s, s ? c->values->ssa.reach[c->values->ssa.base[c->bi] + k] : RC_NO_VALUE);
-    if (n) fprintf(c->out, "    if (wv_%" PRIu32 ") rc_check(env, w_%" PRIu32 " == %s, UINT64_C(0x%" PRIx64 "));\n", n, n, s->name, c->b->pc);
+    if (n) fprintf(c->out, "    RC_NAMED(%" PRIu32 ", %s, 0x%" PRIx64 ");\n", n, s->name, c->b->pc);
 }
 // Before statement k (the block's nops: its end): a read that is written where it is used is
 // read there by the text, so the variable holds the register up to the last of those statements.
@@ -3004,7 +3044,7 @@ static void names_read_late(const Ctx *c, uint32_t k) {
         if (op->op != IR_GET || !c->folded[j] || c->last_user[j] != k || !c->values->ssa.live[c->values->ssa.base[c->bi] + j]) continue;
         const Slot *s = slot_local(c, op);
         uint32_t n = name_of(c, s, s ? c->values->ssa.reach[c->values->ssa.base[c->bi] + j] : RC_NO_VALUE);
-        if (n) fprintf(c->out, "    if (wv_%" PRIu32 ") rc_check(env, w_%" PRIu32 " == %s, UINT64_C(0x%" PRIx64 "));\n", n, n, s->name, c->b->pc);
+        if (n) fprintf(c->out, "    RC_NAMED(%" PRIu32 ", %s, 0x%" PRIx64 ");\n", n, s->name, c->b->pc);
     }
 }
 // What operation k (or, k the block's nops, what the block ends with) leaves in the registers it
@@ -3023,11 +3063,11 @@ static void names_after(const Ctx *c, uint32_t k, uint32_t result) {
         uint32_t n = name_of(c, s, nops + (RcValue)d);
         if (!n) continue;
         if (result != UINT32_MAX) {
-            if (s->offset == result) fprintf(c->out, " w_%" PRIu32 " = %s; wv_%" PRIu32 " = 1;", n, s->name, n);
+            if (s->offset == result) fprintf(c->out, " RC_NAME(%" PRIu32 ", %s);", n, s->name);
             continue;
         }
         if (c->names_before[d] != RC_NO_VALUE && rc_stack_carried(c->stack, c->fi, def)) continue; // kept: the variable it was
-        fprintf(c->out, "    wv_%" PRIu32 " = 0;\n", n);
+        fprintf(c->out, "    known[%" PRIu32 "] = 0;\n", n);
     }
 }
 // The value of operation a is one the reading form gives its variable where it is computed, and
@@ -3044,9 +3084,9 @@ static void names_used(const Ctx *c, uint32_t k) {
     for (uint32_t a = 0; c->last_user && a < k && a < c->b->nops; ++a) {
         uint32_t n = c->last_user[a] == k ? name_at_value(c, a) : 0;
         if (!n) continue;
-        fprintf(c->out, "    if (wv_%" PRIu32 ") rc_check(env, w_%" PRIu32 " == (uint64_t)(", n, n);
+        fprintf(c->out, "    RC_NAMED(%" PRIu32 ", ", n);
         lo(c, a);
-        fprintf(c->out, "), UINT64_C(0x%" PRIx64 "));\n", c->b->pc);
+        fprintf(c->out, ", 0x%" PRIx64 ");\n", c->b->pc);
     }
 }
 // After operation k: a PUT the reading form writes, or what a helper leaves.
@@ -3061,25 +3101,24 @@ static void names_written(const Ctx *c, uint32_t k) {
     // (when this code has the value a statement of its own).
     IrValue a = op->op == IR_PUT ? written_as(c->b, op->a) : IR_NONE;
     int at_value = n && a != IR_NONE && c->value_put[c->values->ssa.base[c->bi] + a] == w + 1 && name_at_value(c, a);
-    if (n && c->web_copy[w] != 1 && !at_value) fprintf(c->out, "    w_%" PRIu32 " = %s; wv_%" PRIu32 " = 1;\n", n, s->name, n);
+    if (n && c->web_copy[w] != 1 && !at_value) fprintf(c->out, "    RC_NAME(%" PRIu32 ", %s);\n", n, s->name);
     uint32_t m = name_at_value(c, k);
     if (m) {
-        fprintf(c->out, "    w_%" PRIu32 " = (uint64_t)(", m);
+        fprintf(c->out, "    RC_NAME(%" PRIu32 ", ", m);
         lo(c, k);
-        fprintf(c->out, "); wv_%" PRIu32 " = 1;\n", m);
+        fputs(");\n", c->out);
     }
 }
 // The variables, declared: one the function is entered with holds its register when the function
 // is entered at its entry.
 static void names_declare(const Ctx *c) {
     uint32_t n = c->values->ssa.base[c->f->nblocks] + (uint32_t)c->values->ssa.ndefs;
+    fprintf(c->out, "    uint64_t w[%" PRIu32 "] = {0};\n    unsigned char known[%" PRIu32 "] = {0};\n", c->nwebs + 1, c->nwebs + 1);
     for (uint32_t w = 1; w <= c->nwebs; ++w) {
         int used = 0;
         for (uint32_t x = 0; x < n && !used; ++x) used = c->names[x] == w;
         const Slot *s = &c->slots[c->web_slot[w]];
-        if (!used || hidden(c, s)) continue;
-        if (c->web_entered[w]) fprintf(c->out, "    uint64_t w_%" PRIu32 " = %s; unsigned char wv_%" PRIu32 " = whole;\n", w, s->name, w);
-        else fprintf(c->out, "    uint64_t w_%" PRIu32 " = 0; unsigned char wv_%" PRIu32 " = 0;\n", w, w);
+        if (used && !hidden(c, s) && c->web_entered[w]) fprintf(c->out, "    w[%" PRIu32 "] = %s; known[%" PRIu32 "] = whole;\n", w, s->name, w);
     }
 }
 
@@ -3216,11 +3255,13 @@ static void terminator(const Ctx *c) {
             }
             fputs(" } }\n    ", out);
         }
-        fprintf(out, "{ %s%senv->exit.hint = %u; rc_leave(env, IR_EXIT_JUMP, ", out_(c),
+        fputs("{ ", out);
+        leave_out(c);
+        fprintf(out, "%senv->exit.hint = %u; rc_leave(env, IR_EXIT_JUMP, ",
                 stale(c, t->hint == IR_HINT_CALL ? LEAVE_CALL : t->hint == IR_HINT_RETURN ? LEAVE_RETURN : LEAVE_OTHER),
                 (unsigned)t->hint);
         lo(c, t->target);
-        fputs("); return; }", out);
+        fputs("); goto leave; }", out);
         break;
     case IR_TERM_SYSCALL:
         if (c->reading) {
@@ -3231,14 +3272,16 @@ static void terminator(const Ctx *c) {
             else fprintf(out, "goto L_%" PRIx64 ";", t->pc);
             break;
         }
-        fprintf(out, "%src_leave(env, IR_EXIT_SYSCALL, UINT64_C(0x%" PRIx64 ")); return;", out_(c), t->pc);
+        leave_out(c);
+        fprintf(out, "rc_leave(env, IR_EXIT_SYSCALL, UINT64_C(0x%" PRIx64 ")); goto leave;", t->pc);
         break;
     case IR_TERM_TRAP:
         if (c->reading) {
             fprintf(out, "rc_trap(%u, UINT64_C(0x%" PRIx64 "));", (unsigned)t->trap, t->pc);
             break;
         }
-        fprintf(out, "%s%src_leave_trap(env, %u, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64 ")); return;", out_(c),
+        leave_out(c);
+        fprintf(out, "%src_leave_trap(env, %u, UINT64_C(0x%" PRIx64 "), UINT64_C(0x%" PRIx64 ")); goto leave;",
                 stale(c, LEAVE_FAULT), (unsigned)t->trap, t->pc, t->info);
         break;
     default:
@@ -3755,11 +3798,15 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
                 for (unsigned n = 0; n < nheld; ++n) fprintf(out, " RC_CELL_OUT_%u();", n);
                 fputs(" } while (0)\n", out);
             }
-            fputs("dispatch:\n    switch (pc) {\n", out);
-            for (size_t i = 0; i < f->nblocks; ++i)
-                fprintf(out, "    case UINT64_C(0x%" PRIx64 "): goto L_%" PRIx64 ";\n", f->blocks[i]->pc, f->blocks[i]->pc);
-            fprintf(out, "    default: %senv->exit.hint = (uint8_t)hint; rc_leave(env, IR_EXIT_JUMP, pc); return;\n    }\n",
-                    c.slots ? "RC_OUT(); " : "");
+            // The copy that holds the frame's cells is entered by a call only; the other at any block.
+            if (c.whole) {
+                fprintf(out, "    goto L_%" PRIx64 ";\n", f->entry);
+            } else {
+                fputs("    switch (pc) {\n", out);
+                for (size_t i = 0; i < f->nblocks; ++i)
+                    fprintf(out, "    case UINT64_C(0x%" PRIx64 "): goto L_%" PRIx64 ";\n", f->blocks[i]->pc, f->blocks[i]->pc);
+                fputs("    default: env->exit.hint = (uint8_t)hint; rc_leave(env, IR_EXIT_JUMP, pc); goto leave;\n    }\n", out);
+            }
         }
         for (size_t at = 0; at < f->nblocks; ++at) { // in the structure's order (structure.h), else that of the addresses
             size_t i = c.structure ? structure.order[at] : at;
@@ -3830,6 +3877,7 @@ static int function(RcEmitC *e, const RcFunc *f, const RcFuncValues *values, con
             fputs("\n", out);
             break;
         }
+        leave_here(&c);
         if (c.whole) {
             fputs("#undef RC_FRAME_OUT\n", out);
             for (unsigned n = 0; n < nheld; ++n) fprintf(out, "#undef RC_CELL_OUT_%u\n", n);

@@ -102,12 +102,17 @@ for level in "$@"; do
             { cat "$out/run.$level.log"; exit 1; }
     fi
     if [ "$level" -ge 10 ]; then # the reading form's variables are held to the run: at each read of a register
-        grep -q 'if (wv_[0-9]*) rc_check(env, w_[0-9]* == r_' "$dir"/f_*.c || { echo "recompiler: level 10: no variable of the reading form is tested"; exit 1; }
-        grep -q ' w_[0-9]* = r_[a-z0-9]*; wv_[0-9]* = 1;' "$dir"/f_*.c || { echo "recompiler: level 10: no variable of the reading form is written"; exit 1; }
+        # A function makes the state whole for whoever it leaves to in one place, its end (63-recompiler.md,
+        # section 0.72).
+        # shellcheck disable=SC2046 # one file per word
+        awk '/RC_OUT\(\);.*return;/ { n++ } END { exit n > 0 }' $(sed "s|.*|$dir/&.c|" "$dir/functions.txt") ||
+            { echo "recompiler: level 10: a leave that makes the state whole by itself"; exit 1; }
+        grep -q 'RC_NAMED([0-9]*, r_' "$dir"/f_*.c || { echo "recompiler: level 10: no variable of the reading form is tested"; exit 1; }
+        grep -q 'RC_NAME([0-9]*, r_[a-z0-9]*);' "$dir"/f_*.c || { echo "recompiler: level 10: no variable of the reading form is written"; exit 1; }
         # A value the reading form gives its variable where it is computed is written there, and
         # tested where it is last read.
-        grep -q ' w_[0-9]* = (uint64_t)(v[0-9]*); wv_[0-9]* = 1;' "$dir"/f_*.c || { echo "recompiler: level 10: no variable of the reading form is written where its value is computed"; exit 1; }
-        grep -q 'rc_check(env, w_[0-9]* == (uint64_t)(v[0-9]*), ' "$dir"/f_*.c || { echo "recompiler: level 10: no such variable is tested where its value is last read"; exit 1; }
+        grep -q 'RC_NAME([0-9]*, v[0-9]*);' "$dir"/f_*.c || { echo "recompiler: level 10: no variable of the reading form is written where its value is computed"; exit 1; }
+        grep -q 'RC_NAMED([0-9]*, v[0-9]*, ' "$dir"/f_*.c || { echo "recompiler: level 10: no such variable is tested where its value is last read"; exit 1; }
     fi
     if [ "$level" -ge 9 ]; then # local cells nobody else can see are variables, in the code that runs and in the one to read
         grep -q 'saved registers are private, [1-9][0-9]* of them and [1-9][0-9]* of [0-9]* locals, in [1-9][0-9]* functions, may be variables;' \
@@ -395,7 +400,7 @@ for level in "$@"; do
         fi
         [ "$(grep -c 'rc_entry(rbp\|rc_entry(rbx' "$dir/reading.c")" -le 4 ] && ! grep -q 'RC_OUT\|RC_IN' "$dir/reading.c" || # lost(), deepens and _start read rbp
             { echo "recompiler: level $level: the reading form keeps what nobody reads"; exit 1; }
-        if grep -q 'rc_mem(\|rc_leave\|rc_check(\|rc_elided(' "$dir/reading.c"; then
+        if grep -q 'rc_mem(\|rc_leave\|goto leave\|rc_check(\|rc_elided(\|flags_unspecified\|RC_FAULT\|RC_MAPPED\|RC_NAME\|RC_KEPT' "$dir/reading.c"; then
             echo "recompiler: the reading form holds what is for running beside the interpreter" >&2; exit 1
         fi
         if command -v python3 >/dev/null 2>&1; then
