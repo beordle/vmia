@@ -636,7 +636,7 @@ int kernel_ptable_darwin_set_jetsam_priority(KernelProcessTable *table, int32_t 
         KernelDarwinRecord *dr = slot(records, process);
         dr->jetsam_priority_set = 1;
         dr->jetsam_priority = priority;
-        if (priority <= 3) {
+        if (priority < 10) { // below JETSAM_PRIORITY_FOREGROUND (10)
             if (!dr->suspended_at_ns) dr->suspended_at_ns = now_ns;
         } else if (!dr->pid_suspended) {
             dr->suspended_at_ns = 0;
@@ -687,6 +687,9 @@ int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32
     KernelPidRecord *oldest_bg = NULL;
     int32_t lowest_bg_prio = INT32_MAX;
     uint64_t oldest_bg_ns = UINT64_MAX;
+    KernelPidRecord *oldest_nonfg = NULL;
+    int32_t lowest_nonfg_prio = INT32_MAX;
+    uint64_t oldest_nonfg_ns = UINT64_MAX;
     FOR_EACH_PROCESS(records, process) {
         if (process->state == KERNEL_PID_ZOMBIE || process->exiting || !pidns_visible(records, ns, process->id))
             continue;
@@ -703,13 +706,22 @@ int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32
             lowest_bg_prio = dr->jetsam_priority;
             oldest_bg_ns = dr->suspended_at_ns;
             oldest_bg = process;
+        } else if (dr->jetsam_priority_set && dr->jetsam_priority > 3 && dr->jetsam_priority < 10 &&
+                   dr->suspended_at_ns > 0 && now_ns >= dr->suspended_at_ns + bg_grace_ns &&
+                   (dr->jetsam_priority < lowest_nonfg_prio ||
+                    (dr->jetsam_priority == lowest_nonfg_prio && dr->suspended_at_ns < oldest_nonfg_ns))) {
+            lowest_nonfg_prio = dr->jetsam_priority;
+            oldest_nonfg_ns = dr->suspended_at_ns;
+            oldest_nonfg = process;
         }
     }
     // Dynamic thresholds derived from the device's process budget and live core-daemon baseline.
-    // Reserve headroom for the 2 host wrapper processes plus transient xpcproxy/WebContent spawns
+    // Reserve headroom for the host wrapper processes plus transient xpcproxy/WebContent spawns
     // so total Android child processes never reach the device's phantom process cap:
-    // - Suspended processes: evict above budget - 8 (floored at unmanaged_count + 1, capped at budget - 4).
-    // - Un-suspended idle bg (prio <= 3, >= 5s): evict above budget - 5 (floored at unmanaged_count + 2, capped at budget - 3).
+    // - Tier 1 (suspended): evict above budget - 8 (floored at unmanaged_count + 1, capped at budget - 4).
+    // - Tier 2 (un-suspended idle bg, prio <= 3): evict above budget - 5 (floored at unmanaged_count + 2, capped at budget - 3).
+    // - Tier 3 (non-foreground cached bg, 4 <= prio < 10): evict at/above budget - 3 so backgrounded apps
+    //   with assertions never push the session over Android's hard max_phantom_processes cliff.
     uint32_t susp_cap = budget > 4u ? budget - 4u : budget;
     uint32_t susp_thresh = budget > 8u ? budget - 8u : budget;
     if (susp_thresh < unmanaged_count + 1u) susp_thresh = unmanaged_count + 1u;
@@ -726,6 +738,8 @@ int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32
         pick = oldest_susp;
     } else if (oldest_bg && live_count > bg_thresh) {
         pick = oldest_bg;
+    } else if (oldest_nonfg && live_count >= bg_cap) {
+        pick = oldest_nonfg;
     }
     if (pick) {
         KernelDarwinRecord *dr = slot(records, pick);

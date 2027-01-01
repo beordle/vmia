@@ -2388,7 +2388,25 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         result.value = darwin_setattrlist(task, memory, fd, args[1], args + 2);
         break;
     }
-    case 244: result.value = darwin_spawn(task, darwin, args); break;
+    case 244: {
+#ifdef __ANDROID__
+        // Before spawning a new process on Android, proactively reap stale background/suspended
+        // RunningBoard-managed processes so burst spawns (e.g. respring / WebKit) stay below
+        // Android's max_phantom_processes=32 cliff.
+        KernelProcessTable *spawn_ptable = kernel_cred_table(task->process);
+        if (spawn_ptable) {
+            uint64_t spawn_now_ns = (uint64_t)kernel_clock_monotonic_ns();
+            for (int i = 0; i < 8; ++i) {
+                int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(
+                    spawn_ptable, task->process->pid, 0, 32u, spawn_now_ns);
+                if (victim <= 0) break;
+                (void)kernel_kill(task, victim, 9);
+            }
+        }
+#endif
+        result.value = darwin_spawn(task, darwin, args);
+        break;
+    }
     case 251: case 254: case 255: case 256: // System V semaphores
         result.value = darwin_sysv_ipc(task, KERNEL_DARWIN_SYSV_SEM);
         break;

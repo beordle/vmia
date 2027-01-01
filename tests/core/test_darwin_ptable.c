@@ -136,9 +136,41 @@ static void check_darwin_coalitions(void) {
     free(records);
 }
 
+static void check_darwin_jetsam_tiers(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, "launchd"), 1);
+    int32_t rb = fork_of(&table, 1);
+    // Use a small budget=10 (susp_cap=6, bg_cap=7) to exercise all 3 eviction tiers.
+    kernel_ptable_darwin_set_jetsam_budget(&table, 10);
+    // 3 unmanaged daemons (+ launchd + rb = 5 unmanaged)
+    for (int i = 0; i < 3; ++i) (void)fork_of(&table, 1);
+    int managed = 1;
+    uint64_t t0 = UINT64_C(10000000000);
+    int32_t app_bg4 = fork_of(&table, 1);
+    int32_t app_bg9 = fork_of(&table, 1);
+    int32_t app_fg  = fork_of(&table, 1);
+    CHECK_EQ(kernel_ptable_darwin_memorystatus_managed(&table, rb, app_bg4, 1, &managed), 0);
+    CHECK_EQ(kernel_ptable_darwin_memorystatus_managed(&table, rb, app_bg9, 1, &managed), 0);
+    CHECK_EQ(kernel_ptable_darwin_memorystatus_managed(&table, rb, app_fg, 1, &managed), 0);
+    CHECK_EQ(kernel_ptable_darwin_set_jetsam_priority(&table, rb, app_bg4, 4, t0), 0);
+    CHECK_EQ(kernel_ptable_darwin_set_jetsam_priority(&table, rb, app_bg9, 9, t0 + 100), 0);
+    CHECK_EQ(kernel_ptable_darwin_set_jetsam_priority(&table, rb, app_fg, 10, t0 + 200), 0);
+    // live_count = 8 >= bg_cap (7): within grace period, nothing evicted yet.
+    CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t0 + UINT64_C(100000000)), 0);
+    // After grace period: Tier 3 evicts lowest-priority non-foreground (app_bg4, prio 4), then app_bg9 (prio 9).
+    uint64_t t1 = t0 + UINT64_C(3000000000);
+    CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t1), app_bg4);
+    CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t1), app_bg9);
+    // Foreground app (prio 10) is NEVER evicted.
+    CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t1), 0);
+    free(records);
+}
+
 int main(void) {
     check_darwin_first_program();
     check_darwin_area();
     check_darwin_coalitions();
+    check_darwin_jetsam_tiers();
     return check_result();
 }
