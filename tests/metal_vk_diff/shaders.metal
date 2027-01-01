@@ -49776,3 +49776,35 @@ fragment float4 fs_w163_heap_read(VOut in [[stage_in]], const device float4 *buf
     uint x = min(uint(in.uv.x * 8.0f), 7u), y = min(uint(in.uv.y * 8.0f), 7u);
     return buf[y * 8u + x];
 }
+
+// =========================================================================
+// Wave 164 (+200 tests -> 30,511 total): Dynamic Vector quad_broadcast, quad_shuffle, quad_shuffle_rotate_up/down
+// =========================================================================
+kernel void cs_w164_quad_vec(device uint *out [[buffer(0)]], constant uint4 &cfg [[buffer(1)]],
+                             uint gid [[thread_position_in_grid]], uint lid [[thread_index_in_simdgroup]]) {
+    uint mode = cfg.x;
+    uint ql = lid & 3u;
+    uint4 v4 = uint4((ql + 1u) * cfg.y + cfg.z, (ql + 2u) * 7u + cfg.z, (ql ^ cfg.w) + 11u, gid + 3u);
+    float4 f4 = float4(float(v4.x), float(v4.y), float(v4.z), float(ql + 1u));
+    uint r = 0u;
+    if (mode == 0u) {
+        // Dynamic vector quad_broadcast (float4 -> tests bvec4 OpSelect in SPIR-V 1.3!)
+        float4 b = quad_broadcast(f4, ushort(cfg.w & 3u));
+        r = uint(b.x) + uint(b.y) * 3u + uint(b.z) * 5u + uint(b.w) * 7u;
+    } else if (mode == 1u) {
+        // Dynamic quad_shuffle (direct quad lane)
+        r = quad_shuffle(v4.x, ushort((ql + cfg.w) & 3u));
+    } else if (mode == 2u) {
+        // Dynamic quad_shuffle_rotate_up
+        r = quad_shuffle_rotate_up(v4.x, ushort(cfg.w & 3u));
+    } else if (mode == 3u) {
+        // Dynamic quad_shuffle_rotate_down
+        r = quad_shuffle_rotate_down(v4.x, ushort(cfg.w & 3u));
+    } else {
+        // Dynamic float2 quad_broadcast + quad_shuffle_xor
+        float2 b2 = quad_broadcast(f4.xy, ushort(cfg.w & 3u));
+        uint x = quad_shuffle_xor(v4.y, ushort(cfg.w & 3u));
+        r = uint(b2.x) + uint(b2.y) * 3u + x * 5u;
+    }
+    out[gid] = r;
+}
