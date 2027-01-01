@@ -67,6 +67,7 @@ enum {
     SPV_OP_IMAGE_WRITE = 99,
     SPV_OP_IMAGE_QUERY_SIZE_LOD = 103,
     SPV_OP_IMAGE_QUERY_SIZE = 104,
+    SPV_OP_IMAGE_QUERY_LOD = 105,
     SPV_OP_IMAGE_QUERY_LEVELS = 106,
     SPV_OP_IMAGE_QUERY_SAMPLES = 107,
     SPV_OP_CONVERT_F_TO_U = 109,
@@ -402,6 +403,7 @@ typedef enum {
     AIR_INTRIN_TEX_DEPTH,
     AIR_INTRIN_TEX_NUM_MIPS,
     AIR_INTRIN_TEX_NUM_SAMPLES,
+    AIR_INTRIN_QUERY_LOD,
     AIR_INTRIN_DISCARD,
     AIR_INTRIN_BARRIER,
     AIR_INTRIN_CONVERT,
@@ -784,6 +786,7 @@ static AirIntrinKind air_classify_intrinsic(const char *name, uint32_t *out_glsl
         strncmp(s, "get_array_size_depth_", 21) == 0) return AIR_INTRIN_TEX_DEPTH;
     if (strncmp(s, "get_num_mip_levels_texture_", 27) == 0 || strncmp(s, "get_num_mip_levels_depth_", 25) == 0) return AIR_INTRIN_TEX_NUM_MIPS;
     if (strncmp(s, "get_num_samples_texture_", 24) == 0 || strncmp(s, "get_num_samples_depth_", 22) == 0) return AIR_INTRIN_TEX_NUM_SAMPLES;
+    if (strncmp(s, "calculate_clamped_lod_", 22) == 0 || strncmp(s, "calculate_unclamped_lod_", 24) == 0) return AIR_INTRIN_QUERY_LOD;
     if (strncmp(s, "get_simdgroup_size", 18) == 0) return AIR_INTRIN_GET_SIMD_SIZE;
     if (strncmp(s, "simd_sum.", 9) == 0 || strncmp(s, "simd_min.", 9) == 0 ||
         strncmp(s, "simd_max.", 9) == 0 || strncmp(s, "simd_product.", 13) == 0 ||
@@ -3217,6 +3220,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             int is_ms = (strstr(cn, "texture_2d_ms") != NULL || strstr(cn, "depth_2d_ms") != NULL);
             int is_f = (!is_2da && !is_cube && !is_cube_arr && !is_3d && !is_ms &&
                         (strncmp(cn, "air.sample_texture_2d", 21) == 0 ||
+                         strncmp(cn, "air.calculate_", 14) == 0 ||
                          (strncmp(cn, "air.read_texture_2d.", 20) == 0 && !is_u && !is_s)));
             if (!is_u && !is_s && !is_f && !is_cube && !is_cube_arr && !is_2da && !is_3d && !is_ms) continue;
             uint32_t op0 = ins->ops[0];
@@ -11744,6 +11748,56 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         cur_vec4 = res;
                         PUB_V(this_val, SPV_VAL_VEC4, res);
                     }
+                    out->lowered_intrinsics++;
+                    out->translated_insts++;
+                } else if (ik == AIR_INTRIN_QUERY_LOD && has_tex && stage == AIR_FUNC_FRAGMENT) {
+                    int is_unclamped = (cname && strstr(cname, "unclamped_lod") != NULL);
+                    int is_cube_arr = (cname && strstr(cname, "cube_array") != NULL);
+                    int is_cube = (!is_cube_arr && cname && strstr(cname, "_cube") != NULL);
+                    int is_3d = (cname && strstr(cname, "_3d") != NULL);
+                    int is_2da = (cname && (strstr(cname, "_2d_array") != NULL || strstr(cname, "_1d_array") != NULL));
+                    int is_1d = (cname && strstr(cname, "_1d") != NULL);
+                    uint32_t img_var = (is_cube_arr || is_cube || is_3d || is_2da) ? 0u : id_var_img;
+                    uint32_t smp_var = id_var_smp;
+                    if (ins->op_count >= 1) {
+                        const SpvVal *tv = READ_V(ins->ops[0], tv0);
+                        if (tv && tv->kind == SPV_VAL_TEX && tv->res_slot >= 0 && tv->res_slot < 16 && id_var_img_slots[tv->res_slot]) {
+                            img_var = id_var_img_slots[tv->res_slot];
+                        }
+                    }
+                    if (ins->op_count >= 2) {
+                        const SpvVal *sv = READ_V(ins->ops[1], tv1);
+                        if (sv && sv->kind == SPV_VAL_SMP && sv->res_slot >= 0 && sv->res_slot < 8 && id_var_smp_slots[sv->res_slot]) {
+                            smp_var = id_var_smp_slots[sv->res_slot];
+                        }
+                    }
+                    uint32_t ity = is_cube_arr ? id_img_cube_arr_ty : (is_cube ? id_img_cube_ty : (is_3d ? id_img_3d_ty : (is_2da ? id_img_2da_ty : id_img_ty)));
+                    uint32_t sity = is_cube_arr ? id_simg_cube_arr_ty : (is_cube ? id_simg_cube_ty : (is_3d ? id_simg_3d_ty : (is_2da ? id_simg_2da_ty : id_simg_ty)));
+                    uint32_t lod_f = id_c_zero;
+                    if (img_var && smp_var && ity && sity) {
+                        const SpvVal *cv = (ins->op_count >= 3) ? READ_V(ins->ops[2], tv0) : NULL;
+                        uint32_t coord_id;
+                        if (is_cube || is_cube_arr || is_3d) {
+                            coord_id = spv_as_vec3(&ctx, cv, id_c_vec3_zero);
+                        } else if (is_1d) {
+                            uint32_t u_f = spv_as_f32(&ctx, cv, id_c_zero);
+                            coord_id = next_id++;
+                            spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 5);
+                            spv_push(&body, id_vec2); spv_push(&body, coord_id);
+                            spv_push(&body, u_f); spv_push(&body, spv_emit_f32_const(&ctx, 0.5f));
+                        } else {
+                            coord_id = spv_as_vec2(&ctx, cv, id_frag_uv);
+                        }
+                        uint32_t ld_img = next_id++, ld_smp = next_id++, comb = next_id++, qv2 = next_id++;
+                        lod_f = next_id++;
+                        spv_op(&body, SPV_OP_LOAD, 4); spv_push(&body, ity); spv_push(&body, ld_img); spv_push(&body, img_var);
+                        spv_op(&body, SPV_OP_LOAD, 4); spv_push(&body, id_smp_ty); spv_push(&body, ld_smp); spv_push(&body, smp_var);
+                        spv_op(&body, SPV_OP_SAMPLED_IMAGE, 5); spv_push(&body, sity); spv_push(&body, comb); spv_push(&body, ld_img); spv_push(&body, ld_smp);
+                        spv_op(&body, SPV_OP_IMAGE_QUERY_LOD, 5); spv_push(&body, id_vec2); spv_push(&body, qv2); spv_push(&body, comb); spv_push(&body, coord_id);
+                        spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, lod_f); spv_push(&body, qv2); spv_push(&body, is_unclamped ? 1u : 0u);
+                    }
+                    cur_scalar = lod_f;
+                    PUB_V(this_val, SPV_VAL_F32, lod_f);
                     out->lowered_intrinsics++;
                     out->translated_insts++;
                 } else if (ik == AIR_INTRIN_GATHER_COMPARE_2D && has_tex && (stage == AIR_FUNC_FRAGMENT || stage == AIR_FUNC_KERNEL || stage == AIR_FUNC_VERTEX)) {
