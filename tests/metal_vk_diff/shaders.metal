@@ -47463,3 +47463,89 @@ kernel void cs_w142_texbuf_rw(texture_buffer<uint, access::read> src [[texture(0
         dst.write(uint4(v * 3u + w, 0u, 0u, 0u), gid);
     }
 }
+
+
+// ==================== Wave 143 (P5 #21): OpImageQueryLod, bias/min_lod/grad, interpolant, dfdx/dfdy/fwidth ====================
+fragment float4 fs_w143_query_lod_2d(W128VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    // 64x64 RT sampling 64x64 tex: 0.5x => ul=-1, cl=1; 4x => ul=2, cl=2; 16x => ul=4, cl=3.
+    float cl0 = t.calculate_clamped_lod(s, in.col.xy * 0.5f);
+    float ul0 = t.calculate_unclamped_lod(s, in.col.xy * 0.5f);
+    float cl1 = t.calculate_clamped_lod(s, in.col.xy * 4.0f);
+    float ul1 = t.calculate_unclamped_lod(s, in.col.xy * 4.0f);
+    float cl2 = t.calculate_clamped_lod(s, in.col.xy * 16.0f);
+    float ul2 = t.calculate_unclamped_lod(s, in.col.xy * 16.0f);
+    float cl = (in.col.x < 0.333f) ? cl0 : ((in.col.x < 0.666f) ? cl1 : cl2);
+    float ul = (in.col.x < 0.333f) ? ul0 : ((in.col.x < 0.666f) ? ul1 : ul2);
+    return float4(saturate(cl / 4.0f), saturate((ul + 2.0f) / 8.0f), 0.25f, 1.0f);
+}
+
+fragment float4 fs_w143_query_lod_2da(W128VOut in [[stage_in]], texture2d_array<float> ta [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 uv = in.col.xy * 2.0f;
+    float cl = ta.calculate_clamped_lod(s, uv);
+    float ul = ta.calculate_unclamped_lod(s, uv);
+    return float4(saturate(cl / 4.0f), saturate((ul + 2.0f) / 8.0f), 0.40f, 1.0f);
+}
+
+fragment float4 fs_w143_query_lod_3d(W128VOut in [[stage_in]], texture3d<float> t3 [[texture(0)]], sampler s [[sampler(0)]]) {
+    float3 uvw = float3(in.col.xy * 4.0f, 0.5f);
+    float cl = t3.calculate_clamped_lod(s, uvw);
+    float ul = t3.calculate_unclamped_lod(s, uvw);
+    return float4(saturate(cl / 4.0f), saturate((ul + 2.0f) / 8.0f), 0.55f, 1.0f);
+}
+
+fragment float4 fs_w143_query_lod_cube(W128VOut in [[stage_in]], texturecube<float> tc [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 p = in.col.xy * 2.0f - 1.0f;
+    float3 dir = float3(p.x * 0.5f, p.y * 0.5f, 1.0f);
+    float cl = tc.calculate_clamped_lod(s, dir);
+    float ul = tc.calculate_unclamped_lod(s, dir);
+    return float4(saturate(cl / 4.0f), saturate((ul + 2.0f) / 8.0f), 0.70f, 1.0f);
+}
+
+fragment float4 fs_w143_bias_min_lod(W128VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 uv = in.col.xy;
+    if (uv.x < 0.5f) {
+        return float4(t.sample(s, uv, bias(2.0f)).rgb, 1.0f);
+    }
+    return float4(t.sample(s, uv, min_lod_clamp(2.0f)).rgb, 1.0f);
+}
+
+fragment float4 fs_w143_explicit_grad(W128VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 uv = in.col.xy;
+    // 32x32 texture: ddx = (1/32, 0) => mip 0; ddx = (4/32, 0) => mip 2
+    float2 ddx = (uv.x < 0.5f) ? float2(1.0f / 32.0f, 0.0f) : float2(4.0f / 32.0f, 0.0f);
+    float2 ddy = (uv.x < 0.5f) ? float2(0.0f, 1.0f / 32.0f) : float2(0.0f, 4.0f / 32.0f);
+    return float4(t.sample(s, uv, gradient2d(ddx, ddy)).rgb, 1.0f);
+}
+
+struct W143InterpVOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+struct W143InterpFIn {
+    float4 pos [[position]];
+    interpolant<float2, interpolation::perspective> uv;
+};
+
+vertex W143InterpVOut vs_w143_interp(W128VIn in [[stage_in]]) {
+    W143InterpVOut o;
+    o.pos = float4(in.pos.x, in.pos.y, 0.0f, 1.0f);
+    o.uv = in.col.xy;
+    return o;
+}
+
+fragment float4 fs_w143_interp(W143InterpFIn in [[stage_in]]) {
+    float2 c0 = in.uv.interpolate_at_center();
+    float2 c1 = in.uv.interpolate_at_centroid();
+    float2 c2 = in.uv.interpolate_at_offset(float2(0.25f, 0.75f));
+    return float4(saturate((c0.x + c1.x) * 0.5f), saturate(c2.y), saturate(c2.x), 1.0f);
+}
+
+fragment float4 fs_w143_derivs(W128VOut in [[stage_in]]) {
+    float2 p = in.col.xy;
+    float f = p.x * p.x * 2.0f + p.y * 3.0f;
+    float dx = abs(dfdx(f)) * 16.0f;
+    float dy = abs(dfdy(f)) * 16.0f;
+    float fw = fwidth(f) * 8.0f;
+    return float4(saturate(dx), saturate(dy), saturate(fw), 1.0f);
+}
