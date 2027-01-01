@@ -1231,8 +1231,8 @@ typedef struct {
     uint8_t vs_writes_ssbo;
     uint8_t fs_writes_ssbo;
     uint16_t fs_cube_read_mask;
-    uint8_t fs_dref_smp_mask;
-    uint8_t vs_dref_smp_mask;
+    uint16_t fs_dref_smp_mask;
+    uint16_t vs_dref_smp_mask;
     uint8_t vs_has_vp_idx;
     VkSampler fs_inline_smps[4];
 } VkGpuPipeline;
@@ -1498,7 +1498,7 @@ static int vk_desc_pool_grow(VkGpuCtx *c) {
     VkDescriptorImageInfo ii_img = {0, c->dummy_img_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo ii_smp = {c->dummy_sampler, 0, 0};
     for (uint32_t set = 0; set < VMIA_VK_SET_COUNT; ++set) {
-        VkWriteDescriptorSet ws[48];
+        VkWriteDescriptorSet ws[96];
         uint32_t nw = 0;
         memset(ws, 0, sizeof(ws));
         if (c->dummy_buf) {
@@ -2144,7 +2144,7 @@ static void *vk_context_create(void) {
         };
         int all_layouts_ok = 1;
         for (uint32_t set = 0; set < VMIA_VK_SET_COUNT; ++set) {
-            VkDescriptorSetLayoutBinding bindings[64];
+            VkDescriptorSetLayoutBinding bindings[96];
             uint32_t nb = 0;
             for (uint32_t i = 0; i < VMIA_VK_MAX_BUFFERS; ++i) {
                 bindings[nb++] = (VkDescriptorSetLayoutBinding){
@@ -2191,7 +2191,7 @@ static void *vk_context_create(void) {
                 if (set == VMIA_VK_SET_FRAGMENT) {
                     for (uint32_t i = 0; i < 4u; ++i) {
                         bindings[nb++] = (VkDescriptorSetLayoutBinding){
-                            .binding = 40u + i,
+                            .binding = VMIA_VK_BIND_FRAG_IN_BASE + i,
                             .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
                             .descriptorCount = 1,
                             .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -2852,9 +2852,9 @@ static int vk_spv_cache_load(uint64_t key, AirSpirvModule *out) {
     if (!f) return -1;
     VkSpvCacheHdr hdr;
     int rc = -1;
-    if (fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == 0x56505356u && hdr.version == 8u &&
-        hdr.word_count >= 5u && hdr.word_count <= (4u * 1024u * 1024u) && hdr.binding_count <= 32u) {
-        AirSpirvBinding bindings[32];
+    if (fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == 0x56505356u && hdr.version == 9u &&
+        hdr.word_count >= 5u && hdr.word_count <= (4u * 1024u * 1024u) && hdr.binding_count <= 64u) {
+        AirSpirvBinding bindings[64];
         memset(bindings, 0, sizeof(bindings));
         if (hdr.binding_count == 0 || fread(bindings, sizeof(AirSpirvBinding), hdr.binding_count, f) == hdr.binding_count) {
             uint32_t *words = malloc((size_t)hdr.word_count * sizeof(uint32_t));
@@ -2874,7 +2874,7 @@ static int vk_spv_cache_load(uint64_t key, AirSpirvModule *out) {
                 out->inline_sampler_mask = (uint8_t)hdr.inline_sampler_mask;
                 out->cube_read_mask = (uint16_t)hdr.cube_read_mask;
                 out->frag_color_out_mask = (uint8_t)hdr.frag_color_out_mask;
-                out->dref_sampler_mask = (uint8_t)hdr.dref_sampler_mask;
+                out->dref_sampler_mask = (uint16_t)hdr.dref_sampler_mask;
                 rc = 0;
             } else {
                 free(words);
@@ -2951,7 +2951,7 @@ static void vk_dump_repro_bundle(const AirMtlb *mtlb, const char *fn_name, uint6
 }
 
 static void vk_spv_cache_save(uint64_t key, const AirSpirvModule *spv) {
-    if (!g_vk_cache_dir[0] || !spv || !spv->words || spv->word_count < 5u || spv->binding_count > 32u) return;
+    if (!g_vk_cache_dir[0] || !spv || !spv->words || spv->word_count < 5u || spv->binding_count > 64u) return;
     char path[600], tmp[620];
     if (snprintf(path, sizeof(path), "%s/spv_%016llx.bin", g_vk_cache_dir, (unsigned long long)key) >= (int)sizeof(path) ||
         snprintf(tmp, sizeof(tmp), "%s.tmp.%p", path, (const void *)spv) >= (int)sizeof(tmp)) return;
@@ -2960,7 +2960,7 @@ static void vk_spv_cache_save(uint64_t key, const AirSpirvModule *spv) {
     VkSpvCacheHdr hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = 0x56505356u;
-    hdr.version = 8u;
+    hdr.version = 9u;
     hdr.word_count = (uint32_t)spv->word_count;
     hdr.stage = (uint32_t)spv->stage;
     hdr.binding_count = spv->binding_count;
@@ -3731,8 +3731,8 @@ static VkRenderPass vk_get_render_pass_mrt(VkGpuCtx *c, const uint32_t *vk_fmts,
     }
     VkSubpassDescription sp = {
         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-        .inputAttachmentCount = (samples == 1u && count > 0u) ? count : 0u,
-        .pInputAttachments = (samples == 1u && count > 0u) ? refs : NULL,
+        .inputAttachmentCount = (count > 0u) ? count : 0u,
+        .pInputAttachments = (count > 0u) ? refs : NULL,
         .colorAttachmentCount = count,
         .pColorAttachments = count ? refs : NULL,
         .pResolveAttachments = has_resolve ? res_refs : NULL,
@@ -4411,21 +4411,21 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                          : ((fmt_can_color ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u) |
                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                            ((fmt_can_color && t->sample_count == 1u && !is_planar) ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0u) |
+                            ((fmt_can_color && !is_planar) ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0u) |
                             (fmt_can_storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0u)),
         };
         VkResult ir = c->create_img(c->device, &ici, NULL, &t->img);
         if (ir == VK_SUCCESS && t->img) {
             t->has_storage_usage = fmt_can_storage;
             t->has_color_att_usage = fmt_can_color;
-            t->has_input_att_usage = (fmt_can_color && t->sample_count == 1u && !is_planar) ? 1 : 0;
+            t->has_input_att_usage = (fmt_can_color && !is_planar) ? 1 : 0;
         } else {
             t->img = 0;
             ici.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
             ir = c->create_img(c->device, &ici, NULL, &t->img);
             if (ir == VK_SUCCESS && t->img) {
                 t->has_color_att_usage = fmt_can_color;
-                t->has_input_att_usage = (fmt_can_color && t->sample_count == 1u && !is_planar) ? 1 : 0;
+                t->has_input_att_usage = (fmt_can_color && !is_planar) ? 1 : 0;
             }
         }
         if (ir == VK_SUCCESS && t->img) {
@@ -4645,6 +4645,73 @@ static uint32_t vk_mtl_blend_factor(uint32_t mf) {
     }
 }
 
+// Patch a SPIR-V fragment shader that reads SubpassData (MS=0) so it legally reads sample 0
+// from a multisampled (MS=1) input attachment without requiring SampleRateShading.
+static int vk_spv_patch_msaa_subpass(const uint32_t *words, size_t wc, uint32_t **out_words, size_t *out_wc) {
+    if (!words || wc < 5u || !out_words || !out_wc) return 0;
+    uint32_t id_u32 = 0u, id_u32_zero = 0u, id_subpass = 0u;
+    uint32_t ld_sps[16];
+    uint32_t ld_cnt = 0u;
+    size_t extra = 0u;
+    for (size_t i = 5u; i < wc;) {
+        uint32_t op = words[i] & 0xFFFFu;
+        uint32_t len = words[i] >> 16;
+        if (len == 0u || i + len > wc) return 0;
+        if (op == 21u /* OpTypeInt */ && len == 4u && words[i + 2] == 32u && words[i + 3] == 0u) {
+            id_u32 = words[i + 1];
+        } else if (op == 43u /* OpConstant */ && len == 4u && id_u32 && words[i + 1] == id_u32 && words[i + 3] == 0u) {
+            id_u32_zero = words[i + 2];
+        } else if (op == 25u /* OpTypeImage */ && len == 9u && words[i + 3] == 6u /* SubpassData */ && words[i + 6] == 0u) {
+            id_subpass = words[i + 1];
+        } else if (op == 61u /* OpLoad */ && len >= 4u && id_subpass && words[i + 1] == id_subpass && ld_cnt < 16u) {
+            ld_sps[ld_cnt++] = words[i + 2];
+        } else if (op == 98u /* OpImageRead */ && len == 5u && ld_cnt > 0u) {
+            for (uint32_t k = 0u; k < ld_cnt; ++k) {
+                if (words[i + 3] == ld_sps[k]) { extra += 2u; break; }
+            }
+        }
+        i += len;
+    }
+    if (!id_subpass || !id_u32_zero || extra == 0u) return 0;
+    uint32_t *dst = malloc((wc + extra) * sizeof(uint32_t));
+    if (!dst) return 0;
+    memcpy(dst, words, 5u * sizeof(uint32_t));
+    size_t o = 5u;
+    for (size_t i = 5u; i < wc;) {
+        uint32_t op = words[i] & 0xFFFFu;
+        uint32_t len = words[i] >> 16;
+        if (op == 25u && len == 9u && words[i + 1] == id_subpass && words[i + 3] == 6u && words[i + 6] == 0u) {
+            memcpy(dst + o, words + i, len * sizeof(uint32_t));
+            dst[o + 6] = 1u; // MS = 1
+            o += len;
+        } else if (op == 98u && len == 5u) {
+            int match = 0;
+            for (uint32_t k = 0u; k < ld_cnt; ++k) {
+                if (words[i + 3] == ld_sps[k]) { match = 1; break; }
+            }
+            if (match) {
+                dst[o++] = (7u << 16) | 98u;
+                dst[o++] = words[i + 1];
+                dst[o++] = words[i + 2];
+                dst[o++] = words[i + 3];
+                dst[o++] = words[i + 4];
+                dst[o++] = 0x40u; // ImageOperands::Sample
+                dst[o++] = id_u32_zero;
+            } else {
+                memcpy(dst + o, words + i, len * sizeof(uint32_t));
+                o += len;
+            }
+        } else {
+            memcpy(dst + o, words + i, len * sizeof(uint32_t));
+            o += len;
+        }
+        i += len;
+    }
+    *out_words = dst;
+    *out_wc = o;
+    return 1;
+}
+
 static uint32_t vk_mtl_blend_op(uint32_t op) {
     return (op <= 4u) ? op : 0u; // MTLBlendOperation Add/Sub/RevSub/Min/Max == VkBlendOp 0..4
 }
@@ -4848,6 +4915,22 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                         }
                     }
                     air_spirv_destroy(&lspv);
+                }
+            }
+            uint32_t pso_samples_early = (d->sample_count == 2u) ? 4u : ((d->sample_count == 4u || d->sample_count == 8u) ? d->sample_count : 1u);
+            if (pso_samples_early > 1u && ffn && ffn->has_spv && ffn->spv.words && !pso->owned_fmod && c->create_shader_module) {
+                uint32_t *msaa_words = NULL;
+                size_t msaa_wc = 0u;
+                if (vk_spv_patch_msaa_subpass(ffn->spv.words, ffn->spv.word_count, &msaa_words, &msaa_wc)) {
+                    VkShaderModuleCreateInfo smci = {
+                        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                        .codeSize = msaa_wc * sizeof(uint32_t),
+                        .pCode = msaa_words,
+                    };
+                    if (c->create_shader_module(c->device, &smci, NULL, &pso->owned_fmod) == VK_SUCCESS && pso->owned_fmod) {
+                        eff_fmod = pso->owned_fmod;
+                    }
+                    free(msaa_words);
                 }
             }
             VkPipelineShaderStageCreateInfo stages[2] = {
@@ -5940,17 +6023,14 @@ static void vk_pc_set_sub_words(VmiaVkPushConst *pc, uint32_t set, uint32_t slot
     if (!pc || slot >= VMIA_VK_MAX_BUFFERS) return;
     uint32_t *arr = (set == VMIA_VK_SET_VERTEX) ? pc->v_sub_words
                                                 : ((set == VMIA_VK_SET_COMPUTE) ? pc->c_sub_words : pc->f_sub_words);
-    uint32_t idx = slot >> 1;
-    uint32_t val16 = sub_words & 0xFFFFu;
-    if (slot & 1u) {
-        arr[idx] = (arr[idx] & 0x0000FFFFu) | (val16 << 16);
-    } else {
-        arr[idx] = (arr[idx] & 0xFFFF0000u) | val16;
-    }
+    uint32_t idx = slot >> 2;
+    uint32_t shift = (slot & 3u) * 8u;
+    uint32_t val8 = sub_words & 0xFFu;
+    arr[idx] = (arr[idx] & ~(0xFFu << shift)) | (val8 << shift);
 }
 
 static void vk_pc_set_sampler_unnorm(VmiaVkPushConst *pc, uint32_t set, uint32_t slot, int is_unnorm) {
-    if (!pc || slot >= VMIA_VK_MAX_SAMPLERS) return;
+    if (!pc || slot >= 8u) return;
     uint32_t shift = (set == VMIA_VK_SET_VERTEX) ? 0u : ((set == VMIA_VK_SET_COMPUTE) ? 16u : 8u);
     uint32_t bit = 1u << (shift + slot);
     if (is_unnorm) pc->unnorm_sampler_mask |= bit;
@@ -6111,7 +6191,7 @@ static VkDescriptorSet vk_collect_stage_writes(VkGpuCtx *c, uint32_t set, uint32
                                                const VkDescriptorImageInfo *in_atts,
                                                const VkDescriptorImageInfo *simgs, uint8_t simg_mask,
                                                uint16_t cube_read_mask,
-                                               const VkSampler *cmp_smps, uint8_t dref_smp_mask) {
+                                               const VkSampler *cmp_smps, uint16_t dref_smp_mask) {
     if (!c || set >= VMIA_VK_SET_COUNT || !ds_cursor) return 0;
     uint32_t idx = *ds_cursor;
     uint32_t page_idx = idx / VMIA_VK_DS_PAGE_SIZE;
@@ -6174,7 +6254,7 @@ static VkDescriptorSet vk_collect_stage_writes(VkGpuCtx *c, uint32_t set, uint32
             if (in_atts[i].imageView && (force_all ||
                 sh->in_atts[i].imageView != in_atts[i].imageView ||
                 sh->in_atts[i].imageLayout != in_atts[i].imageLayout)) {
-                if (vk_desc_batch_push_img(c, ds, 40u + i,
+                if (vk_desc_batch_push_img(c, ds, VMIA_VK_BIND_FRAG_IN_BASE + i,
                                            VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, in_atts[i]) && sh) {
                     sh->in_atts[i] = in_atts[i];
                     sh->in_att_mask |= (uint8_t)(1u << i);
@@ -6205,7 +6285,7 @@ static void vk_flush_stage_set(VkGpuCtx *c, VkCommandBuffer cb, uint32_t bind_po
                                const VkDescriptorImageInfo *in_atts,
                                const VkDescriptorImageInfo *simgs, uint8_t simg_mask,
                                uint16_t cube_read_mask,
-                               const VkSampler *cmp_smps, uint8_t dref_smp_mask) {
+                               const VkSampler *cmp_smps, uint16_t dref_smp_mask) {
     if (!c || !cb || set >= VMIA_VK_SET_COUNT || !ds_cursor ||
         !c->empty_layout || !c->cmd_bind_desc_sets || !c->update_desc_sets) {
         return;
@@ -6225,7 +6305,7 @@ static void vk_flush_gfx_sets(VkGpuCtx *c, VkCommandBuffer cb, int dirty_v, int 
                               const VkDescriptorImageInfo *fs_simgs, uint8_t fs_simg_mask,
                               uint16_t fs_cube_read_mask,
                               const VkSampler cmp_smps[VMIA_VK_SET_COUNT][VMIA_VK_MAX_SAMPLERS],
-                              uint8_t vs_dref_smp_mask, uint8_t fs_dref_smp_mask) {
+                              uint16_t vs_dref_smp_mask, uint16_t fs_dref_smp_mask) {
     if (!c || !cb || (!dirty_v && !dirty_f) || !c->empty_layout || !c->cmd_bind_desc_sets || !c->update_desc_sets)
         return;
     VkDescriptorSet ds_v = dirty_v
@@ -7268,15 +7348,15 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 c->cmd_set_blend_constants(cb, kZeroBlend);
                             }
                             if (c->cmd_bind_vbs && c->dummy_buf) {
-                                VkBuffer vbs[VMIA_VK_MAX_BUFFERS];
-                                VkDeviceSize offs[VMIA_VK_MAX_BUFFERS];
-                                for (uint32_t i = 0; i < VMIA_VK_MAX_BUFFERS; ++i) {
+                                VkBuffer vbs[VMIA_VK_MAX_VB_SLOTS];
+                                VkDeviceSize offs[VMIA_VK_MAX_VB_SLOTS];
+                                for (uint32_t i = 0; i < VMIA_VK_MAX_VB_SLOTS; ++i) {
                                     vbs[i] = c->dummy_buf;
                                     offs[i] = 0;
                                     cur_vb_h[i] = c->dummy_buf;
                                     cur_vb_offs[i] = 0;
                                 }
-                                c->cmd_bind_vbs(cb, 0, VMIA_VK_MAX_BUFFERS, vbs, offs);
+                                c->cmd_bind_vbs(cb, 0, VMIA_VK_MAX_VB_SLOTS, vbs, offs);
                             }
                             for (uint32_t s = 0; s < 2u; ++s) {
                                 for (uint32_t i = 0; i < VMIA_VK_MAX_BUFFERS; ++i) {
@@ -7325,7 +7405,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 if (pso && pso->fs_inline_smp_mask) {
                     for (uint32_t k = 0; k < 4u; ++k) {
                         if ((pso->fs_inline_smp_mask & (1u << k)) && pso->fs_inline_smps[k]) {
-                            stage_smps[VMIA_VK_SET_FRAGMENT][4u + k] = (VkDescriptorImageInfo){pso->fs_inline_smps[k], 0, 0};
+                            stage_smps[VMIA_VK_SET_FRAGMENT][VMIA_VK_INLINE_SMP_BASE + k] = (VkDescriptorImageInfo){pso->fs_inline_smps[k], 0, 0};
                         }
                     }
                     desc_dirty[VMIA_VK_SET_FRAGMENT] = 1;
@@ -7453,9 +7533,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 if (buf && buf->buf && bb.index < VMIA_VK_MAX_BUFFERS && bb.offset < buf->length) {
                     vk_sync_buffer_host_to_dev(c, buf);
                     cur_vbs[bb.index] = buf;
-                    // Align SSBO offset down to a 128 KiB window and pack sub-window word offset
-                    // into the 16-bit PushConst sub_words field so offset changes rarely dirty descriptors.
-                    uint64_t aligned_off = (bb.offset & 3ull) ? (bb.offset & ~255ull) : (bb.offset & ~131071ull);
+                    // Align SSBO offset down to a 1024 B window and pack sub-window word offset (0..255)
+                    // into the 8-bit PushConst sub_words field (supports 32 Metal buffer slots in 128 B PC).
+                    uint64_t aligned_off = (bb.offset & 3ull) ? (bb.offset & ~255ull) : (bb.offset & ~1023ull);
                     uint32_t sub_words = (uint32_t)((bb.offset - aligned_off) >> 2);
                     VkDescriptorBufferInfo new_bi = {buf->buf, aligned_off, buf->length - aligned_off};
                     if (!vk_buf_info_eq(stage_bufs[VMIA_VK_SET_VERTEX][bb.index], new_bi)) {
@@ -7464,10 +7544,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     }
                     vk_pc_set_sub_words(&pc, VMIA_VK_SET_VERTEX, bb.index, sub_words);
                     pc_dirty = 1;
-                    // Pitfall 2: dual-bind as stage-in vertex buffer too.
+                    // Pitfall 2: dual-bind as stage-in vertex buffer too (slots 0..15).
                     cur_vb_h[bb.index] = buf->buf;
                     cur_vb_offs[bb.index] = bb.offset;
-                    if (cb && in_rp && c->cmd_bind_vbs) {
+                    if (bb.index < VMIA_VK_MAX_VB_SLOTS && cb && in_rp && c->cmd_bind_vbs) {
                         VkDeviceSize off = bb.offset;
                         c->cmd_bind_vbs(cb, bb.index, 1, &buf->buf, &off);
                     }
@@ -7477,7 +7557,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 memcpy(&bb, p, sizeof(bb));
                 VkGpuBuffer *buf = (bb.index < VMIA_VK_MAX_BUFFERS) ? cur_vbs[bb.index] : NULL;
                 if (buf && buf->buf && bb.offset < buf->length) {
-                    uint64_t aligned_off = (bb.offset & 3ull) ? (bb.offset & ~255ull) : (bb.offset & ~131071ull);
+                    uint64_t aligned_off = (bb.offset & 3ull) ? (bb.offset & ~255ull) : (bb.offset & ~1023ull);
                     uint32_t sub_words = (uint32_t)((bb.offset - aligned_off) >> 2);
                     VkDescriptorBufferInfo new_bi = {buf->buf, aligned_off, buf->length - aligned_off};
                     if (!vk_buf_info_eq(stage_bufs[VMIA_VK_SET_VERTEX][bb.index], new_bi)) {
@@ -7488,7 +7568,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     pc_dirty = 1;
                     cur_vb_h[bb.index] = buf->buf;
                     cur_vb_offs[bb.index] = bb.offset;
-                    if (cb && in_rp && c->cmd_bind_vbs) {
+                    if (bb.index < VMIA_VK_MAX_VB_SLOTS && cb && in_rp && c->cmd_bind_vbs) {
                         VkDeviceSize off = bb.offset;
                         c->cmd_bind_vbs(cb, bb.index, 1, &buf->buf, &off);
                     }
@@ -7511,9 +7591,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                            ? VMIA_VK_SET_VERTEX
                                            : ((hdr.op == VMIA_GPU_CMD_SET_COMPUTE_BYTES) ? VMIA_VK_SET_COMPUTE
                                                                                          : VMIA_VK_SET_FRAGMENT);
-                        // Bind the entire 256 KiB inline page once at offset 0 and address each
-                        // sub-allocation via the 16-bit PushConst sub_words (covers up to 262,140 B).
-                        uint64_t win_base = (inline_off <= 262140u) ? 0ull : ((uint64_t)inline_off & ~131071ull);
+                        // Align inline page window to 1024 B so sub_words fits in 8-bit PushConst field (0..255).
+                        uint64_t win_base = (uint64_t)inline_off & ~1023ull;
                         uint32_t sub_words = (uint32_t)(((uint64_t)inline_off - win_base) >> 2);
                         VkDescriptorBufferInfo new_bi = {ipage->buf, win_base, (uint64_t)ipage->size - win_base};
                         if (!vk_buf_info_eq(stage_bufs[set][bb.index], new_bi)) {
@@ -7526,7 +7605,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             stat_vbytes++;
                             cur_vb_h[bb.index] = ipage->buf;
                             cur_vb_offs[bb.index] = inline_off;
-                            if (cb && in_rp && c->cmd_bind_vbs) {
+                            if (bb.index < VMIA_VK_MAX_VB_SLOTS && cb && in_rp && c->cmd_bind_vbs) {
                                 VkDeviceSize off = inline_off;
                                 c->cmd_bind_vbs(cb, bb.index, 1, &ipage->buf, &off);
                             }
@@ -7552,7 +7631,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     } else {
                         cur_fbs[bb.index] = buf;
                     }
-                    uint64_t aligned_off = (bb.offset & 3ull) ? (bb.offset & ~255ull) : (bb.offset & ~131071ull);
+                    uint64_t aligned_off = (bb.offset & 3ull) ? (bb.offset & ~255ull) : (bb.offset & ~1023ull);
                     uint32_t sub_words = (uint32_t)((bb.offset - aligned_off) >> 2);
                     VkDescriptorBufferInfo new_bi = {buf->buf, aligned_off, buf->length - aligned_off};
                     if (!vk_buf_info_eq(stage_bufs[set][bb.index], new_bi)) {
@@ -7571,7 +7650,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                        ? (set == VMIA_VK_SET_COMPUTE ? cur_cbs[bb.index] : cur_fbs[bb.index])
                                        : NULL;
                 if (buf && buf->buf && bb.offset < buf->length) {
-                    uint64_t aligned_off = (bb.offset & 3ull) ? (bb.offset & ~255ull) : (bb.offset & ~131071ull);
+                    uint64_t aligned_off = (bb.offset & 3ull) ? (bb.offset & ~255ull) : (bb.offset & ~1023ull);
                     uint32_t sub_words = (uint32_t)((bb.offset - aligned_off) >> 2);
                     VkDescriptorBufferInfo new_bi = {buf->buf, aligned_off, buf->length - aligned_off};
                     if (!vk_buf_info_eq(stage_bufs[set][bb.index], new_bi)) {

@@ -827,7 +827,7 @@ static uint32_t lower_resolve_op(LlvmLowerCtx *lc, LLVMValueRef v) {
 }
 
 static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_output, int is_frag, uint32_t out_idx) {
-    if (!node || m->binding_count >= 64) return;
+    if (!node || m->binding_count >= 128) return;
     unsigned n = g_llvm.md_node_num(node);
     if (n == 0 || n > 64) return;
     LLVMValueRef ops[64];
@@ -1011,16 +1011,16 @@ static void lower_parse_named_md(AirBcModule *m, LLVMModuleRef lmod, const char 
         g_llvm.md_node_ops(entries[i], eops);
         if (en >= 2 && eops[1]) {
             unsigned on = g_llvm.md_node_num(eops[1]);
-            if (on > 0 && on <= 64) {
-                LLVMValueRef outs[64];
+            if (on > 0 && on <= 128) {
+                LLVMValueRef outs[128];
                 g_llvm.md_node_ops(eops[1], outs);
                 for (unsigned j = 0; j < on; ++j) lower_parse_air_md_node(m, outs[j], 1, is_frag, j);
             }
         }
         if (en >= 3 && eops[2]) {
             unsigned in = g_llvm.md_node_num(eops[2]);
-            if (in > 0 && in <= 64) {
-                LLVMValueRef ins[64];
+            if (in > 0 && in <= 128) {
+                LLVMValueRef ins[128];
                 g_llvm.md_node_ops(eops[2], ins);
                 for (unsigned j = 0; j < in; ++j) lower_parse_air_md_node(m, ins[j], 0, is_frag, UINT32_MAX);
             }
@@ -1602,7 +1602,7 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
 
     // 2. Parse !air.vertex / !air.fragment / !air.kernel metadata + Pitfall 3 varying location alignment.
     if (override_bindings && override_binding_count > 0) {
-        uint32_t ncopy = override_binding_count < 64u ? override_binding_count : 64u;
+        uint32_t ncopy = override_binding_count < 128u ? override_binding_count : 128u;
         for (uint32_t bi = 0; bi < ncopy; ++bi) out->bindings[out->binding_count++] = override_bindings[bi];
         // Upgrade any AIR_BIND_TEXTURE_2D parameter written via air.write_texture_* to STORAGE_IMAGE_2D.
         if (chosen_fn) {
@@ -1904,7 +1904,7 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
         uint32_t ssa_next = out->global_val_base + (uint32_t)out->const_count;
         for (unsigned a = 0; a < np; ++a) {
             LLVMValueRef param = g_llvm.get_param(chosen_fn, a);
-            if (a < 32) out->param_types[a] = lower_add_type(&lc, g_llvm.type_of(param));
+            if (a < 128) out->param_types[a] = lower_add_type(&lc, g_llvm.type_of(param));
             lower_put_val(&lc, param, ssa_next++);
         }
 
