@@ -5844,12 +5844,17 @@ static void vk_pc_set_sub_words(VmiaVkPushConst *pc, uint32_t set, uint32_t slot
     }
 }
 
-static void vk_pc_set_sampler_unnorm(VmiaVkPushConst *pc, uint32_t set, uint32_t slot, int is_unnorm) {
+static void vk_pc_set_sampler_unnorm(VmiaVkPushConst *pc, uint32_t set, uint32_t slot, int is_unnorm, int is_nearest) {
     if (!pc || slot >= VMIA_VK_MAX_SAMPLERS) return;
     uint32_t shift = (set == VMIA_VK_SET_VERTEX) ? 0u : ((set == VMIA_VK_SET_COMPUTE) ? 16u : 8u);
     uint32_t bit = 1u << (shift + slot);
     if (is_unnorm) pc->unnorm_sampler_mask |= bit;
     else pc->unnorm_sampler_mask &= ~bit;
+    if (set == VMIA_VK_SET_COMPUTE) {
+        uint32_t nbit = 1u << (24u + slot);
+        if (is_unnorm && is_nearest) pc->unnorm_sampler_mask |= nbit;
+        else pc->unnorm_sampler_mask &= ~nbit;
+    }
 }
 
 typedef struct {
@@ -6376,7 +6381,8 @@ static void vk_apply_argbuf_stage(VkGpuCtx *c, const KernelGpuContext *gctx,
             if (smp && smp->sampler) {
                 s_smps[ae->dst_slot] = (VkDescriptorImageInfo){smp->sampler, 0, 0};
                 s_cmp_smps[ae->dst_slot] = smp->cmp_sampler;
-                vk_pc_set_sampler_unnorm(pc, set, ae->dst_slot, !smp->normalized_coords);
+                vk_pc_set_sampler_unnorm(pc, set, ae->dst_slot, !smp->normalized_coords,
+                                         smp->base_sci.minFilter == 0u && smp->base_sci.magFilter == 0u);
                 *pc_dirty = 1;
                 *desc_dirty = 1;
             }
@@ -7837,7 +7843,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     }
                     stage_smps[set][bs.index] = (VkDescriptorImageInfo){use_smp, 0, 0};
                     stage_cmp_smps[set][bs.index] = use_cmp;
-                    vk_pc_set_sampler_unnorm(&pc, set, bs.index, !smp->normalized_coords);
+                    vk_pc_set_sampler_unnorm(&pc, set, bs.index, !smp->normalized_coords,
+                                             smp->base_sci.minFilter == 0u && smp->base_sci.magFilter == 0u);
                     desc_dirty[set] = 1;
                     pc_dirty = 1;
                 }
