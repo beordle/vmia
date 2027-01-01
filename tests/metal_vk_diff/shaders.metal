@@ -47958,3 +47958,69 @@ kernel void cs_w148_2da_gather(texture2d_array<uint> ua [[texture(0)]],
     float g = (gd.x + gd.y + gd.z + gd.w) * 0.25f;
     dst.write(float4(saturate(r), saturate(g), 0.35f, 1.0f), gid);
 }
+
+// ===== Wave 149: Parameterized Render State / Format / Vertex Format Matrix Shaders =====
+struct W149DualOut {
+    float4 c0 [[color(0), index(0)]];
+    float4 c1 [[color(0), index(1)]];
+};
+fragment W149DualOut fs_w149_dual_src(VOut in [[stage_in]]) {
+    W149DualOut o;
+    o.c0 = float4(in.uv.x * 0.8f, in.uv.y * 0.7f, 0.35f, 0.8f);
+    o.c1 = float4(0.6f, 0.3f, 0.75f, 0.5f);
+    return o;
+}
+fragment float4 fs_w149_grad(VOut in [[stage_in]]) {
+    return float4(in.uv.x, in.uv.y, 0.5f * (1.0f - in.uv.x), 0.75f);
+}
+fragment float4 fs_w149_grad_snorm(VOut in [[stage_in]]) {
+    return float4(in.uv.x * 2.0f - 1.0f, in.uv.y * 2.0f - 1.0f, 0.25f, 1.0f);
+}
+fragment float4 fs_w149_vis_f(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant uint &is_snorm [[buffer(0)]]) {
+    float4 c = t.sample(s, in.uv);
+    if (is_snorm != 0u) c = c * 0.5f + 0.5f;
+    return float4(saturate(c.rgb), 1.0f);
+}
+fragment uint4 fs_w149_wr_u4(VOut in [[stage_in]], constant uint &p [[buffer(0)]]) {
+    uint x = uint(in.uv.x * 16.0f), y = uint(in.uv.y * 16.0f);
+    return uint4(min(p + x * 4u, 250u), min(p / 2u + y * 4u, 250u), 100u, 200u);
+}
+fragment int4 fs_w149_wr_s4(VOut in [[stage_in]], constant int &p [[buffer(0)]]) {
+    int x = int(in.uv.x * 16.0f), y = int(in.uv.y * 16.0f);
+    return int4(clamp(p + x * 3, -120, 120), clamp(p / 2 + y * 3, -120, 120), -30, 80);
+}
+fragment float4 fs_w149_vis_u(VOut in [[stage_in]], texture2d<uint> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 16.0f), 15u), min(uint(in.uv.y * 16.0f), 15u));
+    uint4 v = t.read(p);
+    return float4(saturate(float3(v.rgb) / 255.0f), 1.0f);
+}
+fragment float4 fs_w149_vis_s(VOut in [[stage_in]], texture2d<int> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 16.0f), 15u), min(uint(in.uv.y * 16.0f), 15u));
+    int4 v = t.read(p);
+    return float4(saturate((float3(v.rgb) + 128.0f) / 256.0f), 1.0f);
+}
+fragment float4 fs_w149_vis_ms_u(VOut in [[stage_in]], texture2d_ms<uint> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 16.0f), 15u), min(uint(in.uv.y * 16.0f), 15u));
+    uint4 v = t.read(p, 0u);
+    return float4(saturate(float3(v.rgb) / 255.0f), 1.0f);
+}
+fragment float4 fs_w149_vis_ms_s(VOut in [[stage_in]], texture2d_ms<int> t [[texture(0)]]) {
+    uint2 p = uint2(min(uint(in.uv.x * 16.0f), 15u), min(uint(in.uv.y * 16.0f), 15u));
+    int4 v = t.read(p, 0u);
+    return float4(saturate((float3(v.rgb) + 128.0f) / 256.0f), 1.0f);
+}
+struct W149VFmtF { float2 pos [[attribute(0)]]; float4 col [[attribute(1)]]; };
+struct W149VFmtU { float2 pos [[attribute(0)]]; uint4  col [[attribute(1)]]; };
+struct W149VFmtS { float2 pos [[attribute(0)]]; int4   col [[attribute(1)]]; };
+vertex VOut vs_w149_vfmt_f(W149VFmtF in [[stage_in]]) {
+    VOut o; o.pos = float4(in.pos, 0.0f, 1.0f); o.uv = in.pos * 0.5f + 0.5f;
+    o.col = float4(saturate(in.col.rgb * 0.5f + 0.25f), 1.0f); return o;
+}
+vertex VOut vs_w149_vfmt_u(W149VFmtU in [[stage_in]]) {
+    VOut o; o.pos = float4(in.pos, 0.0f, 1.0f); o.uv = in.pos * 0.5f + 0.5f;
+    o.col = float4(saturate(float3(in.col.rgb) / 255.0f), 1.0f); return o;
+}
+vertex VOut vs_w149_vfmt_s(W149VFmtS in [[stage_in]]) {
+    VOut o; o.pos = float4(in.pos, 0.0f, 1.0f); o.uv = in.pos * 0.5f + 0.5f;
+    o.col = float4(saturate((float3(in.col.rgb) + 128.0f) / 256.0f), 1.0f); return o;
+}

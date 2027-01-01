@@ -1115,6 +1115,7 @@ typedef struct {
 
 typedef struct {
     uint64_t key;
+    uint64_t key2;
     VkPipeline pipe;
 } VkGpuPsoDsVariant;
 
@@ -4950,8 +4951,15 @@ static VkPipeline vk_pso_for_state(const VkGpuCtx *c, VkGpuPipeline *pso, uint32
                    ((uint64_t)(dsd->front_stencil.write_mask & 0xFFu) << 32) |
                    ((uint64_t)cull << 40) | ((uint64_t)front << 42) | ((uint64_t)fill << 43) |
                    ((uint64_t)res_bit << 44) | ((uint64_t)dclamp << 45);
+    uint64_t key2 = ((uint64_t)(dsd->back_stencil.enabled ? 1u : 0u)) |
+                    ((uint64_t)(dsd->back_stencil.stencil_compare & 7u) << 1) |
+                    ((uint64_t)(dsd->back_stencil.stencil_failure_op & 7u) << 4) |
+                    ((uint64_t)(dsd->back_stencil.depth_failure_op & 7u) << 7) |
+                    ((uint64_t)(dsd->back_stencil.depth_stencil_pass_op & 7u) << 10) |
+                    ((uint64_t)(dsd->back_stencil.read_mask & 0xFFu) << 16) |
+                    ((uint64_t)(dsd->back_stencil.write_mask & 0xFFu) << 24);
     for (uint32_t i = 0; i < pso->ds_variant_count; ++i) {
-        if (pso->ds_variants[i].key == key) return pso->ds_variants[i].pipe;
+        if (pso->ds_variants[i].key == key && pso->ds_variants[i].key2 == key2) return pso->ds_variants[i].pipe;
     }
     if (!c || !c->device || !c->create_gfx_pipelines || !pso->vmod || (!pso->fmod && !pso->has_depth && !pso->raster_discard) || !pso->rp ||
         pso->ds_variant_count >= 1024u) {
@@ -5055,7 +5063,7 @@ static VkPipeline vk_pso_for_state(const VkGpuCtx *c, VkGpuPipeline *pso, uint32
             if (nv) { pso->ds_variants = nv; pso->ds_variant_cap = ncap; }
         }
         if (pso->ds_variant_count < pso->ds_variant_cap) {
-            pso->ds_variants[pso->ds_variant_count++] = (VkGpuPsoDsVariant){key, np};
+            pso->ds_variants[pso->ds_variant_count++] = (VkGpuPsoDsVariant){key, key2, np};
         }
         return np;
     }
@@ -5281,8 +5289,9 @@ static VkPipeline vk_compute_pso_for_wg(const VkGpuCtx *c, VkGpuPipeline *pso, u
         return pso->pipeline;
     }
     uint64_t key = ((uint64_t)(tx & 0xFFFFu)) | ((uint64_t)(ty & 0xFFFFu) << 16) | ((uint64_t)(tz & 0xFFFFu) << 32);
+    uint64_t key2 = 0u;
     for (uint32_t i = 0; i < pso->ds_variant_count; ++i) {
-        if (pso->ds_variants[i].key == key) return pso->ds_variants[i].pipe;
+        if (pso->ds_variants[i].key == key && pso->ds_variants[i].key2 == key2) return pso->ds_variants[i].pipe;
     }
     if (!c || !c->device || !c->create_comp_pipelines || !pso->vmod || pso->ds_variant_count >= 1024u) {
         return pso->pipeline;
@@ -5329,7 +5338,7 @@ static VkPipeline vk_compute_pso_for_wg(const VkGpuCtx *c, VkGpuPipeline *pso, u
             if (nv) { pso->ds_variants = nv; pso->ds_variant_cap = ncap; }
         }
         if (pso->ds_variant_count < pso->ds_variant_cap) {
-            pso->ds_variants[pso->ds_variant_count++] = (VkGpuPsoDsVariant){key, np};
+            pso->ds_variants[pso->ds_variant_count++] = (VkGpuPsoDsVariant){key, key2, np};
         }
         return np;
     }
