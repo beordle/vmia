@@ -49272,3 +49272,127 @@ fragment float4 fs_w157_ctrl(VOut in [[stage_in]], constant W157CtrlU &u [[buffe
         return float4(saturate(in.uv.x + u.p0 * 0.4f), saturate(in.uv.y + u.p1 * 0.3f), 0.7f, 1.0f);
     }
 }
+
+// =========================================================================
+// Wave 158 (+2,000 tests -> 20,311 total): Exotic Textures, Gather/Compare, Function Constants & GPU-Driven Physics/Sim
+// =========================================================================
+fragment float4 fs_w158_tex1d(VOut in [[stage_in]], texture1d<float> t [[texture(0)]], constant float2 &u [[buffer(0)]]) {
+    constexpr sampler s(address::repeat, filter::linear);
+    return float4(t.sample(s, in.uv.x * u.x + u.y).rgb, 1.0f);
+}
+fragment float4 fs_w158_tex1da(VOut in [[stage_in]], texture1d_array<float> t [[texture(0)]], constant uint &sl [[buffer(0)]], constant float &off [[buffer(1)]]) {
+    constexpr sampler s(address::repeat, filter::nearest);
+    return float4(t.sample(s, in.uv.x + off, sl).rgb, 1.0f);
+}
+fragment float4 fs_w158_tex3d(VOut in [[stage_in]], texture3d<float> t [[texture(0)]], constant float2 &u [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::linear);
+    return float4(t.sample(s, float3(in.uv.x, in.uv.y, u.x)).rgb * u.y, 1.0f);
+}
+fragment float4 fs_w158_cubea(VOut in [[stage_in]], texturecube_array<float> t [[texture(0)]], constant uint2 &u [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float2 p = in.uv * 2.0f - 1.0f;
+    float3 d = (u.x == 0u) ? float3(1.0f, -p.y, -p.x) : ((u.x == 1u) ? float3(-1.0f, -p.y, p.x) : float3(p.x, 1.0f, p.y));
+    return float4(t.sample(s, d, u.y).rgb, 1.0f);
+}
+fragment float4 fs_w158_texbuf(VOut in [[stage_in]], texture_buffer<float, access::read> tb [[texture(0)]], constant uint &base [[buffer(0)]]) {
+    uint idx = (base + uint(in.uv.x * 8.0f) + uint(in.uv.y * 8.0f) * 8u) & 63u;
+    return float4(saturate(tb.read(idx).rgb), 1.0f);
+}
+
+fragment float4 fs_w158_gath2d(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant uint2 &u [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float2 uv = in.uv * 0.75f + 0.125f;
+    float4 g;
+    if (u.x == 0u)      g = (u.y == 0u) ? t.gather(s, uv, int2(0,0), component::x) : t.gather(s, uv, int2(1,0), component::x);
+    else if (u.x == 1u) g = (u.y == 0u) ? t.gather(s, uv, int2(0,0), component::y) : t.gather(s, uv, int2(0,1), component::y);
+    else if (u.x == 2u) g = (u.y == 0u) ? t.gather(s, uv, int2(0,0), component::z) : t.gather(s, uv, int2(-1,0), component::z);
+    else                g = (u.y == 0u) ? t.gather(s, uv, int2(0,0), component::w) : t.gather(s, uv, int2(0,-1), component::w);
+    return float4(saturate(g.rgb), 1.0f);
+}
+fragment float4 fs_w158_gath2da(VOut in [[stage_in]], texture2d_array<float> t [[texture(0)]], constant uint2 &u [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    float2 uv = in.uv * 0.75f + 0.125f;
+    float4 g = (u.x == 0u) ? t.gather(s, uv, u.y, int2(0,0), component::x)
+             : ((u.x == 1u) ? t.gather(s, uv, u.y, int2(0,0), component::y)
+             : t.gather(s, uv, u.y, int2(0,0), component::z));
+    return float4(saturate(g.rgb), 1.0f);
+}
+fragment float4 fs_w158_gath_cmp(VOut in [[stage_in]], depth2d<float> d [[texture(0)]], constant float &refZ [[buffer(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest, compare_func::less_equal);
+    float4 g = d.gather_compare(s, in.uv * 0.75f + 0.125f, refZ);
+    return float4(g.x, g.y, g.z, 1.0f);
+}
+
+constant bool  fc_w158_flag [[function_constant(1580)]];
+constant uint  fc_w158_mode [[function_constant(1581)]];
+constant float fc_w158_gain [[function_constant(1582)]];
+
+fragment float4 fs_w158_fc(VOut in [[stage_in]], constant float4 &base [[buffer(0)]]) {
+    float3 c = base.rgb;
+    if (fc_w158_flag) c = c.bgr;
+    if (fc_w158_mode == 0u) c *= fc_w158_gain;
+    else if (fc_w158_mode == 1u) c = saturate(c + float3(in.uv * fc_w158_gain, 0.1f));
+    else c = mix(c, float3(1.0f) - c, saturate(fc_w158_gain));
+    return float4(saturate(c), 1.0f);
+}
+
+kernel void cs_w158_fc(device uint *out [[buffer(0)]], constant uint &seed [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    uint v = gid * 7u + seed;
+    if (fc_w158_flag) v ^= 0x5A5Au;
+    if (fc_w158_mode == 0u) v += uint(fc_w158_gain * 100.0f);
+    else if (fc_w158_mode == 1u) v = (v * 3u + uint(fc_w158_gain * 50.0f)) & 0xFFFFu;
+    else v = (v + gid * 13u) ^ uint(fc_w158_gain * 200.0f);
+    out[gid] = v;
+}
+
+struct W158IndArgs { uint indexCount; uint instanceCount; uint indexStart; int baseVertex; uint baseInstance; };
+kernel void cs_w158_cull(device W158IndArgs *args [[buffer(0)]], constant uint4 &cfg [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    if (gid == 0u) {
+        args[0].indexCount = cfg.x;
+        args[0].instanceCount = cfg.y;
+        args[0].indexStart = cfg.z;
+        args[0].baseVertex = 0;
+        args[0].baseInstance = 0;
+    }
+}
+
+kernel void cs_w158_fluid(texture2d<float, access::read> src [[texture(0)]],
+                          texture2d<float, access::write> dst [[texture(1)]],
+                          constant float4 &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+    uint2 xm = uint2((gid.x + 7u) & 7u, gid.y), xp = uint2((gid.x + 1u) & 7u, gid.y);
+    uint2 ym = uint2(gid.x, (gid.y + 7u) & 7u), yp = uint2(gid.x, (gid.y + 1u) & 7u);
+    float4 c = src.read(gid);
+    float4 avg = 0.25f * (src.read(xm) + src.read(xp) + src.read(ym) + src.read(yp));
+    float4 nx = mix(c, avg, p.x) + float4(p.y, p.z, p.w, 0.0f) * 0.1f;
+    dst.write(float4(saturate(nx.rgb), 1.0f), gid);
+}
+
+kernel void cs_w158_cloth(const device float4 *posIn [[buffer(0)]], device float4 *posOut [[buffer(1)]],
+                          constant float4 &wind [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    float4 p = posIn[gid];
+    uint n = (gid + 1u) & 15u;
+    float4 pn = posIn[n];
+    float2 f = (pn.xy - p.xy) * wind.x + wind.yz * 0.05f;
+    float2 np = clamp(p.xy + f, -0.75f, 0.75f);
+    float2 qnp = round(np * 4.0f) * 0.25f;
+    posOut[gid] = float4(qnp, p.z, saturate(p.w + length(f)));
+}
+
+kernel void cs_w158_grayscott(const device float2 *inAB [[buffer(0)]], device float2 *outAB [[buffer(1)]],
+                              constant float4 &p [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    uint i = gid.y * 8u + gid.x;
+    uint xm = gid.y * 8u + ((gid.x + 7u) & 7u), xp = gid.y * 8u + ((gid.x + 1u) & 7u);
+    uint ym = ((gid.y + 7u) & 7u) * 8u + gid.x, yp = ((gid.y + 1u) & 7u) * 8u + gid.x;
+    float2 ab = inAB[i];
+    float2 lap = 0.25f * (inAB[xm] + inAB[xp] + inAB[ym] + inAB[yp]) - ab;
+    float u = ab.x, v = ab.y, uvv = u * v * v;
+    float nu = saturate(u + (p.x * lap.x - uvv + p.z * (1.0f - u)) * 0.5f);
+    float nv = saturate(v + (p.y * lap.y + uvv - (p.z + p.w) * v) * 0.5f);
+    outAB[i] = float2(nu, nv);
+}
+
+fragment float4 fs_w158_vis_gs(VOut in [[stage_in]], const device float2 *ab [[buffer(0)]]) {
+    uint x = min(uint(in.uv.x * 8.0f), 7u), y = min(uint(in.uv.y * 8.0f), 7u);
+    float2 v = ab[y * 8u + x];
+    return float4(saturate(v.x), saturate(v.y * 2.0f), saturate(1.0f - v.x), 1.0f);
+}
