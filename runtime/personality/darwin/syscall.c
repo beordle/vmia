@@ -2693,11 +2693,24 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     }
     case 520: // terminate_with_payload
+        if (linux_trace_mask() & TRACE_CAT_SIG) {
+            char reason[256] = {0};
+            if (args[5]) (void)guest_copy_string(memory, args[5], reason, sizeof(reason) - 1);
+            fprintf(stderr, "[trace:sig %d] terminate_with_payload target=%llu ns=%llu code=%#llx reason=\"%s\" comm=%s\n",
+                    task->tid, (unsigned long long)args[0], (unsigned long long)args[1],
+                    (unsigned long long)args[2], reason, task->comm);
+        }
         call.args[0] = args[0];
         call.args[1] = 9; // SIGKILL
         call.number = 129; // kill
         break;
     case 521: // abort_with_payload
+        if (linux_trace_mask() & TRACE_CAT_SIG) {
+            char reason[256] = {0};
+            if (args[4]) (void)guest_copy_string(memory, args[4], reason, sizeof(reason) - 1);
+            fprintf(stderr, "[trace:sig %d] abort_with_payload ns=%llu code=%#llx reason=\"%s\" comm=%s\n",
+                    task->tid, (unsigned long long)args[0], (unsigned long long)args[1], reason, task->comm);
+        }
         call.args[0] = (uint64_t)kernel_getpid(task);
         call.args[1] = 6; // SIGABRT
         call.number = 129; // kill
