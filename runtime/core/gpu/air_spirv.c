@@ -13187,12 +13187,14 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             stimg_var = id_var_stimg_slots[ov->res_slot];
                             stimg_slot = ov->res_slot;
                         } else if (!coord_found && ov->kind == SPV_VAL_VEC2 && ov->spv_id) {
+                            uint16_t cop = ((stage == AIR_FUNC_KERNEL || has_int_vec_ops) && !ov->is_num_int_vec)
+                                               ? SPV_OP_BITCAST : SPV_OP_CONVERT_F_TO_U;
                             uint32_t fx = next_id++, fy = next_id++;
                             spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, fx); spv_push(&body, ov->spv_id); spv_push(&body, 0u);
                             spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, fy); spv_push(&body, ov->spv_id); spv_push(&body, 1u);
                             cx = next_id++; cy = next_id++;
-                            spv_op(&body, SPV_OP_CONVERT_F_TO_U, 4); spv_push(&body, id_u32); spv_push(&body, cx); spv_push(&body, fx);
-                            spv_op(&body, SPV_OP_CONVERT_F_TO_U, 4); spv_push(&body, id_u32); spv_push(&body, cy); spv_push(&body, fy);
+                            spv_op(&body, cop, 4); spv_push(&body, id_u32); spv_push(&body, cx); spv_push(&body, fx);
+                            spv_op(&body, cop, 4); spv_push(&body, id_u32); spv_push(&body, cy); spv_push(&body, fy);
                             coord_found = 2;
                         } else if (coord_found < max_coord && (ov->kind == SPV_VAL_U32 || ov->kind == SPV_VAL_I32)) {
                             uint32_t u = spv_as_u32(&ctx, ov, id_c_u32_zero);
