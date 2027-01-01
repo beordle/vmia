@@ -334,6 +334,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 }
             } catch (Exception ignored) {}
         }
+        // Ensure on-demand medialibraryd is registered in vmia-ui-daemons so Settings -> General -> About
+        // can initialize/validate MediaLibrary.sqlitedb via com.apple.medialibraryd.xpc instead of aborting.
+        File uiDaemonsDir = new File(rootfs, "vmia-ui-daemons");
+        if (uiDaemonsDir.isDirectory()) {
+            File mlDst = new File(uiDaemonsDir, "com.apple.medialibraryd.plist");
+            File mlSrc = new File(rootfs, "System/Library/LaunchDaemons/com.apple.medialibraryd.plist");
+            if (!mlDst.exists() && mlSrc.exists()) {
+                copyFileQuiet(mlSrc, mlDst);
+            }
+        }
         // When BackBoard.axbundle is omitted (--slim rootfs), backboardd never checks in its
         // Accessibility MachServices, leaving launchd_sim holding zombie ports that stall
         // SpringBoard/Preferences for 20 x 1,000ms timeouts. Strip those unserved keys cleanly.
