@@ -3934,9 +3934,11 @@ static void vk_transition_image(const VkGpuCtx *c, VkCommandBuffer cb, VkGpuText
     uint32_t dst_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkFlags src_acc = 0, dst_acc = 0;
     if (old_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || old_layout == VK_IMAGE_LAYOUT_GENERAL) {
-        src_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | 0x800u |
+        src_stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | 0x800u |
+                    (owner->is_depth ? (0x100u | 0x200u) : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) |
                     (old_layout == VK_IMAGE_LAYOUT_GENERAL ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0u);
-        src_acc = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
+        src_acc = (owner->is_depth ? (0x200u | 0x400u)
+                                   : (VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT)) |
                   VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
                   (old_layout == VK_IMAGE_LAYOUT_GENERAL
                        ? (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u);
@@ -3954,10 +3956,13 @@ static void vk_transition_image(const VkGpuCtx *c, VkCommandBuffer cb, VkGpuText
         src_acc = VK_ACCESS_SHADER_READ_BIT;
     }
     if (new_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || new_layout == VK_IMAGE_LAYOUT_GENERAL) {
-        dst_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | 0x800u |
+        dst_stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | 0x800u |
+                    (owner->is_depth ? (0x100u | 0x200u) : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) |
                     (new_layout == VK_IMAGE_LAYOUT_GENERAL ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0u);
-        dst_acc = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                  VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+        dst_acc = (owner->is_depth ? (0x200u | 0x400u)
+                                   : (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                      VK_ACCESS_INPUT_ATTACHMENT_READ_BIT)) |
+                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                   (new_layout == VK_IMAGE_LAYOUT_GENERAL
                        ? (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0u);
     } else if (new_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
@@ -7212,10 +7217,13 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 }
                             }
                             for (uint32_t ci = 0; ci < natt; ++ci) {
-                                if (rp.colors[ci].load_action == 1u && !rts[ci]->rt_initialized &&
-                                    rts[ci]->host_pixels &&
-                                    !vk_is_planar_mtl_format(rts[ci]->pixel_format)) {
-                                    if (vk_upload_single_iosurface_tex(c, cb, rts[ci], VK_IMAGE_LAYOUT_GENERAL)) {
+                                VkGpuTexture *ow_up = (rts[ci]->is_view && rts[ci]->parent_tex)
+                                                          ? (VkGpuTexture *)rts[ci]->parent_tex : rts[ci];
+                                if (rp.colors[ci].load_action == 1u && !ow_up->rt_initialized &&
+                                    ow_up->host_pixels &&
+                                    !vk_is_planar_mtl_format(ow_up->pixel_format)) {
+                                    if (vk_upload_single_iosurface_tex(c, cb, ow_up, VK_IMAGE_LAYOUT_GENERAL)) {
+                                        ow_up->rt_initialized = 1;
                                         rts[ci]->rt_initialized = 1;
                                         rp_lops[ci] = 0u;
                                     }
@@ -8631,11 +8639,13 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                           uw == dt->width && uh == dt->height && ud == ddepth);
                         vk_clear_uninit_before_partial_copy(c, cb, dt, full_cover);
                         vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                        uint32_t dst_lv = (dt->is_view ? dt->base_level : 0u) + bt.level;
+                        uint32_t dst_sl = (dt->is_view ? dt->base_slice : 0u) + bt.slice;
                         VkBufferImageCopy bic = {
                             .bufferOffset = bt.buffer_offset,
                             .bufferRowLength = row_len,
                             .bufferImageHeight = img_h,
-                            .imageSubresource = {dt->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, bt.level, bt.slice, 1},
+                            .imageSubresource = {dt->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, dst_lv, dst_sl, 1},
                             .imageOffset = {(int32_t)bt.x, (int32_t)bt.y, (int32_t)bt.z},
                             .imageExtent = {uw, uh, ud},
                         };
@@ -8682,7 +8692,30 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             uint32_t src_lay = same_img ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                             uint32_t dst_lay = same_img ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                             if (same_img) {
+                                uint32_t prev_same = vk_tex_layout(st);
                                 vk_transition_image(c, cb, st, VK_IMAGE_LAYOUT_GENERAL);
+                                if (prev_same == VK_IMAGE_LAYOUT_GENERAL && c->cmd_barrier) {
+                                    VkGpuTexture *ow_s = (st->is_view && st->parent_tex) ? st->parent_tex : st;
+                                    VkImageMemoryBarrier sbar = {
+                                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                                         VK_ACCESS_TRANSFER_WRITE_BIT,
+                                        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                        .srcQueueFamilyIndex = ~0u,
+                                        .dstQueueFamilyIndex = ~0u,
+                                        .image = st->img,
+                                        .subresourceRange = {ow_s->has_stencil ? (0x2u | 0x4u) : (ow_s->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT),
+                                                             0u, ow_s->mip_levels ? ow_s->mip_levels : 1u,
+                                                             0u, ow_s->array_layers ? ow_s->array_layers : 1u},
+                                    };
+                                    c->cmd_barrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | 0x800u |
+                                                   VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                   VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                   0, 0, NULL, 0, NULL, 1, &sbar);
+                                }
                             } else {
                                 int full_dst = (d_mips <= 1u && d_lays <= 1u &&
                                                 ct.dst_x == 0u && ct.dst_y == 0u && ct.dst_z == 0u &&
@@ -8712,10 +8745,14 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 if (cw == 0 || ch == 0 || cd == 0) continue;
                                 uint32_t s_asp = st->has_stencil ? (0x2u | 0x4u) : (st->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT);
                                 uint32_t d_asp = dt->has_stencil ? (0x2u | 0x4u) : (dt->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT);
+                                uint32_t s_lv = (st->is_view ? st->base_level : 0u) + sl + li;
+                                uint32_t d_lv = (dt->is_view ? dt->base_level : 0u) + dl + li;
+                                uint32_t s_sl = (st->is_view ? st->base_slice : 0u) + ss;
+                                uint32_t d_sl = (dt->is_view ? dt->base_slice : 0u) + ds;
                                 VkImageCopy ic = {
-                                    .srcSubresource = {s_asp, sl + li, ss, n_slices},
+                                    .srcSubresource = {s_asp, s_lv, s_sl, n_slices},
                                     .srcOffset = {(int32_t)ct.src_x, (int32_t)ct.src_y, (int32_t)ct.src_z},
-                                    .dstSubresource = {d_asp, dl + li, ds, n_slices},
+                                    .dstSubresource = {d_asp, d_lv, d_sl, n_slices},
                                     .dstOffset = {(int32_t)ct.dst_x, (int32_t)ct.dst_y, (int32_t)ct.dst_z},
                                     .extent = {cw, ch, cd},
                                 };
@@ -8892,11 +8929,13 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         if (img_h && img_h < bt.height) img_h = 0u;
                         uint32_t prev_layout = vk_tex_layout(st);
                         vk_transition_image(c, cb, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                        uint32_t src_lv = (st->is_view ? st->base_level : 0u) + bt.level;
+                        uint32_t src_sl = (st->is_view ? st->base_slice : 0u) + bt.slice;
                         VkBufferImageCopy bic = {
                             .bufferOffset = bt.buffer_offset,
                             .bufferRowLength = row_len,
                             .bufferImageHeight = img_h,
-                            .imageSubresource = {st->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, bt.level, bt.slice, 1u},
+                            .imageSubresource = {st->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, src_lv, src_sl, 1u},
                             .imageOffset = {(int32_t)bt.x, (int32_t)bt.y, (int32_t)bt.z},
                             .imageExtent = {bt.width, bt.height, bt.depth ? bt.depth : 1u},
                         };
