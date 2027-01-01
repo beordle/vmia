@@ -94,6 +94,23 @@ static void check_allocation(void) {
     free(records);
 }
 
+// An instance that starts programs all day keeps to the slots that are live at one time.
+static void check_slots_are_reused(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL);
+    KernelWaitResult got;
+    for (int i = 0; i < 3 * KERNEL_PID_SLOTS; ++i) {
+        int32_t child = fork_of(&table, 1);
+        CHECK(child > 1);
+        CHECK(kernel_ptable_add_thread(&table, child, 0, 0) > 1);
+        kernel_ptable_exit(&table, child, EXITED_0);
+        CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
+    }
+    CHECK_EQ(records->used, 3);
+    free(records);
+}
+
 static void check_exit_and_wait(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, &recording);
@@ -1708,6 +1725,7 @@ int main(void) {
     check_broker_words();
     check_watch_ready();
     check_allocation();
+    check_slots_are_reused();
     check_reaped_status();
     check_exit_and_wait();
     check_clone_signal_policy();
