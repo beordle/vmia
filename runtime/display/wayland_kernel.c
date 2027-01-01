@@ -9,6 +9,7 @@
 #include "core/fs/tmpfs.h"
 #include "core/event/shared_pipe.h"
 #include "core/host_memory.h"
+#include "core/host_sync.h"
 #include "core/instance/instance.h"
 #include "core/linux_errno.h"
 #include "core/net/unix_socket.h"
@@ -36,6 +37,7 @@ struct WaylandKernel {
     GuestFdTable files;
     int listener;
     int moved; // what the last dispatch moved
+    KernelMutex events_lock; // around the host's events (WaylandIo.lock)
     View views[VIEW_SLOTS];
 };
 
@@ -140,8 +142,9 @@ static int io_pipe(void *ctx, int64_t ends[2]) {
     WaylandKernel *self = ctx;
     const KernelCredentials *cred = kernel_cred_current();
     int fds[2];
-    int error = kernel_shared_pipe_create(self->service.instance, &self->files, KOPEN_NONBLOCK | KOPEN_CLOEXEC,
-                                          cred->fsuid, cred->fsgid, fds);
+    // Its ends wait, as pipe(2)'s do: one goes to a client, which may not expect otherwise. `transfer` never does.
+    int error = kernel_shared_pipe_create(self->service.instance, &self->files, KOPEN_CLOEXEC, cred->fsuid,
+                                          cred->fsgid, fds);
     if (error) return error;
     ends[0] = fds[0];
     ends[1] = fds[1];
@@ -170,6 +173,11 @@ static int64_t io_write(void *ctx, int64_t file, const void *buffer, size_t leng
     return transfer(ctx, file, NULL, buffer, length);
 }
 
+// A host's window system may call from a thread of its own (macOS's main one). The runner looks for events by
+// itself every few milliseconds: nothing wakes it.
+static void io_lock(void *ctx) { kernel_mutex_lock(&((WaylandKernel *)ctx)->events_lock); }
+static void io_unlock(void *ctx) { kernel_mutex_unlock(&((WaylandKernel *)ctx)->events_lock); }
+
 WaylandKernel *wayland_kernel_create(struct Instance *instance, struct KernelFiles *names, const char *path,
                                      const HostDisplayHal *hal, const WaylandOptions *options, int *error) {
     *error = -LINUX_ENOMEM;
@@ -180,6 +188,7 @@ WaylandKernel *wayland_kernel_create(struct Instance *instance, struct KernelFil
     WaylandKernel *self = calloc(1, sizeof(*self));
     if (!self) return NULL;
     guest_fd_table_init(&self->files);
+    kernel_mutex_init(&self->events_lock);
     self->service = (KernelUnixService){.instance = instance, .view = instance->unix_sockets, .files = &self->files};
     self->listener = -1;
     int64_t listener = kernel_unix_service_listen(&self->service, names, path);
@@ -192,7 +201,7 @@ WaylandKernel *wayland_kernel_create(struct Instance *instance, struct KernelFil
     WaylandIo io = {
         .ctx = self, .receive = io_receive, .send = io_send, .close = io_close, .map = io_map, .unmap = io_unmap,
         .fetch = io_fetch, .dmabuf_resource = io_dmabuf_resource, .memory_file = io_memory_file,
-        .pipe = io_pipe, .read = io_read, .write = io_write,
+        .pipe = io_pipe, .read = io_read, .write = io_write, .lock = io_lock, .unlock = io_unlock,
     };
     self->comp = wayland_compositor_new(hal, &io, options);
     if (!self->comp) {
@@ -222,6 +231,7 @@ void wayland_kernel_destroy(WaylandKernel *self) {
     if (!self) return;
     wayland_compositor_free(self->comp); // its clients, views and files
     guest_fd_table_close_all(&self->files);
+    kernel_mutex_destroy(&self->events_lock);
     free(self);
 }
 

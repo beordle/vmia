@@ -53,14 +53,23 @@
 //   create({id, width, height, title, decorated, parent, x, y}) -> true when it is shown
 //   destroy(id), title(id, text), resize(id, width, height), move(id, x, y) (a popup's place on its
 //   parent), request(id, what, argument) ('move', 'resize' with edges, 'minimize', 'maximize' 0|1, 'fullscreen' 0|1),
-//   clipboard(text): the guest copied text
+//   clipboard(text), clipboardPng(bytes): the guest copied text, or a picture
+//   textInput(id, {enabled, hint, purpose}): the window takes text, or no longer (zwp_text_input_v3's content
+//     hint and purpose), then imeCursor(id, {x, y, width, height}): where its caret is, all 0 for nowhere. One
+//     that textInput enabled has said of no caret yet
+//   pointerLock(id, locked): it wants the pointer for itself, or no longer; pointerLocked answers each time
+//     it does, also when the window has the pointer still: it may be a new lock, which waits for its own answer
+//   cursorShape(id, shape): the cursor over it, wp_cursor_shape_device_v1's number (1 the default), 0 for none
 //   present(id, pixels, {width, height, stride, scale, alpha}): a frame, `pixels` a Uint8Array of the
 //     module's memory (B, G, R, A bytes; A is 255 without `alpha`), valid only during the call
 //
 // Input goes back with pointer(id, x, y), button(id, code, pressed), axis(id, axis, value),
 // touch(id, touch, phase, x, y) (a finger of a touchscreen, `touch` its id, `phase` 'down', 'move',
 // 'up' or 'cancel'), leave(id), key(id, code, pressed, modifiers, locked), focus(id, focused), configure(id, width,
-// height, maximized, resizing), close(id) and clipboard(text): coordinates in the window's logical
+// height, maximized, resizing), close(id), clipboard(text) and clipboardPng(bytes) (the window with the
+// keyboard can paste it with a key() that comes after), imePreedit(id, text, begin, end) (the cursor in
+// bytes of its UTF-8) and imeCommit(id, text), pointerLocked(id, held) and, while it is held,
+// relativePointer(id, dx, dy) in place of pointer(): coordinates in the window's logical
 // pixels, codes Linux's evdev ones (BTN_LEFT 0x110, KEY_A 30), modifiers display_hal.h's bits.
 // screen(width, height, scale), before run, is the size of the screen the guest is told of.
 //
@@ -3951,6 +3960,8 @@ export class Vmia {
       display_clipboard: (at, length) => to('clipboard', text(at, length)),
       display_clipboard_png: (at, length) => to('clipboardPng', this.#bytes().slice(at >>> 0, (at >>> 0) + (length >>> 0))),
       display_idle_inhibit: active => to('idleInhibit', active !== 0),
+      display_text_input: (id, enabled, hint, purpose) =>
+        to('textInput', id, {enabled: enabled !== 0, hint: hint >>> 0, purpose: purpose >>> 0}),
       display_ime_cursor: (id, x, y, w, h) => to('imeCursor', id, {x, y, width: w, height: h}),
       display_cursor_shape: (id, shape) => to('cursorShape', id, shape >>> 0),
       display_pointer_lock: (id, locked) => to('pointerLock', id, locked !== 0),
@@ -3977,6 +3988,11 @@ export class Vmia {
     this.#poke();
   }
   pointer(id, x, y) { this.#display('motion', id, x, y); }
+  // Whether the module tells the guest of a pointer held for it; a module from before display_text_input
+  // does not, and says nothing of the text a window takes.
+  get hostInput() { return 'vmia_display_pointer_locked' in this.#exports; }
+  // `held`: the window has the pointer as pointerLock asked; false: it lost it, or the browser refused.
+  pointerLocked(id, held) { this.#display('pointer_locked', id, held ? 1 : 0); }
   relativePointer(id, dx, dy) { this.#display('relative', id, dx, dy); }
   button(id, code, pressed) { this.#display('button', id, code, pressed ? 1 : 0); }
   axis(id, axis, value) { this.#display('axis', id, axis, value); }

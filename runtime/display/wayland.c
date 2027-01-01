@@ -105,7 +105,8 @@ enum {
     WL_MAX_OBJECTS = 2048,
     WL_BUF_CAP     = 131072,
     WL_FD_QUEUE    = 64,
-    WL_EVENT_QUEUE = 512,
+    WL_SOURCE_MIMES = 64,
+    WL_TEXT_MAX    = 4000, // bytes of a string in zwp_text_input_v3
 };
 
 enum {
@@ -204,7 +205,7 @@ typedef struct {
     int64_t file;       // WaylandIo's
     const void *mapped; // its view, NULL for none
     size_t size;
-    int refcount;
+    int refcount; // its wl_shm_pool, and each buffer of it
 } WlShmPool;
 
 typedef struct {
@@ -297,30 +298,64 @@ typedef struct {
     int32_t last_stride;
     int32_t last_scale;
     int last_alpha;
+    uint32_t cursor_shape; // while the pointer is on it: what win_set_cursor_shape takes
 } WlSurface;
 
+// A client's wl_data_source, or its like for the primary selection: the kinds it can write.
 typedef struct {
     uint32_t obj_id;
-    char mimes[16][64];
+    char *mimes[WL_SOURCE_MIMES];
     size_t mime_count;
 } WlDataSource;
 
+// The clipboard, or the primary selection (what is marked). Its owner's source writes it into the pipe of
+// whoever pastes. The host's clipboard is a copy of the text or picture in it (HostDisplayHal).
+typedef struct {
+    WlClient *owner; // NULL: the host's, or nobody's
+    uint32_t source; // the owner's
+    int host;        // the host's clipboard has it
+    uint32_t serial; // of when it was set: an offer of an earlier one (WlObject.aux_id) gives nothing
+} WlSelection;
+
+enum { SELECTION_CLIPBOARD, SELECTION_PRIMARY, SELECTIONS };
+
 typedef struct {
     int64_t file; // the read end of the pipe a client writes its selection to, -1 for none
+    int png;      // what it writes, or text
     char *buf;
     size_t len;
     size_t cap;
 } WlClipRead;
 
+// What a client is pasting from the host: as much at a time as its pipe takes.
+typedef struct WlPaste {
+    struct WlPaste *next;
+    int64_t file;
+    char *bytes;
+    size_t size, done;
+} WlPaste;
+
+// What a client says of a text field of its.
+typedef struct {
+    int enabled;
+    int has_caret; // it said where the caret is, which may be the empty rectangle
+    WlRect caret;
+    uint32_t hint, purpose;
+} WlTextState;
+
+// It is entered while its client has the keyboard. What is said of the field counts from the commit on.
 typedef struct {
     uint32_t obj_id;
-    int enabled;
-    int pending_enabled;
     uint32_t commit_serial;
-    uint32_t focused_surface;
-    int32_t cursor_x, cursor_y, cursor_w, cursor_h;
-    int has_cursor_rect;
+    WlTextState now, pending;
 } WlTextInput;
+
+// A zwp_locked_pointer_v1 or zwp_confined_pointer_v1 on the surface aux_id, 0 once it is over.
+typedef struct {
+    int confine; // which the host is not asked for: it never takes effect
+    int oneshot;
+    int active;  // the client was told that it has the pointer
+} WlConstraint;
 
 typedef struct {
     uint32_t id;
@@ -369,6 +404,7 @@ struct WlClient {
 typedef enum {
     EV_POINTER_MOTION,
     EV_POINTER_RELATIVE,
+    EV_POINTER_LOCKED,
     EV_POINTER_BUTTON,
     EV_POINTER_AXIS,
     EV_SCROLL_PRECISE,
@@ -392,7 +428,7 @@ typedef struct {
     double x, y;
     uint32_t u1, u2, u3, u4, time_ms;
     int32_t w, h;
-    char text[512];
+    char *text; // the event's own
 } HostEvent;
 
 struct WaylandCompositor {
@@ -410,18 +446,13 @@ struct WaylandCompositor {
     uint32_t keymap_size;
     int64_t dmabuf_table_fd; // WaylandIo's file of zwp_linux_dmabuf_feedback_v1 format_table
     uint32_t dmabuf_table_size;
-    WlClipRead clip_read;
-    char clip_read_mime[64];
-    WlClipRead primary_read;
-    char *primary_text;
-    size_t primary_len;
-    char *dnd_uri_list;
-    size_t dnd_uri_len;
+    WlSelection selections[SELECTIONS];
+    WlClipRead clip_read; // for the host's clipboard
+    WlPaste *pastes;
     uint32_t idle_inhibitors;
 
-    HostEvent ev_queue[WL_EVENT_QUEUE];
-    size_t ev_head;
-    size_t ev_count;
+    HostEvent *ev_queue; // what the host told and the next dispatch takes, oldest first
+    size_t ev_count, ev_capacity;
 };
 
 // ============================================================================
@@ -613,6 +644,27 @@ static void shm_pool_unref(WaylandCompositor *comp, WlShmPool *p) {
     free(p);
 }
 
+static void source_free(WlDataSource *source) {
+    if (!source) return;
+    for (size_t i = 0; i < source->mime_count; ++i) free(source->mimes[i]);
+    free(source);
+}
+
+static WlTextInput *text_input_at(WlClient *c, size_t index) {
+    WlObject *object = index < c->text_input_count ? obj_find(c, c->text_input_ids[index]) : NULL;
+    return object && object->kind == OBJ_TEXT_INPUT_V3 ? object->data : NULL;
+}
+
+// The keyboard is gone from the client, and what its text inputs said with it.
+static void forget_text(WlClient *c) {
+    for (size_t i = 0; i < c->text_input_count; ++i) {
+        WlTextInput *ti = text_input_at(c, i);
+        if (ti) ti->now = ti->pending = (WlTextState){0};
+    }
+}
+
+static void source_gone(WlClient *c, uint32_t source);
+
 static void obj_destroy_data(WlClient *c, WlObject *o) {
     if (!o) return;
     if (o->kind == OBJ_SHM_POOL) {
@@ -628,16 +680,14 @@ static void obj_destroy_data(WlClient *c, WlObject *o) {
             o->data = NULL;
             surface_hide_window(c, s);
             if (c->pointer_focus_surface == s->obj_id) c->pointer_focus_surface = 0;
-            if (c->keyboard_focus_surface == s->obj_id) c->keyboard_focus_surface = 0;
+            if (c->keyboard_focus_surface == s->obj_id) {
+                c->keyboard_focus_surface = 0;
+                forget_text(c);
+            }
             for (size_t i = 0; i < c->object_count; ++i) {
                 WlObject *constraint = &c->objects[i];
                 if (constraint->kind == OBJ_POINTER_CONSTRAINT && constraint->aux_id == o->id)
                     constraint->aux_id = 0;
-            }
-            for (size_t i = 0; i < c->text_input_count; ++i) {
-                WlObject *to = obj_find(c, c->text_input_ids[i]);
-                WlTextInput *ti = (to && to->kind == OBJ_TEXT_INPUT_V3) ? to->data : NULL;
-                if (ti && ti->focused_surface == s->obj_id) ti->focused_surface = 0;
             }
             free(s->last_pixels);
             free(s);
@@ -684,8 +734,10 @@ static void obj_destroy_data(WlClient *c, WlObject *o) {
             if (c->comp->idle_inhibitors == 0 && c->comp->hal.set_idle_inhibit)
                 c->comp->hal.set_idle_inhibit(c->comp->hal.ctx, 0);
         }
-    } else if (o->kind == OBJ_DATA_SOURCE || o->kind == OBJ_PRIMARY_SELECTION_SOURCE ||
-               o->kind == OBJ_XDG_POSITIONER) {
+    } else if (o->kind == OBJ_DATA_SOURCE || o->kind == OBJ_PRIMARY_SELECTION_SOURCE) {
+        source_gone(c, o->id);
+        source_free(o->data);
+    } else if (o->kind == OBJ_XDG_POSITIONER || o->kind == OBJ_POINTER_CONSTRAINT || o->kind == OBJ_DATA_OFFER) {
         free(o->data);
     }
     o->data = NULL;
@@ -979,6 +1031,13 @@ static uint32_t configure_toplevel(WlClient *c, WlSurface *s, int32_t width, int
     return send_xdg_configure(c, s, width, height, s->activated, s->maximized, s->resizing);
 }
 
+static void activate(WlClient *c, WlSurface *s, int activated) {
+    if (!s->xdg_toplevel_id || s->activated == activated) return;
+    s->activated = activated;
+    int sized = s->maximized || s->resizing;
+    if (!s->minimized) configure_toplevel(c, s, sized ? s->width : 0, sized ? s->height : 0);
+}
+
 static void invalid_window_size_limits(WlClient *c, const WlSurface *s) {
     WlMsg error;
     msg_begin(&error, 1, 0); // wl_display.error
@@ -986,6 +1045,91 @@ static void invalid_window_size_limits(WlClient *c, const WlSurface *s) {
     msg_u32(&error, 2); // xdg_toplevel.error.invalid_size
     msg_str(&error, "Invalid toplevel size limits");
     client_send(c, &error);
+}
+
+// The text input that takes text: at most one of a client does.
+static WlTextInput *enabled_text_input(WlClient *c) {
+    for (size_t i = 0; i < c->text_input_count; ++i) {
+        WlTextInput *ti = text_input_at(c, i);
+        if (ti && ti->now.enabled) return ti;
+    }
+    return NULL;
+}
+
+static void report_caret(WlClient *c, const WlSurface *s, WlRect caret) {
+    const HostDisplayHal *hal = &c->comp->hal;
+    if (s && s->has_window && hal->win_set_ime_cursor_rect)
+        hal->win_set_ime_cursor_rect(hal->ctx, s->win_id, caret.x, caret.y, caret.width, caret.height);
+}
+
+// Tells the host whether the window takes text, and then where its caret is, if it said so.
+static void report_text_input(WlClient *c, const WlSurface *s) {
+    const HostDisplayHal *hal = &c->comp->hal;
+    if (!s || !s->has_window) return;
+    const WlTextInput *ti = s->obj_id == c->keyboard_focus_surface ? enabled_text_input(c) : NULL;
+    const WlTextState state = ti ? ti->now : (WlTextState){0};
+    if (hal->win_set_text_input)
+        hal->win_set_text_input(hal->ctx, s->win_id, state.enabled, state.hint, state.purpose);
+    if (state.has_caret) report_caret(c, s, state.caret);
+}
+
+static void text_input_commit(WlClient *c, WlTextInput *ti) {
+    const WlTextState old = ti->now;
+    const WlTextInput *other = enabled_text_input(c);
+    ti->commit_serial++;
+    if (other && other != ti) ti->pending.enabled = 0; // the other has to be disabled first
+    if (!ti->pending.enabled) ti->pending = (WlTextState){0};
+    ti->now = ti->pending;
+    if (!memcmp(&old, &ti->now, sizeof(old))) return;
+    const WlSurface *s = surface_find(c, c->keyboard_focus_surface);
+    // A caret that moved is no new field: the host would end a composition there.
+    if (old.enabled == ti->now.enabled && old.hint == ti->now.hint && old.purpose == ti->now.purpose && ti->now.has_caret)
+        report_caret(c, s, ti->now.caret);
+    else report_text_input(c, s);
+}
+
+static void report_pointer_lock(WlClient *c, const WlSurface *s, int wanted) {
+    if (s && s->has_window && c->comp->hal.win_set_pointer_lock)
+        c->comp->hal.win_set_pointer_lock(c->comp->hal.ctx, s->win_id, wanted);
+}
+
+// The lock a client has or wants on `surface`, and its object in *out.
+static WlConstraint *pointer_lock_of(WlClient *c, uint32_t surface, WlObject **out) {
+    for (size_t i = 0; i < c->object_count; ++i) {
+        WlObject *object = &c->objects[i];
+        WlConstraint *constraint = object->kind == OBJ_POINTER_CONSTRAINT ? object->data : NULL;
+        if (!constraint || constraint->confine || object->aux_id != surface) continue;
+        *out = object;
+        return constraint;
+    }
+    return NULL;
+}
+
+// The client has the pointer no longer. One that asked for it once has to ask again.
+static void pointer_unlocked(WlClient *c, WlObject *object) {
+    WlConstraint *constraint = object->data;
+    constraint->active = 0;
+    WlMsg m;
+    msg_begin(&m, object->id, 1); // zwp_locked_pointer_v1.unlocked
+    client_send(c, &m);
+    if (constraint->oneshot) object->aux_id = 0;
+}
+
+static void set_cursor_shape(WlClient *c, uint32_t shape) {
+    WlSurface *s = surface_find(c, c->pointer_focus_surface ? c->pointer_focus_surface : c->keyboard_focus_surface);
+    if (!s || s->cursor_shape == shape) return;
+    s->cursor_shape = shape;
+    if (s->has_window && c->comp->hal.win_set_cursor_shape)
+        c->comp->hal.win_set_cursor_shape(c->comp->hal.ctx, s->win_id, shape);
+}
+
+// What the client wants for a window that the host has only now: made at last, or anew from a snapshot.
+static void report_wishes(WlClient *c, const WlSurface *s) {
+    WlObject *object;
+    if (s->obj_id == c->keyboard_focus_surface && enabled_text_input(c)) report_text_input(c, s);
+    if (pointer_lock_of(c, s->obj_id, &object)) report_pointer_lock(c, s, 1);
+    if (s->cursor_shape != 1 && c->comp->hal.win_set_cursor_shape)
+        c->comp->hal.win_set_cursor_shape(c->comp->hal.ctx, s->win_id, s->cursor_shape);
 }
 
 static void surface_commit(WlClient *c, WlSurface *s) {
@@ -1107,6 +1251,7 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                                                 title, borderless, popup, target->host_policy) == 0) {
                         target->has_window = 1;
                         mapped = 1;
+                        report_wishes(c, target);
                     }
                 }
                 if (target->has_window && frame_changed && !stale_resize && !s->resizing && !s->maximized &&
@@ -1142,18 +1287,23 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                                 int64_t by1 = (int64_t)s->buf_dmg_y1 - region.y;
                                 int64_t bx2 = (int64_t)s->buf_dmg_x2 - region.x;
                                 int64_t by2 = (int64_t)s->buf_dmg_y2 - region.y;
-                                if (bx1 < x1) x1 = bx1; if (by1 < y1) y1 = by1;
-                                if (bx2 > x2) x2 = bx2; if (by2 > y2) y2 = by2;
+                                if (bx1 < x1) x1 = bx1;
+                                if (by1 < y1) y1 = by1;
+                                if (bx2 > x2) x2 = bx2;
+                                if (by2 > y2) y2 = by2;
                             }
                             if (s->has_surf_damage) {
                                 int64_t sx1 = (int64_t)s->surf_dmg_x1 * scale - region.x;
                                 int64_t sy1 = (int64_t)s->surf_dmg_y1 * scale - region.y;
                                 int64_t sx2 = (int64_t)s->surf_dmg_x2 * scale - region.x;
                                 int64_t sy2 = (int64_t)s->surf_dmg_y2 * scale - region.y;
-                                if (sx1 < x1) x1 = sx1; if (sy1 < y1) y1 = sy1;
-                                if (sx2 > x2) x2 = sx2; if (sy2 > y2) y2 = sy2;
+                                if (sx1 < x1) x1 = sx1;
+                                if (sy1 < y1) y1 = sy1;
+                                if (sx2 > x2) x2 = sx2;
+                                if (sy2 > y2) y2 = sy2;
                             }
-                            if (x1 < 0) x1 = 0; if (y1 < 0) y1 = 0;
+                            if (x1 < 0) x1 = 0;
+                            if (y1 < 0) y1 = 0;
                             if (x2 > region.width) x2 = region.width;
                             if (y2 > region.height) y2 = region.height;
                             if (x2 > x1 && y2 > y1) {
@@ -1253,102 +1403,247 @@ static void surface_commit(WlClient *c, WlSurface *s) {
     }
 }
 
-static void clip_read_reset(WaylandCompositor *comp, WlClipRead *cr) {
-    if (cr->file >= 0) { comp->io.close(comp->io.ctx, cr->file); cr->file = -1; }
+// ============================================================================
+// Selections: the clipboard and the primary selection
+// ============================================================================
+
+static void clip_read_reset(WaylandCompositor *comp) {
+    WlClipRead *cr = &comp->clip_read;
+    if (cr->file >= 0) comp->io.close(comp->io.ctx, cr->file);
     free(cr->buf);
-    cr->buf = NULL;
-    cr->len = 0;
-    cr->cap = 0;
+    *cr = (WlClipRead){.file = -1};
 }
 
-static void advertise_primary_selection(WaylandCompositor *comp, WlClient *c) {
-    if (!c || c->dead || c->primary_device_count == 0) return;
-    for (size_t i = 0; i < c->primary_device_count; ++i) {
-        uint32_t pdid = c->primary_device_ids[i];
-        if (!comp->primary_text || comp->primary_len == 0) {
-            WlMsg m;
-            msg_begin(&m, pdid, 1); // zwp_primary_selection_device_v1.selection(NULL)
-            msg_u32(&m, 0);
-            client_send(c, &m);
+// Writes what the pipe takes now. 1 when there is no more to do: it is all there, or nobody reads it.
+static int paste_some(WaylandCompositor *comp, WlPaste *paste) {
+    while (paste->done < paste->size) {
+        int64_t n = comp->io.write(comp->io.ctx, paste->file, paste->bytes + paste->done, paste->size - paste->done);
+        if (n == WAYLAND_IO_AGAIN) return 0;
+        if (n <= 0) break;
+        paste->done += (size_t)n;
+    }
+    return 1;
+}
+
+static void paste_free(WaylandCompositor *comp, WlPaste *paste) {
+    comp->io.close(comp->io.ctx, paste->file);
+    free(paste->bytes);
+    free(paste);
+}
+
+static void continue_pastes(WaylandCompositor *comp) {
+    for (WlPaste **at = &comp->pastes; *at;) {
+        WlPaste *paste = *at;
+        if (!paste_some(comp, paste)) {
+            at = &paste->next;
             continue;
         }
-        uint32_t offer_id = 0xff000000u + (c->next_server_id++);
-        obj_add(c, offer_id, OBJ_PRIMARY_SELECTION_OFFER, 1, NULL);
-        WlMsg m;
-        msg_begin(&m, pdid, 0); // zwp_primary_selection_device_v1.data_offer(new_id)
-        msg_u32(&m, offer_id);
+        *at = paste->next;
+        paste_free(comp, paste);
+    }
+}
+
+// `size` bytes (the paste's from now on, or NULL) into `file`, which is closed after them.
+static void start_paste(WaylandCompositor *comp, int64_t file, char *bytes, size_t size) {
+    WlPaste *paste = bytes ? malloc(sizeof(*paste)) : NULL;
+    if (!paste) {
+        free(bytes);
+        comp->io.close(comp->io.ctx, file);
+        return;
+    }
+    *paste = (WlPaste){.next = comp->pastes, .file = file, .bytes = bytes, .size = size};
+    comp->pastes = paste;
+    continue_pastes(comp);
+}
+
+static void source_offer(WlDataSource *source, const char *mime) {
+    if (source && source->mime_count < WL_SOURCE_MIMES && (source->mimes[source->mime_count] = strdup(mime)))
+        source->mime_count++;
+}
+
+static WlDataSource *source_find(WlClient *c, uint32_t id) {
+    WlObject *object = obj_find(c, id);
+    return object && (object->kind == OBJ_DATA_SOURCE || object->kind == OBJ_PRIMARY_SELECTION_SOURCE) ? object->data
+                                                                                                       : NULL;
+}
+
+static const char *source_kind(const WlDataSource *source, const char *mime) {
+    for (size_t i = 0; i < source->mime_count; ++i)
+        if (!strcmp(source->mimes[i], mime)) return source->mimes[i];
+    return NULL;
+}
+
+// The source is asked for its selection as `mime`, into `file`. One whose client takes no more now writes
+// nothing: who pastes finds it empty, and neither is made to wait.
+static void source_send(WlClient *owner, uint32_t source, const char *mime, int64_t file) {
+    const WlObject *object = obj_find(owner, source);
+    client_flush(owner);
+    if (!object || owner->out_len) return;
+    WlMsg m;
+    msg_begin(&m, source, object->kind == OBJ_DATA_SOURCE ? 1 : 0); // wl_data_source.send(mime_type, fd)
+    msg_str(&m, mime);
+    client_send_with_fd(owner, &m, file);
+}
+
+static WlClient *keyboard_client(WaylandCompositor *comp) {
+    for (size_t i = 0; i < WL_MAX_CLIENTS; ++i) {
+        WlClient *c = comp->clients[i];
+        if (c && !c->dead && c->keyboard_focus_surface) return c;
+    }
+    return NULL;
+}
+
+static const char *const host_kinds[] = {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "image/png"};
+enum { HOST_TEXT_KINDS = 3, HOST_KINDS = 4 };
+
+// The kinds a selection has now: *count of them.
+static const char *const *selection_kinds(WaylandCompositor *comp, const WlSelection *selection, size_t *count) {
+    *count = 0;
+    if (selection->owner) {
+        const WlDataSource *source = source_find(selection->owner, selection->source);
+        if (source) *count = source->mime_count;
+        return source ? (const char *const *)source->mimes : NULL;
+    }
+    if (!selection->host) return NULL;
+    const HostDisplayHal *hal = &comp->hal;
+    size_t text = 0, png = 0;
+    if (hal->clipboard_get_text) free(hal->clipboard_get_text(hal->ctx, &text));
+    if (hal->clipboard_get_mime) free(hal->clipboard_get_mime(hal->ctx, "image/png", &png));
+    size_t first = text ? 0 : HOST_TEXT_KINDS;
+    *count = (png ? HOST_KINDS : HOST_TEXT_KINDS) - first;
+    return host_kinds + first;
+}
+
+// Tells a client's device what a selection is now. Only the client with the keyboard is told, its own selection
+// too: a program may paste what it copied itself from the offer, as it pastes everything else.
+static void offer_selection(WlClient *c, int which, uint32_t device) {
+    WaylandCompositor *comp = c->comp;
+    const WlSelection *selection = &comp->selections[which];
+    const int primary = which == SELECTION_PRIMARY;
+    size_t count;
+    const char *const *kinds = selection_kinds(comp, selection, &count);
+    uint32_t offer = 0;
+    WlMsg m;
+    if (count) {
+        offer = 0xff000000u + (c->next_server_id++);
+        WlObject *object = obj_add(c, offer, primary ? OBJ_PRIMARY_SELECTION_OFFER : OBJ_DATA_OFFER,
+                                   primary ? 1 : 3, NULL);
+        if (!object) return;
+        object->aux_id = selection->serial;
+        msg_begin(&m, device, 0); // wl_data_device.data_offer(new_id), and the primary device's
+        msg_u32(&m, offer);
         client_send(c, &m);
-        static const char *const kMimes[] = {
-            "text/plain;charset=utf-8",
-            "UTF8_STRING",
-            "text/plain",
-        };
-        for (size_t mi = 0; mi < sizeof(kMimes) / sizeof(kMimes[0]); ++mi) {
-            msg_begin(&m, offer_id, 0); // zwp_primary_selection_offer_v1.offer(mime_type)
-            msg_str(&m, kMimes[mi]);
+        for (size_t i = 0; i < count; ++i) {
+            msg_begin(&m, offer, 0); // wl_data_offer.offer(mime_type), and the primary offer's
+            msg_str(&m, kinds[i]);
             client_send(c, &m);
         }
-        msg_begin(&m, pdid, 1); // zwp_primary_selection_device_v1.selection(offer)
-        msg_u32(&m, offer_id);
-        client_send(c, &m);
     }
+    msg_begin(&m, device, primary ? 1 : 5); // selection(offer or none)
+    msg_u32(&m, offer);
+    client_send(c, &m);
+}
+
+static void offer_to(WlClient *c, int which) {
+    const int primary = which == SELECTION_PRIMARY;
+    const size_t count = primary ? c->primary_device_count : c->data_device_count;
+    for (size_t i = 0; i < count; ++i)
+        offer_selection(c, which, primary ? c->primary_device_ids[i] : c->data_device_ids[i]);
+}
+
+static void set_selection(WaylandCompositor *comp, int which, WlClient *owner, uint32_t source, int host) {
+    WlSelection *selection = &comp->selections[which];
+    const WlSelection old = *selection;
+    *selection = (WlSelection){.owner = owner, .source = source, .host = host, .serial = ++comp->next_serial};
+    if (old.owner && (old.owner != owner || old.source != source)) {
+        WlMsg m;
+        msg_begin(&m, old.source, which == SELECTION_PRIMARY ? 1 : 2); // cancelled
+        client_send(old.owner, &m);
+        client_flush(old.owner);
+    }
+    WlClient *c = keyboard_client(comp);
+    if (!c) return;
+    offer_to(c, which);
     client_flush(c);
 }
 
-static void broadcast_primary_selection(WaylandCompositor *comp) {
-    for (size_t ci = 0; ci < WL_MAX_CLIENTS; ++ci) {
-        if (comp->clients[ci] && !comp->clients[ci]->dead)
-            advertise_primary_selection(comp, comp->clients[ci]);
+// A source that is destroyed is no selection any more; what the host has of it stays.
+static void source_gone(WlClient *c, uint32_t source) {
+    for (int which = 0; which < SELECTIONS; ++which) {
+        WlSelection *selection = &c->comp->selections[which];
+        if (selection->owner != c || selection->source != source) continue;
+        selection->owner = NULL; // it needs no telling
+        set_selection(c->comp, which, NULL, 0, selection->host);
     }
 }
 
-static void advertise_host_clipboard(WaylandCompositor *comp, WlClient *c) {
-    if (!c || c->dead || c->data_device_count == 0) return;
-    int has_text = 0, has_png = 0;
-    if (comp->hal.clipboard_get_text) {
-        size_t len = 0;
-        char *txt = comp->hal.clipboard_get_text(comp->hal.ctx, &len);
-        has_text = (txt && len > 0);
-        free(txt);
-    }
-    if (comp->hal.clipboard_get_mime) {
-        size_t plen = 0;
-        void *png = comp->hal.clipboard_get_mime(comp->hal.ctx, "image/png", &plen);
-        has_png = (png && plen > 0);
-        free(png);
-    }
-    if (!has_text && !has_png) return;
-    for (size_t i = 0; i < c->data_device_count; ++i) {
-        uint32_t ddid = c->data_device_ids[i];
-        uint32_t offer_id = 0xff000000u + (c->next_server_id++);
-        obj_add(c, offer_id, OBJ_DATA_OFFER, 3, NULL);
-        WlMsg m;
-        msg_begin(&m, ddid, 0); // wl_data_device.data_offer(new_id)
-        msg_u32(&m, offer_id);
-        client_send(c, &m);
+// wl_data_device.set_selection, and the primary device's.
+static void client_sets_selection(WlClient *c, int which, uint32_t id) {
+    WaylandCompositor *comp = c->comp;
+    const WlDataSource *source = id ? source_find(c, id) : NULL;
+    if (id && !source) return;
+    set_selection(comp, which, source ? c : NULL, source ? id : 0, 0);
+    if (which == SELECTION_PRIMARY) return;
+    // The host's clipboard has its text or, without any, its picture.
+    clip_read_reset(comp);
+    if (!source) return;
+    const char *kind = NULL;
+    size_t i = comp->hal.clipboard_set_text ? 0 : HOST_TEXT_KINDS;
+    const size_t end = comp->hal.clipboard_set_mime ? HOST_KINDS : HOST_TEXT_KINDS;
+    for (; i < end && !kind; ++i) kind = source_kind(source, host_kinds[i]);
+    int64_t ends[2];
+    if (!kind || comp->io.pipe(comp->io.ctx, ends) != 0) return;
+    comp->clip_read = (WlClipRead){.file = ends[0], .png = !strcmp(kind, "image/png")};
+    source_send(c, id, kind, ends[1]);
+    comp->io.close(comp->io.ctx, ends[1]);
+}
 
-        if (has_text) {
-            static const char *const kMimes[] = {
-                "text/plain;charset=utf-8",
-                "UTF8_STRING",
-                "text/plain",
-            };
-            for (size_t mi = 0; mi < sizeof(kMimes) / sizeof(kMimes[0]); ++mi) {
-                msg_begin(&m, offer_id, 0); // wl_data_offer.offer(mime_type)
-                msg_str(&m, kMimes[mi]);
-                client_send(c, &m);
+// A client pastes what it was offered as `mime` into `file`.
+static void receive_selection(WlClient *c, const WlObject *offer, int which, const char *mime, int64_t file) {
+    WaylandCompositor *comp = c->comp;
+    const WlSelection *selection = &comp->selections[which];
+    const HostDisplayHal *hal = &comp->hal;
+    const int valid = offer->aux_id == selection->serial;
+    char *bytes = NULL;
+    size_t size = 0;
+    if (valid && selection->owner) source_send(selection->owner, selection->source, mime, file);
+    else if (valid && selection->host && !strcmp(mime, "image/png"))
+        bytes = hal->clipboard_get_mime ? hal->clipboard_get_mime(hal->ctx, mime, &size) : NULL;
+    else if (valid && selection->host)
+        bytes = hal->clipboard_get_text ? hal->clipboard_get_text(hal->ctx, &size) : NULL;
+    start_paste(comp, file, bytes, size);
+}
+
+// What the owner wrote for the host's clipboard, once it is whole.
+static void read_clipboard(WaylandCompositor *comp) {
+    enum { MOST = 16 << 20 }; // more is not copied to the host
+    WlClipRead *cr = &comp->clip_read;
+    while (cr->file >= 0) {
+        if (cr->len == cr->cap) {
+            size_t capacity = cr->cap ? cr->cap * 2 : 8192;
+            char *grown = capacity <= MOST ? realloc(cr->buf, capacity) : NULL;
+            if (!grown) {
+                clip_read_reset(comp);
+                return;
             }
+            cr->buf = grown;
+            cr->cap = capacity;
         }
-        if (has_png) {
-            msg_begin(&m, offer_id, 0); // wl_data_offer.offer("image/png")
-            msg_str(&m, "image/png");
-            client_send(c, &m);
+        int64_t n = comp->io.read(comp->io.ctx, cr->file, cr->buf + cr->len, cr->cap - cr->len);
+        if (n == WAYLAND_IO_AGAIN) return;
+        if (n > 0) {
+            cr->len += (size_t)n;
+            continue;
         }
-        msg_begin(&m, ddid, 5); // wl_data_device.selection(offer)
-        msg_u32(&m, offer_id);
-        client_send(c, &m);
+        if (n == 0 && cr->len) {
+            WlSelection *selection = &comp->selections[SELECTION_CLIPBOARD];
+            if (cr->png) comp->hal.clipboard_set_mime(comp->hal.ctx, "image/png", cr->buf, cr->len);
+            else comp->hal.clipboard_set_text(comp->hal.ctx, cr->buf, cr->len);
+            selection->host = 1;
+            if (!selection->owner) set_selection(comp, SELECTION_CLIPBOARD, NULL, 0, 1); // it wrote, and went
+        }
+        clip_read_reset(comp);
     }
-    client_flush(c);
 }
 
 // ============================================================================
@@ -1505,6 +1800,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 if (s) {
                     s->obj_id = sid;
                     s->buffer_scale = 1;
+                    s->cursor_shape = 1;
                     if (!obj_add(c, sid, OBJ_SURFACE, o->version, s)) free(s); // id 0, or the table is full
                 }
             }
@@ -1990,16 +2286,9 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             int32_t hx, hy;
             if (rd_u32(&r, &serial) == 0 && rd_u32(&r, &sid) == 0 &&
                 rd_i32(&r, &hx) == 0 && rd_i32(&r, &hy) == 0) {
-                if (sid) {
-                    WlObject *so = obj_find(c, sid);
-                    if (so && so->kind == OBJ_SURFACE && so->data)
-                        ((WlSurface *)so->data)->is_cursor = 1;
-                } else if (c->comp->hal.win_set_cursor_shape && c->pointer_focus_surface) {
-                    WlObject *fo = obj_find(c, c->pointer_focus_surface);
-                    WlSurface *fs = (fo && fo->kind == OBJ_SURFACE) ? fo->data : NULL;
-                    if (fs && fs->has_window)
-                        c->comp->hal.win_set_cursor_shape(c->comp->hal.ctx, fs->win_id, 0); // 0 = hide cursor
-                }
+                WlSurface *cursor = surface_find(c, sid);
+                if (cursor) cursor->is_cursor = 1;
+                set_cursor_shape(c, sid ? 1 : 0); // the host shows its own for the client's picture
             }
         } else if (opcode == 1) { // release
             obj_remove(c, obj_id, 1);
@@ -2034,17 +2323,17 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 client_send(c, &error);
                 return;
             }
-            WlObject *constraint = obj_add(c, id, OBJ_POINTER_CONSTRAINT, 1, NULL);
-            if (constraint) {
-                constraint->aux_id = surface;
-                WlSurface *surf = s->data;
-                if (surf && surf->has_window && c->comp->hal.win_set_pointer_lock) {
-                    c->comp->hal.win_set_pointer_lock(c->comp->hal.ctx, surf->win_id, 1);
-                    WlMsg lk;
-                    msg_begin(&lk, id, 0); // zwp_locked_pointer_v1.locked / zwp_confined_pointer_v1.confined
-                    client_send(c, &lk);
-                }
+            WlConstraint *data = calloc(1, sizeof(*data));
+            WlObject *constraint = data ? obj_add(c, id, OBJ_POINTER_CONSTRAINT, 1, data) : NULL;
+            if (!constraint) {
+                free(data);
+                break;
             }
+            constraint->aux_id = surface;
+            data->confine = opcode == 2;
+            data->oneshot = lifetime == 1;
+            // zwp_locked_pointer_v1.locked is for when the host has done it (EV_POINTER_LOCKED).
+            if (!data->confine) report_pointer_lock(c, s->data, 1);
         }
         break;
 
@@ -2064,12 +2353,8 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
 
     case OBJ_POINTER_CONSTRAINT:
         if (opcode == 0) {
-            if (o->aux_id && c->comp->hal.win_set_pointer_lock) {
-                WlObject *so = obj_find(c, o->aux_id);
-                WlSurface *surf = (so && so->kind == OBJ_SURFACE) ? so->data : NULL;
-                if (surf && surf->has_window)
-                    c->comp->hal.win_set_pointer_lock(c->comp->hal.ctx, surf->win_id, 0);
-            }
+            const WlConstraint *constraint = o->data;
+            if (constraint && !constraint->confine) report_pointer_lock(c, surface_find(c, o->aux_id), 0);
             obj_remove(c, obj_id, 1);
         }
         break;
@@ -2096,13 +2381,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
         if (opcode == 0) obj_remove(c, obj_id, 1);
         else if (opcode == 1) { // set_shape(serial, shape)
             uint32_t serial, shape;
-            if (!rd_u32(&r, &serial) && !rd_u32(&r, &shape) && c->comp->hal.win_set_cursor_shape) {
-                uint32_t sid = c->pointer_focus_surface ? c->pointer_focus_surface : c->keyboard_focus_surface;
-                WlObject *so = sid ? obj_find(c, sid) : NULL;
-                WlSurface *surf = (so && so->kind == OBJ_SURFACE) ? so->data : NULL;
-                if (surf && surf->has_window)
-                    c->comp->hal.win_set_cursor_shape(c->comp->hal.ctx, surf->win_id, shape);
-            }
+            if (!rd_u32(&r, &serial) && !rd_u32(&r, &shape)) set_cursor_shape(c, shape);
         }
         break;
 
@@ -2328,7 +2607,6 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                     ti->obj_id = tid;
                     if (c->text_input_count < 8) c->text_input_ids[c->text_input_count++] = tid;
                     if (c->keyboard_focus_surface) {
-                        ti->focused_surface = c->keyboard_focus_surface;
                         WlMsg en;
                         msg_begin(&en, tid, 0); // zwp_text_input_v3.enter
                         msg_u32(&en, c->keyboard_focus_surface);
@@ -2342,31 +2620,26 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
     case OBJ_TEXT_INPUT_V3: {
         WlTextInput *ti = o->data;
         if (!ti) break;
+        WlTextState *pending = &ti->pending;
         if (opcode == 0) { // destroy
+            int enabled = ti->now.enabled;
             obj_remove(c, obj_id, 1);
-        } else if (opcode == 1) { // enable
-            ti->pending_enabled = 1;
-        } else if (opcode == 2) { // disable
-            ti->pending_enabled = 0;
-        } else if (opcode == 6) { // set_cursor_rectangle(x, y, w, h)
-            int32_t cx, cy, cw, ch;
-            if (rd_i32(&r, &cx) == 0 && rd_i32(&r, &cy) == 0 &&
-                rd_i32(&r, &cw) == 0 && rd_i32(&r, &ch) == 0) {
-                ti->cursor_x = cx; ti->cursor_y = cy;
-                ti->cursor_w = cw; ti->cursor_h = ch;
-                ti->has_cursor_rect = 1;
-            }
+            if (enabled) report_text_input(c, surface_find(c, c->keyboard_focus_surface));
         } else if (opcode == 7) { // commit
-            ti->enabled = ti->pending_enabled;
-            ti->commit_serial++;
-            if (ti->has_cursor_rect && ti->focused_surface && c->comp->hal.win_set_ime_cursor_rect) {
-                WlObject *so = obj_find(c, ti->focused_surface);
-                WlSurface *s = (so && so->kind == OBJ_SURFACE) ? so->data : NULL;
-                if (s && s->has_window)
-                    c->comp->hal.win_set_ime_cursor_rect(c->comp->hal.ctx, s->win_id,
-                                                         ti->cursor_x, ti->cursor_y,
-                                                         ti->cursor_w, ti->cursor_h);
-            }
+            text_input_commit(c, ti);
+        } else if (!c->keyboard_focus_surface) {
+            // What was said of a field after the keyboard left it.
+        } else if (opcode == 1) { // enable
+            *pending = (WlTextState){.enabled = 1};
+        } else if (opcode == 2) { // disable
+            pending->enabled = 0;
+        } else if (opcode == 5) { // set_content_type(hint, purpose)
+            uint32_t hint, purpose;
+            if (!rd_u32(&r, &hint) && !rd_u32(&r, &purpose)) pending->hint = hint, pending->purpose = purpose;
+        } else if (opcode == 6) { // set_cursor_rectangle(x, y, w, h)
+            WlRect caret;
+            if (!rd_i32(&r, &caret.x) && !rd_i32(&r, &caret.y) && !rd_i32(&r, &caret.width) && !rd_i32(&r, &caret.height))
+                pending->caret = caret, pending->has_caret = 1;
         }
         break;
     }
@@ -2386,69 +2659,29 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             if (rd_u32(&r, &did) == 0 && rd_u32(&r, &seat) == 0) {
                 obj_add(c, did, OBJ_DATA_DEVICE, o->version, NULL);
                 if (c->data_device_count < 8) c->data_device_ids[c->data_device_count++] = did;
+                if (c->keyboard_focus_surface) offer_selection(c, SELECTION_CLIPBOARD, did);
             }
         }
         break;
 
     case OBJ_DATA_DEVICE:
         if (opcode == 1) { // set_selection(object source, uint serial)
-            uint32_t src_id = 0, serial = 0;
-            if (rd_u32(&r, &src_id) == 0 && rd_u32(&r, &serial) == 0 && src_id != 0) {
-                WlObject *so = obj_find(c, src_id);
-                WlDataSource *ds = (so && so->kind == OBJ_DATA_SOURCE) ? so->data : NULL;
-                if (ds && (c->comp->hal.clipboard_set_text || c->comp->hal.clipboard_set_mime)) {
-                    const char *chosen = NULL;
-                    if (c->comp->hal.clipboard_set_text) {
-                        for (size_t i = 0; i < ds->mime_count; ++i) {
-                            if (!strcmp(ds->mimes[i], "text/plain;charset=utf-8")) { chosen = ds->mimes[i]; break; }
-                        }
-                        if (!chosen) {
-                            for (size_t i = 0; i < ds->mime_count; ++i) {
-                                if (!strcmp(ds->mimes[i], "UTF8_STRING") || !strcmp(ds->mimes[i], "text/plain")) {
-                                    chosen = ds->mimes[i];
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (!chosen && c->comp->hal.clipboard_set_mime) {
-                        for (size_t i = 0; i < ds->mime_count; ++i) {
-                            if (!strcmp(ds->mimes[i], "image/png")) { chosen = ds->mimes[i]; break; }
-                        }
-                    }
-                    if (chosen) {
-                        int64_t pfd[2];
-                        const WaylandIo *io = &c->comp->io;
-                        if (io->pipe(io->ctx, pfd) == 0) {
-                            clip_read_reset(c->comp, &c->comp->clip_read);
-                            c->comp->clip_read.file = pfd[0];
-                            snprintf(c->comp->clip_read_mime, sizeof(c->comp->clip_read_mime), "%s", chosen);
-                            WlMsg m;
-                            msg_begin(&m, src_id, 1); // wl_data_source.send(mime_type, fd)
-                            msg_str(&m, chosen);
-                            client_send_with_fd(c, &m, pfd[1]);
-                            io->close(io->ctx, pfd[1]);
-                        }
-                    }
-                }
-            }
+            uint32_t source, serial;
+            if (!rd_u32(&r, &source) && !rd_u32(&r, &serial)) client_sets_selection(c, SELECTION_CLIPBOARD, source);
         } else if (opcode == 2) { // release
             obj_remove(c, obj_id, 1);
         }
         break;
 
-    case OBJ_DATA_SOURCE: {
-        WlDataSource *ds = o->data;
+    case OBJ_DATA_SOURCE:
+    case OBJ_PRIMARY_SELECTION_SOURCE:
         if (opcode == 0) { // offer(string mime_type)
-            char mime[64];
-            if (rd_str(&r, mime, sizeof(mime)) == 0 && ds && ds->mime_count < 16)
-                snprintf(ds->mimes[ds->mime_count++], sizeof(ds->mimes[0]), "%s", mime);
+            char mime[256];
+            if (rd_str(&r, mime, sizeof(mime)) == 0) source_offer(o->data, mime);
         } else if (opcode == 1) { // destroy
             obj_remove(c, obj_id, 1);
         }
         break;
-
-    }
 
     case OBJ_DATA_OFFER:
         if (opcode == 0) { // accept(uint serial, string mime_type)
@@ -2457,49 +2690,13 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             (void)rd_u32(&r, &serial);
             (void)rd_str(&r, mime, sizeof(mime));
         } else if (opcode == 1) { // receive(string mime_type, fd)
-            char mime[128];
+            char mime[256] = "";
             int64_t fd = client_pop_fd(c);
-            const WaylandIo *io = &c->comp->io;
             (void)rd_str(&r, mime, sizeof(mime));
-            if (fd >= 0) {
-                if (o->data == (void *)(uintptr_t)1) {
-                    const char *uri = c->comp->dnd_uri_list;
-                    size_t ulen = c->comp->dnd_uri_len;
-                    if (uri && ulen > 0) {
-                        size_t off = 0;
-                        while (off < ulen) {
-                            int64_t wr = io->write(io->ctx, fd, uri + off, ulen - off);
-                            if (wr > 0) off += (size_t)wr;
-                            else break;
-                        }
-                    }
-                } else if (!strcmp(mime, "image/png") && c->comp->hal.clipboard_get_mime) {
-                    size_t plen = 0;
-                    uint8_t *png = c->comp->hal.clipboard_get_mime(c->comp->hal.ctx, "image/png", &plen);
-                    if (png && plen > 0) {
-                        size_t off = 0;
-                        while (off < plen) {
-                            int64_t wr = io->write(io->ctx, fd, png + off, plen - off);
-                            if (wr > 0) off += (size_t)wr;
-                            else break;
-                        }
-                    }
-                    free(png);
-                } else if (c->comp->hal.clipboard_get_text) {
-                    size_t len = 0;
-                    char *txt = c->comp->hal.clipboard_get_text(c->comp->hal.ctx, &len);
-                    if (txt && len > 0) {
-                        size_t off = 0;
-                        while (off < len) {
-                            int64_t wr = io->write(io->ctx, fd, txt + off, len - off);
-                            if (wr > 0) off += (size_t)wr;
-                            else break;
-                        }
-                    }
-                    free(txt);
-                }
-                io->close(io->ctx, fd);
-            }
+            if (fd < 0) break;
+            const char *files = o->data;
+            if (files) start_paste(c->comp, fd, strdup(files), strlen(files));
+            else receive_selection(c, o, SELECTION_CLIPBOARD, mime, fd);
         } else if (opcode == 2) { // destroy
             obj_remove(c, obj_id, 1);
         } else if (opcode == 3) { // finish
@@ -2531,8 +2728,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             if (rd_u32(&r, &did) == 0 && rd_u32(&r, &seat) == 0) {
                 obj_add(c, did, OBJ_PRIMARY_SELECTION_DEVICE, 1, NULL);
                 if (c->primary_device_count < 8) c->primary_device_ids[c->primary_device_count++] = did;
-                if (c->comp->primary_text && c->comp->primary_len > 0)
-                    advertise_primary_selection(c->comp, c);
+                if (c->keyboard_focus_surface) offer_selection(c, SELECTION_PRIMARY, did);
             }
         } else if (opcode == 2) { // destroy
             obj_remove(c, obj_id, 1);
@@ -2541,84 +2737,19 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
 
     case OBJ_PRIMARY_SELECTION_DEVICE:
         if (opcode == 0) { // set_selection(object source, uint serial)
-            uint32_t src_id = 0, serial = 0;
-            if (rd_u32(&r, &src_id) == 0 && rd_u32(&r, &serial) == 0) {
-                if (src_id == 0) {
-                    clip_read_reset(c->comp, &c->comp->primary_read);
-                    free(c->comp->primary_text);
-                    c->comp->primary_text = NULL;
-                    c->comp->primary_len = 0;
-                    broadcast_primary_selection(c->comp);
-                } else {
-                    WlObject *so = obj_find(c, src_id);
-                    WlDataSource *ds = (so && so->kind == OBJ_PRIMARY_SELECTION_SOURCE) ? so->data : NULL;
-                    if (ds) {
-                        const char *chosen = NULL;
-                        for (size_t i = 0; i < ds->mime_count; ++i) {
-                            if (!strcmp(ds->mimes[i], "text/plain;charset=utf-8")) { chosen = ds->mimes[i]; break; }
-                        }
-                        if (!chosen) {
-                            for (size_t i = 0; i < ds->mime_count; ++i) {
-                                if (!strcmp(ds->mimes[i], "UTF8_STRING") || !strcmp(ds->mimes[i], "text/plain")) {
-                                    chosen = ds->mimes[i];
-                                    break;
-                                }
-                            }
-                        }
-                        if (chosen) {
-                            int64_t pfd[2];
-                            const WaylandIo *io = &c->comp->io;
-                            if (io->pipe(io->ctx, pfd) == 0) {
-                                clip_read_reset(c->comp, &c->comp->primary_read);
-                                c->comp->primary_read.file = pfd[0];
-                                WlMsg m;
-                                msg_begin(&m, src_id, 0); // zwp_primary_selection_source_v1.send(mime_type, fd)
-                                msg_str(&m, chosen);
-                                client_send_with_fd(c, &m, pfd[1]);
-                                io->close(io->ctx, pfd[1]);
-                            }
-                        }
-                    }
-                }
-            }
+            uint32_t source, serial;
+            if (!rd_u32(&r, &source) && !rd_u32(&r, &serial)) client_sets_selection(c, SELECTION_PRIMARY, source);
         } else if (opcode == 1) { // destroy
             obj_remove(c, obj_id, 1);
         }
         break;
-
-
-    case OBJ_PRIMARY_SELECTION_SOURCE: {
-        WlDataSource *ds = o->data;
-        if (opcode == 0) { // offer(string mime_type)
-            char mime[64];
-            if (rd_str(&r, mime, sizeof(mime)) == 0 && ds && ds->mime_count < 16)
-                snprintf(ds->mimes[ds->mime_count++], sizeof(ds->mimes[0]), "%s", mime);
-        } else if (opcode == 1) { // destroy
-            obj_remove(c, obj_id, 1);
-        }
-        break;
-
-    }
 
     case OBJ_PRIMARY_SELECTION_OFFER:
         if (opcode == 0) { // receive(string mime_type, fd)
-            char mime[128];
+            char mime[256] = "";
             int64_t fd = client_pop_fd(c);
-            const WaylandIo *io = &c->comp->io;
             (void)rd_str(&r, mime, sizeof(mime));
-            if (fd >= 0) {
-                const char *txt = c->comp->primary_text;
-                size_t tlen = c->comp->primary_len;
-                if (txt && tlen > 0) {
-                    size_t off = 0;
-                    while (off < tlen) {
-                        int64_t wr = io->write(io->ctx, fd, txt + off, tlen - off);
-                        if (wr > 0) off += (size_t)wr;
-                        else break;
-                    }
-                }
-                io->close(io->ctx, fd);
-            }
+            if (fd >= 0) receive_selection(c, o, SELECTION_PRIMARY, mime, fd);
         } else if (opcode == 1) { // destroy
             obj_remove(c, obj_id, 1);
         }
@@ -2637,11 +2768,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             if (rd_str(&r, token, sizeof(token)) == 0 && rd_u32(&r, &sid) == 0) {
                 WlObject *so = obj_find(c, sid);
                 WlSurface *s = (so && so->kind == OBJ_SURFACE) ? so->data : NULL;
-                if (s && s->xdg_toplevel_id && !s->activated) {
-                    s->activated = 1;
-                    int sized = s->maximized || s->resizing;
-                    if (!s->minimized) configure_toplevel(c, s, sized ? s->width : 0, sized ? s->height : 0);
-                }
+                if (s) activate(c, s, 1);
             }
         }
         break;
@@ -2750,6 +2877,7 @@ static int client_read(WlClient *c) {
 
 static void client_destroy(WlClient *c) {
     if (!c) return;
+    c->dead = 1; // it is told of nothing that its end changes
     const WaylandIo *io = &c->comp->io;
     while (c->in_fd_count > 0) io->close(io->ctx, client_pop_fd(c));
     for (size_t i = 0; i < c->object_count; ++i) obj_destroy_data(c, &c->objects[i]);
@@ -2801,33 +2929,93 @@ static int key_changes(WaylandCompositor *comp, uint32_t key, int pressed) {
     return 1;
 }
 
-// Keyboard `kid` enters `s`: wl_keyboard.leave of where it was, then enter with the keys held.
-static void keyboard_enter(WlClient *c, uint32_t kid, const WlSurface *s) {
-    if (c->keyboard_focus_surface && obj_find(c, c->keyboard_focus_surface)) {
-        WlMsg lv;
-        msg_begin(&lv, kid, 2);
-        msg_u32(&lv, ++c->comp->next_serial);
-        msg_u32(&lv, c->keyboard_focus_surface);
-        client_send(c, &lv);
+// The keyboard leaves the client, and its text inputs with it.
+static void keyboard_leave(WlClient *c) {
+    const uint32_t from = c->keyboard_focus_surface;
+    WlSurface *s = surface_find(c, from);
+    const int typed = enabled_text_input(c) != NULL;
+    WlMsg m;
+    for (size_t i = 0; i < c->keyboard_count; ++i) {
+        msg_begin(&m, c->keyboard_ids[i], 2); // wl_keyboard.leave
+        msg_u32(&m, ++c->comp->next_serial);
+        msg_u32(&m, from);
+        client_send(c, &m);
     }
-    uint32_t held[32 * sizeof c->comp->keys_down / sizeof c->comp->keys_down[0]];
-    size_t count = 0;
-    for (uint32_t key = 0; key < sizeof held / sizeof held[0]; ++key)
-        if (c->comp->keys_down[key / 32] >> (key % 32) & 1) held[count++] = key;
-    WlMsg en;
-    msg_begin(&en, kid, 1);
-    msg_u32(&en, ++c->comp->next_serial);
-    msg_u32(&en, s->obj_id);
-    msg_array(&en, held, count * sizeof held[0]);
-    client_send(c, &en);
+    for (size_t i = 0; i < c->text_input_count; ++i) {
+        msg_begin(&m, c->text_input_ids[i], 1); // zwp_text_input_v3.leave
+        msg_u32(&m, from);
+        client_send(c, &m);
+    }
+    c->keyboard_focus_surface = 0;
+    forget_text(c);
+    if (typed) report_text_input(c, s);
+    if (s) activate(c, s, 0);
+    client_flush(c);
+}
+
+// The keyboard is `s`'s: of one surface at a time, whoever's it was.
+static void keyboard_enter(WlClient *c, WlSurface *s) {
+    WaylandCompositor *comp = c->comp;
+    if (c->keyboard_focus_surface != s->obj_id) {
+        WlClient *before = keyboard_client(comp);
+        if (before) keyboard_leave(before);
+        // A client knows what it can paste before it has a key to paste with.
+        for (int which = 0; before != c && which < SELECTIONS; ++which) offer_to(c, which);
+        uint32_t held[32 * sizeof comp->keys_down / sizeof comp->keys_down[0]];
+        size_t count = 0;
+        for (uint32_t key = 0; key < sizeof held / sizeof held[0]; ++key)
+            if (comp->keys_down[key / 32] >> (key % 32) & 1) held[count++] = key;
+        WlMsg m;
+        for (size_t i = 0; i < c->keyboard_count; ++i) {
+            msg_begin(&m, c->keyboard_ids[i], 1); // wl_keyboard.enter
+            msg_u32(&m, ++comp->next_serial);
+            msg_u32(&m, s->obj_id);
+            msg_array(&m, held, count * sizeof held[0]);
+            client_send(c, &m);
+        }
+        for (size_t i = 0; i < c->text_input_count; ++i) {
+            msg_begin(&m, c->text_input_ids[i], 0); // zwp_text_input_v3.enter
+            msg_u32(&m, s->obj_id);
+            client_send(c, &m);
+        }
+        c->keyboard_focus_surface = s->obj_id;
+    }
+    activate(c, s, 1);
+}
+
+// The longest beginning of `text` of at most `most` bytes that cuts no character.
+static size_t utf8_prefix(const char *text, size_t most) {
+    size_t length = strlen(text);
+    if (length <= most) return length;
+    for (size_t cut = most; cut + 4 > most; --cut) // a character has 4 bytes at most
+        if (((unsigned char)text[cut] & 0xc0u) != 0x80u) return cut;
+    return most; // it is no UTF-8
+}
+
+// What an input method makes, for the text input that takes text: `preedit` is not yet text and `commit` is
+// (NULL: none).
+static void send_ime_text(WlClient *c, const WlTextInput *ti, const char *preedit, int32_t begin, int32_t end,
+                          const char *commit) {
+    WlMsg m;
+    msg_begin(&m, ti->obj_id, 2); // preedit_string(text, cursor_begin, cursor_end)
+    msg_str(&m, preedit);
+    msg_i32(&m, begin);
+    msg_i32(&m, end);
+    client_send(c, &m);
+    if (commit) {
+        msg_begin(&m, ti->obj_id, 3); // commit_string(text)
+        msg_str(&m, commit);
+        client_send(c, &m);
+    }
+    msg_begin(&m, ti->obj_id, 5); // done(serial)
+    msg_u32(&m, ti->commit_serial);
+    client_send(c, &m);
 }
 
 static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
     if (ev->kind == EV_CLIPBOARD_CHANGED) {
-        for (size_t ci = 0; ci < WL_MAX_CLIENTS; ++ci) {
-            if (comp->clients[ci] && !comp->clients[ci]->dead)
-                advertise_host_clipboard(comp, comp->clients[ci]);
-        }
+        clip_read_reset(comp);
+        set_selection(comp, SELECTION_CLIPBOARD, NULL, 0, 1);
         return;
     }
     if (ev->kind == EV_SCALE_CHANGED) {
@@ -3015,7 +3203,7 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
         uint64_t utime = (uint64_t)ev->time_ms * 1000ULL;
         for (size_t i = 0; i < c->object_count; ++i) {
             WlObject *ro = &c->objects[i];
-            if (ro->kind != OBJ_RELATIVE_POINTER) continue;
+            if (ro->kind != OBJ_RELATIVE_POINTER || !ro->aux_id) continue;
             WlMsg m;
             msg_begin(&m, ro->id, 0); // relative_motion(utime_hi, utime_lo, dx, dy, dx_unaccel, dy_unaccel)
             msg_u32(&m, (uint32_t)(utime >> 32));
@@ -3025,6 +3213,23 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
             msg_i32(&m, wl_fixed(ev->x));
             msg_i32(&m, wl_fixed(ev->y));
             client_send(c, &m);
+            send_pointer_frame(c, ro->aux_id);
+        }
+        break;
+    }
+
+    case EV_POINTER_LOCKED: {
+        WlObject *object;
+        WlConstraint *lock = pointer_lock_of(c, s->obj_id, &object);
+        if (!lock || lock->active == (int)ev->u1) break; // it asked no more meanwhile; or the host would not
+        if (ev->u1) {
+            lock->active = 1;
+            WlMsg m;
+            msg_begin(&m, object->id, 0); // zwp_locked_pointer_v1.locked
+            client_send(c, &m);
+        } else {
+            pointer_unlocked(c, object);
+            if (!object->aux_id) report_pointer_lock(c, s, 0);
         }
         break;
     }
@@ -3127,116 +3332,38 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
         if (!ev->u1) memset(comp->keys_down, 0, sizeof comp->keys_down);
         if (!ev->u1 && c->popup_press.win_id == s->win_id) c->popup_press.surface_id = 0;
         if (!ev->u1 && c->resize_press_window == s->win_id) c->resize_press_window = 0;
-        for (size_t i = 0; i < c->keyboard_count; ++i) {
-            uint32_t kid = c->keyboard_ids[i];
-            if (ev->u1) {
-                if (c->keyboard_focus_surface != s->obj_id) keyboard_enter(c, kid, s);
-            } else if (c->keyboard_focus_surface == s->obj_id) {
-                WlMsg lv;
-                msg_begin(&lv, kid, 2); // wl_keyboard.leave
-                msg_u32(&lv, ++comp->next_serial);
-                msg_u32(&lv, s->obj_id);
-                client_send(c, &lv);
-            }
-        }
-        for (size_t i = 0; i < c->text_input_count; ++i) {
-            WlObject *to = obj_find(c, c->text_input_ids[i]);
-            WlTextInput *ti = (to && to->kind == OBJ_TEXT_INPUT_V3) ? to->data : NULL;
-            if (!ti) continue;
-            if (ev->u1) {
-                if (ti->focused_surface != s->obj_id) {
-                    if (ti->focused_surface && obj_find(c, ti->focused_surface)) {
-                        WlMsg lv;
-                        msg_begin(&lv, ti->obj_id, 1); // leave
-                        msg_u32(&lv, ti->focused_surface);
-                        client_send(c, &lv);
-                    }
-                    ti->focused_surface = s->obj_id;
-                    WlMsg en;
-                    msg_begin(&en, ti->obj_id, 0); // enter
-                    msg_u32(&en, s->obj_id);
-                    client_send(c, &en);
-                }
-            } else if (ti->focused_surface == s->obj_id) {
-                WlMsg lv;
-                msg_begin(&lv, ti->obj_id, 1); // leave
-                msg_u32(&lv, s->obj_id);
-                client_send(c, &lv);
-                ti->focused_surface = 0;
-            }
-        }
-        c->keyboard_focus_surface = ev->u1 ? s->obj_id : (c->keyboard_focus_surface == s->obj_id ? 0 : c->keyboard_focus_surface);
-        if (s->xdg_toplevel_id && s->activated != (int)ev->u1) {
-            s->activated = (int)ev->u1;
-            int sized = s->maximized || s->resizing;
-            if (!s->minimized) configure_toplevel(c, s, sized ? s->width : 0, sized ? s->height : 0);
-        }
         if (ev->u1) {
-            advertise_host_clipboard(comp, c);
-            if (comp->primary_text && comp->primary_len > 0)
-                advertise_primary_selection(comp, c);
+            keyboard_enter(c, s);
+        } else {
+            if (c->keyboard_focus_surface == s->obj_id) keyboard_leave(c);
+            activate(c, s, 0);
         }
         break;
 
     case EV_IME_PREEDIT:
-        for (size_t i = 0; i < c->text_input_count; ++i) {
-            WlObject *to = obj_find(c, c->text_input_ids[i]);
-            WlTextInput *ti = (to && to->kind == OBJ_TEXT_INPUT_V3) ? to->data : NULL;
-            if (!ti) continue;
-            if (ti->focused_surface != s->obj_id) {
-                ti->focused_surface = s->obj_id;
-                WlMsg en;
-                msg_begin(&en, ti->obj_id, 0);
-                msg_u32(&en, s->obj_id);
-                client_send(c, &en);
+    case EV_IME_COMMIT: {
+        const WlTextInput *ti = s->obj_id == c->keyboard_focus_surface ? enabled_text_input(c) : NULL;
+        if (!ti) break; // for a field that is no more
+        char part[WL_TEXT_MAX + 1];
+        const char *rest = ev->text;
+        do {
+            const size_t length = utf8_prefix(rest, WL_TEXT_MAX);
+            const int32_t end = (int32_t)length;
+            memcpy(part, rest, length);
+            part[length] = 0;
+            rest += length;
+            if (ev->kind == EV_IME_COMMIT) {
+                send_ime_text(c, ti, NULL, 0, 0, part);
+            } else {
+                send_ime_text(c, ti, length ? part : NULL, ev->w < end ? ev->w : end, ev->h < end ? ev->h : end, NULL);
+                break; // there is one composition, and what a message takes of it
             }
-            WlMsg pre;
-            msg_begin(&pre, ti->obj_id, 2); // preedit_string(text, cursor_begin, cursor_end)
-            msg_str(&pre, ev->text[0] ? ev->text : NULL);
-            msg_i32(&pre, ev->w);
-            msg_i32(&pre, ev->h);
-            client_send(c, &pre);
-            WlMsg dn;
-            msg_begin(&dn, ti->obj_id, 5); // done(serial)
-            msg_u32(&dn, ti->commit_serial);
-            client_send(c, &dn);
-        }
+        } while (*rest);
         break;
-
-    case EV_IME_COMMIT:
-        for (size_t i = 0; i < c->text_input_count; ++i) {
-            WlObject *to = obj_find(c, c->text_input_ids[i]);
-            WlTextInput *ti = (to && to->kind == OBJ_TEXT_INPUT_V3) ? to->data : NULL;
-            if (!ti) continue;
-            if (ti->focused_surface != s->obj_id) {
-                ti->focused_surface = s->obj_id;
-                WlMsg en;
-                msg_begin(&en, ti->obj_id, 0);
-                msg_u32(&en, s->obj_id);
-                client_send(c, &en);
-            }
-            // Clear any active preedit, then commit UTF-8 string in one atomic done().
-            WlMsg pre;
-            msg_begin(&pre, ti->obj_id, 2);
-            msg_str(&pre, NULL);
-            msg_i32(&pre, 0);
-            msg_i32(&pre, 0);
-            client_send(c, &pre);
-            WlMsg cm;
-            msg_begin(&cm, ti->obj_id, 3); // commit_string(text)
-            msg_str(&cm, ev->text);
-            client_send(c, &cm);
-            WlMsg dn;
-            msg_begin(&dn, ti->obj_id, 5); // done(serial)
-            msg_u32(&dn, ti->commit_serial);
-            client_send(c, &dn);
-        }
-        break;
+    }
 
     case EV_KEY: {
-        if (c->keyboard_focus_surface != s->obj_id) // before the key is counted as held
-            for (size_t i = 0; i < c->keyboard_count; ++i) keyboard_enter(c, c->keyboard_ids[i], s);
-        if (c->keyboard_count) c->keyboard_focus_surface = s->obj_id;
+        if (c->keyboard_focus_surface != s->obj_id) keyboard_enter(c, s); // before the key is counted as held
         if (!key_changes(comp, ev->u1, ev->u2 != 0)) break;
         for (size_t i = 0; i < c->keyboard_count; ++i) {
             uint32_t kid = c->keyboard_ids[i];
@@ -3291,14 +3418,6 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
         break;
 
     case EV_DROP_FILES: {
-        if (!ev->text[0] || c->data_device_count == 0) break;
-        size_t ulen = strlen(ev->text);
-        char *copy = malloc(ulen + 1);
-        if (!copy) break;
-        memcpy(copy, ev->text, ulen + 1);
-        free(comp->dnd_uri_list);
-        comp->dnd_uri_list = copy;
-        comp->dnd_uri_len = ulen;
         uint32_t serial = ++comp->next_serial;
         uint32_t tms = ev->time_ms ? ev->time_ms : now_ms();
         for (size_t i = 0; i < c->data_device_count; ++i) {
@@ -3306,7 +3425,11 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
             WlObject *ddo = obj_find(c, ddid);
             uint32_t ddver = ddo ? ddo->version : 1;
             uint32_t offer_id = 0xff000000u + (c->next_server_id++);
-            obj_add(c, offer_id, OBJ_DATA_OFFER, ddver, (void *)(uintptr_t)1);
+            char *files = strdup(ev->text);
+            if (!files || !obj_add(c, offer_id, OBJ_DATA_OFFER, ddver, files)) {
+                free(files);
+                break;
+            }
 
             WlMsg m;
             msg_begin(&m, ddid, 0); // wl_data_device.data_offer(new_id)
@@ -3373,29 +3496,37 @@ static void unlock_events(WaylandCompositor *comp) {
     if (comp->io.unlock) comp->io.unlock(comp->io.ctx);
 }
 
+// What only the last of says something is one event; every other waits, however many they are: a release
+// or a text that got lost would be missed for good. Takes ev->text.
 static void push_event(WaylandCompositor *comp, const HostEvent *ev) {
-    int need_wake = 1;
+    int merged = 0;
     lock_events(comp);
-    if (comp->ev_count > 0) {
-        size_t last = (comp->ev_head + comp->ev_count - 1) % WL_EVENT_QUEUE;
-        if (comp->ev_queue[last].kind == ev->kind && comp->ev_queue[last].win_id == ev->win_id) {
-            if (ev->kind == EV_POINTER_MOTION || ev->kind == EV_CONFIGURE || ev->kind == EV_CLIPBOARD_CHANGED) {
-                comp->ev_queue[last] = *ev;
-                need_wake = 0;
-            } else if (ev->kind == EV_POINTER_AXIS && comp->ev_queue[last].u1 == ev->u1) {
-                comp->ev_queue[last].x += ev->x;
-                comp->ev_queue[last].time_ms = ev->time_ms;
-                need_wake = 0;
-            }
+    HostEvent *last = comp->ev_count ? &comp->ev_queue[comp->ev_count - 1] : NULL;
+    if (last && last->kind == ev->kind && last->win_id == ev->win_id) {
+        if (ev->kind == EV_POINTER_MOTION || ev->kind == EV_CONFIGURE || ev->kind == EV_CLIPBOARD_CHANGED) {
+            *last = *ev;
+            merged = 1;
+        } else if (ev->kind == EV_POINTER_RELATIVE || (ev->kind == EV_POINTER_AXIS && last->u1 == ev->u1)) {
+            last->x += ev->x;
+            last->y += ev->y;
+            last->time_ms = ev->time_ms;
+            merged = 1;
         }
     }
-    if (need_wake && comp->ev_count < WL_EVENT_QUEUE) {
-        size_t tail = (comp->ev_head + comp->ev_count) % WL_EVENT_QUEUE;
-        comp->ev_queue[tail] = *ev;
-        comp->ev_count++;
+    HostEvent *queue = comp->ev_queue;
+    if (!merged && comp->ev_count == comp->ev_capacity) {
+        size_t capacity = comp->ev_capacity ? comp->ev_capacity * 2 : 64;
+        HostEvent *more = realloc(comp->ev_queue, capacity * sizeof(*more));
+        if (more) {
+            comp->ev_queue = more;
+            comp->ev_capacity = capacity;
+        }
+        queue = more;
     }
+    if (!merged && queue) queue[comp->ev_count++] = *ev;
+    else if (!merged) free(ev->text); // no memory for it
     unlock_events(comp);
-    if (need_wake) wake_compositor(comp);
+    if (!merged) wake_compositor(comp);
 }
 
 static void cb_pointer_motion(void *ctx, uint32_t win_id, double x, double y, uint32_t time_ms) {
@@ -3423,6 +3554,11 @@ static void cb_pointer_relative(void *ctx, uint32_t win_id, double dx, double dy
     push_event(ctx, &ev);
 }
 
+static void cb_pointer_locked(void *ctx, uint32_t win_id, int held) {
+    HostEvent ev = {.kind = EV_POINTER_LOCKED, .win_id = win_id, .u1 = held != 0};
+    push_event(ctx, &ev);
+}
+
 static void cb_scroll_precise(void *ctx, uint32_t win_id, double dx, double dy, uint32_t phase,
                               uint32_t momentum, int is_precise, uint32_t time_ms) {
     HostEvent ev = {.kind = EV_SCROLL_PRECISE, .win_id = win_id, .x = dx, .y = dy,
@@ -3445,16 +3581,14 @@ static void cb_key(void *ctx, uint32_t win_id, uint32_t keycode, uint32_t presse
 }
 
 static void cb_ime_preedit(void *ctx, uint32_t win_id, const char *utf8, int32_t cbegin, int32_t cend) {
-    HostEvent ev = {.kind = EV_IME_PREEDIT, .win_id = win_id, .w = cbegin, .h = cend};
-    if (utf8) snprintf(ev.text, sizeof(ev.text), "%s", utf8);
-    push_event(ctx, &ev);
+    HostEvent ev = {.kind = EV_IME_PREEDIT, .win_id = win_id, .w = cbegin, .h = cend, .text = strdup(utf8 ? utf8 : "")};
+    if (ev.text) push_event(ctx, &ev);
 }
 
 static void cb_ime_commit(void *ctx, uint32_t win_id, const char *utf8) {
     if (!utf8 || !*utf8) return;
-    HostEvent ev = {.kind = EV_IME_COMMIT, .win_id = win_id};
-    snprintf(ev.text, sizeof(ev.text), "%s", utf8);
-    push_event(ctx, &ev);
+    HostEvent ev = {.kind = EV_IME_COMMIT, .win_id = win_id, .text = strdup(utf8)};
+    if (ev.text) push_event(ctx, &ev);
 }
 
 static void cb_focus(void *ctx, uint32_t win_id, int focused) {
@@ -3485,9 +3619,8 @@ static void cb_clipboard_changed(void *ctx) {
 
 static void cb_drop_files(void *ctx, uint32_t win_id, double x, double y, const char *uri_list) {
     if (!uri_list || !*uri_list) return;
-    HostEvent ev = {.kind = EV_DROP_FILES, .win_id = win_id, .x = x, .y = y, .time_ms = now_ms()};
-    snprintf(ev.text, sizeof(ev.text), "%s", uri_list);
-    push_event(ctx, &ev);
+    HostEvent ev = {.kind = EV_DROP_FILES, .win_id = win_id, .x = x, .y = y, .time_ms = now_ms(), .text = strdup(uri_list)};
+    if (ev.text) push_event(ctx, &ev);
 }
 
 static void cb_scale_changed(void *ctx, int32_t scale, int32_t width, int32_t height) {
@@ -3508,7 +3641,7 @@ WaylandCompositor *wayland_compositor_new(const HostDisplayHal *hal, const Wayla
     comp->io = *io;
     comp->hal = *hal;
     comp->clip_read.file = -1;
-    comp->primary_read.file = -1;
+    comp->selections[SELECTION_CLIPBOARD] = (WlSelection){.host = 1, .serial = ++comp->next_serial};
     comp->legacy_wine_popups = options && options->legacy_wine_popups;
     wl_debug = options && options->debug;
     comp->keymap_fd = create_keymap_fd(&comp->io, &comp->keymap_size);
@@ -3523,6 +3656,7 @@ void wayland_compositor_callbacks(WaylandCompositor *comp, HostDisplayCallbacks 
         .ctx = comp,
         .on_pointer_motion   = cb_pointer_motion,
         .on_pointer_relative = cb_pointer_relative,
+        .on_pointer_locked   = cb_pointer_locked,
         .on_pointer_button   = cb_pointer_button,
         .on_pointer_axis     = cb_pointer_axis,
         .on_scroll_precise   = cb_scroll_precise,
@@ -3587,100 +3721,23 @@ static int flush_due_frame_callbacks(WaylandCompositor *comp) {
     return min_wait;
 }
 
-static void finish_clip_read(WaylandCompositor *comp, WlClipRead *cr) {
-    if (cr->len > 0) {
-        if (!strcmp(comp->clip_read_mime, "image/png") && comp->hal.clipboard_set_mime)
-            comp->hal.clipboard_set_mime(comp->hal.ctx, "image/png", cr->buf, cr->len);
-        else if (comp->hal.clipboard_set_text)
-            comp->hal.clipboard_set_text(comp->hal.ctx, cr->buf, cr->len);
-    }
-    comp->clip_read_mime[0] = 0;
-    clip_read_reset(comp, cr);
-}
-
-static void handle_clip_read(WaylandCompositor *comp) {
-    WlClipRead *cr = &comp->clip_read;
-    if (cr->file < 0) return;
-    for (;;) {
-        if (cr->len + 4096 > cr->cap) {
-            if (cr->cap >= 16u * 1024u * 1024u) {
-                finish_clip_read(comp, cr);
-                return;
-            }
-            size_t ncap = cr->cap ? cr->cap * 2 : 8192;
-            char *nb = realloc(cr->buf, ncap);
-            if (!nb) { clip_read_reset(comp, cr); return; }
-            cr->buf = nb;
-            cr->cap = ncap;
-        }
-        int64_t n = comp->io.read(comp->io.ctx, cr->file, cr->buf + cr->len, cr->cap - cr->len);
-        if (n > 0) {
-            cr->len += (size_t)n;
-        } else if (n == 0) {
-            finish_clip_read(comp, cr);
-            return;
-        } else {
-            if (n != WAYLAND_IO_AGAIN) clip_read_reset(comp, cr);
-            return;
-        }
-    }
-}
-
-static void handle_primary_read(WaylandCompositor *comp) {
-    WlClipRead *cr = &comp->primary_read;
-    if (cr->file < 0) return;
-    for (;;) {
-        if (cr->len + 4096 > cr->cap) {
-            if (cr->cap >= 4u * 1024u * 1024u) {
-                free(comp->primary_text);
-                comp->primary_text = cr->buf;
-                comp->primary_len = cr->len;
-                cr->buf = NULL;
-                clip_read_reset(comp, cr);
-                broadcast_primary_selection(comp);
-                return;
-            }
-            size_t ncap = cr->cap ? cr->cap * 2 : 8192;
-            char *nb = realloc(cr->buf, ncap);
-            if (!nb) { clip_read_reset(comp, cr); return; }
-            cr->buf = nb;
-            cr->cap = ncap;
-        }
-        int64_t n = comp->io.read(comp->io.ctx, cr->file, cr->buf + cr->len, cr->cap - cr->len);
-        if (n > 0) {
-            cr->len += (size_t)n;
-        } else if (n == 0) {
-            free(comp->primary_text);
-            comp->primary_text = cr->buf;
-            comp->primary_len = cr->len;
-            cr->buf = NULL;
-            clip_read_reset(comp, cr);
-            broadcast_primary_selection(comp);
-            return;
-        } else {
-            if (n != WAYLAND_IO_AGAIN) clip_read_reset(comp, cr);
-            return;
-        }
-    }
-}
-
 int wayland_compositor_dispatch(WaylandCompositor *comp) {
     for (;;) {
-        HostEvent ev;
-        int has = 0;
         lock_events(comp);
-        if (comp->ev_count > 0) {
-            ev = comp->ev_queue[comp->ev_head];
-            comp->ev_head = (comp->ev_head + 1) % WL_EVENT_QUEUE;
-            comp->ev_count--;
-            has = 1;
-        }
+        HostEvent *events = comp->ev_queue;
+        const size_t count = comp->ev_count;
+        comp->ev_queue = NULL;
+        comp->ev_count = comp->ev_capacity = 0;
         unlock_events(comp);
-        if (!has) break;
-        dispatch_host_event(comp, &ev);
+        for (size_t i = 0; i < count; ++i) {
+            dispatch_host_event(comp, &events[i]);
+            free(events[i].text);
+        }
+        free(events);
+        if (!count) break;
     }
-    handle_clip_read(comp);
-    handle_primary_read(comp);
+    read_clipboard(comp);
+    continue_pastes(comp);
     for (size_t ci = 0; ci < WL_MAX_CLIENTS; ++ci) {
         WlClient *c = comp->clients[ci];
         if (!c) continue;
@@ -3699,8 +3756,8 @@ size_t wayland_compositor_watched(const WaylandCompositor *comp, WaylandWatch *o
     size_t count = 0;
     if (comp->clip_read.file >= 0 && count < capacity)
         out[count++] = (WaylandWatch){.file = comp->clip_read.file};
-    if (comp->primary_read.file >= 0 && count < capacity)
-        out[count++] = (WaylandWatch){.file = comp->primary_read.file};
+    for (const WlPaste *paste = comp->pastes; paste && count < capacity / 2; paste = paste->next)
+        out[count++] = (WaylandWatch){.file = paste->file, .writing = 1};
     for (size_t i = 0; i < WL_MAX_CLIENTS && count < capacity; ++i) {
         const WlClient *c = comp->clients[i];
         if (c) out[count++] = (WaylandWatch){.file = c->conn, .writing = c->out_len > 0};
@@ -3710,12 +3767,14 @@ size_t wayland_compositor_watched(const WaylandCompositor *comp, WaylandWatch *o
 
 void wayland_compositor_free(WaylandCompositor *comp) {
     if (!comp) return;
-    clip_read_reset(comp, &comp->clip_read);
-    clip_read_reset(comp, &comp->primary_read);
-    free(comp->primary_text);
-    comp->primary_text = NULL;
-    free(comp->dnd_uri_list);
-    comp->dnd_uri_list = NULL;
+    clip_read_reset(comp);
+    while (comp->pastes) {
+        WlPaste *paste = comp->pastes;
+        comp->pastes = paste->next;
+        paste_free(comp, paste);
+    }
+    for (size_t i = 0; i < comp->ev_count; ++i) free(comp->ev_queue[i].text);
+    free(comp->ev_queue);
     for (size_t i = 0; i < WL_MAX_CLIENTS; ++i) {
         if (comp->clients[i]) {
             client_destroy(comp->clients[i]);
@@ -3767,6 +3826,24 @@ static WlRect get_rect(SnapshotReader *in) {
     r.width = (int32_t)snapshot_get_u32(in);
     r.height = (int32_t)snapshot_get_u32(in);
     return r;
+}
+
+static void put_text_state(SnapshotWriter *out, const WlTextState *state) {
+    snapshot_put_u8(out, (uint8_t)state->enabled);
+    snapshot_put_u8(out, (uint8_t)state->has_caret);
+    put_rect(out, state->caret);
+    snapshot_put_u32(out, state->hint);
+    snapshot_put_u32(out, state->purpose);
+}
+
+static WlTextState get_text_state(SnapshotReader *in) {
+    WlTextState state;
+    state.enabled = snapshot_get_u8(in) != 0;
+    state.has_caret = snapshot_get_u8(in) != 0;
+    state.caret = get_rect(in);
+    state.hint = snapshot_get_u32(in);
+    state.purpose = snapshot_get_u32(in);
+    return state;
 }
 
 typedef struct {
@@ -3853,6 +3930,7 @@ enum {
     // Top-level compositor TLVs
     WL_TAG_COMP_HEADER = 1,
     WL_TAG_CLIENT = 2,
+    WL_TAG_SELECTION = 3,
 
     // Per-client TLVs
     WL_CTAG_CONN = 1,
@@ -3871,6 +3949,7 @@ enum {
     WL_OTAG_DATA_SOURCE = 6,
     WL_OTAG_TEXT_INPUT = 7,
     WL_OTAG_DMABUF_PARAMS = 8,
+    WL_OTAG_CONSTRAINT = 9,
     WL_OTAG_LAST_FRAME = SNAPSHOT_TLV_SKIPPABLE | 2,
     WL_OTAG_BUFFER_POOL = SNAPSHOT_TLV_SKIPPABLE | 3,
 };
@@ -3885,10 +3964,14 @@ int wayland_compositor_snapshot_save(const WaylandCompositor *comp, SnapshotWrit
     snapshot_put_u32(out, comp->next_server_id);
     snapshot_tlv_close(out, hdr);
 
+    uint32_t saved = 0, owners[SELECTIONS] = {WL_MAX_CLIENTS, WL_MAX_CLIENTS};
     for (size_t i = 0; i < WL_MAX_CLIENTS; ++i) {
         const WlClient *c = comp->clients[i];
         if (!c || c->dead) continue;
 
+        for (int which = 0; which < SELECTIONS; ++which)
+            if (comp->selections[which].owner == c) owners[which] = saved;
+        ++saved;
         size_t cl_rec = snapshot_tlv_open(out, WL_TAG_CLIENT);
 
         size_t conn_rec = snapshot_tlv_open(out, WL_CTAG_CONN);
@@ -3958,7 +4041,6 @@ int wayland_compositor_snapshot_save(const WaylandCompositor *comp, SnapshotWrit
                     const WlShmPool *p = o->data;
                     size_t rec = snapshot_tlv_open(out, WL_OTAG_SHM_POOL);
                     snapshot_put_u64(out, (uint64_t)p->size);
-                    snapshot_put_u32(out, (uint32_t)p->refcount);
                     int ferr = ops->save_file(ops->ctx, p->file, out);
                     if (ferr) return ferr;
                     snapshot_tlv_close(out, rec);
@@ -4052,6 +4134,7 @@ int wayland_compositor_snapshot_save(const WaylandCompositor *comp, SnapshotWrit
                     snapshot_put_u8(out, (uint8_t)(s->host_policy.native_resize != 0));
                     snapshot_put_string(out, s->title);
                     snapshot_put_string(out, s->app_id);
+                    snapshot_put_u32(out, s->cursor_shape);
                     snapshot_tlv_close(out, rec);
 
                     if (s->has_window && s->last_pixels && s->last_w > 0 && s->last_h > 0 &&
@@ -4074,7 +4157,7 @@ int wayland_compositor_snapshot_save(const WaylandCompositor *comp, SnapshotWrit
                     snapshot_put_u32(out, pos->anchor);
                     snapshot_put_u32(out, pos->gravity);
                     snapshot_tlv_close(out, rec);
-                } else if (o->kind == OBJ_DATA_SOURCE) {
+                } else if (o->kind == OBJ_DATA_SOURCE || o->kind == OBJ_PRIMARY_SELECTION_SOURCE) {
                     const WlDataSource *ds = o->data;
                     size_t rec = snapshot_tlv_open(out, WL_OTAG_DATA_SOURCE);
                     snapshot_put_u32(out, ds->obj_id);
@@ -4084,16 +4167,16 @@ int wayland_compositor_snapshot_save(const WaylandCompositor *comp, SnapshotWrit
                 } else if (o->kind == OBJ_TEXT_INPUT_V3) {
                     const WlTextInput *ti = o->data;
                     size_t rec = snapshot_tlv_open(out, WL_OTAG_TEXT_INPUT);
-                    snapshot_put_u32(out, ti->obj_id);
-                    snapshot_put_u8(out, (uint8_t)ti->enabled);
-                    snapshot_put_u8(out, (uint8_t)ti->pending_enabled);
                     snapshot_put_u32(out, ti->commit_serial);
-                    snapshot_put_u32(out, ti->focused_surface);
-                    snapshot_put_u32(out, (uint32_t)ti->cursor_x);
-                    snapshot_put_u32(out, (uint32_t)ti->cursor_y);
-                    snapshot_put_u32(out, (uint32_t)ti->cursor_w);
-                    snapshot_put_u32(out, (uint32_t)ti->cursor_h);
-                    snapshot_put_u8(out, (uint8_t)ti->has_cursor_rect);
+                    put_text_state(out, &ti->now);
+                    put_text_state(out, &ti->pending);
+                    snapshot_tlv_close(out, rec);
+                } else if (o->kind == OBJ_POINTER_CONSTRAINT) {
+                    const WlConstraint *constraint = o->data;
+                    size_t rec = snapshot_tlv_open(out, WL_OTAG_CONSTRAINT);
+                    snapshot_put_u8(out, (uint8_t)constraint->confine);
+                    snapshot_put_u8(out, (uint8_t)constraint->oneshot);
+                    snapshot_put_u8(out, (uint8_t)constraint->active);
                     snapshot_tlv_close(out, rec);
                 } else if (o->kind == OBJ_DMABUF_PARAMS) {
                     const WlDmabufParams *dp = o->data;
@@ -4113,6 +4196,17 @@ int wayland_compositor_snapshot_save(const WaylandCompositor *comp, SnapshotWrit
         snapshot_tlv_close(out, cl_rec);
     }
 
+    // What a client has copied; what the host's clipboard has is the host's.
+    for (int which = 0; which < SELECTIONS; ++which) {
+        if (owners[which] == WL_MAX_CLIENTS) continue;
+        size_t rec = snapshot_tlv_open(out, WL_TAG_SELECTION);
+        snapshot_put_u32(out, (uint32_t)which);
+        snapshot_put_u32(out, owners[which]);
+        snapshot_put_u32(out, comp->selections[which].source);
+        snapshot_put_u32(out, comp->selections[which].serial);
+        snapshot_tlv_close(out, rec);
+    }
+
     snapshot_tlv_end(out);
     return out->error;
 }
@@ -4123,6 +4217,8 @@ static WlSurface *find_surface_by_id(WlClient *c, uint32_t id) {
     return (o && o->kind == OBJ_SURFACE) ? o->data : NULL;
 }
 
+// An object is what its first record says, and has its data once: a snapshot may come from anybody, and a second
+// one would leave the data of one kind under another.
 static int restore_wl_object(WlClient *c, SnapshotReader *in, const WaylandSnapshotOps *ops,
                              uint32_t *out_buffer_pool_id) {
     if (c->object_count >= WL_MAX_OBJECTS) return -LINUX_ENOSPC;
@@ -4135,6 +4231,7 @@ static int restore_wl_object(WlClient *c, SnapshotReader *in, const WaylandSnaps
     int rc;
     while ((rc = snapshot_tlv_next(in, &tag, &val)) > 0) {
         if (tag == WL_OTAG_META) {
+            if (saw_meta) return -LINUX_EINVAL;
             o->id = snapshot_get_u32(&val);
             char iface[64];
             snapshot_get_string(&val, iface, sizeof(iface));
@@ -4146,11 +4243,11 @@ static int restore_wl_object(WlClient *c, SnapshotReader *in, const WaylandSnaps
             o->kind = spec->kind;
             saw_meta = 1;
         } else if (tag == WL_OTAG_SHM_POOL) {
-            if (!saw_meta || o->kind != OBJ_SHM_POOL) return -LINUX_EINVAL;
+            if (!saw_meta || o->kind != OBJ_SHM_POOL || o->data) return -LINUX_EINVAL;
             WlShmPool *p = calloc(1, sizeof(*p));
             if (!p) return -LINUX_ENOMEM;
             p->size = (size_t)snapshot_get_u64(&val);
-            p->refcount = (int)snapshot_get_u32(&val);
+            p->refcount = 1;
             p->file = -1;
             o->data = p;
             int ferr = ops->restore_file(ops->ctx, &val, &p->file);
@@ -4159,7 +4256,7 @@ static int restore_wl_object(WlClient *c, SnapshotReader *in, const WaylandSnaps
             if (p->file >= 0 && p->size > 0 && c->comp->io.map)
                 p->mapped = c->comp->io.map(c->comp->io.ctx, p->file, p->size);
         } else if (tag == WL_OTAG_BUFFER) {
-            if (!saw_meta || o->kind != OBJ_BUFFER) return -LINUX_EINVAL;
+            if (!saw_meta || o->kind != OBJ_BUFFER || o->data) return -LINUX_EINVAL;
             WlBuffer *b = calloc(1, sizeof(*b));
             if (!b) return -LINUX_ENOMEM;
             *out_buffer_pool_id = snapshot_get_u32(&val);
@@ -4191,7 +4288,7 @@ static int restore_wl_object(WlClient *c, SnapshotReader *in, const WaylandSnaps
             if (b->pool) shm_pool_unref(c->comp, b->pool);
             b->pool = p;
         } else if (tag == WL_OTAG_SURFACE) {
-            if (!saw_meta || o->kind != OBJ_SURFACE) return -LINUX_EINVAL;
+            if (!saw_meta || o->kind != OBJ_SURFACE || o->data) return -LINUX_EINVAL;
             WlSurface *s = calloc(1, sizeof(*s));
             if (!s) return -LINUX_ENOMEM;
             s->obj_id = snapshot_get_u32(&val);
@@ -4254,18 +4351,21 @@ static int restore_wl_object(WlClient *c, SnapshotReader *in, const WaylandSnaps
             s->host_policy.native_resize = snapshot_get_u8(&val) != 0;
             snapshot_get_string(&val, s->title, sizeof(s->title));
             snapshot_get_string(&val, s->app_id, sizeof(s->app_id));
+            s->cursor_shape = snapshot_get_u32(&val);
             o->data = s;
             if (val.error) return val.error;
         } else if (tag == WL_OTAG_LAST_FRAME) {
             if (!saw_meta || o->kind != OBJ_SURFACE || !o->data) continue;
             WlSurface *s = o->data;
+            if (s->last_pixels) return -LINUX_EINVAL;
             s->last_w = (int32_t)snapshot_get_u32(&val);
             s->last_h = (int32_t)snapshot_get_u32(&val);
             s->last_stride = (int32_t)snapshot_get_u32(&val);
             s->last_scale = (int32_t)snapshot_get_u32(&val);
             s->last_alpha = snapshot_get_u8(&val) != 0;
-            if (!val.error && s->last_w > 0 && s->last_h > 0 && s->last_stride > 0 &&
-                (size_t)s->last_stride <= SIZE_MAX / (size_t)s->last_h) {
+            if (val.error) return val.error;
+            if (s->last_w <= 0 || s->last_h <= 0 || s->last_stride < (int64_t)s->last_w * 4) return -LINUX_EINVAL;
+            if ((size_t)s->last_stride <= SIZE_MAX / (size_t)s->last_h) {
                 size_t fbytes = (size_t)s->last_stride * (size_t)s->last_h;
                 s->last_pixels = malloc(fbytes);
                 if (!s->last_pixels) return -LINUX_ENOMEM;
@@ -4273,7 +4373,7 @@ static int restore_wl_object(WlClient *c, SnapshotReader *in, const WaylandSnaps
             }
             if (val.error) return val.error;
         } else if (tag == WL_OTAG_POSITIONER) {
-            if (!saw_meta || o->kind != OBJ_XDG_POSITIONER) return -LINUX_EINVAL;
+            if (!saw_meta || o->kind != OBJ_XDG_POSITIONER || o->data) return -LINUX_EINVAL;
             WlPositioner *pos = calloc(1, sizeof(*pos));
             if (!pos) return -LINUX_ENOMEM;
             pos->size = get_rect(&val);
@@ -4283,37 +4383,40 @@ static int restore_wl_object(WlClient *c, SnapshotReader *in, const WaylandSnaps
             o->data = pos;
             if (val.error) return val.error;
         } else if (tag == WL_OTAG_DATA_SOURCE) {
-            if (!saw_meta || o->kind != OBJ_DATA_SOURCE) return -LINUX_EINVAL;
+            if (!saw_meta || (o->kind != OBJ_DATA_SOURCE && o->kind != OBJ_PRIMARY_SELECTION_SOURCE) || o->data)
+                return -LINUX_EINVAL;
             WlDataSource *ds = calloc(1, sizeof(*ds));
             if (!ds) return -LINUX_ENOMEM;
+            o->data = ds;
             ds->obj_id = snapshot_get_u32(&val);
             uint32_t mc = snapshot_get_u32(&val);
-            ds->mime_count = mc < 16 ? mc : 16;
-            for (uint32_t k = 0; k < mc; ++k) {
-                char tmp[64];
-                snapshot_get_string(&val, tmp, sizeof(tmp));
-                if (k < 16) memcpy(ds->mimes[k], tmp, sizeof(ds->mimes[k]));
+            for (uint32_t k = 0; k < mc && !val.error; ++k) {
+                char mime[256] = "";
+                snapshot_get_string(&val, mime, sizeof(mime));
+                if (!val.error) source_offer(ds, mime);
             }
-            o->data = ds;
             if (val.error) return val.error;
         } else if (tag == WL_OTAG_TEXT_INPUT) {
-            if (!saw_meta || o->kind != OBJ_TEXT_INPUT_V3) return -LINUX_EINVAL;
+            if (!saw_meta || o->kind != OBJ_TEXT_INPUT_V3 || o->data) return -LINUX_EINVAL;
             WlTextInput *ti = calloc(1, sizeof(*ti));
             if (!ti) return -LINUX_ENOMEM;
-            ti->obj_id = snapshot_get_u32(&val);
-            ti->enabled = snapshot_get_u8(&val) != 0;
-            ti->pending_enabled = snapshot_get_u8(&val) != 0;
-            ti->commit_serial = snapshot_get_u32(&val);
-            ti->focused_surface = snapshot_get_u32(&val);
-            ti->cursor_x = (int32_t)snapshot_get_u32(&val);
-            ti->cursor_y = (int32_t)snapshot_get_u32(&val);
-            ti->cursor_w = (int32_t)snapshot_get_u32(&val);
-            ti->cursor_h = (int32_t)snapshot_get_u32(&val);
-            ti->has_cursor_rect = snapshot_get_u8(&val) != 0;
             o->data = ti;
+            ti->obj_id = o->id;
+            ti->commit_serial = snapshot_get_u32(&val);
+            ti->now = get_text_state(&val);
+            ti->pending = get_text_state(&val);
+            if (val.error) return val.error;
+        } else if (tag == WL_OTAG_CONSTRAINT) {
+            if (!saw_meta || o->kind != OBJ_POINTER_CONSTRAINT || o->data) return -LINUX_EINVAL;
+            WlConstraint *constraint = calloc(1, sizeof(*constraint));
+            if (!constraint) return -LINUX_ENOMEM;
+            o->data = constraint;
+            constraint->confine = snapshot_get_u8(&val) != 0;
+            constraint->oneshot = snapshot_get_u8(&val) != 0;
+            constraint->active = snapshot_get_u8(&val) != 0;
             if (val.error) return val.error;
         } else if (tag == WL_OTAG_DMABUF_PARAMS) {
-            if (!saw_meta || o->kind != OBJ_DMABUF_PARAMS) return -LINUX_EINVAL;
+            if (!saw_meta || o->kind != OBJ_DMABUF_PARAMS || o->data) return -LINUX_EINVAL;
             WlDmabufParams *dp = calloc(1, sizeof(*dp));
             if (!dp) return -LINUX_ENOMEM;
             dp->gpu_resource = snapshot_get_u32(&val);
@@ -4408,8 +4511,18 @@ static int restore_wl_client(WaylandCompositor *comp, size_t slot, SnapshotReade
         if (c->objects[oi].kind == OBJ_BUFFER && c->objects[oi].data && buffer_pool_ids[oi]) {
             WlBuffer *b = c->objects[oi].data;
             WlObject *po = obj_find(c, buffer_pool_ids[oi]);
-            if (po && po->kind == OBJ_SHM_POOL) b->pool = po->data;
+            WlShmPool *pool = po && po->kind == OBJ_SHM_POOL ? po->data : NULL;
+            if (pool) {
+                shm_pool_unref(c->comp, b->pool);
+                b->pool = pool;
+                pool->refcount++;
+            }
         }
+        if (c->objects[oi].kind == OBJ_PRIMARY_SELECTION_DEVICE && c->primary_device_count < 8)
+            c->primary_device_ids[c->primary_device_count++] = c->objects[oi].id;
+        // The host of before is gone, and the pointer with it.
+        const WlConstraint *constraint = c->objects[oi].kind == OBJ_POINTER_CONSTRAINT ? c->objects[oi].data : NULL;
+        if (constraint && constraint->active) pointer_unlocked(c, &c->objects[oi]);
     }
     return 0;
 }
@@ -4424,6 +4537,7 @@ int wayland_compositor_snapshot_restore(WaylandCompositor *comp, SnapshotReader 
         }
     }
 
+    memset(comp->selections, 0, sizeof(comp->selections));
     size_t client_slot = 0;
     uint16_t tag = 0;
     SnapshotReader val;
@@ -4438,12 +4552,21 @@ int wayland_compositor_snapshot_restore(WaylandCompositor *comp, SnapshotReader 
             if (client_slot >= WL_MAX_CLIENTS) return -LINUX_ENOSPC;
             int cerr = restore_wl_client(comp, client_slot++, &val, ops);
             if (cerr) return cerr;
+        } else if (tag == WL_TAG_SELECTION) {
+            uint32_t which = snapshot_get_u32(&val), slot = snapshot_get_u32(&val);
+            uint32_t source = snapshot_get_u32(&val), serial = snapshot_get_u32(&val);
+            if (val.error) return val.error;
+            if (which >= SELECTIONS || slot >= client_slot || !source_find(comp->clients[slot], source))
+                return -LINUX_EINVAL;
+            comp->selections[which] = (WlSelection){.owner = comp->clients[slot], .source = source, .serial = serial};
         } else {
             int uerr = snapshot_tlv_unknown(tag);
             if (uerr) return uerr;
         }
     }
     if (rc < 0) return rc;
+    // No program's: then the clipboard is this host's, which is news to the client that has the keyboard already.
+    if (!comp->selections[SELECTION_CLIPBOARD].owner) cb_clipboard_changed(comp);
 
     // Reconstruct host windows & present their latest frames.
     for (size_t ci = 0; ci < WL_MAX_CLIENTS; ++ci) {
@@ -4478,6 +4601,7 @@ int wayland_compositor_snapshot_restore(WaylandCompositor *comp, SnapshotReader 
             if (comp->hal.win_create &&
                 comp->hal.win_create(comp->hal.ctx, s->win_id, s->width, s->height,
                                      title, borderless, popup, s->host_policy) == 0) {
+                report_wishes(c, s);
                 if (s->fullscreen && comp->hal.win_set_fullscreen)
                     comp->hal.win_set_fullscreen(comp->hal.ctx, s->win_id, 1);
                 if (s->maximized && comp->hal.win_set_maximized)

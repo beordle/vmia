@@ -28,9 +28,12 @@ DisplayGui *display_gui_create(const RunGui *settings, struct Instance *instance
 void display_gui_destroy(DisplayGui *gui);
 
 // The callbacks the HAL calls with the host's input (*out): the screen's window's to the screen,
-// the others' to the compositor. A finger on a window that is not the screen's is the pointer
-// there, the first finger down only: the compositor has no wl_touch to give it to.
+// an X11 window's (X11_WIN_ID_FLAG) to the X11 server, the others' to the compositor, and what is no
+// window's to both. A finger on a window that is not the screen's is the pointer there, the first
+// finger down only: neither server takes fingers. A host attaches these and no router of its own.
 void display_gui_callbacks(DisplayGui *gui, HostDisplayCallbacks *out);
+// The X11 server's callbacks (x11_server_callbacks), on a host that runs one.
+void display_gui_set_x11(DisplayGui *gui, const HostDisplayCallbacks *x11);
 
 // The compositor's turn and the screen's refresh. Returns in how many milliseconds it has something
 // to do again (-1: not until a client or the host has), and whether it moved anything (*moved).

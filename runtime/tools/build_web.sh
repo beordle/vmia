@@ -156,7 +156,7 @@ else
     printf '%s\n' 'build_web: no Node (NODE): no code made ahead of time, the page interprets everything'
 fi
 cp "$runtime/embed/web/index.html" "$runtime/embed/web/mini_desktop.html" "$runtime/embed/web/page.mjs" "$runtime/embed/web/worker.mjs" \
-    "$runtime/embed/web/app.mjs" "$runtime/embed/web/app.css" "$runtime/embed/web/desktop.mjs" "$runtime/embed/web/screen.mjs" "$runtime/embed/web/keys.mjs" \
+    "$runtime/embed/web/app.mjs" "$runtime/embed/web/app.css" "$runtime/embed/web/desktop.mjs" "$runtime/embed/web/screen.mjs" "$runtime/embed/web/keys.mjs" "$runtime/embed/web/input.mjs" \
     "$runtime/embed/web/gl.mjs" "$runtime/embed/web/gl_state.mjs" "$runtime/embed/web/gl_buffers.mjs" "$runtime/embed/web/gl_contents.mjs" "$runtime/embed/web/webgpu_gl.mjs" "$runtime/embed/web/webgpu_vk.mjs" "$runtime/embed/web/glsl2wgsl.wasm" "$runtime/embed/web/audio.mjs" "$runtime/embed/web/mixer.mjs" \
     "$runtime/embed/web/translator.mjs" "$runtime/embed/web/downloads.mjs" "$runtime/embed/web/downloads_worker.mjs" "$runtime/embed/web/store.mjs" "$runtime/embed/web/installer.mjs" "$runtime/embed/web/workspace_store.mjs" "$out/"
 # The one-line installers of the native vmia (refactor/51-release.md): the page's site serves them

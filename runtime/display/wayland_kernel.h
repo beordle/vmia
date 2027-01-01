@@ -5,7 +5,8 @@
 // host whose guests' sockets are core's (the WebAssembly host), where no host socket and no thread
 // of the compositor's own exist. It listens at a path of the guest's file systems, holds what it is
 // sent as descriptors of a table of its own (core/net/unix_socket.h, KernelUnixService), and runs
-// when the worker's loop calls it, from the instance's thread, with no task current.
+// when the worker's loop calls it, from the instance's thread, with no task current; on a host with threads, when
+// a thread for it does (gui_darwin.c, gui_linux.c). The compositor's callbacks may be called from any thread.
 
 #include "core/snapshot/device.h"
 #include "wayland.h"

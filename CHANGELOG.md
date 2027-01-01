@@ -16,6 +16,11 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- In the browser page's desktop: the computer's own input method (Chinese and the like) types into the
+  guest's programs; text and pictures are copied and pasted between the guest and everything outside it, with
+  the usual keys; and a program that wants the pointer for itself gets it (Esc gives it back). The menu of a page
+  that is one program's own has an input method switch, for programs that do not say where their caret is
+  (`runtime/refactor/40-display.md`, section 4.2).
 - In Chromium and the browsers built on it, except in a private window, opening the browser page again
   starts with the machine code the browser made on the visit before: the code a site ships is taken from
   its address each time, which the browser's cache keeps, and no longer from a copy of the page's own,

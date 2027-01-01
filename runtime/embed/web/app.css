@@ -64,6 +64,8 @@ body.app { --ink: #fff; --dim: rgb(255 255 255 / .74); --glass: rgb(18 26 34 / .
 #appMenu .row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 46px; padding: 0 10px; border: 0; border-radius: 10px; background: none; text-align: left; box-sizing: border-box; }
 #appMenu button.row:hover { background: rgb(255 255 255 / .1); }
 #appMenu input[type=range] { flex: 1; min-width: 0; height: 30px; accent-color: var(--go); }
+#appMenu select { margin-left: auto; min-height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: rgb(255 255 255 / .1); color: inherit; font: inherit; font-size: 14px; }
+#appMenu select option { color: #111; }
 #appMenu h2 { font-size: 15px; font-weight: 700; margin: 12px 10px 8px; }
 #appMenu .keys { padding: 0 10px 6px; }
 #appMenu .again p { color: var(--dim); font-size: 14px; padding: 0 10px; }

@@ -11,6 +11,9 @@
 //     takes no fingers, display/gui.c)
 //     A `screen` message with `zoom` is the page of one program (app.mjs): its window fills the screen
 //     (#layout), and the coordinates of the page's input are the screen's, which this turns into the guest's
+//     What the windows want of the page comes back in one message, posted when it changed (#tell):
+//     {type: 'seat', text, lock, cursor}, which input.mjs describes; its answers are ime_preedit, ime_commit and
+//     pointer_locked, each with the window's id it was told. {type: 'clipboard', text | png} goes both ways.
 //   desktop.size   the size of the guest's screen, for vmia.screen: the page's, but SCREEN_LEAST at least
 //   desktop.frames   how many frames the guest has shown
 //   desktop.replaceScreen(screen)   null when the screen was lost (screen.mjs, `lost`): the desktop
@@ -28,6 +31,11 @@ import {evdevKey} from './keys.mjs';
 const BTN = [0x110, 0x112, 0x111, 0x113, 0x114]; // a browser's buttons 0..4: left, middle, right, back, forward
 const ZOOM_MOST = 4; // a small dialog alone is not made a wall of pixels
 const BLACK = [0, 0, 0];
+// wp_cursor_shape_device_v1.shape is CSS's list of cursors, from 1; 0: the program hides it, and draws its own or none.
+const CURSORS = ['none', 'default', 'context-menu', 'help', 'pointer', 'progress', 'wait', 'cell', 'crosshair', 'text',
+  'vertical-text', 'alias', 'copy', 'move', 'no-drop', 'not-allowed', 'grab', 'grabbing', 'e-resize', 'n-resize', 'ne-resize',
+  'nw-resize', 's-resize', 'se-resize', 'sw-resize', 'w-resize', 'ew-resize', 'ns-resize', 'nesw-resize', 'nwse-resize',
+  'col-resize', 'row-resize', 'all-scroll', 'zoom-in', 'zoom-out'];
 // A monitor is no smaller, whatever the page is: a program that asks for the mode every monitor has
 // (a full screen of 1280x720) finds none on a smaller one, and ends.
 const SCREEN_LEAST = {width: 1280, height: 720};
@@ -64,6 +72,9 @@ export class Desktop {
   #drawn = 0; // when it last drew
   #next = 0; // where the next window goes
   #onWindowChange = null;
+  #seat = null; // what #tell told the page last
+  #told = '';
+  #locked = 0; // the window that has the pointer for itself
 
   constructor(screen, vmia, gl = null, onWindowChange = null) {
     this.#screen = screen;
@@ -225,6 +236,7 @@ export class Desktop {
     if (this.#hover === id) this.#hover = 0;
     if (this.#grab === id) this.#grab = 0, this.#pressed = 0;
     if (this.#drag?.id === id) this.#drag = null;
+    if (this.#locked === id) this.#locked = 0;
     if (this.#focus === id) {
       this.#focus = 0;
       const top = [...this.#order].reverse().find(other => !this.#windows.get(other).parent);
@@ -293,7 +305,48 @@ export class Desktop {
     }
   }
 
-  clipboard() {}
+  clipboard(text) { postMessage({type: 'clipboard', text}); }
+  clipboardPng(png) { postMessage({type: 'clipboard', png}); }
+
+  // What a window wants: text from an input method, and where its caret is; the pointer for itself; a cursor.
+  textInput(id, {enabled, purpose}) { this.#want(id, {text: enabled ? {purpose} : null, caret: null}); }
+  imeCursor(id, rect) { this.#want(id, {caret: rect.x || rect.y || rect.width || rect.height ? rect : null}); }
+  pointerLock(id, locked) { this.#want(id, {lock: locked}); }
+  cursorShape(id, shape) { this.#want(id, {cursor: CURSORS[shape] ?? 'default'}); }
+
+  #want(id, wish) {
+    const window = this.#windows.get(id);
+    if (!window) return;
+    Object.assign(window, wish);
+    this.#tell();
+  }
+
+  // What the page is to do: what the window with the keyboard wants, or one of the same program window's (a
+  // toolkit may ask for a part of it), and the cursor of the one under the pointer. An engine that cannot tell
+  // the guest (vmia.mjs, hostInput) is asked for nothing.
+  #tell() {
+    if (!this.#vmia.hostInput) return;
+    const top = id => {
+      while (this.#windows.get(id)?.parent) id = this.#windows.get(id).parent;
+      return id;
+    };
+    const focus = this.#windows.get(this.#focus), family = top(this.#focus);
+    const one = wants => (focus && wants(focus) ? focus : focus && [...this.#windows.values()].find(other => wants(other) && top(other.id) === family));
+    const typed = one(window => window.text), caret = typed?.caret;
+    let text = null;
+    if (typed) {
+      const {scale} = this.#layout();
+      const place = caret ? this.#toScreen({x: typed.x + caret.x, y: typed.y + caret.y}) : {x: 0, y: 0};
+      text = {id: typed.id, x: Math.round(place.x), y: Math.round(place.y), width: Math.round((caret?.width ?? 0) * scale),
+              height: Math.round((caret?.height ?? 0) * scale), caret: Boolean(caret), purpose: typed.text.purpose};
+    }
+    const seat = {text, lock: one(window => window.lock)?.id ?? 0, cursor: this.#windows.get(this.#hover)?.cursor ?? 'default'};
+    const told = JSON.stringify(seat);
+    if (told === this.#told) return;
+    this.#told = told;
+    this.#seat = seat;
+    postMessage({type: 'seat', ...seat});
+  }
 
   #wvOriginX = null;
   #wvOriginY = null;
@@ -340,17 +393,6 @@ export class Desktop {
   webviewCmd(json) {
     this.#syncWebviewOrigin();
     postMessage({type: 'webview_cmd', json});
-  }
-
-  imeCursor(id, rect) {
-    const window = this.#windows.get(id);
-    if (!window || !rect) return null;
-    const {scale} = this.#layout();
-    return {
-      ...this.#toScreen({x: window.x + (rect.x || 0), y: window.y + (rect.y || 0)}),
-      width: Math.max(1, (rect.width || 2) * scale),
-      height: Math.max(12, (rect.height || 20) * scale),
-    };
   }
 
   policy(id, limits) {
@@ -439,13 +481,15 @@ export class Desktop {
       break;
     }
     case 'relative_pointer': {
-      const target = this.#grab || this.#focus || this.#hover;
-      if (target && typeof this.#vmia.relativePointer === 'function') {
-        const {scale} = this.#layout();
-        this.#vmia.relativePointer(target, (message.dx || 0) / scale, (message.dy || 0) / scale);
-      }
+      const {scale} = this.#layout();
+      if (this.#locked) this.#vmia.relativePointer(this.#locked, message.dx / scale, message.dy / scale);
       break;
     }
+    case 'pointer_locked':
+      if (!this.#windows.has(message.id)) break;
+      this.#locked = message.held ? message.id : 0;
+      this.#vmia.pointerLocked(message.id, message.held);
+      break;
     case 'leave':
       if (this.#hover && !this.#pressed) this.#vmia.leave(this.#hover), this.#hover = 0;
       break;
@@ -487,17 +531,19 @@ export class Desktop {
       this.#keys.clear();
       break;
     case 'ime_preedit':
-      if (this.#focus && typeof this.#vmia.imePreedit === 'function') {
-        const text = String(message.text || '');
-        const len = new TextEncoder().encode(text).length;
-        this.#vmia.imePreedit(this.#focus, text, message.cursorBegin ?? len, message.cursorEnd ?? len);
+      if (message.id === this.#seat?.text?.id) {
+        const end = new TextEncoder().encode(message.text).length;
+        this.#vmia.imePreedit(message.id, message.text, end, end);
       }
       break;
-    case 'ime_commit':
-      if (this.#focus && typeof this.#vmia.imeCommit === 'function') {
-        const text = String(message.text || '');
-        if (text) this.#vmia.imeCommit(this.#focus, text);
-      }
+    case 'ime_commit': // not into the window that the keyboard went to meanwhile
+      if (message.id === this.#seat?.text?.id) this.#vmia.imeCommit(message.id, message.text);
+      break;
+    case 'clipboard':
+      if (message.png) this.#vmia.clipboardPng(message.png);
+      else this.#vmia.clipboard(message.text);
+      // An older engine offers it to a window only when the keyboard comes to it.
+      if (!this.#vmia.hostInput && this.#focus) this.#vmia.focus(this.#focus, true);
       break;
     case 'drop_files': {
       const {x, y} = this.#toGuest({x: Number(message.x) || 0, y: Number(message.y) || 0});
@@ -533,6 +579,7 @@ export class Desktop {
     if (target !== this.#hover && !this.#grab) {
       if (this.#hover) this.#vmia.leave(this.#hover);
       this.#hover = target;
+      this.#tell();
     }
     if (target) {
       const window = this.#windows.get(target);
@@ -566,6 +613,11 @@ export class Desktop {
   #button(button, pressed) {
     const code = BTN[button];
     if (code === undefined) return;
+    if (this.#locked) { // the pointer is nowhere but in that window
+      this.#pressed = pressed ? this.#pressed | 1 << button : this.#pressed & ~(1 << button);
+      if (!this.#pressed) this.#grab = 0;
+      return this.#vmia.button(this.#locked, code, pressed);
+    }
     if (pressed) {
       if (!this.#pressed) this.#grab = this.#under(this.#pointer.x, this.#pointer.y);
       this.#pressed |= 1 << button;
@@ -634,6 +686,7 @@ export class Desktop {
     if (this.#focus) this.#vmia.focus(this.#focus, false);
     this.#focus = id;
     if (id) this.#vmia.focus(id, true);
+    this.#tell();
   }
 
   // Draws soon, once however many frames came, at most every 16 ms.
@@ -661,6 +714,7 @@ export class Desktop {
     const wait = Math.max(0, this.#drawn + 16 - performance.now());
     const run = () => {
       this.#drawn = performance.now();
+      this.#tell(); // a caret moves with its window
       draw();
     };
     if (wait === 0) queueMicrotask(run);

@@ -541,7 +541,7 @@ onmessage = async ({data}) => {
     if (data.load) return await loadSnapshot(data, wasm, output, [...gpu, ...audio, ...egressOf(data), ...sourceOf(data)]);
     let guiOverlayArgs = [];
     if (overlayScreen) {
-      const proxy = new Proxy({}, {get: (_, name) => (...args) => vmia[name](...args)});
+      const proxy = new Proxy({}, {get: (_, name) => (typeof vmia?.[name] === 'function' ? (...args) => vmia[name](...args) : vmia?.[name])});
       const texResolver = (output.gl || output.vk) ? {
         getExportedTexture: id => output.gl?.getExportedTexture?.(id) || output.vk?.getExportedTexture?.(id) || null,
         isYFlipped: id => Boolean(output.gl?.getExportedTexture?.(id)),

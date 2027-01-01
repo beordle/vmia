@@ -418,6 +418,100 @@ const near = (got, want) => got.every((value, i) => Math.abs(value - want[i]) <=
 const BLUE = [0x20, 0x60, 0xc0], GREEN = [0x20, 0xc0, 0x60];
 const WINDOW = {x: 48, y: 48, width: 240, height: 160};
 
+// What a person types with an input method, copies, pastes and does with a pointer the program holds, through the
+// page (input.mjs; tests/web/input.mjs tries that alone) and the guest's compositor to `wl_window input`.
+async function desktopInput(browser, url, engine) {
+  const name = 'desktop input';
+  const context = await browser.newContext({viewport: {width: 900, height: 640}, deviceScaleFactor: 1});
+  if (engine === 'chromium') await context.grantPermissions(['clipboard-write']);
+  const page = await context.newPage();
+  const expect = async (what, line) => {
+    await waitFor(page, text => text.includes(`wl_window: ${line}`), 30000, `wl_window: ${line}`);
+    ok(`${name}: ${what}`);
+  };
+  const focused = id => waitForPage(page, id => document.activeElement.id === id, id, {timeout: 30000});
+  // A field of the page's own, for the browser's own copy and paste.
+  const field = async text => {
+    await page.evaluate(text => {
+      const field = Object.assign(document.createElement('textarea'), {id: 'clip', value: text});
+      field.style.cssText = 'position:fixed;right:0;bottom:0;width:80px;height:30px;z-index:99';
+      document.body.append(field);
+      field.focus(), field.select();
+    }, text);
+  };
+  const back = async () => {
+    await page.evaluate(() => document.getElementById('clip').remove());
+    await page.evaluate(() => document.getElementById('screen').focus());
+  };
+  try {
+    await page.goto(`${url}?gui=/usr/local/bin/wl_window%20input&screen=2d`);
+    await expect('shown', 'shown');
+    const box = await page.locator('#screen').boundingBox();
+    const x = box.x + WINDOW.x + WINDOW.width / 2, y = box.y + WINDOW.y + WINDOW.height / 2;
+    await page.mouse.click(x, y);
+    await focused('screenText'); // the program takes text, and said where
+    const caret = await page.locator('#screenText').evaluate(field => [field.offsetLeft, field.offsetTop]);
+    if (caret[0] === WINDOW.x + 20 && caret[1] === WINDOW.y + 30) ok(`${name}: the text field where the caret is`);
+    else failed(`${name}: the text field where the caret is`, `at ${caret}`);
+    await page.keyboard.press('a');
+    await expect('a key is a key', 'key 30');
+    if (engine === 'chromium') {
+      const devtools = await context.newCDPSession(page);
+      await devtools.send('Input.imeSetComposition', {text: 'ni hao', selectionStart: 6, selectionEnd: 6});
+      await expect('composing', 'preedit ni hao');
+      await devtools.send('Input.insertText', {text: '你好，冒险岛'});
+    } else {
+      await page.keyboard.insertText('你好，冒险岛');
+    }
+    await expect('text', 'text 你好，冒险岛');
+    const long = '长'.repeat(3000); // 9000 bytes: more than one message of the protocol holds
+    await page.keyboard.insertText(long);
+    await expect('a long text, whole', `text ${'长'.repeat(20)}; ${(long.length + 6) * 3} in all`);
+    if ((await screen(page)).includes('cut in a character')) failed(`${name}: a long text`, 'cut in a character');
+
+    const big = '贴'.repeat(100000);
+    await field(big);
+    await page.keyboard.press('Control+C');
+    await back();
+    await page.keyboard.press('Control+V');
+    await expect('pasted from outside', `pasted ${big.length * 3} bytes: 贴`);
+    await page.keyboard.press('Control+C');
+    await expect('copied in the program', 'key 46');
+    await page.waitForTimeout(1000);
+    await page.keyboard.press('a'); // for a browser that writes the clipboard in a key's turn only
+    await page.waitForTimeout(300);
+    await field('');
+    await page.keyboard.press('Control+V');
+    const pasted = await page.inputValue('#clip');
+    if (pasted === '从窗口里复制') ok(`${name}: pasted outside`);
+    else failed(`${name}: pasted outside`, JSON.stringify(pasted));
+    await back();
+
+    await page.keyboard.press('l');
+    await page.waitForTimeout(300);
+    await page.mouse.click(x, y);
+    await page.waitForTimeout(1000);
+    if (await page.evaluate(() => document.pointerLockElement === null)) {
+      note(`${name}: pointer lock: this browser gives none here: not tried`);
+      if ((await screen(page)).includes('wl_window: locked')) failed(`${name}: pointer lock`, 'the program was told that it has the pointer');
+    } else {
+      await expect('pointer lock', 'locked');
+      const motions = async () => ((await screen(page)).match(/wl_window: motion/g) ?? []).length;
+      const before = await motions();
+      await page.mouse.move(x + 30, y + 10);
+      await expect('locked: how far the mouse went', 'relative ');
+      if (await motions() === before) ok(`${name}: locked: and no place`);
+      else failed(`${name}: locked: and no place`, 'a motion came');
+      await page.evaluate(() => document.exitPointerLock()); // as Esc does
+      await expect('the person takes the pointer back', 'unlocked');
+    }
+  } catch (error) {
+    failed(name, `${error.message}\n${(await screen(page).catch(() => '')).slice(-1500)}`);
+  } finally {
+    await context.close();
+  }
+}
+
 async function desktop(browser, url, kind) {
   const context = await browser.newContext({viewport: {width: 900, height: 640}, deviceScaleFactor: 1});
   const page = await context.newPage();
@@ -521,6 +615,12 @@ async function oneProgram(browser, url, kind) {
     const after = await page.evaluate(() => [document.getElementById('appMenu').hidden, document.activeElement.id].join());
     if (menu === 'true,0.3' && after === 'true,screen') ok(`${name}: menu`);
     else failed(`${name}: menu`, `${menu}; ${after}`);
+    await page.mouse.move(450, 20);
+    await page.click('#appMenuButton');
+    await page.selectOption('#appType', 'on');
+    const chosen = await page.evaluate(() => [document.getElementById('appMenu').hidden, document.activeElement.id, localStorage.getItem('vmia.inputMethod')].join());
+    if (chosen === 'true,screen,"on"') ok(`${name}: the input method switch`); // this program takes no text
+    else failed(`${name}: the input method switch`, chosen);
     await page.screenshot({path: join(out, `${prefix()}app-${kind}.png`)});
     await page.keyboard.press('a');
     await waitFor(page, text => text.includes('wl_window: key 30'), 30000, 'wl_window: key 30');
@@ -1199,6 +1299,7 @@ try {
         await desktop(gpu, isolated.url, kind);
         await oneProgram(gpu, app.url, kind);
       }
+      await desktopInput(gpu, isolated.url, engine);
       for (const kind of ['webgpu', 'webgl2']) await screenLost(gpu, isolated.url, kind);
       await instanceScreen(gpu, isolated.url);
     } finally {

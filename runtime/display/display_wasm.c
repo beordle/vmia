@@ -48,8 +48,12 @@ WASM_IMPORT("display_request") void display_request(uint32_t id, uint32_t what, 
 WASM_IMPORT("display_clipboard") void display_clipboard(const char *text, uint32_t length);
 WASM_IMPORT("display_clipboard_png") void display_clipboard_png(const void *data, uint32_t length);
 WASM_IMPORT("display_idle_inhibit") void display_idle_inhibit(uint32_t active);
+// The window takes text, or no longer: zwp_text_input_v3's content hint and purpose. Of where its caret is,
+// display_ime_cursor tells after it; `enabled` anew, the caret of before is no more.
+WASM_IMPORT("display_text_input") void display_text_input(uint32_t id, uint32_t enabled, uint32_t hint, uint32_t purpose);
 WASM_IMPORT("display_ime_cursor") void display_ime_cursor(uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h);
 WASM_IMPORT("display_cursor_shape") void display_cursor_shape(uint32_t id, uint32_t shape);
+// The guest wants the pointer for the window, or no longer; the answer is vmia_display_pointer_locked.
 WASM_IMPORT("display_pointer_lock") void display_pointer_lock(uint32_t id, uint32_t locked);
 WASM_IMPORT("display_policy") void display_policy(uint32_t id, int32_t min_w, int32_t min_h, int32_t max_w, int32_t max_h);
 WASM_IMPORT("display_webview_cmd") void display_webview_cmd(const char *json, uint32_t length);
@@ -58,10 +62,10 @@ static struct {
     HostDisplayCallbacks callbacks;
     int attached;
     int32_t width, height, scale;
-    char *clipboard;
+    // The clipboard as the guest or the embedder set it last: text or, `png`, a picture. NULL: nothing yet.
+    void *clipboard;
     size_t clipboard_length;
-    uint8_t *clipboard_png;
-    size_t clipboard_png_length;
+    int png;
 } display = {.width = 1024, .height = 768, .scale = 1};
 
 static uint32_t now_ms(void) {
@@ -95,6 +99,9 @@ static void win_set_maximized(void *ctx, uint32_t id, int maximized) {
 static void win_set_fullscreen(void *ctx, uint32_t id, int fullscreen) {
     (void)ctx, display_request(id, REQUEST_FULLSCREEN, fullscreen ? 1u : 0u);
 }
+static void win_set_text_input(void *ctx, uint32_t id, int enabled, uint32_t hint, uint32_t purpose) {
+    (void)ctx, display_text_input(id, enabled ? 1u : 0u, hint, purpose);
+}
 static void win_set_ime_cursor_rect(void *ctx, uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h) {
     (void)ctx, display_ime_cursor(id, x, y, w, h);
 }
@@ -127,32 +134,38 @@ static void get_screen_size(void *ctx, int32_t *width, int32_t *height) {
     *width = display.width;
     *height = display.height;
 }
-static void clipboard_set_text(void *ctx, const char *text, size_t length) {
-    (void)ctx, display_clipboard(text, (uint32_t)length);
+static void clipboard_keep(const void *data, size_t length, int png) {
+    void *copy = length ? malloc(length) : NULL;
+    if (copy) memcpy(copy, data, length);
+    free(display.clipboard);
+    display.clipboard = copy;
+    display.clipboard_length = copy ? length : 0;
+    display.png = png;
 }
-static char *clipboard_get_text(void *ctx, size_t *length) {
-    (void)ctx;
-    if (!display.clipboard) return NULL;
-    char *copy = malloc(display.clipboard_length + 1);
+static void *clipboard_copy(int png, size_t *length) {
+    void *copy = display.clipboard && display.png == png ? malloc(display.clipboard_length + 1) : NULL;
+    *length = copy ? display.clipboard_length : 0;
     if (!copy) return NULL;
-    memcpy(copy, display.clipboard, display.clipboard_length + 1);
-    *length = display.clipboard_length;
+    memcpy(copy, display.clipboard, display.clipboard_length);
+    ((char *)copy)[display.clipboard_length] = 0;
     return copy;
 }
+static void clipboard_set_text(void *ctx, const char *text, size_t length) {
+    (void)ctx;
+    clipboard_keep(text, length, 0);
+    display_clipboard(text, (uint32_t)length);
+}
+static char *clipboard_get_text(void *ctx, size_t *length) { return (void)ctx, clipboard_copy(0, length); }
 static void clipboard_set_mime(void *ctx, const char *mime, const void *data, size_t length) {
     (void)ctx;
-    if (mime && !strcmp(mime, "image/png") && data && length > 0)
-        display_clipboard_png(data, (uint32_t)length);
+    if (strcmp(mime, "image/png") != 0 || !length) return;
+    clipboard_keep(data, length, 1);
+    display_clipboard_png(data, (uint32_t)length);
 }
 static void *clipboard_get_mime(void *ctx, const char *mime, size_t *length) {
     (void)ctx;
-    if (!mime || strcmp(mime, "image/png") != 0 || !display.clipboard_png || display.clipboard_png_length == 0)
-        return NULL;
-    void *copy = malloc(display.clipboard_png_length);
-    if (!copy) return NULL;
-    memcpy(copy, display.clipboard_png, display.clipboard_png_length);
-    *length = display.clipboard_png_length;
-    return copy;
+    *length = 0;
+    return strcmp(mime, "image/png") ? NULL : clipboard_copy(1, length);
 }
 static void set_idle_inhibit(void *ctx, int active) {
     (void)ctx, display_idle_inhibit(active ? 1u : 0u);
@@ -168,8 +181,9 @@ HostDisplayHal wasm_display_hal(void) {
         .win_set_content_size = win_set_content_size, .win_set_position = win_set_position,
         .win_begin_move = win_begin_move, .win_begin_resize = win_begin_resize, .win_minimize = win_minimize,
         .win_set_maximized = win_set_maximized, .win_set_fullscreen = win_set_fullscreen,
-        .win_set_ime_cursor_rect = win_set_ime_cursor_rect, .win_set_cursor_shape = win_set_cursor_shape,
-        .win_set_pointer_lock = win_set_pointer_lock, .win_set_policy = win_set_policy,
+        .win_set_text_input = win_set_text_input, .win_set_ime_cursor_rect = win_set_ime_cursor_rect,
+        .win_set_cursor_shape = win_set_cursor_shape, .win_set_pointer_lock = win_set_pointer_lock,
+        .win_set_policy = win_set_policy,
         .win_present_argb = win_present_argb,
         .win_present_argb_damage = win_present_argb_damage,
         .win_present_gpu = win_present_gpu, .get_scale = get_scale,
@@ -224,6 +238,12 @@ WASM_EXPORT("vmia_display_relative") void vmia_display_relative(uint32_t id, dou
     CALL(on_pointer_relative, id, dx, dy, now_ms());
 }
 
+// The answer to display_pointer_lock: the window has the pointer (from now on vmia_display_relative and no
+// vmia_display_motion), or it has it no longer, or never will for what was asked (HostDisplayCallbacks).
+WASM_EXPORT("vmia_display_pointer_locked") void vmia_display_pointer_locked(uint32_t id, uint32_t held) {
+    CALL(on_pointer_locked, id, held != 0);
+}
+
 WASM_EXPORT("vmia_display_button") void vmia_display_button(uint32_t id, uint32_t button, uint32_t pressed) {
     CALL(on_pointer_button, id, button, pressed, now_ms());
 }
@@ -274,19 +294,21 @@ WASM_EXPORT("vmia_display_webview_event") void vmia_display_webview_event(char *
     free(json);
 }
 
-// Text the host's clipboard has now (`length` bytes of UTF-8 at `text`, vmia_alloc's, the module's).
-WASM_EXPORT("vmia_display_clipboard") void vmia_display_clipboard(char *text, uint32_t length) {
-    char *copy = malloc((size_t)length + 1);
-    if (copy) {
-        memcpy(copy, text, length);
-        copy[length] = 0;
-        free(display.clipboard);
-        display.clipboard = copy;
-        display.clipboard_length = length;
-    }
-    free(text);
+static void clipboard_given(void *data, uint32_t length, int png) {
+    clipboard_keep(data, length, png);
+    free(data);
     if (display.attached && display.callbacks.on_clipboard_changed)
         display.callbacks.on_clipboard_changed(display.callbacks.ctx);
+}
+
+// What the host's clipboard has now: text, or a picture as PNG (`length` bytes at `text` or `data`,
+// vmia_alloc's, the module's). The window with the keyboard knows of it before a key that comes after.
+WASM_EXPORT("vmia_display_clipboard") void vmia_display_clipboard(char *text, uint32_t length) {
+    clipboard_given(text, length, 0);
+}
+
+WASM_EXPORT("vmia_display_clipboard_png") void vmia_display_clipboard_png(uint8_t *data, uint32_t length) {
+    clipboard_given(data, length, 1);
 }
 
 // IME preedit (composition text, UTF-8 `length` bytes at `text`, vmia_alloc's, freed here).
@@ -312,24 +334,6 @@ WASM_EXPORT("vmia_display_ime_commit") void vmia_display_ime_commit(uint32_t id,
         free(copy);
     }
     free(text);
-}
-
-// Host PNG image clipboard (`length` bytes at `data`, vmia_alloc's, freed here).
-WASM_EXPORT("vmia_display_clipboard_png") void vmia_display_clipboard_png(uint8_t *data, uint32_t length) {
-    free(display.clipboard_png);
-    display.clipboard_png = NULL;
-    display.clipboard_png_length = 0;
-    if (data && length > 0) {
-        uint8_t *copy = malloc(length);
-        if (copy) {
-            memcpy(copy, data, length);
-            display.clipboard_png = copy;
-            display.clipboard_png_length = length;
-        }
-    }
-    free(data);
-    if (display.attached && display.callbacks.on_clipboard_changed)
-        display.callbacks.on_clipboard_changed(display.callbacks.ctx);
 }
 
 // Host file drop (RFC 2483 text/uri-list, `length` bytes at `uri_list`, vmia_alloc's, freed here).

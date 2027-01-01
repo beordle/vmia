@@ -36,6 +36,7 @@ import {Terminal} from './vendor/xterm/xterm.mjs';
 import {FitAddon} from './vendor/xterm/addon-fit.mjs';
 import {WebAudioPlayer} from './audio.mjs';
 import {AppView, startOf} from './app.mjs';
+import {PageInput} from './input.mjs';
 import {RangeBlocks} from './js/blocks.mjs';
 
 // What the page takes from the site it is on (tools/build_web.sh writes it).
@@ -122,6 +123,7 @@ if (app) document.getElementById('terminal').hidden = true;
 
 // The worker of the session: a new one for each Load (an instance runs once, vmia.mjs).
 let worker = null;
+let input = null; // the desktop's (input.mjs)
 // The worker did not start: its own word when a module of it failed to load ('fatal', worker.mjs),
 // or an error event before it said it started ('started'). An error event after that is one
 // exception of a session that goes on, and is only said. For tests/web/page.mjs too: its waits fail
@@ -686,6 +688,8 @@ function fromWorker({data}) {
     say(data.text, true);
     break;
   case 'need-canvas': newCanvas(); break;
+  case 'seat': input?.seat(data); break;
+  case 'clipboard': input?.clipboard(data); break;
   case 'drawn-with':
     say(data.text);
     globalThis.vmiaDrawnWith = data.kind;
@@ -998,48 +1002,9 @@ function startDesktop() {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => worker.postMessage({type: 'screen', ...screenSize()}), 50);
   }).observe(element);
-  const at = event => {
-    const rect = element.getBoundingClientRect();
-    return {x: event.clientX - rect.left, y: event.clientY - rect.top};
-  };
-  // A finger of a touchscreen is a finger, each by its pointerId (desktop.mjs, `touch`); the mouse
-  // and a pen are the pointer.
-  const touch = (event, phase) => worker.postMessage({type: 'touch', id: event.pointerId, phase, ...at(event)});
-  element.addEventListener('pointermove', event => {
-    if (event.pointerType === 'touch') touch(event, 'move');
-    else worker.postMessage({type: 'pointer', ...at(event)});
-  });
-  element.addEventListener('pointerleave', event => {
-    if (event.pointerType !== 'touch') worker.postMessage({type: 'leave'});
-  });
-  element.addEventListener('pointerdown', event => {
-    element.focus();
-    element.setPointerCapture(event.pointerId);
-    if (event.pointerType === 'touch') return touch(event, 'down');
-    worker.postMessage({type: 'pointer', ...at(event)});
-    worker.postMessage({type: 'button', button: event.button, pressed: true});
-  });
-  element.addEventListener('pointerup', event => {
-    if (event.pointerType === 'touch') touch(event, 'up');
-    else worker.postMessage({type: 'button', button: event.button, pressed: false});
-  });
-  element.addEventListener('pointercancel', event => {
-    if (event.pointerType === 'touch') touch(event, 'cancel');
-  });
-  element.addEventListener('contextmenu', event => event.preventDefault());
-  element.addEventListener('wheel', event => {
-    event.preventDefault();
-    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientHeight : 1; // lines, pages
-    worker.postMessage({type: 'wheel', dx: event.deltaX * unit, dy: event.deltaY * unit});
-  }, {passive: false});
-  const key = pressed => event => {
-    event.preventDefault();
-    worker.postMessage({type: 'key', code: event.code, pressed, shift: event.shiftKey, ctrl: event.ctrlKey,
-                        alt: event.altKey, meta: event.metaKey, capsLock: event.getModifierState('CapsLock')});
-  };
-  element.addEventListener('keydown', key(true));
-  element.addEventListener('keyup', key(false));
-  element.addEventListener('blur', () => worker.postMessage({type: 'keys_up'})); // no keyup comes from here on
+  input = new PageInput(element, message => worker.postMessage(message));
+  input.method = query.get('ime') ?? (app ? app.inputMethod : 'auto');
+  if (app) app.onInputMethod = method => { input.method = method; };
   if (!app) element.focus();
 }
 function screenSize() {

@@ -155,8 +155,6 @@ static struct {
     WasmStdio stdio;
     DisplayGui *display;
     X11Kernel *x11;
-    HostDisplayCallbacks wl_cb;
-    HostDisplayCallbacks x11_cb;
     KernelSched sched;
     KernelInprocess inprocess;
     IrCache cache;
@@ -1509,48 +1507,6 @@ static const char *configure_egress(void) {
     return NULL;
 }
 
-static void a64_mux_motion(void *ctx, uint32_t win_id, double x, double y, uint32_t t) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_pointer_motion) cb->on_pointer_motion(cb->ctx, win_id, x, y, t);
-}
-static void a64_mux_button(void *ctx, uint32_t win_id, uint32_t btn, uint32_t pressed, uint32_t t) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_pointer_button) cb->on_pointer_button(cb->ctx, win_id, btn, pressed, t);
-}
-static void a64_mux_axis(void *ctx, uint32_t win_id, uint32_t axis, double val, uint32_t t) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_pointer_axis) cb->on_pointer_axis(cb->ctx, win_id, axis, val, t);
-}
-static void a64_mux_leave(void *ctx, uint32_t win_id) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_pointer_leave) cb->on_pointer_leave(cb->ctx, win_id);
-}
-static void a64_mux_key(void *ctx, uint32_t win_id, uint32_t key, uint32_t pressed,
-                        uint32_t dep, uint32_t lat, uint32_t lck, uint32_t t) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_key) cb->on_key(cb->ctx, win_id, key, pressed, dep, lat, lck, t);
-}
-static void a64_mux_focus(void *ctx, uint32_t win_id, int focused) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_focus) cb->on_focus(cb->ctx, win_id, focused);
-}
-static void a64_mux_configure(void *ctx, uint32_t win_id, int32_t w, int32_t h, int max, int res) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_configure) cb->on_configure(cb->ctx, win_id, w, h, max, res);
-}
-static void a64_mux_close(void *ctx, uint32_t win_id) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_close) cb->on_close(cb->ctx, win_id);
-}
-
 static const char *start_display(WasmA64Process *self, const char *gui) {
     static char why[160];
     RunGui settings = {.wayland = true}; // a restore's display: the compositor its snapshot has
@@ -1560,7 +1516,6 @@ static const char *start_display(WasmA64Process *self, const char *gui) {
     worker.display = display_gui_create(&settings, &worker.instance.instance, &self->kernel_files, &hal,
                                         debug_option("wayland") != NULL, why, sizeof(why));
     if (!worker.display) return why;
-    display_gui_callbacks(worker.display, &worker.wl_cb);
     KernelFiles *names = &self->kernel_files;
     KernelPath path;
     if (!kernel_path_resolve(names, KERNEL_AT_FDCWD, "/tmp/.X11-unix", KERNEL_PATH_ENTRY, &path)) {
@@ -1570,20 +1525,13 @@ static const char *start_display(WasmA64Process *self, const char *gui) {
     int xerr = 0;
     X11Options xopt = {.debug = debug_option("x11") != NULL};
     worker.x11 = x11_kernel_create(&worker.instance.instance, names, "/tmp/.X11-unix/X0", &hal, &xopt, &xerr);
-    if (worker.x11) x11_server_callbacks(x11_kernel_server(worker.x11), &worker.x11_cb);
-    HostDisplayCallbacks mux = {
-        .on_pointer_motion = a64_mux_motion,
-        .on_pointer_button = a64_mux_button,
-        .on_pointer_axis = a64_mux_axis,
-        .on_pointer_leave = a64_mux_leave,
-        .on_key = a64_mux_key,
-        .on_focus = a64_mux_focus,
-        .on_configure = a64_mux_configure,
-        .on_close = a64_mux_close,
-        .on_touch = worker.wl_cb.on_touch,
-        .ctx = worker.wl_cb.ctx,
-    };
-    wasm_display_attach(&mux);
+    HostDisplayCallbacks callbacks;
+    if (worker.x11) {
+        x11_server_callbacks(x11_kernel_server(worker.x11), &callbacks);
+        display_gui_set_x11(worker.display, &callbacks);
+    }
+    display_gui_callbacks(worker.display, &callbacks);
+    wasm_display_attach(&callbacks);
     return NULL;
 }
 

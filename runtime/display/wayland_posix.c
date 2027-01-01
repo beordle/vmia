@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -141,6 +142,10 @@ static int64_t io_read(void *ctx, int64_t file, void *buffer, size_t length) {
 
 static int64_t io_write(void *ctx, int64_t file, const void *buffer, size_t length) {
     (void)ctx;
+    // A client's pipe, which waits as the client made it: a pipe that poll says has room takes PIPE_BUF.
+    struct pollfd room = {.fd = (int)file, .events = POLLOUT};
+    if (poll(&room, 1, 0) <= 0) return WAYLAND_IO_AGAIN;
+    if (length > PIPE_BUF) length = PIPE_BUF;
     ssize_t n;
     do { n = write((int)file, buffer, length); } while (n < 0 && errno == EINTR);
     return n < 0 ? failed() : n;

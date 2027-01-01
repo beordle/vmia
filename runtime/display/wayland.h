@@ -43,12 +43,13 @@ typedef struct {
     uint32_t (*dmabuf_resource)(void *ctx, int64_t file);
     // A file that holds `size` bytes (the keyboard's keymap), for clients to map.
     int64_t (*memory_file)(void *ctx, const void *bytes, size_t size);
-    // A pipe (the clipboard's): ends[0] reads, ends[1] writes. 0 or a negative number.
+    // A pipe (the clipboard's): ends[0] reads, ends[1] writes and goes to a client, for whom it waits as
+    // any pipe does. 0 or a negative number.
     int (*pipe)(void *ctx, int64_t ends[2]);
     int64_t (*read)(void *ctx, int64_t file, void *buffer, size_t length);
     int64_t (*write)(void *ctx, int64_t file, const void *buffer, size_t length);
     // Optional: the queue of host events (wayland_compositor_callbacks) is filled from another thread
-    // than the runner's: lock and unlock around it, and wake the runner when it has something.
+    // than the runner's: lock and unlock around it, and wake a runner that would wait for more when it has something.
     void (*lock)(void *ctx);
     void (*unlock)(void *ctx);
     void (*wake)(void *ctx);
@@ -75,7 +76,7 @@ typedef struct {
 } WaylandWatch;
 size_t wayland_compositor_watched(const WaylandCompositor *comp, WaylandWatch *out, size_t capacity);
 // Fill `out` with callbacks that queue input and window events for the compositor: the HAL calls them,
-// from any thread when the WaylandIo has lock and wake.
+// from any thread when the WaylandIo has lock.
 void wayland_compositor_callbacks(WaylandCompositor *comp, HostDisplayCallbacks *out);
 // Closes every client and what the compositor holds.
 void wayland_compositor_free(WaylandCompositor *comp);

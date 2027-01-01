@@ -5,6 +5,7 @@
 #include "core/instance/screen.h"
 #include "core/linux_errno.h"
 #include "screen.h"
+#include "x11.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +13,7 @@
 struct DisplayGui {
     WaylandKernel *wk;     // NULL with wayland=off
     DisplayScreen *screen; // NULL without a screen
-    HostDisplayCallbacks compositor; // the compositor's callbacks, or none
+    HostDisplayCallbacks wayland, x11; // what each display server takes: nothing of one that is not there
     // The finger that is the pointer on a window not the screen's (display_gui_callbacks).
     int emulating;
     uint32_t emulated;
@@ -61,7 +62,7 @@ DisplayGui *display_gui_create(const RunGui *settings, struct Instance *instance
             free(gui);
             return NULL;
         }
-        wayland_compositor_callbacks(wayland_kernel_compositor(gui->wk), &gui->compositor);
+        wayland_compositor_callbacks(wayland_kernel_compositor(gui->wk), &gui->wayland);
     }
     if (settings->screen_width) {
         // The screen is the instance's, there before its first program runs (core/instance/screen.h).
@@ -101,18 +102,44 @@ int display_gui_dispatch(DisplayGui *gui, int *moved) {
 
 WaylandKernel *display_gui_wayland(DisplayGui *gui) { return gui ? gui->wk : NULL; }
 
+void display_gui_set_x11(DisplayGui *gui, const HostDisplayCallbacks *x11) { gui->x11 = *x11; }
+
 // ---- Input --------------------------------------------------------------------------------------
 
 #define TO_SCREEN(gui, win) ((gui)->screen && (win) == DISPLAY_SCREEN_WINDOW)
-#define FORWARD(gui, name, ...)                                                                    \
-    do {                                                                                           \
-        if ((gui)->compositor.name) (gui)->compositor.name((gui)->compositor.ctx, __VA_ARGS__);    \
+
+// The display server whose window it is.
+static const HostDisplayCallbacks *server_of(const DisplayGui *gui, uint32_t win) {
+    return win & X11_WIN_ID_FLAG ? &gui->x11 : &gui->wayland;
+}
+
+#define CALL(server, name, ...)                            \
+    do {                                                   \
+        const HostDisplayCallbacks *to = (server);         \
+        if (to->name) to->name(to->ctx, __VA_ARGS__);      \
+    } while (0)
+// To the server of `win`, which the callback that says this was given; and what is no window's, to both.
+#define FORWARD(gui, name, ...) CALL(server_of(gui, win), name, __VA_ARGS__)
+#define FORWARD_BOTH(gui, name, ...)                       \
+    do {                                                   \
+        CALL(&(gui)->wayland, name, __VA_ARGS__);          \
+        CALL(&(gui)->x11, name, __VA_ARGS__);              \
     } while (0)
 
 static void on_motion(void *ctx, uint32_t win, double x, double y, uint32_t time) {
     DisplayGui *gui = ctx;
     if (TO_SCREEN(gui, win)) display_screen_motion(gui->screen, x, y);
     else FORWARD(gui, on_pointer_motion, win, x, y, time);
+}
+
+static void on_relative(void *ctx, uint32_t win, double dx, double dy, uint32_t time) {
+    DisplayGui *gui = ctx;
+    if (!TO_SCREEN(gui, win)) FORWARD(gui, on_pointer_relative, win, dx, dy, time);
+}
+
+static void on_locked(void *ctx, uint32_t win, int held) {
+    DisplayGui *gui = ctx;
+    if (!TO_SCREEN(gui, win)) FORWARD(gui, on_pointer_locked, win, held);
 }
 
 static void on_button(void *ctx, uint32_t win, uint32_t button, uint32_t pressed, uint32_t time) {
@@ -133,8 +160,8 @@ static void on_touch(void *ctx, uint32_t win, uint32_t id, uint32_t phase, doubl
         display_screen_touch(gui->screen, id, phase, x, y);
         return;
     }
-    if (gui->compositor.on_touch) {
-        gui->compositor.on_touch(gui->compositor.ctx, win, id, phase, x, y, time);
+    if (server_of(gui, win)->on_touch) {
+        FORWARD(gui, on_touch, win, id, phase, x, y, time);
         return;
     }
     // The pointer, for the first finger down while no other is.
@@ -214,15 +241,62 @@ static void on_close(void *ctx, uint32_t win) {
     if (!TO_SCREEN(gui, win)) FORWARD(gui, on_close, win);
 }
 
-static void on_clipboard_changed(void *ctx) {
+// A server that knows no phases takes it as a wheel's.
+static void on_scroll_phase(void *ctx, uint32_t win, double dx, double dy, uint32_t phase, uint32_t momentum,
+                            uint32_t time) {
     DisplayGui *gui = ctx;
-    if (gui->compositor.on_clipboard_changed) gui->compositor.on_clipboard_changed(gui->compositor.ctx);
+    if (TO_SCREEN(gui, win)) return;
+    if (server_of(gui, win)->on_scroll_phase) {
+        FORWARD(gui, on_scroll_phase, win, dx, dy, phase, momentum, time);
+        return;
+    }
+    if (dy != 0.0) FORWARD(gui, on_pointer_axis, win, DISPLAY_AXIS_VERTICAL, dy, time);
+    if (dx != 0.0) FORWARD(gui, on_pointer_axis, win, DISPLAY_AXIS_HORIZONTAL, dx, time);
 }
 
+static void on_magnify(void *ctx, uint32_t win, double magnification, uint32_t phase, uint32_t time) {
+    DisplayGui *gui = ctx;
+    if (!TO_SCREEN(gui, win)) FORWARD(gui, on_gesture_magnify, win, magnification, phase, time);
+}
+
+static void on_rotate(void *ctx, uint32_t win, double rotation, uint32_t phase, uint32_t time) {
+    DisplayGui *gui = ctx;
+    if (!TO_SCREEN(gui, win)) FORWARD(gui, on_gesture_rotate, win, rotation, phase, time);
+}
+
+static void on_smart_magnify(void *ctx, uint32_t win, uint32_t time) {
+    DisplayGui *gui = ctx;
+    if (!TO_SCREEN(gui, win)) FORWARD(gui, on_gesture_smart_magnify, win, time);
+}
+
+static void on_drop_files(void *ctx, uint32_t win, double x, double y, const char *uri_list) {
+    DisplayGui *gui = ctx;
+    if (!TO_SCREEN(gui, win)) FORWARD(gui, on_drop_files, win, x, y, uri_list);
+}
+
+static void on_clipboard_changed(void *ctx) {
+    DisplayGui *gui = ctx;
+    if (gui->wayland.on_clipboard_changed) gui->wayland.on_clipboard_changed(gui->wayland.ctx);
+    if (gui->x11.on_clipboard_changed) gui->x11.on_clipboard_changed(gui->x11.ctx);
+}
+
+static void on_scale_changed(void *ctx, int32_t scale, int32_t width, int32_t height) {
+    DisplayGui *gui = ctx;
+    FORWARD_BOTH(gui, on_scale_changed, scale, width, height);
+}
+
+static void on_webview_event(void *ctx, const char *json, size_t length) {
+    DisplayGui *gui = ctx;
+    FORWARD_BOTH(gui, on_webview_event, json, length);
+}
+
+// Every one the contract has (display_hal.h; tests/core/test_gui.c checks it).
 void display_gui_callbacks(DisplayGui *gui, HostDisplayCallbacks *out) {
     *out = (HostDisplayCallbacks){
         .ctx = gui,
         .on_pointer_motion = on_motion,
+        .on_pointer_relative = on_relative,
+        .on_pointer_locked = on_locked,
         .on_pointer_button = on_button,
         .on_pointer_axis = on_axis,
         .on_scroll_precise = on_scroll_precise,
@@ -238,5 +312,12 @@ void display_gui_callbacks(DisplayGui *gui, HostDisplayCallbacks *out) {
         .on_configure = on_configure,
         .on_close = on_close,
         .on_clipboard_changed = on_clipboard_changed,
+        .on_scroll_phase = on_scroll_phase,
+        .on_gesture_magnify = on_magnify,
+        .on_gesture_rotate = on_rotate,
+        .on_gesture_smart_magnify = on_smart_magnify,
+        .on_drop_files = on_drop_files,
+        .on_scale_changed = on_scale_changed,
+        .on_webview_event = on_webview_event,
     };
 }

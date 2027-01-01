@@ -74,6 +74,9 @@ typedef struct {
     void *ctx;
     void (*on_pointer_motion)(void *ctx, uint32_t win_id, double x, double y, uint32_t time_ms);
     void (*on_pointer_relative)(void *ctx, uint32_t win_id, double dx, double dy, uint32_t time_ms);
+    // The answer to win_set_pointer_lock(1): `held` 1, the pointer is the window's now. 0: the host refused
+    // for good, or the pointer is free again (its user's escape key); the guest asks anew if it wants it.
+    void (*on_pointer_locked)(void *ctx, uint32_t win_id, int held);
     void (*on_pointer_button)(void *ctx, uint32_t win_id, uint32_t linux_button, uint32_t pressed, uint32_t time_ms);
     void (*on_pointer_axis)(void *ctx, uint32_t win_id, uint32_t axis, double value, uint32_t time_ms);
     void (*on_scroll_precise)(void *ctx, uint32_t win_id, double dx, double dy, uint32_t phase,
@@ -90,12 +93,14 @@ typedef struct {
                      uint32_t time_ms);
     void (*on_key)(void *ctx, uint32_t win_id, uint32_t linux_keycode, uint32_t pressed,
                    uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t time_ms);
+    // `cursor_begin` and `cursor_end` are byte offsets in `utf8`.
     void (*on_ime_preedit)(void *ctx, uint32_t win_id, const char *utf8, int32_t cursor_begin, int32_t cursor_end);
     void (*on_ime_commit)(void *ctx, uint32_t win_id, const char *utf8);
     void (*on_focus)(void *ctx, uint32_t win_id, int focused);
     void (*on_minimized)(void *ctx, uint32_t win_id, int minimized);
     void (*on_configure)(void *ctx, uint32_t win_id, int32_t width, int32_t height, int maximized, int resizing);
     void (*on_close)(void *ctx, uint32_t win_id);
+    // Another program of the host set its clipboard. Before the key that pastes it, which finds it then.
     void (*on_clipboard_changed)(void *ctx);
     // Optional virtual trackpad gestures & phased precise scrolling (macOS/touchpad hosts).
     void (*on_scroll_phase)(void *ctx, uint32_t win_id, double dx, double dy,
@@ -137,10 +142,17 @@ typedef struct {
     void (*win_set_maximized)(void *ctx, uint32_t win_id, int maximized);
     // Optional: the window has the whole screen (its content is the screen's size), or no longer.
     void (*win_set_fullscreen)(void *ctx, uint32_t win_id, int fullscreen);
+    // Optional: the window takes text now, or no longer, and what of (zwp_text_input_v3's content hint and
+    // purpose): an input method may work. Enabled anew, it has said of no caret yet.
+    void (*win_set_text_input)(void *ctx, uint32_t win_id, int enabled, uint32_t hint, uint32_t purpose);
+    // Where its caret is, in the window; all 0: a program that takes text has none to show.
     void (*win_set_ime_cursor_rect)(void *ctx, uint32_t win_id, int32_t x, int32_t y, int32_t w, int32_t h);
     // Optional: Wayland wp_cursor_shape_device_v1::shape (0 = hide cursor, 1 = default, 9 = text/I-beam, etc.).
+    // A cursor that the guest draws itself is 1: the host shows its own.
     void (*win_set_cursor_shape)(void *ctx, uint32_t win_id, uint32_t shape);
-    // Optional: zwp_pointer_constraints_v1 pointer lock/confine state (1 = locked, 0 = unlocked).
+    // Optional: the guest wants the pointer locked (zwp_locked_pointer_v1), or no longer. The host answers each 1
+    // with on_pointer_locked, also when it has not let go since the last: it may be another lock of the guest's,
+    // which waits for its own answer. While it is held it sends on_pointer_relative and no on_pointer_motion.
     void (*win_set_pointer_lock)(void *ctx, uint32_t win_id, int locked);
     // Pixels are little-endian ARGB8888 (memory order B, G, R, A) or XRGB8888 (B, G, R, X).
     // `scale` is the Wayland buffer_scale (1 or 2 for Retina HiDPI).
@@ -157,7 +169,8 @@ typedef struct {
                             int32_t width, int32_t height, int32_t scale, int has_alpha);
     int32_t (*get_scale)(void *ctx);
     void (*get_screen_size)(void *ctx, int32_t *width, int32_t *height);
-    // Bidirectional host clipboard (UTF-8). clipboard_get_text returns heap buffer caller frees.
+    // Bidirectional host clipboard (UTF-8). clipboard_get_text returns heap buffer caller frees: what either
+    // side set last, text or the kind below; setting one takes the other away.
     void (*clipboard_set_text)(void *ctx, const char *utf8, size_t len);
     char *(*clipboard_get_text)(void *ctx, size_t *out_len);
     // Optional: bidirectional rich clipboard (e.g. "image/png"). clipboard_get_mime returns heap buffer caller frees.

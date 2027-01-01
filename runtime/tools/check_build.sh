@@ -57,7 +57,7 @@
 # I  the native Darwin tracer runs protected system commands, exercises LLDB and checks
 #    pthread and child process writes and the Metal proxy (Apple Silicon macOS with LLDB and python3). With Zig,
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
-# E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler), and the
+# E  core/ unit tests, display/'s with them, and the command line's (tests/cli) build and pass (host C compiler), and the
 #    self-test of the reruns and the registry of known intermittent failures (tests/flaky/selftest.sh);
 #    the descriptor table's test links from [fd-table-test] of sources.txt (tests/elf-runtime/suite.py);
 #    on Linux the state a virgl context's snapshot holds is compared with virglrenderer's (tests/gpu)
@@ -493,11 +493,11 @@ runtime/display/screen.*            BCJLHS
 runtime/display/png.*               BJL
 runtime/display/display_headless.*  BJL
 runtime/display/gui_linux.*         BJL
-runtime/display/gui.*               BCJLHS
+runtime/display/gui.*               BCEJLHS
 runtime/display/gui_win32.*         CS
 runtime/display/display_win32.*     CS
 runtime/display/display_wasm.*      BHV
-runtime/display/*                   BJ
+runtime/display/*                   BEJ
 tests/gpu/web.*                     H
 tests/gpu/test_contents.c           H
 tests/gpu/web_restore.*             H

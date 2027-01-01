@@ -7,6 +7,7 @@
 //     "name": "…", "note": "…", "lang": "zh",
 //     "starts": [{"id": "map", "name": "…", "note": "…", "query": "restore=…&gui=x", "poster": "app/map.jpg"}],
 //     "keys": [{"keys": ["Alt"], "does": "…"}],
+//     "inputMethod": "on",   // on for a program that takes text and does not say where; 'auto' without it
 //     "warm": {"rate": 10, "seconds": 25, "most": 60}
 //   }
 //
@@ -27,7 +28,7 @@ const WORDS = {
     still: 'the program goes on as it comes', silent: 'nothing comes from the network, trying again', why: 'The connection may have been cut off. The log says more.', menu: 'Menu', fullscreen: 'Full screen', leave: 'Leave full screen', sound: 'Sound', keys: 'Keys',
     from: 'Start again from', log: 'Log', close: 'Close', hint: 'Move to the top edge for the menu', again: 'Start again',
     lose: 'What you did since the page opened is lost.', ended: 'The program has ended', failed: 'It did not start', retry: 'Try again',
-    keyboard: 'This program needs a keyboard and a mouse.', rate: n => `${n} frames/s`,
+    keyboard: 'This program needs a keyboard and a mouse.', rate: n => `${n} frames/s`, type: 'Input method', types: {auto: 'Automatic', on: 'On', off: 'Off'},
   },
   zh: {
     play: '开始', full: '全屏开始', window: '在窗口里开始', soon: '马上就好…', wait: '准备好后自动进入',
@@ -36,7 +37,7 @@ const WORDS = {
     still: '画面会随下载继续', silent: '网络暂时没有响应，正在重试', why: '可能是网络中断了，日志里有具体原因。', menu: '菜单', fullscreen: '全屏', leave: '退出全屏', sound: '声音', keys: '操作',
     from: '重新开始', log: '运行日志', close: '关闭', hint: '鼠标移到顶部边缘，可以打开菜单', again: '重新开始',
     lose: '会回到起点，这次打开后的进度不保留。', ended: '程序已经退出', failed: '没能启动', retry: '再试一次',
-    keyboard: '需要键盘和鼠标，请在电脑上打开。', rate: n => `${n} 帧/秒`,
+    keyboard: '需要键盘和鼠标，请在电脑上打开。', rate: n => `${n} 帧/秒`, type: '输入法', types: {auto: '自动', on: '打开', off: '关闭'},
   },
 };
 
@@ -44,6 +45,7 @@ const ICONS = {
   menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
   full: '<path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/>',
   sound: '<path d="M4 9.5v5h3.5L12 19V5L7.5 9.5z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/>',
+  type: '<path d="M3.5 7h17v10h-17zM7 10.5h.01M10.3 10.5h.01M13.7 10.5h.01M17 10.5h.01M8 14h8"/>',
   log: '<path d="M5 6l5 5-5 5M12 18h7"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
 };
@@ -104,6 +106,7 @@ export class AppView {
   #told = 0; // when frames() was called last: not while the worker sleeps
   #steady = 0; // seconds on end at the rate the app wants
   #clock;
+  onInputMethod = null; // (method): the person chose 'auto', 'on' or 'off' in the menu
   #hide = 0;
   #line = make('p', {id: 'appComing', role: 'status', hidden: true});
   #coming = null; // the snapshot, as far as it is there: {blocks, since, had, at: when a block came last}
@@ -318,6 +321,9 @@ export class AppView {
     play.focus();
   }
 
+  // The input method the person chose, or the site for this program.
+  get inputMethod() { return stored('vmia.inputMethod', this.#app.inputMethod ?? 'auto'); }
+
   // ---- The menu -----------------------------------------------------------------------------------
 
   #makeMenu() {
@@ -339,6 +345,14 @@ export class AppView {
       this.#audio.volume = volume.value / 100;
       store('vmia.volume', this.#audio.volume);
     });
+    // For a program that draws its text itself and tells nobody where its caret is (input.mjs, 'auto').
+    const type = make('select', {id: 'appType'}, ...Object.entries(words.types).map(([value, textContent]) => make('option', {value, textContent})));
+    type.value = this.inputMethod;
+    type.addEventListener('change', () => {
+      store('vmia.inputMethod', type.value);
+      this.onInputMethod?.(type.value);
+      this.#toggle(false); // chosen to type now
+    });
     const log = row('log', words.log, () => {
       this.#toggle(false);
       this.#showLog(true);
@@ -350,6 +364,7 @@ export class AppView {
     const panel = make('div', {id: 'appMenu', hidden: true},
       make('header', {}, make('b', {textContent: this.#app.name}), rate), full,
       this.#audio ? make('label', {className: 'row'}, icon('sound'), make('span', {textContent: words.sound}), volume) : '',
+      make('label', {className: 'row'}, icon('type'), make('span', {textContent: words.type}), type),
       keys ? make('div', {}, make('h2', {textContent: words.keys}), keys) : '', this.#app.starts?.length ? again : '', log);
     const open = make('button', {id: 'appMenuButton', title: words.menu, hidden: true}, icon('menu'));
     open.setAttribute('aria-label', words.menu);

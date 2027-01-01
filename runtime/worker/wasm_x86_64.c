@@ -356,8 +356,6 @@ static struct {
     WasmThread *gone; // threads whose last slice ended them, let go of after the step
     DisplayGui *display; // --gui: the compositor on the instance's sockets, the screen (display/gui.h)
     X11Kernel *x11;      // --gui: in-host X11 server on /tmp/.X11-unix/X0
-    HostDisplayCallbacks wl_cb;
-    HostDisplayCallbacks x11_cb;
     HostGles *gles; // --gpu: GLES 3.0 command-stream forwarding (WebGL2 / WebGPU)
     HostVk *vk;     // --gpu: Vulkan 1.1 compute command-stream forwarding (WebGPU)
     HostGpuHome *gpu_home; // --gpu: what the guest asks of the GPU goes to the first worker
@@ -5802,70 +5800,6 @@ static const char *exec_error_text(int error) {
     }
 }
 
-// --gui: the Wayland compositor at RUN_DISPLAY_RUNTIME_DIR/RUN_DISPLAY_WAYLAND, drawing through the
-// embedder (display/display_wasm.h), its node made as the first process would make it.
-static void mux_pointer_motion(void *ctx, uint32_t win_id, double x, double y, uint32_t time_ms) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_pointer_motion) cb->on_pointer_motion(cb->ctx, win_id, x, y, time_ms);
-}
-static void mux_pointer_relative(void *ctx, uint32_t win_id, double dx, double dy, uint32_t time_ms) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_pointer_relative) cb->on_pointer_relative(cb->ctx, win_id, dx, dy, time_ms);
-}
-static void mux_pointer_button(void *ctx, uint32_t win_id, uint32_t btn, uint32_t pressed, uint32_t time_ms) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_pointer_button) cb->on_pointer_button(cb->ctx, win_id, btn, pressed, time_ms);
-}
-static void mux_pointer_axis(void *ctx, uint32_t win_id, uint32_t axis, double value, uint32_t time_ms) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_pointer_axis) cb->on_pointer_axis(cb->ctx, win_id, axis, value, time_ms);
-}
-static void mux_scroll_precise(void *ctx, uint32_t win_id, double dx, double dy, uint32_t phase,
-                               uint32_t momentum_phase, int is_precise, uint32_t time_ms) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_scroll_precise) cb->on_scroll_precise(cb->ctx, win_id, dx, dy, phase, momentum_phase, is_precise, time_ms);
-}
-static void mux_pointer_leave(void *ctx, uint32_t win_id) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_pointer_leave) cb->on_pointer_leave(cb->ctx, win_id);
-}
-static void mux_key(void *ctx, uint32_t win_id, uint32_t keycode, uint32_t pressed,
-                    uint32_t mods_dep, uint32_t mods_lat, uint32_t mods_lock, uint32_t time_ms) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_key) cb->on_key(cb->ctx, win_id, keycode, pressed, mods_dep, mods_lat, mods_lock, time_ms);
-}
-static void mux_focus(void *ctx, uint32_t win_id, int focused) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_focus) cb->on_focus(cb->ctx, win_id, focused);
-}
-static void mux_configure(void *ctx, uint32_t win_id, int32_t w, int32_t h, int max, int resizing) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_configure) cb->on_configure(cb->ctx, win_id, w, h, max, resizing);
-}
-static void mux_close(void *ctx, uint32_t win_id) {
-    (void)ctx;
-    const HostDisplayCallbacks *cb = (win_id & X11_WIN_ID_FLAG) ? &worker.x11_cb : &worker.wl_cb;
-    if (cb->on_close) cb->on_close(cb->ctx, win_id);
-}
-static void mux_webview_event(void *ctx, const char *json, size_t len) {
-    (void)ctx;
-    if (worker.x11_cb.on_webview_event) worker.x11_cb.on_webview_event(worker.x11_cb.ctx, json, len);
-}
-static void mux_scale_changed(void *ctx, int32_t scale, int32_t w, int32_t h) {
-    (void)ctx;
-    if (worker.wl_cb.on_scale_changed) worker.wl_cb.on_scale_changed(worker.wl_cb.ctx, scale, w, h);
-    if (worker.x11_cb.on_scale_changed) worker.x11_cb.on_scale_changed(worker.x11_cb.ctx, scale, w, h);
-}
-
 // A window's picture: a resource as what was asked of the GPU before leaves it, so it waits its turn there.
 typedef struct {
     void *ctx;
@@ -5903,6 +5837,8 @@ static void present_argb_damage(void *ctx, uint32_t win_id, const void *pixels, 
     worker.present_argb_damage(ctx, win_id, pixels, width, height, stride, scale, has_alpha, x, y, dirty_width, dirty_height);
 }
 
+// --gui: the Wayland compositor at RUN_DISPLAY_RUNTIME_DIR/RUN_DISPLAY_WAYLAND, drawing through the
+// embedder (display/display_wasm.h), its node made as the first process would make it.
 static const char *start_display(WasmProcess *self, const char *gui) {
     static char why[160];
     RunGui settings = {.wayland = true}; // without --gui: the compositor a restore's snapshot has
@@ -5918,7 +5854,6 @@ static const char *start_display(WasmProcess *self, const char *gui) {
     worker.display = display_gui_create(&settings, &worker.instance.instance, &self->kernel_files, &hal,
                                         debug_option("wayland") != NULL, why, sizeof(why));
     if (!worker.display) return why;
-    display_gui_callbacks(worker.display, &worker.wl_cb);
 
     // In-host X11 server on /tmp/.X11-unix/X0 (DISPLAY=:0) sharing the same HostDisplayHal
     KernelFiles *names = &self->kernel_files;
@@ -5935,25 +5870,13 @@ static const char *start_display(WasmProcess *self, const char *gui) {
     int xerr = 0;
     X11Options xopt = {.debug = debug_option("x11") != NULL};
     worker.x11 = x11_kernel_create(&worker.instance.instance, names, "/tmp/.X11-unix/X0", &hal, &xopt, &xerr);
-    if (worker.x11) x11_server_callbacks(x11_kernel_server(worker.x11), &worker.x11_cb);
-
-    HostDisplayCallbacks mux = {
-        .on_pointer_motion = mux_pointer_motion,
-        .on_pointer_relative = mux_pointer_relative,
-        .on_pointer_button = mux_pointer_button,
-        .on_pointer_axis = mux_pointer_axis,
-        .on_scroll_precise = mux_scroll_precise,
-        .on_pointer_leave = mux_pointer_leave,
-        .on_key = mux_key,
-        .on_focus = mux_focus,
-        .on_configure = mux_configure,
-        .on_close = mux_close,
-        .on_webview_event = mux_webview_event,
-        .on_scale_changed = mux_scale_changed,
-        .on_touch = worker.wl_cb.on_touch,
-        .ctx = worker.wl_cb.ctx,
-    };
-    wasm_display_attach(&mux);
+    HostDisplayCallbacks callbacks;
+    if (worker.x11) {
+        x11_server_callbacks(x11_kernel_server(worker.x11), &callbacks);
+        display_gui_set_x11(worker.display, &callbacks);
+    }
+    display_gui_callbacks(worker.display, &callbacks);
+    wasm_display_attach(&callbacks);
     return NULL;
 }
 

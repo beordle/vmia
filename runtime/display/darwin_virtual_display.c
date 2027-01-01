@@ -1099,6 +1099,12 @@ static void cb_pointer_relative(void *ctx, uint32_t win_id, double dx, double dy
         vdisp.inner_cb.on_pointer_relative(vdisp.inner_cb.ctx, win_id, dx, dy, time_ms);
 }
 
+static void cb_pointer_locked(void *ctx, uint32_t win_id, int held) {
+    (void)ctx;
+    if (vdisp.has_inner_cb && vdisp.inner_cb.on_pointer_locked)
+        vdisp.inner_cb.on_pointer_locked(vdisp.inner_cb.ctx, win_id, held);
+}
+
 static void cb_scroll_precise(void *ctx, uint32_t win_id, double dx, double dy, uint32_t phase,
                               uint32_t momentum_phase, int is_precise, uint32_t time_ms) {
     (void)ctx;
@@ -1161,6 +1167,7 @@ void darwin_virtual_display_wrap_callbacks(const HostDisplayCallbacks *inner, Ho
         .ctx = NULL,
         .on_pointer_motion = cb_pointer_motion,
         .on_pointer_relative = cb_pointer_relative,
+        .on_pointer_locked = cb_pointer_locked,
         .on_pointer_button = cb_pointer_button,
         .on_pointer_axis = cb_pointer_axis,
         .on_scroll_precise = cb_scroll_precise,

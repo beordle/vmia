@@ -19,3 +19,15 @@ const CODES = {
 };
 
 export function evdevKey(code) { return CODES[code]; }
+
+// The character a key gives with that US layout, or undefined: what a program that gets the key types.
+const SHIFTED = {
+  Digit1: '1!', Digit2: '2@', Digit3: '3#', Digit4: '4$', Digit5: '5%', Digit6: '6^', Digit7: '7&', Digit8: '8*',
+  Digit9: '9(', Digit0: '0)', Minus: '-_', Equal: '=+', BracketLeft: '[{', BracketRight: ']}', Semicolon: ';:',
+  Quote: '\'"', Backquote: '`~', Backslash: '\\|', Comma: ',<', Period: '.>', Slash: '/?', Space: '  ',
+  NumpadMultiply: '**', NumpadSubtract: '--', NumpadAdd: '++', NumpadDivide: '//',
+};
+export function usCharacter(code, shift, capsLock) {
+  if (/^Key[A-Z]$/.test(code)) return shift !== capsLock ? code[3] : code[3].toLowerCase();
+  return SHIFTED[code]?.[shift ? 1 : 0];
+}

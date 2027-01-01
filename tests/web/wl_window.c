@@ -3,9 +3,16 @@
  * it turns it green; each pointer button and key it is given is printed on stdout
  * ("wl_window: button 272", "wl_window: key 30", "wl_window: released 30"); Escape ends it.
  *
+ * `wl_window input` also takes text (text-input-v3, its caret at 20,30), has the clipboard and asks for the
+ * pointer, and prints what comes: "preedit TEXT", "text TEXT" (its
+ * first 60 bytes, and how many came in all); C copies COPIED, V pastes ("pasted BYTES
+ * bytes: TEXT", its first 60); L locks the pointer and U lets go of it ("locked", "unlocked", "relative
+ * DX DY", "motion").
+ *
  * Built static by tests/web/run.sh: zig cc -target x86_64-linux-musl -static. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,7 +31,10 @@ enum { FORMAT_XRGB8888 = 1, KEY_ESC = 1 };
 enum {
     DISPLAY = 1, REGISTRY, SYNC, COMPOSITOR, SHM, WM_BASE, SEAT,
     SURFACE, XDG_SURFACE, TOPLEVEL, POOL, BUFFER_BLUE, BUFFER_GREEN, POINTER, KEYBOARD,
+    TEXT_MANAGER, TEXT, DATA_MANAGER, DATA_DEVICE, CONSTRAINTS, RELATIVE_MANAGER, RELATIVE,
+    FIRST_OF_MANY, /* sources and locks, one after another */
 };
+#define COPIED "从窗口里复制"
 
 static int server;
 static uint32_t out[256];
@@ -120,8 +130,9 @@ static void show(uint32_t buffer)
 
 static uint8_t in[65536];
 static size_t in_bytes;
+static int given = -1; /* the descriptor that came last */
 
-/* Reads more of the stream; descriptors that come with it (the keymap) are closed. */
+/* Reads more of the stream; of the descriptors that come with it (the keymap, a pipe) the last is kept. */
 static void receive(void)
 {
     struct iovec data = {in + in_bytes, sizeof in - in_bytes};
@@ -141,15 +152,82 @@ static void receive(void)
         for (size_t i = 0; i < count; ++i) {
             int fd;
             memcpy(&fd, CMSG_DATA(header) + i * sizeof fd, sizeof fd);
-            close(fd);
+            if (given >= 0) close(given);
+            given = fd;
         }
     }
 }
 
-struct Globals { uint32_t compositor, shm, wm_base, seat, seat_version; };
+struct Globals { uint32_t compositor, shm, wm_base, seat, seat_version, text, data, constraints, relative; };
 
 static int synced, configured, shown, done;
 static uint32_t buffer_now = BUFFER_BLUE;
+static int input;                 /* `wl_window input` */
+static uint32_t next_id = FIRST_OF_MANY, lock, offer, serial;
+
+/* What the selection holds, read to its end. */
+static void paste(void)
+{
+    static char text[1 << 21];
+    size_t bytes = 0;
+    int ends[2];
+    if (!offer) { say("wl_window: nothing to paste\n"); return; }
+    if (pipe(ends) < 0) fail("pipe");
+    size_t at = start(offer, 1); /* wl_data_offer.receive, with the pipe */
+    put_string("text/plain;charset=utf-8");
+    finish(at);
+    flush(ends[1]);
+    close(ends[1]);
+    for (ssize_t got; bytes < sizeof text - 1 && (got = read(ends[0], text + bytes, sizeof text - 1 - bytes)) > 0;)
+        bytes += (size_t)got;
+    close(ends[0]);
+    say("wl_window: pasted %zu bytes: %.60s\n", bytes, text);
+}
+
+static void copy(void)
+{
+    uint32_t source = next_id++;
+    request(DATA_MANAGER, 0, 1, source);
+    size_t at = start(source, 0); /* wl_data_source.offer */
+    put_string("text/plain;charset=utf-8");
+    finish(at);
+    request(DATA_DEVICE, 1, 2, source, serial); /* set_selection */
+}
+
+static void on_input(uint32_t object, uint32_t opcode, const uint32_t *body)
+{
+    if (object == TEXT && opcode == 0) { /* enter: enable, set_cursor_rectangle, commit */
+        request(TEXT, 1, 0);
+        request(TEXT, 6, 4, 20, 30, 1, 16);
+        request(TEXT, 7, 0);
+    } else if (object == TEXT && opcode == 1) { /* leave */
+        request(TEXT, 2, 0);
+        request(TEXT, 7, 0);
+    } else if (object == TEXT && (opcode == 2 || opcode == 3)) {
+        static size_t all;
+        const char *text = body[0] ? (const char *)&body[1] : "";
+        if (opcode == 2) { say("wl_window: preedit %.60s\n", text); return; }
+        all += strlen(text);
+        say("wl_window: text %.60s; %zu in all%s\n", text, all, (*text & 0xc0) == 0x80 ? ", cut in a character" : "");
+    } else if (object == DATA_DEVICE && opcode == 5) { /* selection */
+        offer = body[0];
+    } else if (object == RELATIVE) {
+        say("wl_window: relative %d %d\n", (int32_t)body[2] / 256, (int32_t)body[3] / 256);
+    } else if (object && object == lock) {
+        say("wl_window: %s\n", opcode == 0 ? "locked" : "unlocked");
+    } else if (object >= FIRST_OF_MANY && object < next_id && opcode == 1 && given >= 0) { /* wl_data_source.send */
+        if (write(given, COPIED, strlen(COPIED)) < 0) fail("write");
+        close(given), given = -1;
+    }
+}
+
+static void on_input_key(uint32_t key)
+{
+    if (key == 46) copy();
+    else if (key == 47) paste();
+    else if (key == 38 && !lock) request(CONSTRAINTS, 1, 5, lock = next_id++, SURFACE, POINTER, 0, 2); /* persistent */
+    else if (key == 22 && lock) request(lock, 0, 0), lock = 0;
+}
 
 static void on_event(uint32_t object, uint32_t opcode, const uint32_t *body, size_t words,
                      struct Globals *globals)
@@ -169,6 +247,10 @@ static void on_event(uint32_t object, uint32_t opcode, const uint32_t *body, siz
             if (!strcmp(interface, "wl_compositor")) globals->compositor = body[0];
             else if (!strcmp(interface, "wl_shm")) globals->shm = body[0];
             else if (!strcmp(interface, "xdg_wm_base")) globals->wm_base = body[0];
+            else if (!strcmp(interface, "zwp_text_input_manager_v3")) globals->text = body[0];
+            else if (!strcmp(interface, "wl_data_device_manager")) globals->data = body[0];
+            else if (!strcmp(interface, "zwp_pointer_constraints_v1")) globals->constraints = body[0];
+            else if (!strcmp(interface, "zwp_relative_pointer_manager_v1")) globals->relative = body[0];
             else if (!strcmp(interface, "wl_seat")) globals->seat = body[0], globals->seat_version = version;
         }
         break;
@@ -193,16 +275,22 @@ static void on_event(uint32_t object, uint32_t opcode, const uint32_t *body, siz
             say("wl_window: button %u\n", body[2]);
             buffer_now = buffer_now == BUFFER_BLUE ? BUFFER_GREEN : BUFFER_BLUE;
             show(buffer_now);
+        } else if (opcode == 2 && input) {
+            say("wl_window: motion\n");
         }
         break;
     case KEYBOARD:
         if (opcode == 3 && body[3] == 1) { /* key, pressed */
             say("wl_window: key %u\n", body[2]);
+            serial = body[0];
+            if (input) on_input_key(body[2]);
             if (body[2] == KEY_ESC) done = 1;
         } else if (opcode == 3) {
             say("wl_window: released %u\n", body[2]);
         }
         break;
+    default:
+        if (input) on_input(object, opcode, body);
     }
 }
 
@@ -233,8 +321,10 @@ static void roundtrip(struct Globals *globals)
     while (!synced) receive(), dispatch(globals);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    input = argc > 1 && !strcmp(argv[1], "input");
+    signal(SIGPIPE, SIG_IGN);
     const char *runtime = getenv("XDG_RUNTIME_DIR"), *display = getenv("WAYLAND_DISPLAY");
     if (!display) display = "wayland-0";
     struct sockaddr_un address = {.sun_family = AF_UNIX};
@@ -280,6 +370,16 @@ int main(void)
     finish(at);
     request(SEAT, 0, 1, POINTER);                           /* wl_seat.get_pointer */
     request(SEAT, 1, 1, KEYBOARD);                          /* wl_seat.get_keyboard */
+    if (input) {
+        if (!globals.text || !globals.data || !globals.constraints || !globals.relative) errno = ENOENT, fail("input's globals");
+        bind_global(globals.text, "zwp_text_input_manager_v3", 1, TEXT_MANAGER);
+        request(TEXT_MANAGER, 1, 2, TEXT, SEAT);
+        bind_global(globals.data, "wl_data_device_manager", 3, DATA_MANAGER);
+        request(DATA_MANAGER, 1, 2, DATA_DEVICE, SEAT);
+        bind_global(globals.constraints, "zwp_pointer_constraints_v1", 1, CONSTRAINTS);
+        bind_global(globals.relative, "zwp_relative_pointer_manager_v1", 1, RELATIVE_MANAGER);
+        request(RELATIVE_MANAGER, 1, 2, RELATIVE, POINTER);
+    }
     request(SURFACE, 6, 0);                                 /* the first commit, with no buffer */
     flush(-1);
 
