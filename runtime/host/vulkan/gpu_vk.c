@@ -9422,15 +9422,16 @@ static int vk_wait_fence(void *ctx, uint64_t fence) {
 static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d, const void *px) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     VkGpuTexture *t = (VkGpuTexture *)tex;
+    VkGpuTexture *ow = (t && t->is_view && t->parent_tex) ? (VkGpuTexture *)t->parent_tex : t;
     vk_ctx_lock(c);
-    if (t && t->upload_pending) {
+    if (ow && ow->upload_pending) {
         vk_flush_pending_uploads(c);
     }
-    if (t && (t->rt_initialized || t->cur_layout != VK_IMAGE_LAYOUT_UNDEFINED)) {
+    if (ow && (ow->rt_initialized || ow->cur_layout != VK_IMAGE_LAYOUT_UNDEFINED)) {
         vk_async_drain(c);
     }
     // Upload pixels into the real VkImage via staging buffer + vkCmdCopyBufferToImage.
-    if (c && t && d && px && t->img && vk_ensure_readback_buf(c, t) &&
+    if (c && t && ow && d && px && ow->img && vk_ensure_readback_buf(c, ow) &&
         c->device && c->queue && c->cmd_pool && c->map_mem && c->unmap_mem &&
         c->alloc_cmd_bufs && c->begin_cmd && c->end_cmd && c->cmd_barrier &&
         c->cmd_copy_buf_to_img && c->queue_submit && c->queue_wait_idle) {
@@ -9447,14 +9448,15 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
         uint32_t bh = t->block_h ? t->block_h : 1u;
         uint32_t bbytes = t->block_bytes ? t->block_bytes : (t->bpp ? t->bpp : 4u);
         uint32_t bpp = bbytes;
+        uint32_t bx = (uw + bw - 1u) / bw;
+        uint32_t by = (uh + bh - 1u) / bh;
+        uint64_t up_bytes = (uint64_t)bx * (uint64_t)by * (uint64_t)ud * (uint64_t)bbytes;
         if (d->level < mips && d->slice < lays && d->z + ud <= md &&
-            d->x + uw <= mw && d->y + uh <= mh && uw > 0 && uh > 0 && ud > 0) {
-            if (t->upload_pending) vk_flush_pending_uploads(c);
-            if (c->async_inflight_seq && t->last_upload_seq == c->async_inflight_seq) vk_async_drain(c);
-            uint32_t bx = (uw + bw - 1u) / bw;
-            uint32_t by = (uh + bh - 1u) / bh;
-            uint64_t up_bytes = (uint64_t)bx * (uint64_t)by * (uint64_t)ud * (uint64_t)bbytes;
-            void *mapped = vk_tex_readback_ptr(c, t);
+            d->x + uw <= mw && d->y + uh <= mh && uw > 0 && uh > 0 && ud > 0 &&
+            up_bytes > 0 && (!ow->readback_alloc_size || up_bytes <= ow->readback_alloc_size)) {
+            if (ow->upload_pending) vk_flush_pending_uploads(c);
+            if (c->async_inflight_seq && ow->last_upload_seq == c->async_inflight_seq) vk_async_drain(c);
+            void *mapped = vk_tex_readback_ptr(c, ow);
             if (mapped) {
                 uint32_t dst_stride = bx * bbytes;
                 uint32_t src_stride = d->bytes_per_row ? d->bytes_per_row : dst_stride;
@@ -9472,8 +9474,10 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
                     }
                 }
 
+                uint32_t dst_lv = (t->is_view ? t->base_level : 0u) + d->level;
+                uint32_t dst_sl = (t->is_view ? t->base_slice : 0u) + d->slice;
                 VkBufferImageCopy bic = {
-                    .imageSubresource = {t->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, d->level, d->slice, 1},
+                    .imageSubresource = {ow->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, dst_lv, dst_sl, 1},
                     .imageOffset = {(int32_t)d->x, (int32_t)d->y, (int32_t)d->z},
                     .imageExtent = {uw, uh, ud},
                 };
@@ -9488,10 +9492,10 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
                         }
                     }
                     if (c->pending_upload_count < c->pending_upload_cap) {
-                        c->pending_uploads[c->pending_upload_count].tex = t;
+                        c->pending_uploads[c->pending_upload_count].tex = ow;
                         c->pending_uploads[c->pending_upload_count].bic = bic;
                         c->pending_upload_count++;
-                        t->upload_pending = 1;
+                        ow->upload_pending = 1;
                         queued = 1;
                     }
                 }
@@ -9509,13 +9513,16 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
                             .flags = 0x1,
                         };
                         (void)c->begin_cmd(cb, &bi);
-                        int full_cover = (t->mip_levels <= 1u && t->array_layers <= 1u &&
+                        int full_cover = (ow->mip_levels <= 1u && ow->array_layers <= 1u &&
+                                          dst_lv == 0u && dst_sl == 0u &&
                                           d->x == 0u && d->y == 0u && d->z == 0u &&
-                                          uw == t->width && uh == t->height && ud == tdepth);
-                        vk_clear_uninit_before_partial_copy(c, cb, t, full_cover);
-                        vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                        c->cmd_copy_buf_to_img(cb, t->readback_buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
-                        vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                                          uw == ow->width && uh == ow->height &&
+                                          ud == ((ow->texture_type == 7u && ow->depth) ? ow->depth : 1u));
+                        vk_clear_uninit_before_partial_copy(c, cb, ow, full_cover);
+                        vk_transition_image(c, cb, ow, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                        c->cmd_copy_buf_to_img(cb, ow->readback_buf, ow->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+                        vk_transition_image(c, cb, ow, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        ow->rt_initialized = 1;
                         t->rt_initialized = 1;
                         (void)c->end_cmd(cb);
                         VkSubmitInfo si = {
@@ -9548,14 +9555,15 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
 static int vk_texture_read(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d, void *out) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     VkGpuTexture *t = (VkGpuTexture *)tex;
+    VkGpuTexture *ow = (t && t->is_view && t->parent_tex) ? (VkGpuTexture *)t->parent_tex : t;
     vk_ctx_lock(c);
-    if (t && t->upload_pending) {
+    if (ow && ow->upload_pending) {
         vk_flush_pending_uploads(c);
     }
     vk_async_drain(c);
     // Read back rendered/uploaded pixels from the real VkImage via staging buffer + vkCmdCopyImageToBuffer.
-    if (c && t && d && out && t->img && vk_ensure_readback_buf(c, t) &&
-        (t->rt_initialized || vk_tex_layout(t) != VK_IMAGE_LAYOUT_UNDEFINED) &&
+    if (c && t && ow && d && out && ow->img && vk_ensure_readback_buf(c, ow) &&
+        (ow->rt_initialized || vk_tex_layout(ow) != VK_IMAGE_LAYOUT_UNDEFINED) &&
         c->device && c->queue && c->cmd_pool && c->map_mem && c->unmap_mem &&
         c->alloc_cmd_bufs && c->begin_cmd && c->end_cmd && c->cmd_barrier &&
         c->cmd_copy_img_to_buf && c->queue_submit && c->queue_wait_idle) {
@@ -9573,13 +9581,15 @@ static int vk_texture_read(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d, 
         uint32_t bbytes = t->block_bytes ? t->block_bytes : (t->bpp ? t->bpp : 4u);
         uint32_t bx = (uw + bw - 1u) / bw;
         uint32_t by = (uh + bh - 1u) / bh;
-        uint32_t cap_bx = (t->width + bw - 1u) / bw;
-        uint32_t cap_by = (t->height + bh - 1u) / bh;
+        uint32_t cap_bx = (ow->width + bw - 1u) / bw;
+        uint32_t cap_by = (ow->height + bh - 1u) / bh;
+        uint32_t ow_depth = (ow->texture_type == 7u && ow->depth) ? ow->depth : 1u;
         uint64_t rb_bytes = (uint64_t)bx * (uint64_t)by * (uint64_t)ud * (uint64_t)bbytes;
-        uint64_t cap_bytes = (uint64_t)cap_bx * (uint64_t)cap_by * (uint64_t)tdepth * (uint64_t)bbytes;
+        uint64_t cap_bytes = (uint64_t)cap_bx * (uint64_t)cap_by * (uint64_t)ow_depth * (uint64_t)bbytes;
         if (d->level < mips && d->slice < lays && d->z + ud <= md &&
             d->x + uw <= mw && d->y + uh <= mh && uw > 0 && uh > 0 && ud > 0 &&
-            rb_bytes > 0 && rb_bytes <= cap_bytes) {
+            rb_bytes > 0 && rb_bytes <= cap_bytes &&
+            (!ow->readback_alloc_size || rb_bytes <= ow->readback_alloc_size)) {
             VkCommandBuffer cb = NULL;
             VkCommandBufferAllocateInfo cbai = {
                 .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -9592,14 +9602,16 @@ static int vk_texture_read(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d, 
                     .flags = 0x1,
                 };
                 (void)c->begin_cmd(cb, &bi);
-                vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                vk_transition_image(c, cb, ow, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                uint32_t src_lv = (t->is_view ? t->base_level : 0u) + d->level;
+                uint32_t src_sl = (t->is_view ? t->base_slice : 0u) + d->slice;
                 VkBufferImageCopy bic = {
-                    .imageSubresource = {t->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, d->level, d->slice, 1},
+                    .imageSubresource = {ow->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, src_lv, src_sl, 1},
                     .imageOffset = {(int32_t)d->x, (int32_t)d->y, (int32_t)d->z},
                     .imageExtent = {uw, uh, ud},
                 };
-                c->cmd_copy_img_to_buf(cb, t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->readback_buf, 1, &bic);
-                vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                c->cmd_copy_img_to_buf(cb, ow->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ow->readback_buf, 1, &bic);
+                vk_transition_image(c, cb, ow, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 (void)c->end_cmd(cb);
                 VkSubmitInfo si = {
                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -9609,7 +9621,7 @@ static int vk_texture_read(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d, 
                 int ok = 0;
                 if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
                     (void)c->queue_wait_idle(c->queue);
-                    void *mapped = vk_tex_readback_ptr(c, t);
+                    void *mapped = vk_tex_readback_ptr(c, ow);
                     if (mapped) {
                         uint32_t src_stride = bx * bbytes;
                         uint32_t dst_stride = d->bytes_per_row ? d->bytes_per_row : src_stride;
