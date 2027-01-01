@@ -9,11 +9,12 @@ const PATIENCE_MS = 300000;
 const PAUSE_MS = 250, LONGEST_PAUSE_MS = 10000; // twice as long each time
 
 // Whether a status says something of the moment; 0 is a request with no answer.
-const passing = status => status === 0 || status === 408 || status === 425 || status === 429 || status >= 500;
+const passing = status => status === 0 || status === 408 || status === 425 || status === 429 ||
+  (status >= 500 && status !== 501 && status !== 505); // these two: it does not know how, and will not
 
 // How long to wait before each new try, until patience ends.
-function* pauses(now) {
-  const until = now() + PATIENCE_MS;
+function* pauses(now, patience = PATIENCE_MS) {
+  const until = now() + patience;
   for (let pause = PAUSE_MS; now() < until; pause = Math.min(LONGEST_PAUSE_MS, pause * 2)) yield pause;
 }
 
@@ -30,6 +31,36 @@ export async function fetchRange(url, start, end, options = {}, {sleep = later, 
     if (answer.bytes?.length === end - start) return answer.bytes;
     const pause = passing(answer.status) ? tries.next() : {done: true};
     if (pause.done) throw new Error(`${url}: ${answer.why ?? `${answer.bytes.length} bytes for a range of ${end - start}`}`);
+    await sleep(pause.value);
+  }
+}
+
+// What `read` makes of the answer to a request for `url`, a promise: for a whole file that a start needs,
+// with the same patience, or `patience` ms. Also when the answer is cut off while `read` has it, which
+// browsers say with a TypeError or a DOMException; anything else it throws (what came is no WebAssembly,
+// there is no memory for it) is so the next time too. `waiting` is called with the error when a request is
+// to be made again, and with null once one of those is answered.
+export async function fetchAgain(url, options = {}, read = response => response,
+                                 {sleep = later, now = clock, waiting, patience} = {}) {
+  const tries = pauses(now, patience);
+  for (let again = false;; again = true) {
+    let status = 0, error;
+    try {
+      const response = await fetch(url, options);
+      if (response.ok) {
+        if (again) waiting?.(null);
+        return await read(response);
+      }
+      ({status} = response);
+      response.body?.cancel().catch(() => {});
+      error = new Error(`${url}: ${status} ${response.statusText}`);
+    } catch (cause) {
+      if (!(cause instanceof TypeError || cause instanceof DOMException)) throw cause;
+      error = new Error(`${url}: ${cause.message}`, {cause});
+    }
+    const pause = passing(status) ? tries.next() : {done: true};
+    if (pause.done) throw error;
+    waiting?.(error);
     await sleep(pause.value);
   }
 }

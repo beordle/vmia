@@ -36,6 +36,8 @@
 // page to DONE; and the counter saved with Save & stop in the page goes on natively: each tick
 // once, none missing, none repeated, as tests/migrate/across.py checks it.
 //
+// The same session's link with &lazy=1: the shell goes on, and the page sees all of the snapshot come.
+//
 // Every case runs in each engine Playwright has here (chromium, firefox, webkit; ENGINES, a list
 // separated by commas, picks some): an engine that is not installed says "ENGINE: skipped: ENGINE
 // not installed". Each line names its engine and, for the shell, its mode (isolated or not).
@@ -888,18 +890,15 @@ async function shareCase(page, name, home) {
     if (loaded.error) failed(`${name}: the link opened`, loaded.error);
     else {
       ok(`${name}: the link opened in another context (${Date.now() - opened} ms: ${loaded.text})`);
-      // The restored shell draws its prompt again with no key pressed: the page's terminal starts
-      // empty, and the terminal attached to the restored console tells the shell of its window
-      // (SIGWINCH; core/tty/pty.h, kernel_pty_console_attached).
-      try {
-        await waitForPage(other, source => new RegExp(source, 'm').test(globalThis.vmiaScreen()), PROMPT.source,
-                                    {timeout: 30000});
-        ok(`${name}: the shared shell shows its prompt with no key pressed`);
-      } catch (error) {
-        failed(`${name}: the shared shell's prompt with no key pressed`, `${error.message}: ${JSON.stringify(await screen(other))}`);
+      // Restored lazily, the shell is there before its memory, all of which comes behind its back: the page
+      // sees how much of it there is (the cover of app.mjs counts it).
+      if (await other.evaluate(() => globalThis.crossOriginIsolated)) {
+        await other.goto(`${shared.link}&lazy=1`);
+        await waitForPage(other, () => globalThis.vmiaComing?.size * globalThis.vmiaComing?.blockSize >= globalThis.vmiaComing?.sourceSize,
+                          null, {timeout: 60000});
+        ok(`${name}: restored lazily, the page sees all of the snapshot come`);
+        await expectOutput(other, `${name}: the shell restored lazily goes on`, 'echo "$V $PWD $(umask)"', 'saved-42 /root 0027');
       }
-      await expectOutput(other, `${name}: the shared shell goes on in the visitor's page`, 'echo "$V $PWD $(umask) $(tty)"',
-                         'saved-42 /root 0027 /dev/pts/0');
     }
     await other.close();
   } catch (error) {

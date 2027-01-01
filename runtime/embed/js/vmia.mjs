@@ -2461,7 +2461,8 @@ export class Vmia {
   // workers of vmia-mt.wasm read it from `url` themselves, or from `readUrl`, a place to read that no
   // snapshot is to refer to (a local file); with neither, what needs it runs on the first worker.
   // Without `readRange` the first worker reads `url` as they do, with them through one cache; `whole`:
-  // where something reads ahead (readAhead), that brings all of it from now on, and all of it is kept.
+  // where something reads ahead (readAhead), that brings all of it from now on, and all of it is kept;
+  // then it returns the cache's handle, for who shows how much of it is there (blocks.mjs, RangeBlocks).
   snapshotSource(size, readRange, options = {}) {
     let blocks = null, whole = false;
     if (!readRange) {
@@ -2475,6 +2476,7 @@ export class Vmia {
     this.#setPrimaryRef(options);
     const rangeUrl = options.readUrl || options.url || '';
     this.#shareSource('snapshot_source', rangeUrl, Number(size), options.etag, blocks, whole);
+    return whole && blocks.shared && blocks.slots * blocks.blockSize >= blocks.sourceSize ? blocks.handle : null;
   }
 
   // Before the sources of the instance are registered: their blocks are read ahead from now on, by a

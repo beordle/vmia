@@ -23,7 +23,7 @@ import {isMainThread, parentPort, Worker, workerData} from 'node:worker_threads'
 
 const js = new URL('../../runtime/embed/js/', import.meta.url);
 const {RangeBlocks, rangeReader} = await import(new URL('blocks.mjs', js));
-const {fetchRange} = await import(new URL('ranges.mjs', js));
+const {fetchAgain, fetchRange} = await import(new URL('ranges.mjs', js));
 const {ReadAhead, readAhead} = await import(new URL('read_ahead.mjs', js));
 
 // An HTTP server as a synchronous request sees it: Node has no XMLHttpRequest. `respond` is given the
@@ -258,6 +258,29 @@ if (!isMainThread && !workerData?.handle) { // a helper of the instance `guest` 
     await assert.rejects(fetchRange('http://source/', 100, 200, {}, time), /^Error: http:/);
   }
   assert.equal(naps.length, 3);
+  // A whole file, and who waits for it is told; what came whole and is wrong is not asked for again.
+  const file = (status, text) => ({status, ok: status === 200, statusText: '', json: async () => JSON.parse(text)});
+  const answered = error => () => ({status: 200, ok: true, json: async () => { throw error; }});
+  const told = [], json = (options = {}) =>
+    fetchAgain('http://source/', {}, response => response.json(), {...time, waiting: error => told.push(error?.message ?? null), ...options});
+  naps = [];
+  replies([() => { throw new TypeError('no network'); }, () => file(503, ''), answered(new TypeError('cut off')),
+           answered(new DOMException('cut off')), () => file(200, '{"a": 1}')]);
+  assert.deepEqual(await json(), {a: 1});
+  assert.deepEqual(naps, [250, 500, 1000, 2000]);
+  assert.deepEqual(told, ['http://source/: no network', 'http://source/: 503 ', null, 'http://source/: cut off', null, 'http://source/: cut off', null]);
+  for (const [answer, why] of [[() => file(404, ''), /404/], [() => file(501, ''), /501/], [() => file(200, '{'), SyntaxError],
+                               [answered(new RangeError('no memory')), RangeError]]) {
+    replies([answer]);
+    await assert.rejects(json(), why);
+  }
+  assert.equal(naps.length, 4);
+  for (const [patience, least] of [[undefined, 300000], [15000, 15000]]) {
+    [hour, naps] = [0, []];
+    globalThis.fetch = async () => { throw new TypeError('no network'); };
+    await assert.rejects(json({patience}), /no network/);
+    assert.ok(hour >= least && hour < least + 11000, `gave up after ${hour} ms`);
+  }
   globalThis.fetch = fetch;
   // The browser's cache has an old version, the server the right one: asked once more, past the cache.
   const matches = [];
@@ -357,8 +380,10 @@ if (!isMainThread && !workerData?.handle) { // a helper of the instance `guest` 
   assert.ok(complete(run) && run.pauses.length > 5 && Math.max(...run.pauses) <= 500, `${run.pauses}`);
   let line = false;
   run = await whole({fails: () => !line});
-  assert.ok(run.blocks.size === 0 && run.brought.length <= 24, `${run.brought.length} requests with no answer`);
-  assert.deepEqual([run.pauses.length, run.pauses[0], run.pauses.at(-1)], [12, 250, 10000]);
+  assert.ok(run.blocks.size === 0 && run.brought.length <= 68, `${run.brought.length} requests with no answer`);
+  assert.deepEqual([run.pauses.length, run.pauses[0], run.pauses.at(-1)], [34, 250, 10000]);
+  const waited = run.pauses.reduce((sum, ms) => sum + ms);
+  assert.ok(waited >= 290000 && waited < 311000, `gave up after ${waited} ms`); // as a reader does
   line = true;
   run.blocks.use(3);
   run.blocks.use(4); // a reader goes on: what is ahead of it comes, and then all
@@ -382,7 +407,8 @@ if (!isMainThread && !workerData?.handle) { // a helper of the instance `guest` 
   const own = run.blocks.claim(25);
   run.blocks.use(25);
   await run.settle();
-  assert.equal(run.blocks.size, 1); // the one that is coming
+  assert.equal(run.blocks.size, 0);
+  assert.deepEqual(all.filter(b => run.blocks.coming(b)), [25]); // the reader's own
   run.blocks.fill(own, part(25 * BLOCK, 26 * BLOCK));
   await run.settle();
   assert.ok(complete(run));

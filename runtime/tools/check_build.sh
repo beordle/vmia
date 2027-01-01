@@ -136,7 +136,7 @@
 #    fetches through a Wisp relay (?wisp=) (tests/web/run.sh), and takes a screenshot
 #    (OUT_DIR/H/page.png); a busybox workload runs mostly in the shipped code made ahead of time and
 #    in what the page translated itself, and a second visit translates nothing and asks the server for no module again
-#    (refactor/39-aot.md, section 10); Save and Load carry the page's shell and a counter to the
+#    (refactor/39-aot.md, section 10); the cover of a one-program page on a slow line (tests/web/cover.mjs); Save and Load carry the page's shell and a counter to the
 #    native vmia and back (section 6.5); Share link uploads to the shared sessions' endpoint
 #    (embed/web/cloudflare/snapshots.mjs, its unit test first), the link restores the shell in another
 #    context and natively (section 6.7); the instance's screen (?gui-settings=screen=WxH,wayland=off,

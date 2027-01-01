@@ -28,9 +28,9 @@
 const beforeLoaded = [];
 onmessage = ({data}) => beforeLoaded.push(data);
 const [
-  {Vmia, AotTier2Scheduler, compileRuntime, connectPostCopyWs, WispNetwork, fetchRange},
+  {Vmia, AotTier2Scheduler, compileRuntime, connectPostCopyWs, WispNetwork, fetchAgain, fetchRange},
   {AotStore},
-  {Downloads, compileFrom},
+  {Downloads, compileFrom, fetchBytes},
   {AppInstaller},
   {WebGL2Gl},
   {WebGPUGl},
@@ -97,6 +97,14 @@ async function rootPackBytes(data) {
   return bytes;
 }
 
+// A request the start needs got no answer, or half of one, and is made again; or it is answered now (null)
+// (ranges.mjs, fetchAgain).
+const waiting = error => postMessage({type: 'waiting', text: error && `${error.message}; trying again…`});
+// A browser says the same of a server that is not there and of one that does not let this page read it
+// (CORS, the page's policy), which it never will: another origin's gets less time.
+const askSize = (url, options = {}) => fetchAgain(url, {method: 'HEAD', ...options}, undefined,
+  {waiting, patience: new URL(url).origin === location.origin ? undefined : 15000});
+
 // The root file system, read as it comes from the start (so the download never waits for
 // vmia.wasm) and given to the instance chunk by chunk once it is there (Vmia.imageFrom): no copy
 // of the whole pack is made in JavaScript, where it would wait for the collector, the worker being
@@ -104,8 +112,7 @@ async function rootPackBytes(data) {
 // Content-Length, and then the bytes instead. With `unpacked`, the file is gzip's and that long
 // unpacked: the browser unpacks it as it comes.
 async function fetchPack(name, label, unpacked = 0) {
-  const response = await fetch(new URL(name, import.meta.url));
-  if (!response.ok) throw new Error(`${name}: ${response.status} ${response.statusText}`);
+  const response = await fetchAgain(new URL(name, import.meta.url), {}, undefined, {waiting});
   const size = unpacked || Number(response.headers.get('content-length')) || 0;
   if (!response.body || !size) return {size: null, bytes: new Uint8Array(await response.arrayBuffer())};
   const reader = (unpacked ? response.body.pipeThrough(new DecompressionStream('gzip')) : response.body).getReader();
@@ -143,11 +150,7 @@ async function fetchPack(name, label, unpacked = 0) {
   return {size, chunks};
 }
 
-// The JSON of `name`, or null when the server has none.
-async function fetchJson(name) {
-  const response = await fetch(new URL(name, import.meta.url));
-  return response.ok ? response.json() : null;
-}
+const fetchJson = name => fetchAgain(new URL(name, import.meta.url), {}, response => response.json(), {waiting});
 
 // A step of the start, for the page's trail (page.mjs): `replace` takes the place of the last
 // `running:` step.
@@ -260,8 +263,7 @@ const WHOLE_SNAPSHOT_BYTES = 256 * 1024 * 1024;
 // A file on an HTTP server that is read in parts (Range), with no more of it than its size known yet.
 async function createCosRangeReader(rawUrl) {
   const url = new URL(rawUrl, import.meta.url).href;
-  const head = await fetch(url, {method: 'HEAD', cache: 'no-store'});
-  if (!head.ok) throw new Error(`${rawUrl}: HTTP ${head.status}`);
+  const head = await askSize(url, {cache: 'no-store'});
   const size = Number(head.headers.get('content-length')) || 0;
   const etag = head.headers.get('etag') || '';
   if (!size) throw new Error(`${rawUrl}: missing Content-Length`);
@@ -481,8 +483,8 @@ onmessage = async ({data}) => {
       (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated);
     let isMt = false;
     const wasm = canMt
-      ? await compileRuntime({threads: true}).then(m => { isMt = true; return m; }).catch(() => compileRuntime())
-      : await compileRuntime();
+      ? await compileRuntime({threads: true, waiting}).then(m => { isMt = true; return m; }).catch(() => compileRuntime({waiting}))
+      : await compileRuntime({waiting});
     const manifest = aot.enabled && !aot.train && !data.load
       ? fetchJson(isMt ? 'rootfs-mt.aot.json' : 'rootfs.aot.json').catch(() => null) // each build runs its own only
       : null;
@@ -667,9 +669,10 @@ onmessage = async ({data}) => {
       if (canSab) {
         const snapReader = await createCosRangeReader(data.restore);
         snapSize = snapReader.size;
-        vmia.snapshotSource(snapReader.size, null, {
+        const blocks = vmia.snapshotSource(snapReader.size, null, {
           url: snapReader.url, etag: snapReader.etag, whole: data.whole !== 'off' && snapReader.size <= WHOLE_SNAPSHOT_BYTES,
         });
+        postMessage({type: 'coming', blocks}); // the page looks by itself: this worker sleeps
       } else {
         const asyncReader = await createAsyncHttpRangeReader(data.restore);
         snapSize = asyncReader.size;
@@ -773,8 +776,7 @@ for (const data of beforeLoaded.splice(0)) onmessage({data});
 // ?restore= and SNAPSHOT_BASE_REF incremental bases in non-isolated browser contexts).
 async function createAsyncHttpRangeReader(rawUrl) {
   const url = new URL(rawUrl, location.href).href;
-  const head = await fetch(url, {method: 'HEAD'});
-  if (!head.ok) throw new Error(`HTTP ${head.status} for ${url}`);
+  const head = await askSize(url);
   const size = Number(head.headers.get('content-length') || 0);
   if (!size) throw new Error(`missing Content-Length for ${url}`);
   const etag = head.headers.get('etag') || '';
@@ -802,13 +804,11 @@ const egressOf = data => (data.wisp ? ['--egress', data.wisp, ...(data.dns ? ['-
 const sourceOf = data => (data.rootSource ? ['--root-source', data.rootSource] : []);
 const networkOf = data => (data.wisp ? `, network through ${new URL(data.wisp).host}` : ', no network');
 
-// The index of the shipped image the manifest names (build_web.sh), the browser checking its digest; null
-// when there is none.
+// The index of the shipped image the manifest names (build_web.sh), its digest checked; null when there is
+// none.
 async function shippedIndex(manifest) {
   if (!manifest?.sha256) return null;
-  const response = await fetch(new URL(manifest.index, import.meta.url), {integrity: integrity(manifest.sha256)})
-    .catch(() => null);
-  return response?.ok ? new Uint8Array(await response.arrayBuffer()) : null;
+  return fetchBytes(new URL(manifest.index, import.meta.url), integrity(manifest.sha256), waiting).catch(() => null);
 }
 
 // The indexes of the shipped image and of the ones the page made, handed to the instance before it

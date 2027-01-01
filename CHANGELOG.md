@@ -21,6 +21,9 @@ The first public development line. Everything below is new to users of this repo
   its address each time, which the browser's cache keeps, and no longer from a copy of the page's own,
   which was compiled anew every time. A game restored into its map: 29 s before, 20 s now
   (`runtime/refactor/39-aot.md`, section 10.26).
+- A slow or broken line no longer ends the start of the browser page: whatever it needs is asked for again
+  for five minutes, and the page of one program says how much of its snapshot is there, and stays covered
+  until the picture moves, instead of showing one that stands still.
 - The browser page fetches the whole of a snapshot it restores lazily (up to 256 MiB) while the program
   already runs, so that the program does not stop later for a page of its memory; `?whole=off`: only what
   is used.

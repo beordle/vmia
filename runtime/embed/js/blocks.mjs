@@ -98,10 +98,11 @@ export class RangeBlocks {
     return slot >= 0 && this.#busy(slot);
   }
 
-  // How many blocks it holds, and how many were put in it so far.
+  // How many blocks it holds, whole, and how many were put in it so far.
   get size() {
     let count = 0;
-    for (let slot = 0; slot < this.slots; ++slot) if (Atomics.load(this.#words, this.#at(slot, TAG))) ++count;
+    for (let slot = 0; slot < this.slots; ++slot)
+      if (Atomics.load(this.#words, this.#at(slot, TAG)) && !this.#busy(slot)) ++count;
     return count;
   }
   get fetched() { return Atomics.load(this.#words, FETCHED); }

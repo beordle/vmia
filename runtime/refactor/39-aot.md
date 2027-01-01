@@ -350,7 +350,7 @@ HTTP/2 连接上，改之前 25 次里有 3 次停住（其中一次等到 90 �
 - `modules`：`<翻译器> <SHA-256>` → `{bytes, module?}`：页面做的映像的模块。发布的映像和它的索引不在这里：它们有网址，由浏览器的缓存保存（10.26）。`bytes` 是 Blob（以前存下的记录是 Uint8Array）：字节在浏览器进程里，`new Response(blob)` 交给 `compileStreaming`，模块的字节不进 Worker 的堆（10.8）。
 - `images`：`<翻译器> <区域>` → `{region, profile, index, modules, blocks, made}`：页面做的映像，区域是 profile 的 `region` 行（文件内容的摘要、大小和位置）。
 
-过期的翻译不会被用：打开存放时删掉别的翻译器的全部记录；`vmia_aot_index` 本来也拒绝翻译器摘要不同的映像；模块按内容的摘要命名，取来的字节由浏览器按 Subresource Integrity 核对（`fetch(url, {integrity: 'sha256-...'})`，不论源是否安全）；区域的键里有文件内容的摘要，文件变了就是另一个区域。
+过期的翻译不会被用：打开存放时删掉别的翻译器的全部记录；`vmia_aot_index` 本来也拒绝翻译器摘要不同的映像；模块按内容的摘要命名，取来的字节由浏览器按 Subresource Integrity 核对（`fetch(url, {integrity: 'sha256-...'})`，不论源是否安全；断线后再取的由页面自己核对，43-lazy-snapshot-cos.md 4.3 节）；区域的键里有文件内容的摘要，文件变了就是另一个区域。
 
 选 IndexedDB 不选 OPFS：一个映像和它的模块要在一个事务里写下（不会有一个索引指向没写完的模块，无论标签页什么时候关）；记录是值，不用自己造文件名和格式；浏览器允许时可以直接存编译好的 `WebAssembly.Module`；每个浏览器的 Worker 里都有，而 OPFS 的同步文件句柄还不是。几 MiB 的字节，OPFS 擅长的（大文件分段写）用不上。**Chromium 不允许**把 `WebAssembly.Module` 存进 IndexedDB（`DataCloneError`，Chromium 158 实测），所以存字节，第二次访问从字节重新编译（10.5：7 个模块约 4.3 MB 约 40 ms，V8 的惰性编译）；存放在第一次被拒后就不再试。
 

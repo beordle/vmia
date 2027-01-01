@@ -3,7 +3,7 @@
 // the next blocks there, or coming, for a worker that only fetches brings several at once. It is a
 // hint and nothing more: a block it did not bring, or in vain, is its reader's to fetch.
 
-const FAILURES = 12; // of the whole source's requests one after another, a longer pause after each
+const FAILURES = 34; // of the whole source's requests one after another, a longer pause after each: five minutes, as ranges.mjs
 
 const STREAMS = 16; // of readers followed at once, each at its own place in the source
 

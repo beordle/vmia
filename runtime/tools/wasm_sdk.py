@@ -48,6 +48,15 @@ def stage(out, source, binaries):
         (out / name).write_bytes(strip((binaries / name).read_bytes()))
 
 
+def page_needs(source):
+    """The page's own modules (web/) use some of the SDK's by themselves: an installed package may be older."""
+    needs = {spec[2:] for page in (EMBED / "web").glob("*.mjs")
+             for _, spec in REFERENCE.findall(COMMENT.sub("", page.read_text())) if spec[2:] in MODULES}
+    missing = sorted(name for name in needs if not (source / name).is_file())
+    if missing:
+        raise SystemExit(f"wasm_sdk: {source} is older than this page: it has no {', '.join(missing)}")
+
+
 def pack(out, version):
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     manifest = json.loads((EMBED / "package.json").read_text())
@@ -94,6 +103,7 @@ def main():
     if args.command == "web":
         if args.sdk and json.loads((args.sdk / "package.json").read_text())["name"] != "@vmia/runtime":
             cli.error("--sdk must point to an installed @vmia/runtime package")
+        page_needs(args.sdk or EMBED)
         stage(args.out, args.sdk or EMBED, args.sdk or args.build)
         (args.out / "LICENSES.txt").write_text(web_notices(args.sdk), encoding="utf-8")
     else:

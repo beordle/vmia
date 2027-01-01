@@ -36,6 +36,7 @@ import {Terminal} from './vendor/xterm/xterm.mjs';
 import {FitAddon} from './vendor/xterm/addon-fit.mjs';
 import {WebAudioPlayer} from './audio.mjs';
 import {AppView, startOf} from './app.mjs';
+import {RangeBlocks} from './js/blocks.mjs';
 
 // What the page takes from the site it is on (tools/build_web.sh writes it).
 const site = await fetch('site.json', {cache: 'no-cache'}).then(r => (r.ok ? r.json() : {})).catch(() => ({}));
@@ -612,9 +613,22 @@ function updateIoPill({active, inflight, blocks}) {
 
 function fromWorker({data}) {
   switch (data.type) {
-  case 'trail': step(data.text, data.replace); break;
+  case 'trail':
+    step(data.text, data.replace);
+    break;
   case 'output': terminal.write(data.bytes); break;
   case 'status': say(data.text); break;
+  case 'waiting':
+    if (data.text) {
+      say(data.text);
+      step(data.text);
+    }
+    app?.waiting(Boolean(data.text));
+    break;
+  case 'coming': // null: not all of the snapshot comes, only what is used
+    globalThis.vmiaComing = data.blocks && new RangeBlocks(data.blocks);
+    app?.coming(globalThis.vmiaComing);
+    break;
   case 'io': updateIoPill(data); break;
   case 'frames': app?.frames(data.frames); break;
   case 'started': workerStarted = true; break;

@@ -4,6 +4,8 @@
 // room for so many bytes that were not read: a few modules fill it, and then the block that would wake
 // the first worker cannot come either. So what is large is downloaded by a worker that never sleeps.
 
+import {fetchAgain} from './js/ranges.mjs';
+
 // What holds a module, compiled: a Blob or a Response as it streams, whose bytes then never come into
 // JavaScript, to wait there for the collector as long as the shell runs; where the browser cannot, or a
 // server calls it something else than WebAssembly, and for bytes, from the bytes.
@@ -15,12 +17,36 @@ export async function compileFrom(source) {
   return WebAssembly.compile(await source.arrayBuffer());
 }
 
+// The bytes at `url`, whose digest is `integrity`. A browser that checks it says the same of bytes that are
+// wrong and of a line that was cut off. Here the second is asked for again and the first is not; in a page
+// that is not secure, which cannot make a digest itself, neither is.
+export async function fetchBytes(url, integrity, waiting) {
+  const {subtle} = crypto;
+  const bytes = async response => new Uint8Array(await response.arrayBuffer());
+  if (!subtle) {
+    const response = await fetch(url, {integrity});
+    if (!response.ok) throw new Error(`${url}: ${response.status}`);
+    return bytes(response);
+  }
+  return fetchAgain(url, {cache: 'no-cache'}, async response => {
+    const got = await bytes(response);
+    const digest = new Uint8Array(await subtle.digest('SHA-256', got));
+    if (`sha256-${btoa(String.fromCharCode(...digest))}` !== integrity) throw new Error(`${url}: not the bytes that were asked for`);
+    return got;
+  }, {waiting});
+}
+
 // The module at `url`, compiled; the browser checks its digest against `integrity`. The browser's cache is
-// what keeps it for the next visit, with the machine code made of it.
+// what keeps it for the next visit, with the machine code made of it, and only of an answer compiled as it
+// comes: that is how it is asked for first.
 export async function fetchModule(url, integrity) {
-  const response = await fetch(url, {integrity});
-  if (!response.ok) throw new Error(`${url}: ${response.status}`);
-  return compileFrom(response);
+  try {
+    const response = await fetch(url, {integrity});
+    if (response.ok) return await compileFrom(response);
+  } catch (error) {
+    if (error instanceof WebAssembly.CompileError) throw error;
+  }
+  return compileFrom(await fetchBytes(url, integrity));
 }
 
 export class Downloads {

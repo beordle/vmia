@@ -12,8 +12,9 @@
 //
 // `starts` are the ways in, the first the usual one: `query` is what the page's address would say, and
 // the address then needs ?start=ID only (startOf). `warm` is for a program that draws all the time: the
-// cover stays until it shows `rate` frames a second, which takes about `seconds`, and `most` at most;
-// without it the cover goes with the first frame.
+// cover stays until it shows `rate` frames a second, which takes about `seconds`, and `most` at most, not
+// counting how long the snapshot it starts from takes to come; without it the cover goes with the first
+// frame.
 //
 // page.mjs makes it and tells it what happens (the methods below); it touches the session only through
 // what it was given: {audio, screen, log}.
@@ -22,7 +23,8 @@ const WORDS = {
   en: {
     play: 'Play', full: 'Play full screen', window: 'Play in the window', soon: 'Starting…', wait: 'It opens as soon as it is ready',
     loading: 'Loading', left: s => `about ${s} s to go`, almost: 'almost there', ready: 'Ready',
-    now: 'Enter now', slow: 'slower than usual: the connection may be', why: 'The connection may have been cut off. The log says more.', menu: 'Menu', fullscreen: 'Full screen', leave: 'Leave full screen', sound: 'Sound', keys: 'Keys',
+    now: 'Enter now', slow: 'slower than usual', got: (have, all) => `${have} of ${all} MB`, minutes: m => `about ${m} min to go`,
+    still: 'the program goes on as it comes', silent: 'nothing comes from the network, trying again', why: 'The connection may have been cut off. The log says more.', menu: 'Menu', fullscreen: 'Full screen', leave: 'Leave full screen', sound: 'Sound', keys: 'Keys',
     from: 'Start again from', log: 'Log', close: 'Close', hint: 'Move to the top edge for the menu', again: 'Start again',
     lose: 'What you did since the page opened is lost.', ended: 'The program has ended', failed: 'It did not start', retry: 'Try again',
     keyboard: 'This program needs a keyboard and a mouse.', rate: n => `${n} frames/s`,
@@ -30,7 +32,8 @@ const WORDS = {
   zh: {
     play: '开始', full: '全屏开始', window: '在窗口里开始', soon: '马上就好…', wait: '准备好后自动进入',
     loading: '正在载入', left: s => `大约还要 ${s} 秒`, almost: '就快好了', ready: '已就绪',
-    now: '直接进入', slow: '比平时慢，网速慢时要多等一会儿', why: '可能是网络中断了，日志里有具体原因。', menu: '菜单', fullscreen: '全屏', leave: '退出全屏', sound: '声音', keys: '操作',
+    now: '直接进入', slow: '比平时慢一些', got: (have, all) => `已下载 ${have} / ${all} MB`, minutes: m => `大约还要 ${m} 分钟`,
+    still: '画面会随下载继续', silent: '网络暂时没有响应，正在重试', why: '可能是网络中断了，日志里有具体原因。', menu: '菜单', fullscreen: '全屏', leave: '退出全屏', sound: '声音', keys: '操作',
     from: '重新开始', log: '运行日志', close: '关闭', hint: '鼠标移到顶部边缘，可以打开菜单', again: '重新开始',
     lose: '会回到起点，这次打开后的进度不保留。', ended: '程序已经退出', failed: '没能启动', retry: '再试一次',
     keyboard: '需要键盘和鼠标，请在电脑上打开。', rate: n => `${n} 帧/秒`,
@@ -78,6 +81,10 @@ export function startOf(app, search) {
   return {start, query};
 }
 
+// With no block of the snapshot for so long, the cover says so. On a slow line several come at once, one
+// MiB each.
+const SILENT_SECONDS = 40, GIVEN_UP_SECONDS = 400;
+
 export class AppView {
   #app;
   #start;
@@ -94,13 +101,20 @@ export class AppView {
   #took; // how long the last visit's start took, in seconds
   #shown = 0; // frames so far
   #rate = 0;
+  #told = 0; // when frames() was called last: not while the worker sleeps
   #steady = 0; // seconds on end at the rate the app wants
   #clock;
   #hide = 0;
+  #line = make('p', {id: 'appComing', role: 'status', hidden: true});
+  #coming = null; // the snapshot, as far as it is there: {blocks, since, had, at: when a block came last}
+  #expected; // the start goes on from a snapshot, of which nothing is known yet
+  #arrived = 0; // when all of it was there, in seconds
+  #silent = false; // a request was made again, and nothing came since
 
   constructor(app, start, {audio, screen, log}) {
     this.#app = app, this.#start = start, this.#audio = audio, this.#screen = screen, this.#log = log;
     this.#words = WORDS[(app.lang ?? navigator.language).slice(0, 2)] ?? WORDS.en;
+    this.#expected = new URLSearchParams(start.query ?? '').has('restore');
     this.#took = stored(this.#key('took'), app.warm?.seconds ?? 5);
     document.documentElement.lang = app.lang ?? 'en';
     document.title = app.name;
@@ -108,7 +122,10 @@ export class AppView {
     if (audio) audio.volume = stored('vmia.volume', 1);
     this.#makeCover();
     this.#makeMenu();
-    this.#clock = setInterval(() => this.#say(), 500);
+    this.#clock = setInterval(() => {
+      if (this.#inside) this.#beside();
+      else this.#say();
+    }, 500);
     // A key of the program's may be the browser's for closing the tab (Ctrl+W).
     addEventListener('beforeunload', event => { if (this.#inside && !this.#stopped) event.preventDefault(); });
     document.addEventListener('fullscreenchange', () => {
@@ -123,13 +140,29 @@ export class AppView {
 
   // Once a second: the frames the program has shown since it began.
   frames(total) {
-    this.#rate = total - this.#shown;
+    const now = performance.now(), passed = now - this.#told; // more than a second where the worker slept
+    this.#rate = Math.round((total - this.#shown) * 1000 / Math.max(passed, 1000));
+    this.#told = now;
     this.#shown = total;
     if (total && !this.#stopped) this.#cover.root.classList.add('live');
     const {rate = 0} = this.#app.warm ?? {};
-    this.#steady = total && this.#rate >= rate ? this.#steady + 1 : 0;
+    this.#steady = total && this.#rate >= rate && passed < 2000 ? this.#steady + 1 : 0;
     this.#menu.rate.textContent = this.#words.rate(this.#rate);
     if (this.#ready && this.#wanted && !this.#inside) this.#enter();
+    this.#say();
+  }
+
+  // The cache (blocks.mjs, RangeBlocks) that the snapshot the program goes on from comes to, all of it;
+  // null: it comes only as it is used.
+  coming(blocks) {
+    this.#expected = false;
+    this.#coming = blocks && {blocks, since: this.#elapsed, had: 0, at: this.#elapsed};
+    this.#silent = false;
+  }
+
+  // A request failed for the moment and is made again; or the start goes on.
+  waiting(yes) {
+    this.#silent = yes;
     this.#say();
   }
 
@@ -143,7 +176,7 @@ export class AppView {
   get #ready() {
     if (this.#stopped || !this.#shown) return false;
     const {warm} = this.#app;
-    return !warm || this.#readyAt || this.#steady >= 2 || this.#elapsed > (warm.most ?? 60);
+    return !warm || this.#readyAt || this.#steady >= 2 || (!this.#coming && this.#elapsed - this.#arrived > (warm.most ?? 60));
   }
   #readyAt = 0;
   get #elapsed() { return (performance.now() - this.#began) / 1000; }
@@ -181,6 +214,7 @@ export class AppView {
           make('div', {className: 'actions'}, play, windowed, now, log)),
         keys ?? ''),
       make('div', {className: 'progress', role: 'status'}, make('div', {className: 'line'}, text, fact), make('div', {className: 'bar'}, bar)));
+    document.body.append(this.#line);
     this.#cover = {root, title, note, play, windowed, now, log, text, fact, bar};
     document.body.append(root);
     this.#say();
@@ -201,18 +235,35 @@ export class AppView {
       make('div', {}, make('dt', {}, ...keys.map(key => make('kbd', {textContent: key}))), make('dd', {textContent: does}))));
   }
 
+  // How much of the snapshot is there, from 0 to 1, and how many seconds the rest takes at the speed so far.
+  #progress() {
+    const {blocks, since, had, at} = this.#coming, now = this.#elapsed;
+    const have = Math.min(blocks.size * blocks.blockSize, blocks.sourceSize);
+    if (have !== had) [this.#coming.had, this.#coming.at] = [have, now];
+    else if (now - at > SILENT_SECONDS || !navigator.onLine) this.#silent = true;
+    if (have !== had) this.#silent = false;
+    // Nobody asks for the rest any more, after so long (read_ahead.mjs): it comes as it is used.
+    if (have === blocks.sourceSize || now - this.#coming.at > GIVEN_UP_SECONDS) [this.#coming, this.#arrived] = [null, now];
+    return {have, all: blocks.sourceSize, left: have ? (blocks.sourceSize - have) / have * (now - since) : Infinity};
+  }
+
   #say() {
     if (this.#inside || this.#stopped) return;
     const {root, play, windowed, now, text, fact, bar} = this.#cover, words = this.#words;
     if (this.#ready && !this.#readyAt) {
       this.#readyAt = this.#elapsed;
-      store(this.#key('took'), Math.round(this.#readyAt));
+      // Without what a slow line took, which says nothing of the next one.
+      store(this.#key('took'), Math.round(Math.min(this.#readyAt, this.#app.warm?.most ?? 60)));
     }
-    const left = Math.round(this.#took - this.#elapsed);
+    const got = this.#coming && this.#progress(), share = got ? got.have / got.all : 1;
+    const left = Math.round(Math.max(this.#took - this.#elapsed, got ? got.left : 0));
+    const time = left > 90 ? (left < Infinity ? words.minutes(Math.round(left / 60)) : '') : left > 2 ? words.left(left) : left > -10 ? words.almost : words.slow;
     text.textContent = this.#readyAt ? words.ready : this.#wanted ? words.wait : words.loading;
-    fact.textContent = this.#readyAt ? '' : left > 2 ? words.left(left) : left > -10 ? words.almost : words.slow;
-    // As far as the last visit's time says, slower towards the end, and never full before it is ready.
-    bar.style.transform = `scaleX(${this.#readyAt ? 1 : 0.96 * (1 - Math.exp(-2 * this.#elapsed / this.#took))})`;
+    fact.textContent = this.#readyAt ? '' : [share < 1 && words.got(...this.#megabytes(got)), this.#silent ? words.silent : time].filter(Boolean).join(' · ');
+    // As far as the last visit's time says, and no further than the snapshot is there; slower towards the
+    // end, and never full before it is ready.
+    const far = Math.min(0.96 * (1 - Math.exp(-2 * this.#elapsed / this.#took)), 0.3 + 0.66 * (this.#expected ? 0 : share));
+    bar.style.transform = `scaleX(${this.#readyAt ? 1 : far})`;
     root.classList.toggle('ready', Boolean(this.#readyAt));
     if (!this.#wanted) return;
     play.textContent = words.soon;
@@ -225,7 +276,6 @@ export class AppView {
     if (this.#inside || this.#stopped) return;
     this.#say();
     this.#inside = true;
-    clearInterval(this.#clock);
     this.#cover.root.classList.add('gone');
     setTimeout(() => { if (this.#inside) this.#cover.root.hidden = true; }, 500);
     this.#menu.open.hidden = false;
@@ -236,8 +286,20 @@ export class AppView {
     setTimeout(() => hint.remove(), 5000);
   }
 
+  // Inside while the snapshot still comes: a picture that stands still waits for it, and a line says so.
+  #beside() {
+    const got = this.#coming && this.#progress(), words = this.#words;
+    const still = this.#coming && (!this.#rate || performance.now() - this.#told > 2000);
+    this.#line.hidden = !still;
+    if (still) this.#line.textContent = `${words.got(...this.#megabytes(got))} · ${this.#silent ? words.silent : words.still}`;
+    if (!this.#coming) clearInterval(this.#clock);
+  }
+
+  #megabytes({have, all}) { return [have, all].map(bytes => Math.round(bytes / 1e6)); }
+
   #stop(title, note, action) {
     if (this.#stopped) return;
+    this.#line.hidden = true;
     this.#stopped = true;
     this.#inside = false;
     clearInterval(this.#clock);

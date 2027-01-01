@@ -62,6 +62,7 @@ const server = createServer((request, response) => {
   if (request.url === '/') return send('text/html', '<!doctype html>');
   if (request.url === '/worker.js') return send('text/javascript', WORKER);
   if (/^\/downloads\w*\.mjs$/.test(request.url)) return send('text/javascript', readFileSync(new URL(`../../runtime/embed/web${request.url}`, import.meta.url)));
+  if (request.url === '/js/ranges.mjs') return send('text/javascript', readFileSync(new URL('../../runtime/embed/js/ranges.mjs', import.meta.url)));
   if (request.url.endsWith('.wasm')) return ++asked, send('application/wasm', wasm, 'public, max-age=31536000, immutable');
   response.writeHead(404).end();
 }).listen(0, '127.0.0.1');

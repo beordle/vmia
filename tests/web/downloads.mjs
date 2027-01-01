@@ -30,11 +30,14 @@ onmessage = async ({data: {integrity, count, here}}) => {
   const made = await Promise.all(all);
   const wrong = await downloads.module(url(0), 'sha256-' + btoa('0'.repeat(32))).then(() => 'taken', () => 'refused');
   const gone = await downloads.module(new URL('/gone', location.href)).catch(error => error.message);
-  postMessage({sent: +ask.responseText, wrong, gone, modules: made.every(module => module instanceof WebAssembly.Module)});
+  const cut = await downloads.module(url(0).href.replace(/here0|there0/, 'cut' + count + here), integrity).then(m => m instanceof WebAssembly.Module, error => error.message);
+  postMessage({sent: +ask.responseText, wrong, gone, cut, modules: made.every(module => module instanceof WebAssembly.Module)});
 };
 postMessage('ready');`;
 
 let sent = 0;
+// A bad line: of each path whose name says so the first two answers are cut off in the middle, the next is a 503.
+const asked = new Map();
 // Its worker cannot load what it needs: no worker then, and the module comes all the same.
 let broken = false;
 const server = createServer((request, response) => {
@@ -44,7 +47,17 @@ const server = createServer((request, response) => {
   else if (request.url === '/worker.js') send('text/javascript', WORKER);
   else if (request.url === '/sent') send('text/plain', String(sent));
   else if (broken && request.url === '/downloads.mjs' && /downloads_worker/.test(request.headers.referer ?? '')) send('text/javascript', '}');
-  else if (/^\/downloads\w*\.mjs$/.test(request.url)) send('text/javascript', readFileSync(new URL(`../../runtime/embed/web${request.url}`, import.meta.url)));
+  else if (request.url === '/js/ranges.mjs') send('text/javascript', readFileSync(new URL('../../runtime/embed/js/ranges.mjs', import.meta.url)));
+  else if (/^\/cut/.test(request.url) && (asked.set(request.url, (asked.get(request.url) ?? 0) + 1), asked.get(request.url) <= 3)) {
+    if (asked.get(request.url) === 3) {
+      response.writeHead(503, head);
+      response.end();
+      return;
+    }
+    response.writeHead(200, {...head, 'content-type': 'application/wasm', 'content-length': wasm.length});
+    response.write(wasm.subarray(0, SIZE / 2));
+    setTimeout(() => response.destroy(), 50);
+  } else if (/^\/downloads\w*\.mjs$/.test(request.url)) send('text/javascript', readFileSync(new URL(`../../runtime/embed/web${request.url}`, import.meta.url)));
   else if (request.url.endsWith('.wasm')) {
     response.on('finish', () => ++sent);
     response.writeHead(200, {...head, 'content-type': 'application/wasm'});
@@ -73,6 +86,6 @@ broken = true;
 const alone = await visit(false);
 await browser.close();
 server.close();
-const ok = own.sent < COUNT && got.sent === COUNT && got.modules && got.wrong === 'refused' && /404/.test(got.gone) && alone.modules && alone.sent < COUNT;
-console.log(`web: downloads: ${got.sent} of ${COUNT} modules arrived while the worker slept, ${own.sent} of its own ${ok ? 'ok' : `FAIL ${JSON.stringify({own, got, alone})}`}`);
+const ok = own.sent < COUNT && got.sent === COUNT && got.modules && got.wrong === 'refused' && /404/.test(got.gone) && got.cut === true && alone.modules && alone.sent < COUNT;
+console.log(`web: downloads: ${got.sent} of ${COUNT} modules arrived while the worker slept, ${own.sent} of its own; one cut off twice came ${ok ? 'ok' : `FAIL ${JSON.stringify({own, got, alone})}`}`);
 process.exit(ok ? 0 : 1);

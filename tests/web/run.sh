@@ -70,6 +70,8 @@ case ",$browsers," in
         "$node" "$repo/tests/website/home.mjs" "$playwright" "$out/website" "$out/website-shots" || exit 1
         # Modules arrive while the worker that asked for them sleeps (runtime/embed/web/downloads.mjs).
         "$node" "$repo/tests/web/downloads.mjs" "$playwright" || exit 1
+        # The cover of a page that is one program's own stays while the snapshot it goes on from comes.
+        "$node" "$repo/tests/web/cover.mjs" "$playwright" || exit 1
         # The next visit starts with the machine code the browser made of them.
         "$node" "$repo/tests/web/code_cache.mjs" "$playwright" || exit 1
         # A fence is done when the GPU is, and says so (runtime/embed/web/gl.mjs, Fences).
@@ -87,7 +89,7 @@ case ",$browsers," in
         # The same of virglrenderer's resources, through the C that a snapshot calls (runtime/host/virgl/virgl_contents.h).
         ZIG=$zig NODE=$node sh "$repo/tests/gpu/web.sh" "$out/gpu" "$playwright" || exit 1
         ;;
-    *) printf '%s\n' 'web: home, downloads, code_cache, gl_fences, gl_state, gl_buffers, gl_contents, gpu: skipped: chromium not installed' ;;
+    *) printf '%s\n' 'web: home, downloads, cover, code_cache, gl_fences, gl_state, gl_buffers, gl_contents, gpu: skipped: chromium not installed' ;;
 esac
 
 root=${VMIA_TEST_ROOTFS:-}

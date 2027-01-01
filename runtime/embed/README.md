@@ -50,6 +50,10 @@ vm.image('root', new Uint8Array(await pack.arrayBuffer()));
 await vm.run(['run', 'root', '/bin/busybox', 'echo', 'hello']);
 ```
 
+While the server does not answer, `createRuntime` and `compileRuntime` ask again for five minutes before
+they reject. Pass `waiting: error => …` to show it: it is called with the error each time, and with null
+once there is an answer.
+
 The default runtime uses one thread. Use `createRuntime({threads: true, workers: 2})`
 for threaded guests. Browser threads require cross-origin isolation and SharedArrayBuffer.
 Use `compileRuntime({threads: true})` and `Vmia.load(module, options)` to reuse a compiled
