@@ -288,6 +288,7 @@ enum {
     VMIA_VK_SET_COUNT = 3,
 
     VMIA_VK_MAX_BUFFERS = 16,
+    VMIA_VK_MAX_TOTAL_BUFFERS = 32,
     VMIA_VK_MAX_TEXTURES = 16,
     VMIA_VK_MAX_STORAGE_IMAGES = 8,
     VMIA_VK_MAX_SAMPLERS = 8,
@@ -298,6 +299,7 @@ enum {
     VMIA_VK_BIND_COMP_IMG_BASE = 32,
     VMIA_VK_BIND_COMP_SMP_BASE = 40,
     VMIA_VK_BIND_FRAG_IMG_BASE = 48,
+    VMIA_VK_BIND_HI_BUF_BASE = 56,
 
     // Pitfall 7: SPIR-V SpecId convention for Metal [[function_constant(id)]]:
     //   SpecId = id                        -> constant value (uint32_t / float / bool)
@@ -338,6 +340,11 @@ static inline uint32_t air_vk_stage_set(AirFuncType stage) {
 
 static inline uint32_t air_vk_tex_slot(uint32_t metal_index) {
     return (metal_index < 16u) ? metal_index : ((metal_index + (metal_index >> 4)) & 15u);
+}
+
+static inline uint32_t air_vk_buf_binding(uint32_t bslot) {
+    return (bslot < 16u) ? (VMIA_VK_BIND_BUF_BASE + bslot)
+                         : (VMIA_VK_BIND_HI_BUF_BASE + ((bslot - 16u) & 15u));
 }
 
 static inline uint32_t air_vk_binding(AirFuncType stage, AirResourceKind kind, uint32_t metal_index) {
