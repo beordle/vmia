@@ -976,13 +976,6 @@ typedef struct {
     VkRenderPass load_rp;
     VkRpCacheEntry rp_cache[512];
     uint32_t rp_cache_count;
-    struct {
-        VkRenderPass rp;
-        uint32_t width, height, count;
-        VkImageView views[17];
-        VkFramebuffer fb;
-    } fb_cache[64];
-    uint32_t fb_cache_next;
     int has_any_fs_simg;
     VkBuffer dummy_buf;
     VkDeviceMemory dummy_buf_mem;
@@ -2708,12 +2701,6 @@ static void vk_context_destroy(void *ctx) {
     if (c->dummy_buf_mem && c->device && c->free_mem) c->free_mem(c->device, c->dummy_buf_mem, NULL);
     if (c->load_rp && c->device && c->destroy_render_pass) c->destroy_render_pass(c->device, c->load_rp, NULL);
     if (c->default_rp && c->device && c->destroy_render_pass) c->destroy_render_pass(c->device, c->default_rp, NULL);
-    for (uint32_t i = 0; i < 64u; ++i) {
-        if (c->fb_cache[i].fb && c->device && c->destroy_fb) {
-            c->destroy_fb(c->device, c->fb_cache[i].fb, NULL);
-            c->fb_cache[i].fb = 0;
-        }
-    }
     for (uint32_t i = 0; i < c->rp_cache_count; ++i) {
         if (c->rp_cache[i].rp && c->device && c->destroy_render_pass)
             c->destroy_render_pass(c->device, c->rp_cache[i].rp, NULL);
@@ -3604,25 +3591,6 @@ static void vk_get_fmt_props(VkGpuCtx *c, uint32_t vk_fmt, VkFormatProperties *o
     *out = fp;
 }
 
-static void vk_fb_cache_invalidate_views(VkGpuCtx *c, const VkImageView *dead_views, uint32_t n) {
-    if (!c || !dead_views || n == 0u) return;
-    for (uint32_t i = 0; i < 64u; ++i) {
-        if (!c->fb_cache[i].fb) continue;
-        int hit = 0;
-        for (uint32_t k = 0; k < c->fb_cache[i].count && !hit; ++k) {
-            for (uint32_t d = 0; d < n; ++d) {
-                if (c->fb_cache[i].views[k] == dead_views[d]) { hit = 1; break; }
-            }
-        }
-        if (hit) {
-            if (c->device && c->destroy_fb) c->destroy_fb(c->device, c->fb_cache[i].fb, NULL);
-            c->fb_cache[i].fb = 0;
-            c->fb_cache[i].rp = 0;
-            c->fb_cache[i].count = 0;
-        }
-    }
-}
-
 static void vk_object_destroy_now(void *ctx, uint32_t kind, void *backend_obj) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     if (!backend_obj) return;
@@ -3673,7 +3641,6 @@ static void vk_object_destroy_now(void *ctx, uint32_t kind, void *backend_obj) {
         if (t->view && c && c->device && c->destroy_img_view)
             dead_views[ndead_views++] = t->view;
         if (ndead_views) {
-            vk_fb_cache_invalidate_views(c, dead_views, ndead_views);
             vk_desc_shadow_invalidate_views(c, dead_views, ndead_views);
             for (uint32_t v = 0; v < ndead_views; ++v)
                 c->destroy_img_view(c->device, dead_views[v], NULL);
@@ -6703,42 +6670,44 @@ static void vk_flush_pending_uploads(VkGpuCtx *c) {
 static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     if (!backend_obj) return;
-    if (c && (kind == VMIA_GPU_OBJ_TEXTURE || kind == VMIA_GPU_OBJ_BUFFER)) {
+    if (c && kind == VMIA_GPU_OBJ_TEXTURE && ((VkGpuTexture *)backend_obj)->upload_pending) {
         vk_ctx_lock(c);
-        if (kind == VMIA_GPU_OBJ_TEXTURE && ((VkGpuTexture *)backend_obj)->upload_pending) {
-            uint32_t w = 0;
-            for (uint32_t i = 0; i < c->pending_upload_count; ++i) {
-                if (c->pending_uploads[i].tex != backend_obj) {
-                    c->pending_uploads[w++] = c->pending_uploads[i];
-                }
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < c->pending_upload_count; ++i) {
+            if (c->pending_uploads[i].tex != backend_obj) {
+                c->pending_uploads[w++] = c->pending_uploads[i];
             }
-            c->pending_upload_count = w;
-            ((VkGpuTexture *)backend_obj)->upload_pending = 0;
         }
-        if (c->async_ready) vk_async_drain(c);
-        vk_object_destroy_now(ctx, kind, backend_obj);
+        c->pending_upload_count = w;
+        ((VkGpuTexture *)backend_obj)->upload_pending = 0;
         vk_ctx_unlock(c);
-        return;
     }
     if (c && c->async_ready) {
         (void)pthread_mutex_lock(&c->async_mu);
         if (c->async_busy) {
-            if (c->retired_count == c->retired_cap) {
-                uint32_t ncap = c->retired_cap ? c->retired_cap * 2u : 32u;
-                void *nr = realloc(c->retired, (size_t)ncap * sizeof(*c->retired));
-                if (nr) {
-                    c->retired = nr;
-                    c->retired_cap = ncap;
+            // Textures and buffers borrow guest VAs (host_pixels / host_va) that the guest may
+            // munmap immediately after destroy returns. Wait for any in-flight async readback to
+            // finish before returning so vk_readback_rts never writes to unmapped guest memory.
+            if (kind == VMIA_GPU_OBJ_TEXTURE || kind == VMIA_GPU_OBJ_BUFFER) {
+                while (c->async_busy) (void)pthread_cond_wait(&c->async_cv, &c->async_mu);
+            } else {
+                if (c->retired_count == c->retired_cap) {
+                    uint32_t ncap = c->retired_cap ? c->retired_cap * 2u : 32u;
+                    void *nr = realloc(c->retired, (size_t)ncap * sizeof(*c->retired));
+                    if (nr) {
+                        c->retired = nr;
+                        c->retired_cap = ncap;
+                    }
                 }
+                if (c->retired_count < c->retired_cap) {
+                    c->retired[c->retired_count].kind = kind;
+                    c->retired[c->retired_count].obj = backend_obj;
+                    c->retired_count++;
+                    (void)pthread_mutex_unlock(&c->async_mu);
+                    return;
+                }
+                while (c->async_busy) (void)pthread_cond_wait(&c->async_cv, &c->async_mu);
             }
-            if (c->retired_count < c->retired_cap) {
-                c->retired[c->retired_count].kind = kind;
-                c->retired[c->retired_count].obj = backend_obj;
-                c->retired_count++;
-                (void)pthread_mutex_unlock(&c->async_mu);
-                return;
-            }
-            while (c->async_busy) (void)pthread_cond_wait(&c->async_cv, &c->async_mu);
         }
         int need_drain = c->async_busy || c->async_gpu_unsynced || c->async_cb != NULL || c->async_tmp_fbs != NULL;
         (void)pthread_mutex_unlock(&c->async_mu);
@@ -8217,7 +8186,6 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         rp_layer_cur = 0u;
                         rp_layer_total = rp.render_target_array_length;
                     }
-                    uint32_t rp_tmp_view_mark = tmp_view_count;
                     uint32_t active_layer = rp_layer_total ? rp_layer_cur : 0u;
                     if (pc.rt_array_layer != active_layer) {
                         pc.rt_array_layer = active_layer;
@@ -8663,69 +8631,33 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 }
                             }
                             if ((total_att >= 2u || !fb || has_slice_view || rp_samples > 1u) && pass && c->create_fb) {
-                                int can_cache_fb = (!has_slice_view && tmp_view_count == rp_tmp_view_mark && total_att <= 17u);
-                                VkFramebuffer hit_fb = 0;
-                                if (can_cache_fb) {
-                                    for (uint32_t fi = 0; fi < 64u; ++fi) {
-                                        if (c->fb_cache[fi].fb && c->fb_cache[fi].rp == pass &&
-                                            c->fb_cache[fi].width == rt_w && c->fb_cache[fi].height == rt_h &&
-                                            c->fb_cache[fi].count == total_att &&
-                                            memcmp(c->fb_cache[fi].views, views, total_att * sizeof(VkImageView)) == 0) {
-                                            hit_fb = c->fb_cache[fi].fb;
-                                            break;
+                                VkFramebufferCreateInfo fci = {
+                                    .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                                    .renderPass = pass,
+                                    .attachmentCount = total_att,
+                                    .pAttachments = views,
+                                    .width = rt_w,
+                                    .height = rt_h,
+                                    .layers = 1,
+                                };
+                                VkFramebuffer mfb = 0;
+                                if (c->create_fb(c->device, &fci, NULL, &mfb) == VK_SUCCESS && mfb) {
+                                    fb = mfb;
+                                    if (tmp_fb_count == tmp_fb_cap) {
+                                        uint32_t ncap = tmp_fb_cap ? tmp_fb_cap * 2u : 64u;
+                                        VkFramebuffer *nf = realloc(tmp_fbs, (size_t)ncap * sizeof(*nf));
+                                        if (nf) {
+                                            tmp_fbs = nf;
+                                            tmp_fb_cap = ncap;
                                         }
                                     }
-                                }
-                                if (hit_fb) {
-                                    fb = hit_fb;
-                                } else {
-                                    VkFramebufferCreateInfo fci = {
-                                        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-                                        .renderPass = pass,
-                                        .attachmentCount = total_att,
-                                        .pAttachments = views,
-                                        .width = rt_w,
-                                        .height = rt_h,
-                                        .layers = 1,
-                                    };
-                                    VkFramebuffer mfb = 0;
-                                    if (c->create_fb(c->device, &fci, NULL, &mfb) == VK_SUCCESS && mfb) {
-                                        fb = mfb;
-                                        if (can_cache_fb) {
-                                            uint32_t slot = c->fb_cache_next++ & 63u;
-                                            if (c->fb_cache[slot].fb) {
-                                                // Defer destruction of evicted framebuffer via tmp_fbs so in-flight CBs stay valid.
-                                                if (tmp_fb_count == tmp_fb_cap) {
-                                                    uint32_t ncap = tmp_fb_cap ? tmp_fb_cap * 2u : 64u;
-                                                    VkFramebuffer *nf = realloc(tmp_fbs, (size_t)ncap * sizeof(*nf));
-                                                    if (nf) { tmp_fbs = nf; tmp_fb_cap = ncap; }
-                                                }
-                                                if (tmp_fb_count < tmp_fb_cap) tmp_fbs[tmp_fb_count++] = c->fb_cache[slot].fb;
-                                            }
-                                            c->fb_cache[slot].rp = pass;
-                                            c->fb_cache[slot].width = rt_w;
-                                            c->fb_cache[slot].height = rt_h;
-                                            c->fb_cache[slot].count = total_att;
-                                            memcpy(c->fb_cache[slot].views, views, total_att * sizeof(VkImageView));
-                                            c->fb_cache[slot].fb = mfb;
-                                        } else {
-                                            if (tmp_fb_count == tmp_fb_cap) {
-                                                uint32_t ncap = tmp_fb_cap ? tmp_fb_cap * 2u : 64u;
-                                                VkFramebuffer *nf = realloc(tmp_fbs, (size_t)ncap * sizeof(*nf));
-                                                if (nf) {
-                                                    tmp_fbs = nf;
-                                                    tmp_fb_cap = ncap;
-                                                }
-                                            }
-                                            if (tmp_fb_count < tmp_fb_cap) tmp_fbs[tmp_fb_count++] = mfb;
-                                        }
-                                    } else if (rt_fb) {
-                                        has_depth = 0u;
-                                        natt = 1u;
-                                        total_att = 1u;
-                                        resolve_mask = 0u;
-                                        pass = vk_get_render_pass(c, rp_fmts[0], rp_lops[0]);
-                                    }
+                                    if (tmp_fb_count < tmp_fb_cap) tmp_fbs[tmp_fb_count++] = mfb;
+                                } else if (rt_fb) {
+                                    has_depth = 0u;
+                                    natt = 1u;
+                                    total_att = 1u;
+                                    resolve_mask = 0u;
+                                    pass = vk_get_render_pass(c, rp_fmts[0], rp_lops[0]);
                                 }
                             } else if (total_att >= 2u) {
                                 has_depth = 0u;
