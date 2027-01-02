@@ -76,6 +76,29 @@ JNIEXPORT jint JNICALL Java_com_vmia_ios_MainActivity_nativeAhbWaitSlot(
         if (n <= 0) return -1;
         got += (size_t)n;
     }
+    // Drain any already-queued newer frame notifications so we always present the latest
+    // slot instead of wasting SurfaceFlinger/composer cycles on superseded frames.
+    uint32_t buf[16];
+    for (;;) {
+        ssize_t n = recv(clientFd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n <= 0) break;
+        size_t full = (size_t)n / sizeof(uint32_t);
+        size_t rem = (size_t)n % sizeof(uint32_t);
+        if (full > 0) slot = buf[full - 1];
+        if (rem > 0) {
+            uint8_t tail[sizeof(uint32_t)];
+            memcpy(tail, (const uint8_t *)buf + full * sizeof(uint32_t), rem);
+            size_t tgot = rem;
+            while (tgot < sizeof(tail)) {
+                ssize_t r = recv(clientFd, tail + tgot, sizeof(tail) - tgot, 0);
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) return -1;
+                tgot += (size_t)r;
+            }
+            memcpy(&slot, tail, sizeof(slot));
+        }
+        if ((size_t)n < sizeof(buf)) break;
+    }
     return (jint)(slot & 1u);
 }
 

@@ -687,7 +687,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         fpsWinMs = nowMs;
                         fpsWinFrames = frameCount;
                     }
-                    if (nowMs - lastHudMs >= 200L) {
+                    if (nowMs - lastHudMs >= 500L) {
                         lastHudMs = nowMs;
                         long sec = (nowMs - bootStartMs) / 1000L;
                         setStatus("iOS GPU · " + sec + "s · " + curFps + "fps · " + frameCount + "f");
