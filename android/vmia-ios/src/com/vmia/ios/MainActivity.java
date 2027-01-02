@@ -1045,12 +1045,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if ("0".equals(monitor) || "false".equalsIgnoreCase(monitor)) return 0;
             String maxStr = Settings.Global.getString(
                     getContentResolver(), "max_phantom_processes");
+            int maxPhantom = 32;
             if (maxStr != null && !maxStr.isEmpty()) {
                 int parsed = Integer.parseInt(maxStr.trim());
-                if (parsed > 0) return parsed;
+                if (parsed > 0) maxPhantom = parsed;
             }
+            // Reserve 4 slots for non-guest host processes (vmia CLI supervisor, Linux broker,
+            // transient control helpers, and in-flight fork teardown) so total Android child
+            // processes stay strictly below max_phantom_processes.
+            return Math.max(12, maxPhantom - 4);
         } catch (Exception ignored) {}
-        return 32;
+        return 28;
     }
 
     private static void ensureSimulatorCapabilities(File rootfs) {

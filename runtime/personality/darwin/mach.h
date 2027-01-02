@@ -77,6 +77,9 @@ typedef struct {
     uint32_t ext_objs_obj; // 0 = no overflow objects; >0 = 1-based objects[] index of KernelObjectId[]
 } DarwinMachEnvelope;
 
+_Static_assert(sizeof(DarwinMachEnvelope) == KERNEL_CHANNEL_SEND_ONCE_NOTIFY_BYTES,
+               "DarwinMachEnvelope size must match core channel.c MACH_NOTIFY_SEND_ONCE");
+
 // Private receive-right metadata in the shared Mach queue's descriptor padding.
 static const uint32_t MACH_CHANNEL_SERVICE_RECEIVE = UINT32_C(0x80000000);
 static const uint32_t MACH_CHANNEL_ENFORCE_REPLY = UINT32_C(0x40000000);

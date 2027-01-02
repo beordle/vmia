@@ -13,6 +13,7 @@
 #include "core/task/task.h"
 
 #include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1011,12 +1012,28 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                         int64_t length = kernel_channel_receive_tracked(state->channels, port->channel, message,
                                                                          capacity, task, &objects, &sequence);
                         if (length < (int64_t)sizeof(DarwinMachEnvelope)) {
+                            if (length > 0 && darwin && darwin->trace_stderr) {
+                                char dbuf[128];
+                                int dn = snprintf(dbuf, sizeof(dbuf), "vmia mach-short-pkt pid=%d ch=%u len=%lld\n",
+                                                  (int)self_pid, port->channel, (long long)length);
+                                if (dn > 0) darwin->trace_stderr(dbuf, (size_t)dn);
+                            }
                             darwin_mach_release_objects(state, &objects);
                             if (length == -LINUX_EINVAL) kernel_instance_reap_backings(state->memory_instance);
                             break;
                         }
                         int dec = darwin_mach_decode_channel_packet(task, darwin, state, port, message,
                                                                     (size_t)length, &objects, sequence);
+                        if (dec <= 0 && darwin && darwin->trace_stderr) {
+                            DarwinMachEnvelope denv;
+                            memcpy(&denv, message, sizeof(denv));
+                            char dbuf[160];
+                            int dn = snprintf(dbuf, sizeof(dbuf),
+                                              "vmia mach-drop-pkt pid=%d port=0x%x ch=%u dec=%d id=%d sz=%u len=%zu\n",
+                                              (int)self_pid, saved_name, saved_channel, dec,
+                                              denv.header.id, denv.header.size, (size_t)length);
+                            if (dn > 0) darwin->trace_stderr(dbuf, (size_t)dn);
+                        }
                         if (dec < 0) {
                             state->poll_mach_again = 0;
                             break;
@@ -1128,12 +1145,28 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                 int64_t length = kernel_channel_receive_tracked(state->channels, port->channel, message,
                                                                  capacity, task, &objects, &sequence);
                 if (length < (int64_t)sizeof(DarwinMachEnvelope)) {
+                    if (length > 0 && darwin && darwin->trace_stderr) {
+                        char dbuf[128];
+                        int dn = snprintf(dbuf, sizeof(dbuf), "vmia mach-short-pkt pid=%d ch=%u len=%lld\n",
+                                          (int)self_pid, port->channel, (long long)length);
+                        if (dn > 0) darwin->trace_stderr(dbuf, (size_t)dn);
+                    }
                     darwin_mach_release_objects(state, &objects);
                     if (length == -LINUX_EINVAL) kernel_instance_reap_backings(state->memory_instance);
                     break;
                 }
                 int dec = darwin_mach_decode_channel_packet(task, darwin, state, port, message,
                                                             (size_t)length, &objects, sequence);
+                if (dec <= 0 && darwin && darwin->trace_stderr) {
+                    DarwinMachEnvelope denv;
+                    memcpy(&denv, message, sizeof(denv));
+                    char dbuf[160];
+                    int dn = snprintf(dbuf, sizeof(dbuf),
+                                      "vmia mach-drop-pkt pid=%d port=0x%x ch=%u dec=%d id=%d sz=%u len=%zu\n",
+                                      (int)self_pid, saved_name, saved_channel, dec,
+                                      denv.header.id, denv.header.size, (size_t)length);
+                    if (dn > 0) darwin->trace_stderr(dbuf, (size_t)dn);
+                }
                 if (dec < 0) {
                     state->poll_mach_again = 0;
                     break;
@@ -1144,6 +1177,9 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                 if (port->name != saved_name || port->channel != saved_channel || port->channel_owner != self_pid)
                     break;
             } while (port->message_count < limit && kernel_channel_may_receive(state->channels, port->channel));
+            if (port->name == saved_name && port->channel == saved_channel && port->channel_owner == self_pid &&
+                port->message_count >= limit && kernel_channel_may_receive(state->channels, port->channel))
+                kernel_channels_pid_ready_set(state->channels, self_pid, saved_cidx);
         }
         // A worker spawn may have dropped the ABI lock and armed another port.
         if (!waiting_for_space && !state->mach_poll_dirty && !state->mach_refill) darwin_watch_writable(task, state, 0);

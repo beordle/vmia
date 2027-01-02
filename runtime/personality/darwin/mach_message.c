@@ -171,6 +171,27 @@ void darwin_mach_clear(DarwinAbiState *state, const DarwinHost *darwin, DarwinPo
     if (had_kevent) darwin_kevent_wake_all(state, -1);
 }
 
+static uint32_t darwin_mach_trailer_size(const DarwinMachPacket *packet, uint32_t aligned, uint32_t options) {
+    uint32_t len = 8;
+    switch ((options >> 24) & 15) {
+    case 1: len = 12; break;
+    case 2: len = 20; break;
+    case 3: len = 52; break;
+    case 4: len = 60; break;
+    case 5: len = 64; break;
+    case 6: case 7: len = 68; break;
+    }
+    if (packet->forwarded) memcpy(&len, packet->forwarded + aligned + 4, sizeof(len));
+    return len;
+}
+
+uint32_t kernel_darwin_peek_message_size(const DarwinPort *port, uint32_t options) {
+    const DarwinMachPacket *packet = port ? port->messages : NULL;
+    if (!packet) return 0;
+    uint32_t aligned = (packet->header.size + 3u) & ~3u;
+    return aligned + darwin_mach_trailer_size(packet, aligned, options);
+}
+
 int kernel_darwin_receive_message(KernelTask *task, const DarwinHost *darwin,
                                    DarwinPort *port, uint64_t address,
                                    uint32_t capacity, uint32_t options, uint32_t *size) {
@@ -179,18 +200,9 @@ int kernel_darwin_receive_message(KernelTask *task, const DarwinHost *darwin,
     if (!packet) return MACH_RECEIVE_TIMED_OUT;
     const GuestMemory *memory = task->process->memory;
     uint32_t aligned = (packet->header.size + 3) & ~3u;
-    uint32_t trailer[17] = {0, 8, port->sequence, 0, 0};
-    switch ((options >> 24) & 15) {
-    case 1: trailer[1] = 12; break;
-    case 2: trailer[1] = 20; break;
-    case 3: trailer[1] = 52; break;
-    case 4: trailer[1] = 60; break;
-    case 5: trailer[1] = 64; break;
-    case 6: case 7: trailer[1] = 68; break;
-    }
+    uint32_t trailer[17] = {0, darwin_mach_trailer_size(packet, aligned, options), port->sequence, 0, 0};
     memcpy(trailer + 5, packet->audit, sizeof(packet->audit));
     memcpy(trailer + 13, &port->guard, sizeof(port->guard));
-    if (packet->forwarded) memcpy(&trailer[1], packet->forwarded + aligned + 4, sizeof(trailer[1]));
     *size = aligned + trailer[1];
     if (capacity < *size) {
         if (options & MACH_RECEIVE_LARGE) {

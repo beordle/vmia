@@ -641,6 +641,20 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
     return sent ? 0 : result;
 }
 
+int64_t kernel_process_jetsam_kill(KernelTask *caller, int32_t target_pid) {
+    if (!caller || !caller->process || !caller->process->instance || target_pid <= 1)
+        return -LINUX_ESRCH;
+    KernelProcessTable *table = caller->process->instance->processes;
+    if (!table) return -LINUX_ESRCH;
+    KernelSignalTarget one;
+    int count = kernel_ptable_kill_targets(table, 1, target_pid, &one, 1);
+    if (count <= 0) return count < 0 ? count : -LINUX_ESRCH;
+    if (one.zombie || !one.host) return 0;
+    LinuxSignalfdSiginfo info = {.ssi_signo = 9, .ssi_code = LINUX_SI_KERNEL};
+    int64_t err = kernel_process_queue_signal(table, NULL, &one, 0, &info);
+    return err == -LINUX_ESRCH ? 0 : err;
+}
+
 // ---- Futexes whose words hold tids --------------------------------------------------------------
 
 void kernel_process_program_installed(KernelProcess *process, const GuestAbi *abi, GuestAddress vdso) {

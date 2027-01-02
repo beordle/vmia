@@ -172,6 +172,7 @@ int kernel_process_may_signal(const KernelTask *sender, int32_t session,
 // Each receiver gets it through the process table (kernel_process_queue_signal).
 int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
                               const LinuxSignalfdSiginfo *info);
+int64_t kernel_process_jetsam_kill(KernelTask *caller, int32_t target_pid);
 
 // Queues `info` for `target`, to its thread `tid` (0: the process), in the table, whose doorbell
 // reaches the host process that runs it (kernel_ptable_queue_signal). With a `sender`, the

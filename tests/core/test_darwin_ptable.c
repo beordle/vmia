@@ -164,6 +164,31 @@ static void check_darwin_jetsam_tiers(void) {
     CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t1), app_bg9);
     // Foreground app (JETSAM_PRIORITY_FOREGROUND = 10) is NEVER evicted.
     CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t1), 0);
+
+    // Clean PROC_DIRTY_ALLOW_IDLE_EXIT XPC daemons are reaped like idle band 0, whereas dirty
+    // XPC daemons (active transaction) remain protected; and at live_count >= budget - 1
+    // (hard cliff), zero-grace eviction prevents crossing the phantom-process ceiling.
+    KernelCredentials root_cred = {0};
+    int32_t xpc_dirty = fork_of(&table, 1);
+    int32_t xpc_clean = fork_of(&table, 1);
+    CHECK_EQ(kernel_ptable_darwin_dirty(&table, xpc_dirty, &root_cred, xpc_dirty, KERNEL_DARWIN_DIRTY_TRACK, 1 | 2), 0);
+    CHECK_EQ(kernel_ptable_darwin_dirty(&table, xpc_dirty, &root_cred, xpc_dirty, KERNEL_DARWIN_DIRTY_SET, 1), 0);
+    CHECK_EQ(kernel_ptable_darwin_dirty(&table, xpc_clean, &root_cred, xpc_clean, KERNEL_DARWIN_DIRTY_TRACK, 1 | 2), 0);
+    int32_t ext_burst1 = fork_of(&table, 1);
+    int32_t ext_burst2 = fork_of(&table, 1);
+    CHECK_EQ(kernel_ptable_darwin_memorystatus_managed(&table, rb, ext_burst1, 1, &managed), 0);
+    CHECK_EQ(kernel_ptable_darwin_memorystatus_managed(&table, rb, ext_burst2, 1, &managed), 0);
+    uint64_t t_now = UINT64_C(9000000000000000000);
+    CHECK_EQ(kernel_ptable_darwin_set_jetsam_priority(&table, rb, ext_burst1, 3, t_now), 0);
+    CHECK_EQ(kernel_ptable_darwin_set_jetsam_priority(&table, rb, ext_burst2, 3, t_now), 0);
+    // live_count is now 10 (>= budget - 1 = 9): managed burst extensions are reaped first (zero grace),
+    // then clean idle-exit XPC daemon when no managed background victim remains, while dirty XPC daemon
+    // and foreground app remain untouched.
+    int32_t xpc_clean2 = fork_of(&table, 1);
+    CHECK_EQ(kernel_ptable_darwin_dirty(&table, xpc_clean2, &root_cred, xpc_clean2, KERNEL_DARWIN_DIRTY_TRACK, 1 | 2), 0);
+    CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t_now), ext_burst1);
+    CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t_now), ext_burst2);
+    CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t_now), xpc_clean);
     free(records);
 }
 

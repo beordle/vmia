@@ -106,6 +106,7 @@ enum {
     KERNEL_CHANNEL_FREE = 0,
     KERNEL_CHANNEL_OPEN,
     KERNEL_CHANNEL_ABORTED, // calls fail with ENOTCONN; receive answers shut_error
+    KERNEL_CHANNEL_SEND_ONCE_NOTIFY_BYTES = 80, // wire size of a send-once loss notification envelope
 };
 
 typedef struct {

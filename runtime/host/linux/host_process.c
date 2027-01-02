@@ -37,8 +37,8 @@ enum {
 
 // ---- Host processes -----------------------------------------------------------------------------
 
-// The state, parent and optional host-reaped child CPU ticks from /proc/PID/stat.
-static int read_stat(pid_t pid, char *state, pid_t *parent, long long children[2]) {
+// The state, parent, thread count and optional host-reaped child CPU ticks from /proc/PID/stat.
+static int read_stat(pid_t pid, char *state, pid_t *parent, long *num_threads, long long children[2]) {
     if (linux_broker_is_caged()) return -1;
     char path[64], text[512];
     snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
@@ -52,13 +52,20 @@ static int read_stat(pid_t pid, char *state, pid_t *parent, long long children[2
     // from its last parenthesis.
     char *end = strrchr(text, ')');
     int ppid;
+    long threads = 1;
     if (!end) return -1;
     if (children) {
-        // Fields 16 and 17 (cutime and cstime), after state, ppid, and fields 5 through 15.
-        if (sscanf(end + 1, " %c %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %lld %lld",
-                   state, &ppid, &children[0], &children[1]) != 4) return -1;
-    } else if (sscanf(end + 1, " %c %d", state, &ppid) != 2) return -1;
+        // Fields 16..17 (cutime, cstime) and field 20 (num_threads), after state, ppid, and fields 5..15.
+        if (sscanf(end + 1, " %c %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %lld %lld %*s %*s %ld",
+                   state, &ppid, &children[0], &children[1], &threads) < 4) return -1;
+    } else {
+        // Field 20 (num_threads), after state (3), ppid (4), and fields 5..19 (15 fields).
+        int n = sscanf(end + 1, " %c %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %ld",
+                       state, &ppid, &threads);
+        if (n < 2) return -1;
+    }
     *parent = (pid_t)ppid;
+    if (num_threads) *num_threads = threads;
     return 0;
 }
 
@@ -96,14 +103,19 @@ int linux_host_alive(void *context, int64_t pid) {
     if (kill((pid_t)pid, 0) && errno != EPERM) return 0;
     char state;
     pid_t parent;
-    // Without /proc, what kill says.
-    return read_stat((pid_t)pid, &state, &parent, NULL) || (state != 'Z' && state != 'X');
+    long num_threads = 1;
+    // Without /proc, what kill says. When the thread-group leader exited via SYS_exit
+    // (e.g. pthread_exit() in Darwin dispatch_main() daemons), /proc/PID/stat reports
+    // state == 'Z' while live worker threads remain in the group (num_threads > 1); the
+    // host process has not ended until every thread in the group has exited.
+    return read_stat((pid_t)pid, &state, &parent, &num_threads, NULL) ||
+           (state != 'Z' && state != 'X') || num_threads > 1;
 }
 
 pid_t linux_host_parent(pid_t pid) {
     char state;
     pid_t parent;
-    return read_stat(pid, &state, &parent, NULL) ? -1 : parent;
+    return read_stat(pid, &state, &parent, NULL, NULL) ? -1 : parent;
 }
 
 // ---- Reaping ------------------------------------------------------------------------------------
@@ -133,7 +145,7 @@ pid_t linux_reap_child(Instance *instance, int *status, struct rusage *usage) {
             kernel_instance_process_ending(instance, info.si_pid);
             char state;
             pid_t parent;
-            have_children_ticks = !read_stat(info.si_pid, &state, &parent, children);
+            have_children_ticks = !read_stat(info.si_pid, &state, &parent, NULL, children);
             // Once reaped, no one else sees it end: should this process be killed before it reports
             // the end, the report of its own finishes it (kernel_instance_reap_begin).
             int code = info.si_code == CLD_EXITED ? (info.si_status & 0xff) << 8

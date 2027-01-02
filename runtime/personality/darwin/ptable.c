@@ -5,6 +5,7 @@
 #include "personality/darwin/shared.h"
 #include "core/instance/process_table_internal.h"
 #include "core/fd/fd_table.h"
+#include "core/task/clock.h"
 #include "abi/darwin/sandbox.h"
 
 #include <assert.h>
@@ -450,6 +451,7 @@ static int darwin_dirty_change(KernelPidTable *records, KernelPidRecord *process
     };
     uint16_t state = kernel_ptable_darwin_peek(records, process)->dirty_flags;
     if (operation != KERNEL_DARWIN_DIRTY_GET && process->exiting) return -LINUX_EBUSY;
+    uint16_t next = state;
     switch (operation) {
     case KERNEL_DARWIN_DIRTY_TRACK:
         if (flags & SHUTDOWN_ON_CLEAN) return -LINUX_EOPNOTSUPP; // requires an idle termination policy
@@ -457,14 +459,14 @@ static int darwin_dirty_change(KernelPidTable *records, KernelPidRecord *process
             ((flags & (ALLOWS_IDLE_EXIT | LAUNCH_IN_PROGRESS)) && !(flags & TRACKED)) ||
             ((flags & DEFERRALS) && (!(flags & ALLOWS_IDLE_EXIT) || (flags & DEFERRALS) == DEFERRALS)))
             return -LINUX_EINVAL;
-        slot(records, process)->dirty_flags = state | flags;
-        return 0;
+        next = state | (uint16_t)flags;
+        break;
     case KERNEL_DARWIN_DIRTY_SET:
         if (!self) return -LINUX_EOPNOTSUPP; // remote dirty updates participate in shutdown
         if (!(state & TRACKED)) return -LINUX_EINVAL;
         if (!!flags == !!(state & IS_DIRTY)) return -LINUX_EALREADY;
-        slot(records, process)->dirty_flags = flags ? state | IS_DIRTY : state & ~IS_DIRTY;
-        return 0;
+        next = flags ? (uint16_t)(state | IS_DIRTY) : (uint16_t)(state & ~IS_DIRTY);
+        break;
     case KERNEL_DARWIN_DIRTY_GET:
         return (state & (TRACKED | ALLOWS_IDLE_EXIT | LAUNCH_IN_PROGRESS)) |
                (state & IS_DIRTY ? REPORT_DIRTY : 0);
@@ -472,11 +474,24 @@ static int darwin_dirty_change(KernelPidTable *records, KernelPidRecord *process
         if (!(state & TRACKED) || !(flags & (LAUNCH_IN_PROGRESS | DEFERRALS))) return -LINUX_EINVAL;
         if (flags & DEFERRALS) state &= ~DEFERRALS;
         if (flags & LAUNCH_IN_PROGRESS) state &= ~LAUNCH_IN_PROGRESS;
-        slot(records, process)->dirty_flags = state;
-        return 0;
+        next = state;
+        break;
     default:
         return -LINUX_EINVAL;
     }
+    KernelDarwinRecord *dr = slot(records, process);
+    dr->dirty_flags = next;
+    int idle_clean = (next & (TRACKED | ALLOWS_IDLE_EXIT)) == (TRACKED | ALLOWS_IDLE_EXIT) &&
+                     !(next & (IS_DIRTY | LAUNCH_IN_PROGRESS));
+    if (idle_clean) {
+        if (!dr->clean_since_ns) {
+            int64_t now = kernel_clock_monotonic_ns();
+            dr->clean_since_ns = now > 0 ? (uint64_t)now : 1u;
+        }
+    } else {
+        dr->clean_since_ns = 0;
+    }
+    return 0;
 }
 
 static const uint8_t *sandbox_policy_bytes(const KernelPidTable *records, const KernelDarwinSandboxPolicy *policy) {
@@ -670,18 +685,29 @@ int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32
     // Require un-suspended background processes to remain idle at priority <= 3 for a grace
     // period before eviction so active ExtensionKit/RunningBoard transitions are never killed
     // mid-flight (2s normally; 500ms when within 2 processes of the hard budget cliff).
+    enum { DIRTY_TRACK = 1u, DIRTY_ALLOW_IDLE = 2u, DIRTY_LAUNCHING = 8u, DIRTY_IS_DIRTY = 0x100u };
     const uint64_t normal_grace_ns = UINT64_C(2000000000);
     const uint64_t urgent_grace_ns = UINT64_C(500000000);
     uint32_t live_count = 0;
     uint32_t unmanaged_count = 0;
     FOR_EACH_PROCESS(records, process) {
-        if (process->state == KERNEL_PID_ZOMBIE || process->exiting || !pidns_visible(records, ns, process->id))
+        if (process->state == KERNEL_PID_ZOMBIE || (process->flags & KERNEL_PID_HOST_GONE) ||
+            !pidns_visible(records, ns, process->id))
             continue;
-        live_count++;
         const KernelDarwinRecord *dr = kernel_ptable_darwin_peek(records, process);
-        if (process->id <= 1 || !dr->memorystatus_managed) unmanaged_count++;
+        if (dr->jetsam_evicted) continue;
+        live_count++;
+        int idle_clean = (dr->dirty_flags & (DIRTY_TRACK | DIRTY_ALLOW_IDLE | DIRTY_LAUNCHING | DIRTY_IS_DIRTY)) ==
+                         (DIRTY_TRACK | DIRTY_ALLOW_IDLE);
+        if (process->id <= 1 || (!dr->memorystatus_managed && !idle_clean)) unmanaged_count++;
     }
-    const uint64_t bg_grace_ns = (budget > 2u && live_count >= budget - 2u) ? urgent_grace_ns : normal_grace_ns;
+    const int at_hard_cliff = (budget > 1u && live_count >= budget - 1u);
+    const uint64_t bg_grace_ns = at_hard_cliff ? 0u
+                               : ((budget > 2u && live_count >= budget - 2u) ? urgent_grace_ns : normal_grace_ns);
+    const uint64_t idle_xpc_grace_ns = at_hard_cliff ? 0u : UINT64_C(15000000000);
+    KernelPidRecord *oldest_idle_xpc = NULL;
+    uint64_t oldest_idle_xpc_ns = UINT64_MAX;
+    int oldest_idle_xpc_core = 1;
     KernelPidRecord *oldest_susp = NULL;
     uint64_t oldest_susp_ns = UINT64_MAX;
     KernelPidRecord *oldest_bg = NULL;
@@ -690,39 +716,83 @@ int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32
     KernelPidRecord *oldest_nonfg = NULL;
     int32_t lowest_nonfg_prio = INT32_MAX;
     uint64_t oldest_nonfg_ns = UINT64_MAX;
+    KernelPidRecord *oldest_young_bg = NULL;
+    int32_t lowest_young_bg_prio = INT32_MAX;
+    uint64_t oldest_young_bg_start_ns = UINT64_MAX;
+    KernelPidRecord *oldest_cliff_managed = NULL;
+    uint64_t oldest_cliff_start_ns = UINT64_MAX;
+    KernelPidRecord *oldest_overcap_fg = NULL;
+    uint64_t oldest_overcap_fg_ns = UINT64_MAX;
+    uint32_t fg_managed_count = 0;
     FOR_EACH_PROCESS(records, process) {
-        if (process->state == KERNEL_PID_ZOMBIE || process->exiting || !pidns_visible(records, ns, process->id))
+        if (process->state == KERNEL_PID_ZOMBIE || process->exiting || process->fatal_signal ||
+            (process->flags & KERNEL_PID_HOST_GONE) || !pidns_visible(records, ns, process->id))
             continue;
+        if (process->id <= 1 || process->id == observer || process->id == exclude_pid) continue;
         const KernelDarwinRecord *dr = kernel_ptable_darwin_peek(records, process);
-        if (process->id <= 1 || !dr->memorystatus_managed) continue;
-        if (process->id == observer || process->id == exclude_pid) continue;
+        if (dr->jetsam_evicted) continue;
+        int idle_clean = (dr->dirty_flags & (DIRTY_TRACK | DIRTY_ALLOW_IDLE | DIRTY_LAUNCHING | DIRTY_IS_DIRTY)) ==
+                         (DIRTY_TRACK | DIRTY_ALLOW_IDLE);
+        if (idle_clean && !dr->memorystatus_managed) {
+            uint64_t since = dr->clean_since_ns ? dr->clean_since_ns : process->start_ns;
+            if (now_ns >= since + idle_xpc_grace_ns) {
+                int is_core_svc = (!strncmp(process->comm, "tccd", 4) ||
+                                   !strncmp(process->comm, "containermanage", 15) ||
+                                   !strncmp(process->comm, "iconservicesage", 15) ||
+                                   !strncmp(process->comm, "fontservicesd", 13) ||
+                                   !strncmp(process->comm, "UserFontManager", 15) ||
+                                   !strncmp(process->comm, "lsd", 3) ||
+                                   !strncmp(process->comm, "cfprefsd", 8) ||
+                                   !strncmp(process->comm, "pkd", 3) ||
+                                   !strncmp(process->comm, "trustd", 6) ||
+                                   !strncmp(process->comm, "systemstatusd", 13));
+                if (!oldest_idle_xpc || (is_core_svc < oldest_idle_xpc_core) ||
+                    (is_core_svc == oldest_idle_xpc_core && since < oldest_idle_xpc_ns)) {
+                    oldest_idle_xpc_core = is_core_svc;
+                    oldest_idle_xpc_ns = since;
+                    oldest_idle_xpc = process;
+                }
+            }
+            continue;
+        }
+        if (!dr->memorystatus_managed) continue;
         if (dr->pid_suspended && dr->suspended_at_ns < oldest_susp_ns) {
             oldest_susp_ns = dr->suspended_at_ns;
             oldest_susp = process;
         } else if (dr->jetsam_priority_set && dr->jetsam_priority <= 3 &&
-                   dr->suspended_at_ns > 0 && now_ns >= dr->suspended_at_ns + bg_grace_ns &&
+                   (at_hard_cliff || (dr->suspended_at_ns > 0 && now_ns >= dr->suspended_at_ns + bg_grace_ns)) &&
                    (dr->jetsam_priority < lowest_bg_prio ||
                     (dr->jetsam_priority == lowest_bg_prio && dr->suspended_at_ns < oldest_bg_ns))) {
             lowest_bg_prio = dr->jetsam_priority;
             oldest_bg_ns = dr->suspended_at_ns;
             oldest_bg = process;
+        } else if (dr->jetsam_priority_set && dr->jetsam_priority <= 4 &&
+                   (dr->jetsam_priority < lowest_young_bg_prio ||
+                    (dr->jetsam_priority == lowest_young_bg_prio && process->start_ns < oldest_young_bg_start_ns))) {
+            lowest_young_bg_prio = dr->jetsam_priority;
+            oldest_young_bg_start_ns = process->start_ns;
+            oldest_young_bg = process;
         } else if (dr->jetsam_priority_set && dr->jetsam_priority > 3 && dr->jetsam_priority < 10 &&
-                   dr->suspended_at_ns > 0 && now_ns >= dr->suspended_at_ns + bg_grace_ns &&
+                   (at_hard_cliff || (dr->suspended_at_ns > 0 && now_ns >= dr->suspended_at_ns + bg_grace_ns)) &&
                    (dr->jetsam_priority < lowest_nonfg_prio ||
                     (dr->jetsam_priority == lowest_nonfg_prio && dr->suspended_at_ns < oldest_nonfg_ns))) {
             lowest_nonfg_prio = dr->jetsam_priority;
             oldest_nonfg_ns = dr->suspended_at_ns;
             oldest_nonfg = process;
+        } else if (at_hard_cliff && !dr->jetsam_priority_set) {
+            if (process->start_ns < oldest_cliff_start_ns) {
+                oldest_cliff_start_ns = process->start_ns;
+                oldest_cliff_managed = process;
+            }
+        } else if (dr->jetsam_priority_set && dr->jetsam_priority >= 10) {
+            fg_managed_count++;
+            if (strcmp(process->comm, "SpringBoard") != 0 && strcmp(process->comm, "backboardd") != 0 &&
+                process->start_ns < oldest_overcap_fg_ns) {
+                oldest_overcap_fg_ns = process->start_ns;
+                oldest_overcap_fg = process;
+            }
         }
     }
-    // Dynamic thresholds derived from the device's process budget and live core-daemon baseline.
-    // XNU simulator jetsam bands: IDLE=0, BACKGROUND=3, MAIL=4, UI_SUPPORT=8, FOREGROUND_SUPPORT=9, FOREGROUND=10.
-    // Reserve headroom for the host wrapper processes plus transient xpcproxy/WebContent spawns
-    // so total Android child processes never reach the device's phantom process cap:
-    // - Tier 1 (suspended): evict above budget - 8 (floored at unmanaged_count + 1, capped at budget - 4).
-    // - Tier 2 (un-suspended idle bg, prio <= 3): evict above budget - 5 (floored at unmanaged_count + 2, capped at budget - 3).
-    // - Tier 3 (non-foreground cached bg, 4 <= prio < 10): evict at/above budget - 3 so backgrounded apps
-    //   with assertions never push the session over Android's hard max_phantom_processes cliff.
     uint32_t susp_cap = budget > 4u ? budget - 4u : budget;
     uint32_t susp_thresh = budget > 8u ? budget - 8u : budget;
     if (susp_thresh < unmanaged_count + 1u) susp_thresh = unmanaged_count + 1u;
@@ -735,17 +805,32 @@ int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32
 
     int32_t victim = 0;
     KernelPidRecord *pick = NULL;
-    if (oldest_susp && live_count > susp_thresh) {
+    // Always evict RunningBoard-managed suspended/background apps & widget .appexes BEFORE
+    // reaping warm idle-exit XPC daemons, so SpringBoard boot services (iconservicesagent,
+    // containermanagerd, tccd, fontservicesd) never thrash-respawn during Home Screen load.
+    if (oldest_susp && (live_count > susp_thresh || at_hard_cliff)) {
         pick = oldest_susp;
-    } else if (oldest_bg && live_count > bg_thresh) {
+    } else if (oldest_bg && (live_count > bg_thresh || at_hard_cliff)) {
         pick = oldest_bg;
-    } else if (oldest_nonfg && live_count >= bg_cap) {
+    } else if (oldest_nonfg && (live_count >= bg_cap || at_hard_cliff)) {
         pick = oldest_nonfg;
+    } else if (oldest_young_bg && at_hard_cliff) {
+        pick = oldest_young_bg;
+    } else if (oldest_cliff_managed && at_hard_cliff) {
+        pick = oldest_cliff_managed;
+    } else if (oldest_idle_xpc && !oldest_idle_xpc_core && (at_hard_cliff || (budget > 2u && live_count >= budget - 2u))) {
+        pick = oldest_idle_xpc;
+    } else if (oldest_idle_xpc && live_count >= budget) {
+        pick = oldest_idle_xpc;
+    } else if (live_count >= budget && fg_managed_count >= 3u && oldest_overcap_fg) {
+        pick = oldest_overcap_fg;
     }
     if (pick) {
         KernelDarwinRecord *dr = slot(records, pick);
+        dr->jetsam_evicted = 1;
         dr->pid_suspended = 0;
         dr->jetsam_priority_set = 0;
+        dr->clean_since_ns = 0;
         victim = pick->id;
     }
     unlock(table);

@@ -105,8 +105,10 @@ typedef struct {
     uint8_t memorystatus_managed; // MEMORYSTATUS_CMD_SET_PROCESS_IS_MANAGED
     uint8_t pid_suspended; // pid_suspend / pid_resume state
     uint8_t jetsam_priority_set; // MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES seen
+    uint8_t jetsam_evicted; // already chosen for kernel jetsam SIGKILL
     int32_t jetsam_priority; // XNU jetsam priority band (<=3 background/idle, >=10 foreground)
     uint64_t suspended_at_ns; // monotonic timestamp when suspended or lowered to background band
+    uint64_t clean_since_ns; // monotonic timestamp when ALLOWS_IDLE_EXIT process became clean
     uint16_t sandbox; // one-based immutable policy slot shared with fork descendants
     uint8_t sandbox_permissive; // --unsandboxed fallback: sandbox_check(pid, NULL, 0) reports 1
     uint8_t platform_binary;

@@ -862,12 +862,14 @@ static void receive_event(KernelTask *task, const DarwinHost *darwin,
         return;
     }
     uint32_t options = event->fflags, size = 0;
-    if (!event->ext[0]) {
+    uint64_t orig_ext0 = event->ext[0];
+    if (!orig_ext0) {
         event->ext[0] = data;
         event->ext[1] = capacity;
     }
     event->fflags = port ? (uint32_t)kernel_darwin_receive_message(task, darwin, port, event->ext[0],
                                                                  (uint32_t)event->ext[1], options, &size) : 0x10004002;
+    if (event->fflags && !orig_ext0) event->ext[0] = 0;
     event->ext[1] = size;
     event->ext[3] = 0;
     event->data = event->fflags == 0x10004004 && (options & 8) ? (int64_t)event->ident : 0;
@@ -905,8 +907,16 @@ static int workqueue_entry(KernelTask *task, const DarwinHost *darwin,
     thread->workloop = event->workloop;
     thread->event_manager = is_event_manager_event(&ready, event->workloop);
     if (ready.filter == EVFILT_MACHPORT) {
-        const uint32_t capacity = (ready.fflags & 2) && !ready.ext[0] ? 32 * 1024 : 0;
-        stack -= capacity;
+        uint32_t capacity = 0;
+        if ((ready.fflags & 2) && !ready.ext[0]) {
+            const DarwinPort *port = kernel_darwin_receive_port(kernel_darwin_state(task->process), (uint32_t)ready.ident);
+            uint32_t msg_size = kernel_darwin_peek_message_size(port, ready.fflags);
+            if (msg_size && msg_size <= 32 * 1024) {
+                uint64_t top = stack;
+                stack = (top - msg_size) & ~UINT64_C(15);
+                capacity = (uint32_t)(top - stack);
+            }
+        }
         receive_event(task, darwin, &ready, stack, capacity);
     }
     int result = workqueue_copy_out(task, address, &ready, sizeof(ready));
@@ -1068,6 +1078,8 @@ static int spawn_worker(KernelTask *parent, const DarwinHost *darwin, uint32_t j
     }
     GuestSyscall guard = {.number = 226, .args = {(uint64_t)base, page, 0}};
     int result = (int)kernel_darwin_linux_syscall(parent, &guard).value;
+    if (!result && atomic_load_explicit(&parent->process->freezing, memory_order_acquire))
+        result = -LINUX_EAGAIN;
     // mmap/mprotect release abi_lock; if EV_DELETE cleared or replaced this event concurrently,
     // abort the spawn rather than delivering a zeroed/stale kevent (which faults in _dispatch_kevent_merge).
     if (!result && event && (!event->dispatching || !event->enabled || event->event.filter != saved_filter ||
@@ -1862,23 +1874,51 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
                 bits &= bits - 1;
                 DarwinWorkqueueEvent *pending = &queue->events[(w << 6) | bit];
                 if (pending->workloop != workloop || !pending->pending || !pending->enabled || pending->suppressed) continue;
-            DarwinKevent ready = pending->event;
-            if (ready.filter == EVFILT_PROC) kernel_darwin_proc_event(&pending->lifecycle, &ready);
-            if (ready.filter == EVFILT_TIMER) {
-                ready.data = 1;
-                ready.fflags = 0;
-            }
-            if (ready.filter == EVFILT_MACHPORT) {
-                uint64_t available = 0;
-                if (args[6] && workqueue_copy_in(task, args[6], &available, sizeof(available))) return kevent_fault(task, "size-read");
-                if (available > UINT32_MAX) return -LINUX_EINVAL;
-                receive_event(task, darwin, &ready, args[5], (uint32_t)available);
-                if (args[6] && !pending->event.ext[0] && (pending->event.fflags & 2) && ready.ext[1] <= available) {
-                    available -= ready.ext[1];
-                    if (workqueue_copy_out(task, args[6], &available, sizeof(available))) return kevent_fault(task, "size-write");
+                if (pending->event.filter == EVFILT_MACHPORT) {
+                    const DarwinPort *port = kernel_darwin_receive_port(state, (uint32_t)pending->event.ident);
+                    if (!port || !port->messages) {
+                        wq_set_pending(queue, pending, 0);
+                        continue;
+                    }
                 }
-            }
-            if (workqueue_copy_out(task, args[3], &ready, sizeof(ready))) return kevent_fault(task, "event-write");
+                DarwinKevent ready = pending->event;
+                if (ready.filter == EVFILT_PROC) kernel_darwin_proc_event(&pending->lifecycle, &ready);
+                if (ready.filter == EVFILT_TIMER) {
+                    ready.data = 1;
+                    ready.fflags = 0;
+                }
+                if (ready.filter == EVFILT_MACHPORT) {
+                    uint64_t available = 0;
+                    if (args[6] && workqueue_copy_in(task, args[6], &available, sizeof(available))) return kevent_fault(task, "size-read");
+                    if (available > UINT32_MAX) return -LINUX_EINVAL;
+                    uint64_t dst = args[5];
+                    uint32_t cap = (uint32_t)available;
+                    uint64_t next_available = available;
+                    int use_data_out = !pending->event.ext[0] && (pending->event.fflags & 2);
+                    if (use_data_out) {
+                        const DarwinPort *port = kernel_darwin_receive_port(state, (uint32_t)ready.ident);
+                        uint32_t msg_size = kernel_darwin_peek_message_size(port, ready.fflags);
+                        if (msg_size && msg_size <= available) {
+                            if (options & KEVENT_STACK_DATA) {
+                                uint64_t top = args[5] + available;
+                                dst = (top - msg_size) & ~UINT64_C(7);
+                                if (dst < args[5]) dst = top - msg_size;
+                                cap = (uint32_t)(top - dst);
+                                next_available = dst - args[5];
+                            } else {
+                                next_available = available - msg_size;
+                            }
+                        } else if (msg_size > available) {
+                            dst = 0;
+                            cap = 0;
+                        }
+                    }
+                    receive_event(task, darwin, &ready, dst, cap);
+                    if (args[6] && use_data_out && !ready.fflags && next_available <= available) {
+                        if (workqueue_copy_out(task, args[6], &next_available, sizeof(next_available))) return kevent_fault(task, "size-write");
+                    }
+                }
+                if (workqueue_copy_out(task, args[3], &ready, sizeof(ready))) return kevent_fault(task, "event-write");
                 consume_event(task->process, pending);
                 return 1;
             }

@@ -2390,17 +2390,44 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     }
     case 244: {
 #ifdef __ANDROID__
-        // Before spawning a new process on Android, proactively reap stale background/suspended
-        // RunningBoard-managed processes so burst spawns (e.g. respring / WebKit) stay below
+        // Before spawning a new process on Android, proactively reap clean idle-exit XPC daemons
+        // and background/suspended RunningBoard-managed processes via kernel-privileged SIGKILL,
+        // and wait briefly for evicted host processes to exit so burst spawns never overlap past
         // Android's max_phantom_processes=32 cliff.
         KernelProcessTable *spawn_ptable = kernel_cred_table(task->process);
         if (spawn_ptable) {
             uint64_t spawn_now_ns = (uint64_t)kernel_clock_monotonic_ns();
+            int32_t victims[8];
+            int victim_n = 0;
             for (int i = 0; i < 8; ++i) {
                 int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(
-                    spawn_ptable, task->process->pid, 0, 32u, spawn_now_ns);
+                    spawn_ptable, task->process->pid, 0, 28u, spawn_now_ns);
                 if (victim <= 0) break;
-                (void)kernel_kill(task, victim, 9);
+                if (kernel_process_jetsam_kill(task, victim) == 0)
+                    victims[victim_n++] = victim;
+            }
+            if (victim_n > 0) {
+                KernelThreadBlocker wait_b;
+                kernel_blocker_init(&wait_b);
+                int64_t wait_until = (int64_t)spawn_now_ns + 150000000LL;
+                for (;;) {
+                    int still_alive = 0;
+                    for (int k = 0; k < victim_n; ++k) {
+                        KernelPidRecord vrec;
+                        if (kernel_ptable_get(spawn_ptable, victims[k], &vrec) == 0 &&
+                            vrec.state != KERNEL_PID_ZOMBIE && !(vrec.flags & KERNEL_PID_HOST_GONE)) {
+                            still_alive = 1;
+                            break;
+                        }
+                    }
+                    int64_t cur_ns = kernel_clock_monotonic_ns();
+                    if (!still_alive || cur_ns >= wait_until) break;
+                    int64_t step_ns = cur_ns + 2000000LL;
+                    if (step_ns > wait_until) step_ns = wait_until;
+                    kernel_blocker_reset(&wait_b);
+                    (void)kernel_blocker_wait_control(&wait_b, step_ns);
+                }
+                kernel_blocker_destroy(&wait_b);
             }
         }
 #endif
@@ -2589,14 +2616,13 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             result.value = kernel_ptable_darwin_set_suspended(ptable, task->process->pid, target, suspending, now_ns);
 #ifdef __ANDROID__
             // Android 12+ enforces max_phantom_processes=32 on unrooted devices.
-            // Reap oldest RunningBoard-managed suspended processes (XNU jetsam semantics)
-            // when live guest process count exceeds 20 so core daemons & foreground apps
-            // stay well below Android's phantom process killer threshold.
+            // Reap oldest idle-exit XPC daemons and RunningBoard-managed suspended processes
+            // so core daemons & foreground apps stay well below Android's phantom killer cliff.
             if (suspending && result.value == 0 && ptable) {
                 for (int i = 0; i < 8; ++i) {
-                    int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(ptable, task->process->pid, 0, 32u, now_ns);
+                    int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(ptable, task->process->pid, 0, 28u, now_ns);
                     if (victim <= 0) break;
-                    (void)kernel_kill(task, victim, 9);
+                    (void)kernel_process_jetsam_kill(task, victim);
                 }
             }
 #endif
@@ -2617,12 +2643,38 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
 #ifdef __ANDROID__
                 if (result.value == 0) {
                     for (int i = 0; i < 8; ++i) {
-                        int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(ptable, task->process->pid, target, 32u, now_ns);
+                        int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(ptable, task->process->pid, target, 28u, now_ns);
                         if (victim <= 0) break;
-                        (void)kernel_kill(task, victim, 9);
+                        (void)kernel_process_jetsam_kill(task, victim);
                     }
                 }
 #endif
+            }
+        } else if (cmd == 100 && ptable && args[3] && args[4] >= 32u && (args[4] % 32u) == 0u && args[4] <= 4096u) { // MEMORYSTATUS_CMD_GRP_SET_PROPERTIES
+            struct {
+                int32_t version, pid, priority, use_prob;
+                uint64_t user_data;
+                int32_t limit_mb;
+                uint32_t pad;
+            } entries[128];
+            size_t nent = (size_t)(args[4] / 32u);
+            if (guest_copy_in(memory, args[3], entries, nent * 32u)) {
+                result.value = -LINUX_EFAULT;
+            } else {
+                uint64_t now_ns = (uint64_t)kernel_clock_monotonic_ns();
+                for (size_t ei = 0; ei < nent; ++ei) {
+                    if (entries[ei].version == 1 && entries[ei].pid > 0)
+                        (void)kernel_ptable_darwin_set_jetsam_priority(ptable, task->process->pid, entries[ei].pid,
+                                                                       entries[ei].priority, now_ns);
+                }
+#ifdef __ANDROID__
+                for (int i = 0; i < 8; ++i) {
+                    int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(ptable, task->process->pid, 0, 28u, now_ns);
+                    if (victim <= 0) break;
+                    (void)kernel_process_jetsam_kill(task, victim);
+                }
+#endif
+                result.value = 0;
             }
         } else if (cmd == 16 && target > 0 && ptable) { // MEMORYSTATUS_CMD_SET_PROCESS_IS_MANAGED
             int managed = args[2] != 0;
@@ -2930,6 +2982,7 @@ void kernel_darwin_thread_forked(KernelTask *task) {
     thread->voucher = 0;
     thread->restart_pending = 0;
     thread->event_manager = 0;
+    thread->mach_send_done = 0;
     thread->abi_lock_held = 0;
     thread->has_thread_ids = 0;
     memset(&thread->thread_cred, 0, sizeof(thread->thread_cred));

@@ -195,7 +195,10 @@ static void unlock_and_wake(KernelChannels *channels, const Wakeups *wakeups) {
             uint32_t bits, size, remote_port, local_port, voucher_port, id;
             uint32_t audit[8], reply_channel, backup_name;
             uint64_t backup_guard;
+            uint32_t ext_body_obj, ext_objs_obj;
         } notify = {.bits = 18u << 8, .size = 24, .id = 71};
+        _Static_assert(sizeof(notify) == KERNEL_CHANNEL_SEND_ONCE_NOTIFY_BYTES,
+                       "send-once loss notification wire envelope size mismatch");
         KernelChannelPart part = {&notify, sizeof(notify)};
         for (unsigned i = 0; i < wakeups->send_once_count; ++i)
             (void)kernel_channel_try_send_urgent(channels, wakeups->send_once[i], &part, 1, 0);

@@ -728,6 +728,7 @@ uint32_t kernel_darwin_thread_port(DarwinAbiState *state);
 void kernel_darwin_discard_thread_port(DarwinAbiState *state, uint32_t name);
 int kernel_darwin_voucher_valid(DarwinAbiState *state, uint32_t name);
 DarwinPort *kernel_darwin_receive_port(DarwinAbiState *state, uint32_t name);
+uint32_t kernel_darwin_peek_message_size(const DarwinPort *port, uint32_t options);
 int kernel_darwin_receive_message(struct KernelTask *task, const DarwinHost *darwin,
                                    DarwinPort *port, uint64_t address,
                                    uint32_t capacity, uint32_t options, uint32_t *size);
