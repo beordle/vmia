@@ -522,6 +522,43 @@ static void check_receive_moves(void) {
     kernel_channel_release(&channels, carrier, receiver);
     CHECK(kernel_channel_aborted(&channels, abandoned));
     CHECK(kernel_channel_aborted(&channels, nested));
+
+    // A receive right with a backup (MACH_NOTIFY_PORT_DESTROYED) that is dropped while in transit
+    // — because the carrier's receiver dies before claiming it, or discards the move — must still
+    // deliver its backup notification rather than silently aborting the moved channel.
+    uint32_t notify = (uint32_t)kernel_channel_open_message(&channels, sender, getpid());
+    int32_t transient = kernel_ptable_add_process(&table, 0, sender, SIGCHLD_, getpid(), 0, NULL);
+    uint32_t reply_carrier = (uint32_t)kernel_channel_open_message(&channels, transient, getpid());
+    uint32_t service = (uint32_t)kernel_channel_open_message(&channels, sender, getpid());
+    CHECK_EQ(kernel_channel_set_backup(&channels, service, notify, "pd-died", 8), 0);
+    const KernelChannelPart svc_part = {&service, sizeof(service)};
+    const KernelChannelMessage svc_msg = {.parts = &svc_part, .count = 1};
+    const KernelChannelMove svc_move = {.channel = service};
+    CHECK_EQ(kernel_channel_send_moves(&channels, reply_carrier, svc_msg, &svc_move, 1), 0);
+    kernel_channel_process_gone(&channels, transient, getpid());
+    CHECK(!kernel_channel_aborted(&channels, service));
+    CHECK(kernel_channel_may_receive(&channels, notify));
+    CHECK_EQ(kernel_channel_receive(&channels, notify, buffer, sizeof(buffer), 1, NULL), 8);
+    CHECK(!strcmp(buffer, "pd-died"));
+    CHECK_EQ(kernel_channel_claim_moves(&channels, notify, &service, 1), 0);
+
+    // Same when the receiver stages the move and then discards it without claiming.
+    int32_t discarder = kernel_ptable_add_process(&table, 0, sender, SIGCHLD_, getpid(), 0, NULL);
+    uint32_t disc_carrier = (uint32_t)kernel_channel_open_message(&channels, discarder, getpid());
+    CHECK_EQ(kernel_channel_set_backup(&channels, service, notify, "pd-disc", 8), 0);
+    CHECK_EQ(kernel_channel_send_moves(&channels, disc_carrier, svc_msg, &svc_move, 1), 0);
+    table.self = discarder;
+    CHECK_EQ(kernel_channel_receive(&channels, disc_carrier, &payload, sizeof(payload), 1, NULL), sizeof(payload));
+    kernel_channel_stage_moves(&channels, disc_carrier, &service, 1);
+    kernel_channel_discard_move(&channels, disc_carrier, service);
+    table.self = sender;
+    CHECK(!kernel_channel_aborted(&channels, service));
+    CHECK_EQ(kernel_channel_receive(&channels, notify, buffer, sizeof(buffer), 1, NULL), 8);
+    CHECK(!strcmp(buffer, "pd-disc"));
+    CHECK_EQ(kernel_channel_claim_moves(&channels, notify, &service, 1), 0);
+    kernel_channel_release(&channels, disc_carrier, discarder);
+    kernel_channel_release(&channels, service, sender);
+    kernel_channel_release(&channels, notify, sender);
 }
 
 static void check_object_attachments(void) {

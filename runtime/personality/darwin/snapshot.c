@@ -388,8 +388,7 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
         if (idx >= DARWIN_WORKQ_EVENTS_MAX || in->error) return -LINUX_EINVAL;
         snapshot_get_bytes(in, &wq->events[idx], sizeof(wq->events[idx]));
         if (wq->events[idx].event.filter == -8) { // EVFILT_MACHPORT: resync pending with restored queue
-            const DarwinPort *port = kernel_darwin_receive_port(st, (uint32_t)wq->events[idx].event.ident);
-            wq->events[idx].pending = (port && port->message_count) ? 1u : 0u;
+            wq->events[idx].pending = kernel_darwin_machport_has_messages(st, (uint32_t)wq->events[idx].event.ident) ? 1u : 0u;
         } else if (wq->events[idx].event.filter == DARWIN_EVFILT_PROC && wq->events[idx].process_watch) {
             // Re-register EVFILT_PROC watches in the restored KernelPidTable; saved slot indices
             // would otherwise alias newly allocated watches for post-restore processes and steal

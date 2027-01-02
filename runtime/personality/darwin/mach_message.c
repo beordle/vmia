@@ -296,6 +296,17 @@ void darwin_mach_enqueue(KernelTask *task, const DarwinHost *darwin,
     ++port->message_count;
     darwin_mach_signal_receivers(kernel_darwin_state(task->process), port);
     darwin_kevent_wake_machport(kernel_darwin_state(task->process), port);
+    DarwinAbiState *state = kernel_darwin_state(task->process);
+    if (port->sets) {
+        size_t slot = port->slot;
+        uint64_t member = UINT64_C(1) << (slot % 64);
+        for (uint16_t cur = state->port_set_head; cur;) {
+            DarwinPort *set = darwin_port_at(state, (size_t)(cur - 1u));
+            cur = set->set_next;
+            if (set->members && (set->members[slot / 64] & member))
+                kernel_darwin_workqueue_mach_mark_pending(state, set->name);
+        }
+    }
     kernel_darwin_workqueue_mach_ready(task, darwin, port->name);
 }
 
@@ -599,6 +610,29 @@ DarwinPort *darwin_mach_ready_port(DarwinAbiState *state, DarwinPort *port) {
         }
     }
     return NULL;
+}
+
+DarwinPort *kernel_darwin_machport_ready(DarwinAbiState *state, uint32_t name) {
+    DarwinPort *port = kernel_darwin_machport_target(state, name);
+    return port ? darwin_mach_ready_port(state, port) : NULL;
+}
+
+int kernel_darwin_machport_has_messages(DarwinAbiState *state, uint32_t name) {
+    DarwinPort *port = kernel_darwin_machport_target(state, name);
+    if (!port) return 0;
+    if (port->kind == DARWIN_PORT_RECEIVE) return port->messages != NULL;
+    if (!port->members || !state->port_slots || !state->ready_port_count) return 0;
+    size_t total_words = (state->port_slots + 63) / 64;
+    if (total_words > DARWIN_PORT_WORDS) total_words = DARWIN_PORT_WORDS;
+    for (size_t w = 0; w < total_words; ++w) {
+        uint64_t members = port->members[w] & state->ready_ports[w];
+        for (; members; members &= members - 1) {
+            size_t slot = 64 * w + (size_t)__builtin_ctzll(members);
+            if (slot >= state->port_slots) break;
+            if (darwin_port_at(state, slot)->messages) return 1;
+        }
+    }
+    return 0;
 }
 
 // The ABI lock protects the receiver list and local delivery. Publish the

@@ -821,8 +821,7 @@ static DarwinWorkqueueEvent *pending_event(KernelTask *task) {
             DarwinWorkqueueEvent *ev = &queue->events[(w << 6) | bit];
             if (!ev->enabled || !ev->pending || ev->dispatching || ev->suppressed) continue;
             if (ev->event.filter == EVFILT_MACHPORT) {
-                const DarwinPort *port = kernel_darwin_receive_port(kernel_darwin_state(process), (uint32_t)ev->event.ident);
-                if (!port || !port->messages) {
+                if (!kernel_darwin_machport_has_messages(kernel_darwin_state(process), (uint32_t)ev->event.ident)) {
                     wq_set_pending(queue, ev, 0);
                     continue;
                 }
@@ -852,13 +851,12 @@ static DarwinWorkqueueEvent *pending_event(KernelTask *task) {
     return NULL;
 }
 
-static void receive_event(KernelTask *task, const DarwinHost *darwin,
+static void receive_event(KernelTask *task, const DarwinHost *darwin, DarwinPort *port,
                           DarwinKevent *event, uint64_t data, uint32_t capacity) {
-    DarwinPort *port = kernel_darwin_receive_port(kernel_darwin_state(task->process), (uint32_t)event->ident);
     if (!(event->fflags & 2)) {
-        // A readiness event carries the receiver name in data, with no receive status.
+        // A readiness event carries the ready member receiver name in data, with no receive status.
         event->fflags = 0;
-        event->data = (int64_t)event->ident;
+        event->data = port ? (int64_t)port->name : (int64_t)event->ident;
         return;
     }
     uint32_t options = event->fflags, size = 0;
@@ -872,7 +870,7 @@ static void receive_event(KernelTask *task, const DarwinHost *darwin,
     if (event->fflags && !orig_ext0) event->ext[0] = 0;
     event->ext[1] = size;
     event->ext[3] = 0;
-    event->data = event->fflags == 0x10004004 && (options & 8) ? (int64_t)event->ident : 0;
+    event->data = event->fflags == 0x10004004 && (options & 8) ? (port ? (int64_t)port->name : (int64_t)event->ident) : 0;
 }
 
 static int workqueue_entry(KernelTask *task, const DarwinHost *darwin,
@@ -907,17 +905,17 @@ static int workqueue_entry(KernelTask *task, const DarwinHost *darwin,
     thread->workloop = event->workloop;
     thread->event_manager = is_event_manager_event(&ready, event->workloop);
     if (ready.filter == EVFILT_MACHPORT) {
+        DarwinPort *ready_port = kernel_darwin_machport_ready(kernel_darwin_state(task->process), (uint32_t)ready.ident);
         uint32_t capacity = 0;
         if ((ready.fflags & 2) && !ready.ext[0]) {
-            const DarwinPort *port = kernel_darwin_receive_port(kernel_darwin_state(task->process), (uint32_t)ready.ident);
-            uint32_t msg_size = kernel_darwin_peek_message_size(port, ready.fflags);
+            uint32_t msg_size = kernel_darwin_peek_message_size(ready_port, ready.fflags);
             if (msg_size && msg_size <= 32 * 1024) {
                 uint64_t top = stack;
                 stack = (top - msg_size) & ~UINT64_C(15);
                 capacity = (uint32_t)(top - stack);
             }
         }
-        receive_event(task, darwin, &ready, stack, capacity);
+        receive_event(task, darwin, ready_port, &ready, stack, capacity);
     }
     int result = workqueue_copy_out(task, address, &ready, sizeof(ready));
     if (result) {
@@ -1040,8 +1038,8 @@ static void consume_event(KernelProcess *process, DarwinWorkqueueEvent *event) {
             event->event.fflags = 0;
         if (event->event.filter == EVFILT_SIGNAL) event->event.data = 0;
         if (event->event.filter == EVFILT_MACHPORT) {
-            const DarwinPort *port = kernel_darwin_receive_port(kernel_darwin_state(process), (uint32_t)event->event.ident);
-            wq_set_pending(&kernel_darwin_state(process)->workqueue, event, port && port->message_count);
+            wq_set_pending(&kernel_darwin_state(process)->workqueue, event,
+                           kernel_darwin_machport_has_messages(kernel_darwin_state(process), (uint32_t)event->event.ident));
         }
         if (event->event.filter == EVFILT_TIMER) {
             if (event->timer_interval_ns > 0) {
@@ -1086,8 +1084,7 @@ static int spawn_worker(KernelTask *parent, const DarwinHost *darwin, uint32_t j
                              event->event.ident != saved_ident || event->workloop != saved_workloop))
         result = -LINUX_ENOENT;
     if (!result && event && saved_filter == EVFILT_MACHPORT) {
-        const DarwinPort *port = kernel_darwin_receive_port(state, (uint32_t)saved_ident);
-        if (!port || !port->messages) result = -LINUX_ENOENT;
+        if (!kernel_darwin_machport_has_messages(state, (uint32_t)saved_ident)) result = -LINUX_ENOENT;
     }
     DarwinAbiThread thread = {
         .stack_bottom = (uint64_t)base + page, .pthread = (uint64_t)base + page + WORKQ_STACK + PTHREAD_OFFSET,
@@ -1411,7 +1408,7 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
         event.flags |= EV_CLEAR;
     } else if (event.filter == EVFILT_MACHPORT) {
         if (event.ident > UINT32_MAX) return -LINUX_ENOENT;
-        port = kernel_darwin_receive_port(state, (uint32_t)event.ident);
+        port = kernel_darwin_machport_target(state, (uint32_t)event.ident);
         if (!port && !(event.flags & EV_DELETE)) return -LINUX_ENOENT;
     } else if (event.filter == EVFILT_PROC) {
         if (!event.ident || event.ident > INT32_MAX) return -LINUX_ESRCH;
@@ -1485,7 +1482,8 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
     if (event.flags & EV_DISABLE) found->enabled = 0;
     wq_sync_slot_bits(queue, found);
     if (event.filter == EVFILT_WORKLOOP || event.filter == EVFILT_MACHPORT) {
-        wq_set_pending(queue, found, event.filter == EVFILT_WORKLOOP || port->message_count);
+        wq_set_pending(queue, found, event.filter == EVFILT_WORKLOOP ||
+                       kernel_darwin_machport_has_messages(state, (uint32_t)event.ident));
         return 0;
     }
     if (event.filter == EVFILT_PROC) {
@@ -1702,8 +1700,8 @@ static int dispatch_pending_event_from(KernelTask *task, const DarwinHost *darwi
             if (error) {
                 wq_set_pending(queue, event, event->pending | saved_pending);
                 if (saved_filter == EVFILT_MACHPORT && error == -LINUX_ENOENT) {
-                    const DarwinPort *port = kernel_darwin_receive_port(kernel_darwin_state(task->process), (uint32_t)saved_ident);
-                    wq_set_pending(queue, event, port && port->messages);
+                    wq_set_pending(queue, event,
+                                   kernel_darwin_machport_has_messages(kernel_darwin_state(task->process), (uint32_t)saved_ident));
                     continue;
                 }
                 // Do not leak -EAGAIN (e.g. process->freezing during concurrent fork/posix_spawn)
@@ -1764,15 +1762,20 @@ void kernel_darwin_workqueue_proc_reset(KernelProcess *process) {
     }
 }
 
-void kernel_darwin_workqueue_mach_ready(KernelTask *task, const DarwinHost *darwin,
-                                       uint32_t name) {
-    DarwinWorkqueue *queue = &kernel_darwin_state(task->process)->workqueue;
+void kernel_darwin_workqueue_mach_mark_pending(DarwinAbiState *state, uint32_t name) {
+    if (!state) return;
+    DarwinWorkqueue *queue = &state->workqueue;
     const size_t mask = DARWIN_WORKQ_HASH_SIZE - 1;
     for (size_t i = mach_hash_bucket(name); queue->mach_hash[i]; i = (i + 1) & mask) {
         DarwinWorkqueueEvent *slot = &queue->events[queue->mach_hash[i] - 1];
         if (slot->event.filter == EVFILT_MACHPORT && slot->event.ident == name)
             wq_set_pending(queue, slot, 1);
     }
+}
+
+void kernel_darwin_workqueue_mach_ready(KernelTask *task, const DarwinHost *darwin,
+                                       uint32_t name) {
+    kernel_darwin_workqueue_mach_mark_pending(kernel_darwin_state(task->process), name);
     dispatch_pending_event(task, darwin);
 }
 
@@ -1875,8 +1878,7 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
                 DarwinWorkqueueEvent *pending = &queue->events[(w << 6) | bit];
                 if (pending->workloop != workloop || !pending->pending || !pending->enabled || pending->suppressed) continue;
                 if (pending->event.filter == EVFILT_MACHPORT) {
-                    const DarwinPort *port = kernel_darwin_receive_port(state, (uint32_t)pending->event.ident);
-                    if (!port || !port->messages) {
+                    if (!kernel_darwin_machport_has_messages(state, (uint32_t)pending->event.ident)) {
                         wq_set_pending(queue, pending, 0);
                         continue;
                     }
@@ -1888,6 +1890,7 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
                     ready.fflags = 0;
                 }
                 if (ready.filter == EVFILT_MACHPORT) {
+                    DarwinPort *ready_port = kernel_darwin_machport_ready(state, (uint32_t)ready.ident);
                     uint64_t available = 0;
                     if (args[6] && workqueue_copy_in(task, args[6], &available, sizeof(available))) return kevent_fault(task, "size-read");
                     if (available > UINT32_MAX) return -LINUX_EINVAL;
@@ -1896,8 +1899,7 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
                     uint64_t next_available = available;
                     int use_data_out = !pending->event.ext[0] && (pending->event.fflags & 2);
                     if (use_data_out) {
-                        const DarwinPort *port = kernel_darwin_receive_port(state, (uint32_t)ready.ident);
-                        uint32_t msg_size = kernel_darwin_peek_message_size(port, ready.fflags);
+                        uint32_t msg_size = kernel_darwin_peek_message_size(ready_port, ready.fflags);
                         if (msg_size && msg_size <= available) {
                             if (options & KEVENT_STACK_DATA) {
                                 uint64_t top = args[5] + available;
@@ -1913,7 +1915,7 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
                             cap = 0;
                         }
                     }
-                    receive_event(task, darwin, &ready, dst, cap);
+                    receive_event(task, darwin, ready_port, &ready, dst, cap);
                     if (args[6] && use_data_out && !ready.fflags && next_available <= available) {
                         if (workqueue_copy_out(task, args[6], &next_available, sizeof(next_available))) return kevent_fault(task, "size-write");
                     }

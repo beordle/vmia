@@ -721,9 +721,12 @@ int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32
     uint64_t oldest_young_bg_start_ns = UINT64_MAX;
     KernelPidRecord *oldest_cliff_managed = NULL;
     uint64_t oldest_cliff_start_ns = UINT64_MAX;
+    KernelPidRecord *oldest_launching = NULL;
+    uint64_t oldest_launching_start_ns = UINT64_MAX;
     KernelPidRecord *oldest_overcap_fg = NULL;
     uint64_t oldest_overcap_fg_ns = UINT64_MAX;
     uint32_t fg_managed_count = 0;
+    const uint64_t launch_protect_ns = UINT64_C(400000000); // 400ms bootstrap check-in window
     FOR_EACH_PROCESS(records, process) {
         if (process->state == KERNEL_PID_ZOMBIE || process->exiting || process->fatal_signal ||
             (process->flags & KERNEL_PID_HOST_GONE) || !pidns_visible(records, ns, process->id))
@@ -756,6 +759,19 @@ int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32
             continue;
         }
         if (!dr->memorystatus_managed) continue;
+        int is_launching = (!strncmp(process->comm, "xpcproxy", 8) ||
+                            (dr->dirty_flags & DIRTY_LAUNCHING) != 0 ||
+                            ((!dr->jetsam_priority_set || dr->jetsam_priority == 0) &&
+                             !dr->pid_suspended && process->start_ns > 0 &&
+                             now_ns >= process->start_ns &&
+                             now_ns - process->start_ns < launch_protect_ns));
+        if (is_launching) {
+            if (process->start_ns < oldest_launching_start_ns) {
+                oldest_launching_start_ns = process->start_ns;
+                oldest_launching = process;
+            }
+            continue;
+        }
         if (dr->pid_suspended && dr->suspended_at_ns < oldest_susp_ns) {
             oldest_susp_ns = dr->suspended_at_ns;
             oldest_susp = process;
@@ -822,6 +838,8 @@ int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32
         pick = oldest_idle_xpc;
     } else if (oldest_idle_xpc && live_count >= budget) {
         pick = oldest_idle_xpc;
+    } else if (oldest_launching && live_count >= budget) {
+        pick = oldest_launching;
     } else if (live_count >= budget && fg_managed_count >= 3u && oldest_overcap_fg) {
         pick = oldest_overcap_fg;
     }

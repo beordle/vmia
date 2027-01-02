@@ -189,6 +189,21 @@ static void check_darwin_jetsam_tiers(void) {
     CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t_now), ext_burst1);
     CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t_now), ext_burst2);
     CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, t_now), xpc_clean);
+
+    // A newly spawned extension at priority 0 within its 400ms bootstrap check-in window is
+    // spared ahead of an already-launched background extension (priority 4).
+    int32_t old_ext = fork_of(&table, 1);
+    KernelPidRecord old_rec;
+    CHECK_EQ(kernel_ptable_get(&table, old_ext, &old_rec), 0);
+    CHECK_EQ(kernel_ptable_darwin_memorystatus_managed(&table, rb, old_ext, 1, &managed), 0);
+    CHECK_EQ(kernel_ptable_darwin_set_jetsam_priority(&table, rb, old_ext, 4, old_rec.start_ns), 0);
+    int32_t infant_ext = fork_of(&table, 1);
+    KernelPidRecord infant_rec;
+    CHECK_EQ(kernel_ptable_get(&table, infant_ext, &infant_rec), 0);
+    CHECK_EQ(kernel_ptable_darwin_memorystatus_managed(&table, rb, infant_ext, 1, &managed), 0);
+    CHECK_EQ(kernel_ptable_darwin_set_jetsam_priority(&table, rb, infant_ext, 0, infant_rec.start_ns), 0);
+    CHECK_EQ(kernel_ptable_darwin_pick_jetsam_victim(&table, rb, 0, 10, infant_rec.start_ns + UINT64_C(20000000)),
+             old_ext);
     free(records);
 }
 

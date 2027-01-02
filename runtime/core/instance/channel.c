@@ -379,6 +379,8 @@ static int channel_in_carrier(KernelChannels *channels, uint32_t carrier, uint32
 
 // Ends every call and destroys any receive ends traveling in this queue.
 // Moving a receive end checks the carrier chain for cycles.
+static void after_release(KernelChannels *channels, KernelChannel *channel, uint32_t handle, Wakeups *wakeups);
+
 static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint32_t handle, int shut_error,
                          Wakeups *wakeups) {
     KernelChannelArea *area = channels->area;
@@ -448,8 +450,8 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
                 if (moved->receive_in != handle) continue;
                 set_receive_in(area, moved, 0);
                 moved->receive_owner = 0;
-                abort_locked(channels, moved, handle_of(channels, moved), -LINUX_ENODEV, wakeups);
-                free_if_unused(area, moved);
+                moved->backup_sequence = 0;
+                after_release(channels, moved, handle_of(channels, moved), wakeups);
             }
         }
     }
@@ -1047,10 +1049,14 @@ void kernel_channel_discard_move(KernelChannels *channels, uint32_t carrier, uin
     int32_t pid = self_pid(channels);
     if (channel && channel->receive_in == carrier &&
         (channel->receive_owner == pid || exclusive_receiver(channel_of(channels, carrier), pid))) {
+        if (channel->backup_sequence) {
+            KernelChannel *carrier_ch = channel_of(channels, carrier);
+            if (carrier_ch && carrier_ch->pending_backups) --carrier_ch->pending_backups;
+            channel->backup_sequence = 0;
+        }
         set_receive_in(channels->area, channel, 0);
         channel->receive_owner = 0;
-        abort_locked(channels, channel, handle, -LINUX_ENODEV, &wakeups);
-        free_if_unused(channels->area, channel);
+        after_release(channels, channel, handle, &wakeups);
     }
     unlock_and_wake(channels, &wakeups);
 }
@@ -1696,19 +1702,35 @@ void kernel_channel_process_gone(KernelChannels *channels, int32_t pid, int64_t 
                 channel->send_once_holder = 0;
                 add_send_once_notify(wakeups, handle);
             }
-            if (channel->state == KERNEL_CHANNEL_OPEN && channel->receive_in && channel->receive_owner == pid) {
-                set_receive_in(area, channel, 0);
-                channel->receive_owner = 0;
-                abort_locked(channels, channel, handle, -LINUX_ENODEV, wakeups);
-                free_if_unused(area, channel);
-                continue;
-            }
             for (unsigned i = 0; i < KERNEL_CHANNEL_HOLDERS; ++i) {
                 KernelChannelHolder *holder = &channel->holders[i];
                 if (holder->count && holder->pid == pid) {
                     holder->count = 0;
                     after_release(channels, channel, handle, wakeups);
                 }
+            }
+        }
+    }
+    if (area->in_transit_count) {
+        for (unsigned w = 0; w < ch_words && area->in_transit_count; ++w) {
+            uint64_t bits = area->channel_used_bitmap[w];
+            while (bits) {
+                unsigned bit = (unsigned)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                unsigned index = w * 64u + bit;
+                if (index >= KERNEL_CHANNELS) break;
+                KernelChannel *channel = &area->channels[index];
+                if (channel->state != KERNEL_CHANNEL_OPEN || !channel->receive_in || channel->receive_owner != pid)
+                    continue;
+                uint32_t handle = (channel->generation << HANDLE_INDEX_BITS) | (index + 1);
+                if (channel->backup_sequence) {
+                    KernelChannel *carrier_ch = channel_of(channels, channel->receive_in);
+                    if (carrier_ch && carrier_ch->pending_backups) --carrier_ch->pending_backups;
+                    channel->backup_sequence = 0;
+                }
+                set_receive_in(area, channel, 0);
+                channel->receive_owner = 0;
+                after_release(channels, channel, handle, wakeups);
             }
         }
     }

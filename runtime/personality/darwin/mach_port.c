@@ -360,6 +360,11 @@ DarwinPort *kernel_darwin_receive_port(DarwinAbiState *state, uint32_t name) {
     return port && port->kind == DARWIN_PORT_RECEIVE ? port : NULL;
 }
 
+DarwinPort *kernel_darwin_machport_target(DarwinAbiState *state, uint32_t name) {
+    DarwinPort *port = darwin_port(state, name);
+    return port && (port->kind == DARWIN_PORT_RECEIVE || port->kind == DARWIN_PORT_SET) ? port : NULL;
+}
+
 int darwin_mach_export(KernelTask *task, DarwinPort *port) {
     if (port->channel) return DARWIN_KERN_SUCCESS;
     Instance *instance = task->process->instance;

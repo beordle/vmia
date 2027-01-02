@@ -4,6 +4,7 @@
 #include "personality/darwin/mach.h"
 #include "personality/darwin/surface.h"
 #include "personality/darwin/shared.h"
+#include "personality/darwin/workqueue.h"
 #include "core/event/waiter.h"
 #include "core/instance/instance.h"
 #include "core/task/sys_cred.h"
@@ -87,6 +88,10 @@ int darwin_port_set_member(DarwinAbiState *state, const uint64_t args[8], int in
     *members |= member;
     ++port->sets;
     if (set->receivers) kernel_blocker_signal(set->receivers->blocker, 0);
+    if (port->messages) {
+        darwin_kevent_wake_machport(state, port);
+        kernel_darwin_workqueue_mach_mark_pending(state, set->name);
+    }
     for (DarwinMachWait *wait = port->receivers; wait; wait = wait->next) {
         wait->result = MACH_RECEIVE_PORT_CHANGED;
         kernel_blocker_signal(wait->blocker, 0);

@@ -41,10 +41,10 @@ def run_diff(m1_dir: str, vk_dir: str, mean_tol: float, max_tol: int) -> int:
         exact_pct = (sum(1 for d in diffs if d == 0) / len(diffs) * 100.0) if diffs else 100.0
         au = len(set(a[i : i + 4] for i in range(0, len(a), 4)))
         bu = len(set(b[i : i + 4] for i in range(0, len(b), 4)))
-        # 3D mesh rasterization (SceneKit) can differ at <=1% subpixel silhouette edges across
-        # hardware (Apple Silicon) vs SwiftShader rasterizers; check 99th-percentile channel diff
-        # in addition to strict mean diff while keeping peak max_tol for 2D/compute frameworks.
-        if name.startswith("scn_"):
+        # Mesh/polygon rasterization (SceneKit / SpriteKit) can differ at <=1% subpixel silhouette
+        # edges across hardware (Apple Silicon) vs SwiftShader rasterizers; check 99th-percentile
+        # channel diff in addition to strict mean diff while keeping peak max_tol for CI/CA/MPS.
+        if name.startswith("scn_") or name.startswith("sk_"):
             sdiffs = sorted(diffs)
             p99 = sdiffs[int(len(sdiffs) * 0.99)] if sdiffs else 0
             ok = mean_d <= mean_tol and p99 <= max_tol and bu > 1

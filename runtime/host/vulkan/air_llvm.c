@@ -1056,6 +1056,8 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             }
         } else if (slen == 13 && memcmp(s, "air.sample_id", 13) == 0 && !is_output) {
             desc.kind = AIR_BIND_SAMPLE_ID; has_kind = 1;
+        } else if (slen == 16 && memcmp(s, "air.primitive_id", 16) == 0 && !is_output) {
+            desc.kind = AIR_BIND_PRIMITIVE_ID; has_kind = 1;
         } else if (slen == 15 && memcmp(s, "air.sample_mask", 15) == 0) {
             desc.kind = is_output ? AIR_BIND_SAMPLE_MASK_OUT : AIR_BIND_SAMPLE_MASK_IN; has_kind = 1;
         } else if (slen == 18 && memcmp(s, "air.sample_mask_in", 18) == 0 && !is_output) {
@@ -1867,6 +1869,42 @@ static int air_llvm_lower_module(AirBcModule *out, LLVMContextRef lctx, LLVMModu
                     if (err3 && g_llvm.get_err_msg && g_llvm.dispose_err_msg) {
                         char *msg3 = g_llvm.get_err_msg(err3);
                         if (msg3) g_llvm.dispose_err_msg(msg3);
+                    }
+                }
+                // Pass 3: post-pruning inlining of surviving live helper calls in chosen_fn.
+                // Multi-callsite helpers like QuartzCore's apply_color_opcode are skipped before
+                // Pass 1 because dead uber-shader branches contain 24+ calls; after Pass 2 prunes
+                // dead branches, only a handful of live calls with constant opcodes survive and
+                // fold down to ~10 IR insts each once inlined.
+                if (chosen_fn && a_always && g_llvm.add_attr_at_idx) {
+                    uint32_t entry_insts = 0u, live_calls = 0u;
+                    LLVMValueRef live_callees[32];
+                    uint32_t live_callee_n = 0u;
+                    for (LLVMBasicBlockRef eb = g_llvm.first_bb(chosen_fn); eb && entry_insts <= 4000u; eb = g_llvm.next_bb(eb)) {
+                        for (LLVMValueRef ii = g_llvm.first_inst(eb); ii && entry_insts <= 4000u; ii = g_llvm.next_inst(ii)) {
+                            entry_insts++;
+                            if (g_llvm.inst_opcode(ii) != LLVM_OP_CALL) continue;
+                            LLVMValueRef cv = g_llvm.get_called_val(ii);
+                            if (!cv || cv == chosen_fn || g_llvm.is_decl(cv)) continue;
+                            live_calls++;
+                            int dup = 0;
+                            for (uint32_t k = 0; k < live_callee_n; ++k)
+                                if (live_callees[k] == cv) { dup = 1; break; }
+                            if (!dup && live_callee_n < 32u) live_callees[live_callee_n++] = cv;
+                        }
+                    }
+                    if (live_callee_n > 0u && entry_insts <= 4000u && live_calls <= 16u) {
+                        for (uint32_t k = 0; k < live_callee_n; ++k) {
+                            if (k_noinline && g_llvm.remove_enum_attr_at_idx)
+                                g_llvm.remove_enum_attr_at_idx(live_callees[k], 0xFFFFFFFFu, k_noinline);
+                            g_llvm.add_attr_at_idx(live_callees[k], 0xFFFFFFFFu, a_always);
+                        }
+                        void *err4 = g_llvm.run_passes(
+                            lmod, "always-inline,function(sroa,mem2reg,gvn,sccp,simplifycfg,adce)", NULL, opts);
+                        if (err4 && g_llvm.get_err_msg && g_llvm.dispose_err_msg) {
+                            char *msg4 = g_llvm.get_err_msg(err4);
+                            if (msg4) g_llvm.dispose_err_msg(msg4);
+                        }
                     }
                 }
             } else {
