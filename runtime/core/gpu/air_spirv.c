@@ -845,7 +845,7 @@ static AirIntrinKind air_classify_intrinsic(const char *name, uint32_t *out_glsl
     if (strncmp(s, "clz.", 4) == 0) return AIR_INTRIN_CLZ;
     if (strncmp(s, "ctz.", 4) == 0) return AIR_INTRIN_CTZ;
     if (strncmp(s, "discard_fragment", 16) == 0) return AIR_INTRIN_DISCARD;
-    if (strncmp(s, "wg.barrier", 10) == 0) return AIR_INTRIN_BARRIER;
+    if (strncmp(s, "wg.barrier", 10) == 0 || strncmp(s, "simdgroup.barrier", 17) == 0) return AIR_INTRIN_BARRIER;
     if (strncmp(s, "atomic.", 7) == 0) return AIR_INTRIN_ATOMIC;
     if (strncmp(s, "convert", 7) == 0) return AIR_INTRIN_CONVERT;
     if (strncmp(s, "any.", 4) == 0) return AIR_INTRIN_ANY;
@@ -5767,7 +5767,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             if (ins->op == AIR_OP_CALL && ins->callee_func_idx < mod->func_count) {
                 const char *cn = mod->funcs[ins->callee_func_idx].name;
                 if (!cn) continue;
-                if (stage == AIR_FUNC_KERNEL && strncmp(cn, "air.wg.barrier", 14) == 0 &&
+                if (stage == AIR_FUNC_KERNEL &&
+                    (strncmp(cn, "air.wg.barrier", 14) == 0 || strncmp(cn, "air.simdgroup.barrier", 21) == 0) &&
                     !(hoist_bb0 && ins->bb_idx == 0u)) {
                     int seen = 0;
                     for (uint32_t k = 0; k < cfg_bar_cnt; ++k) {
@@ -7626,9 +7627,24 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                                 uint32_t n = (vv->kind == SPV_VAL_VEC2) ? 2u : ((vv->kind == SPV_VAL_VEC3) ? 3u : 4u);
                                 uint32_t efs[4] = {0};
                                 for (uint32_t lane = 0; lane < n; ++lane) {
-                                    efs[lane] = next_id++;
+                                    uint32_t ef = next_id++;
                                     spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
-                                    spv_push(&body, id_f32); spv_push(&body, efs[lane]); spv_push(&body, vv->spv_id); spv_push(&body, lane);
+                                    spv_push(&body, id_f32); spv_push(&body, ef); spv_push(&body, vv->spv_id); spv_push(&body, lane);
+                                    if (vv->is_num_int_vec && st_et && st_et->kind == AIR_TY_INT && st_et->bits == 32u) {
+                                        uint32_t iv = next_id++, fb = next_id++;
+                                        if (vv->is_num_int_vec == 2) {
+                                            spv_op(&body, SPV_OP_CONVERT_F_TO_S, 4);
+                                            spv_push(&body, id_i32); spv_push(&body, iv); spv_push(&body, ef);
+                                        } else {
+                                            spv_op(&body, SPV_OP_CONVERT_F_TO_U, 4);
+                                            spv_push(&body, id_u32); spv_push(&body, iv); spv_push(&body, ef);
+                                        }
+                                        spv_op(&body, SPV_OP_BITCAST, 4);
+                                        spv_push(&body, id_f32); spv_push(&body, fb); spv_push(&body, iv);
+                                        efs[lane] = fb;
+                                    } else {
+                                        efs[lane] = ef;
+                                    }
                                 }
                                 if (pv && pv->ptr_slot_id != 0u) {
                                     for (uint32_t sl = 0; sl < 16u; ++sl) {
