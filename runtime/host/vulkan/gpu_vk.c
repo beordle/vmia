@@ -2686,6 +2686,7 @@ typedef struct {
     uint32_t comp_stage_in_count;
     uint8_t comp_stage_in_locs[16];
     uint32_t has_barycentric;
+    uint32_t varying_count;
     char entry_name[128];
 } VkSpvCacheHdr;
 
@@ -2698,15 +2699,18 @@ static int vk_spv_cache_load(uint64_t key, AirSpirvModule *out) {
     if (!f) return -1;
     VkSpvCacheHdr hdr;
     int rc = -1;
-    if (fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == 0x56505356u && hdr.version == 13u &&
+    if (fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == 0x56505356u && hdr.version == 14u &&
         hdr.word_count >= 5u && hdr.word_count <= (4u * 1024u * 1024u) && hdr.binding_count <= 32u &&
-        hdr.argbuf_entry_count <= 32u) {
+        hdr.argbuf_entry_count <= 32u && hdr.varying_count <= 16u) {
         AirSpirvBinding bindings[32];
         AirSpirvArgBufEntry argbufs[32];
+        AirSpirvVarying varyings[16];
         memset(bindings, 0, sizeof(bindings));
         memset(argbufs, 0, sizeof(argbufs));
+        memset(varyings, 0, sizeof(varyings));
         if ((hdr.binding_count == 0 || fread(bindings, sizeof(AirSpirvBinding), hdr.binding_count, f) == hdr.binding_count) &&
-            (hdr.argbuf_entry_count == 0 || fread(argbufs, sizeof(AirSpirvArgBufEntry), hdr.argbuf_entry_count, f) == hdr.argbuf_entry_count)) {
+            (hdr.argbuf_entry_count == 0 || fread(argbufs, sizeof(AirSpirvArgBufEntry), hdr.argbuf_entry_count, f) == hdr.argbuf_entry_count) &&
+            (hdr.varying_count == 0 || fread(varyings, sizeof(AirSpirvVarying), hdr.varying_count, f) == hdr.varying_count)) {
             uint32_t *words = malloc((size_t)hdr.word_count * sizeof(uint32_t));
             if (words && fread(words, sizeof(uint32_t), hdr.word_count, f) == hdr.word_count) {
                 memset(out, 0, sizeof(*out));
@@ -2720,6 +2724,8 @@ static int vk_spv_cache_load(uint64_t key, AirSpirvModule *out) {
                 if (hdr.argbuf_entry_count) memcpy(out->argbuf_entries, argbufs, hdr.argbuf_entry_count * sizeof(AirSpirvArgBufEntry));
                 out->argbuf_entry_count = hdr.argbuf_entry_count;
                 memcpy(out->argbuf_encoded_len, hdr.argbuf_encoded_len, sizeof(out->argbuf_encoded_len));
+                if (hdr.varying_count) memcpy(out->varyings, varyings, hdr.varying_count * sizeof(AirSpirvVarying));
+                out->varying_count = (uint8_t)hdr.varying_count;
                 out->translated_insts = hdr.translated_insts;
                 out->lowered_intrinsics = hdr.lowered_intrinsics;
                 out->fallback_intrinsics = hdr.fallback_intrinsics;
@@ -2822,7 +2828,7 @@ static void vk_spv_cache_save(uint64_t key, const AirSpirvModule *spv) {
     VkSpvCacheHdr hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = 0x56505356u;
-    hdr.version = 13u;
+    hdr.version = 14u;
     hdr.word_count = (uint32_t)spv->word_count;
     hdr.stage = (uint32_t)spv->stage;
     hdr.binding_count = spv->binding_count;
@@ -2845,10 +2851,12 @@ static void vk_spv_cache_save(uint64_t key, const AirSpirvModule *spv) {
     hdr.comp_stage_in_count = spv->comp_stage_in_count;
     memcpy(hdr.comp_stage_in_locs, spv->comp_stage_in_locs, sizeof(hdr.comp_stage_in_locs));
     hdr.has_barycentric = spv->has_barycentric;
+    hdr.varying_count = spv->varying_count;
     memcpy(hdr.entry_name, spv->entry_name, sizeof(hdr.entry_name));
     int ok = fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
              (spv->binding_count == 0 || fwrite(spv->bindings, sizeof(AirSpirvBinding), spv->binding_count, f) == spv->binding_count) &&
              (spv->argbuf_entry_count == 0 || fwrite(spv->argbuf_entries, sizeof(AirSpirvArgBufEntry), spv->argbuf_entry_count, f) == spv->argbuf_entry_count) &&
+             (spv->varying_count == 0 || fwrite(spv->varyings, sizeof(AirSpirvVarying), spv->varying_count, f) == spv->varying_count) &&
              fwrite(spv->words, sizeof(uint32_t), spv->word_count, f) == spv->word_count;
     if (fclose(f) != 0) ok = 0; // a full disk may say so only here
     if (ok) (void)rename(tmp, path);
@@ -4881,6 +4889,79 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 .renderPass = pso_rp ? pso_rp : c->default_rp,
                 .basePipelineIndex = -1,
             };
+            // Metal matches VS->FS varyings by name (air.arg_name), not by subset index.
+            // If a VS and FS have different varying subsets (e.g. SpriteKit Mask_VertexFunc + Mask_FragFunc
+            // where FS declares an unused v_color_mix alongside v_tex_coord), patch FS Location decorations
+            // to match the VS output locations by name.
+            if (!pso->owned_fmod && vfn && ffn && vfn->has_spv && ffn->has_spv &&
+                vfn->spv.varying_count > 0 && ffn->spv.varying_count > 0 &&
+                ffn->spv.words && ffn->spv.word_count >= 5u && c->create_shader_module) {
+                uint32_t remap_loc[16];
+                uint8_t matched[16] = {0};
+                uint32_t used_locs = 0u;
+                int need_remap = 0;
+                uint8_t fn_vc = ffn->spv.varying_count < 16u ? ffn->spv.varying_count : 16u;
+                uint8_t vn_vc = vfn->spv.varying_count < 16u ? vfn->spv.varying_count : 16u;
+                for (uint8_t fi = 0u; fi < fn_vc; ++fi) {
+                    remap_loc[fi] = ffn->spv.varyings[fi].loc;
+                    if (!ffn->spv.varyings[fi].name[0]) continue;
+                    for (uint8_t vi = 0u; vi < vn_vc; ++vi) {
+                        if (vfn->spv.varyings[vi].name[0] &&
+                            strcmp(ffn->spv.varyings[fi].name, vfn->spv.varyings[vi].name) == 0) {
+                            remap_loc[fi] = vfn->spv.varyings[vi].loc;
+                            matched[fi] = 1u;
+                            if (remap_loc[fi] < 32u) used_locs |= (1u << remap_loc[fi]);
+                            if (remap_loc[fi] != ffn->spv.varyings[fi].loc) need_remap = 1;
+                            break;
+                        }
+                    }
+                }
+                if (need_remap) {
+                    for (uint8_t fi = 0u; fi < fn_vc; ++fi) {
+                        if (matched[fi]) continue;
+                        if (remap_loc[fi] < 32u && !(used_locs & (1u << remap_loc[fi]))) {
+                            used_locs |= (1u << remap_loc[fi]);
+                            continue;
+                        }
+                        for (int cand = 15; cand >= 0; --cand) {
+                            if (!(used_locs & (1u << (uint32_t)cand))) {
+                                remap_loc[fi] = (uint32_t)cand;
+                                used_locs |= (1u << (uint32_t)cand);
+                                break;
+                            }
+                        }
+                    }
+                    uint32_t *pw = malloc(ffn->spv.word_count * sizeof(uint32_t));
+                    if (pw) {
+                        memcpy(pw, ffn->spv.words, ffn->spv.word_count * sizeof(uint32_t));
+                        size_t wi = 5u;
+                        while (wi < ffn->spv.word_count) {
+                            uint32_t ins_wc = pw[wi] >> 16;
+                            uint32_t op = pw[wi] & 0xFFFFu;
+                            if (ins_wc == 0u || wi + ins_wc > ffn->spv.word_count) break;
+                            if (op == 71u /* OpDecorate */ && ins_wc == 4u && pw[wi + 2u] == 30u /* Location */) {
+                                uint32_t tid = pw[wi + 1u];
+                                for (uint8_t fi = 0u; fi < fn_vc; ++fi) {
+                                    if (ffn->spv.varyings[fi].var_id == tid) {
+                                        pw[wi + 3u] = remap_loc[fi];
+                                        break;
+                                    }
+                                }
+                            }
+                            wi += ins_wc;
+                        }
+                        VkShaderModuleCreateInfo smci = {
+                            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                            .codeSize = ffn->spv.word_count * sizeof(uint32_t),
+                            .pCode = pw,
+                        };
+                        if (c->create_shader_module(c->device, &smci, NULL, &pso->owned_fmod) == VK_SUCCESS && pso->owned_fmod) {
+                            eff_fmod = pso->owned_fmod;
+                        }
+                        free(pw);
+                    }
+                }
+            }
             pso->vmod = eff_vmod;
             pso->fmod = eff_fmod;
             pso->vfn_ref = vfn;

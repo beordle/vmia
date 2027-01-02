@@ -2763,6 +2763,13 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         } else if (stage == AIR_FUNC_VERTEX && b->kind == AIR_BIND_VERTEX_OUTPUT && b->location_index < 16u) {
             if (!id_var_vout_slots[b->location_index]) id_var_vout_slots[b->location_index] = next_id++;
             if (b->is_flat) vout_flat_mask |= (1u << b->location_index);
+            if (b->name[0] && out->varying_count < 16u) {
+                AirSpirvVarying *v = &out->varyings[out->varying_count++];
+                memset(v, 0, sizeof(*v));
+                v->loc = b->location_index;
+                v->var_id = id_var_vout_slots[b->location_index];
+                snprintf(v->name, sizeof(v->name), "%s", b->name);
+            }
             uint32_t fi = (b->arg_index < 16u) ? b->arg_index : ret_field_cnt;
             if (fi < 16u) {
                 ret_field_loc[fi] = (int)b->location_index;
@@ -2772,9 +2779,33 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             if (!id_var_fin_slots[b->location_index]) id_var_fin_slots[b->location_index] = next_id++;
             if (b->is_flat) fin_flat_mask |= (1u << b->location_index);
             if (b->is_noperspective) fin_nopersp_mask |= (1u << b->location_index);
+            if (b->name[0] && out->varying_count < 16u) {
+                AirSpirvVarying *v = &out->varyings[out->varying_count++];
+                memset(v, 0, sizeof(*v));
+                v->loc = b->location_index;
+                v->var_id = id_var_fin_slots[b->location_index];
+                snprintf(v->name, sizeof(v->name), "%s", b->name);
+            }
         } else if (b->kind == AIR_BIND_STORAGE_IMAGE_2D && b->location_index < 8u) {
             if (!id_var_stimg_slots[b->location_index]) id_var_stimg_slots[b->location_index] = next_id++;
             has_stimg = 1;
+        }
+    }
+    if (stage == AIR_FUNC_FRAGMENT) {
+        /* Record any default pre-allocated fragment input variables (loc 0/1) not already in varyings
+         * so link-time varying relocation avoids Location collisions with them. */
+        for (uint32_t s = 0u; s < 2u && out->varying_count < 16u; ++s) {
+            if (!id_var_fin_slots[s]) continue;
+            int seen = 0;
+            for (uint8_t vi = 0u; vi < out->varying_count; ++vi) {
+                if (out->varyings[vi].var_id == id_var_fin_slots[s]) { seen = 1; break; }
+            }
+            if (!seen) {
+                AirSpirvVarying *v = &out->varyings[out->varying_count++];
+                memset(v, 0, sizeof(*v));
+                v->loc = s;
+                v->var_id = id_var_fin_slots[s];
+            }
         }
     }
     uint8_t tile_imgblk_read_mask = 0u, tile_imgblk_write_mask = 0u;
