@@ -6134,58 +6134,111 @@ static void vk_convert_planar_ycbcr_to_bgra8(const VkGpuTexture *tex, uint8_t *d
     uint64_t c_row_bytes = (uint64_t)cw * (is_16bit ? 4u : 2u);
     for (uint32_t y = 0; y < h; ++y) {
         uint64_t y_row = off0 + (uint64_t)y * bpr0;
-        uint32_t cy = y >> y_shift;
-        if (cy >= ch) cy = ch - 1u;
-        uint64_t c_row = off1 + (uint64_t)cy * bpr1;
+        uint32_t cy0 = 0u, cy1 = 0u, wy1 = 0u;
+        if (y_shift) {
+            // Bilinear 4:2:0 chroma center: ((y + 0.5) / 2) - 0.5
+            if (y == 0u) { cy0 = 0u; cy1 = 0u; wy1 = 0u; }
+            else {
+                cy0 = (y - 1u) >> 1;
+                cy1 = cy0 + 1u;
+                wy1 = (y & 1u) ? 1u : 3u; // out of 4
+            }
+            if (cy0 >= ch) cy0 = ch - 1u;
+            if (cy1 >= ch) cy1 = ch - 1u;
+        } else {
+            cy0 = (y < ch) ? y : (ch - 1u);
+            cy1 = cy0;
+            wy1 = 0u;
+        }
+        uint64_t c_row0 = off1 + (uint64_t)cy0 * bpr1;
+        uint64_t c_row1 = off1 + (uint64_t)cy1 * bpr1;
         uint8_t *out = dst_bgra + (uint64_t)y * (uint64_t)w * 4u;
         int y_ok = (!max_sz || y_row + y_row_bytes <= max_sz);
-        int c_ok = (!max_sz || c_row + c_row_bytes <= max_sz);
+        int c_ok = (!max_sz || (c_row0 + c_row_bytes <= max_sz && c_row1 + c_row_bytes <= max_sz));
         if (!y_ok) {
             memset(out, 0, (size_t)w * 4u);
             continue;
         }
         const uint8_t *yp = tex->host_pixels + y_row;
-        const uint8_t *cp = c_ok ? (tex->host_pixels + c_row) : NULL;
+        const uint8_t *cp0 = c_ok ? (tex->host_pixels + c_row0) : NULL;
+        const uint8_t *cp1 = c_ok ? (tex->host_pixels + c_row1) : NULL;
+        uint32_t wy0 = 4u - wy1;
         for (uint32_t x = 0; x < w; ++x) {
             int32_t Y;
             int32_t Cb = 128, Cr = 128;
+            uint32_t cx0 = 0u, cx1 = 0u, wx1 = 0u;
+            if (x_shift) {
+                if (x == 0u) { cx0 = 0u; cx1 = 0u; wx1 = 0u; }
+                else {
+                    cx0 = (x - 1u) >> 1;
+                    cx1 = cx0 + 1u;
+                    wx1 = (x & 1u) ? 1u : 3u;
+                }
+                if (cx0 >= cw) cx0 = cw - 1u;
+                if (cx1 >= cw) cx1 = cw - 1u;
+            } else {
+                cx0 = (x < cw) ? x : (cw - 1u);
+                cx1 = cx0;
+                wx1 = 0u;
+            }
+            uint32_t wx0 = 4u - wx1;
             if (is_16bit) {
                 uint16_t y16;
                 memcpy(&y16, yp + (size_t)x * 2u, 2);
                 Y = (int32_t)(y16 >> 8);
-                if (cp) {
-                    uint32_t cx = x >> x_shift;
-                    if (cx >= cw) cx = cw - 1u;
-                    uint16_t cb16, cr16;
-                    memcpy(&cb16, cp + (size_t)cx * 4u, 2);
-                    memcpy(&cr16, cp + (size_t)cx * 4u + 2u, 2);
-                    Cb = (int32_t)(cb16 >> 8);
-                    Cr = (int32_t)(cr16 >> 8);
+                if (cp0 && cp1) {
+                    uint16_t cb00, cr00, cb01, cr01, cb10, cr10, cb11, cr11;
+                    memcpy(&cb00, cp0 + (size_t)cx0 * 4u, 2); memcpy(&cr00, cp0 + (size_t)cx0 * 4u + 2u, 2);
+                    memcpy(&cb01, cp0 + (size_t)cx1 * 4u, 2); memcpy(&cr01, cp0 + (size_t)cx1 * 4u + 2u, 2);
+                    memcpy(&cb10, cp1 + (size_t)cx0 * 4u, 2); memcpy(&cr10, cp1 + (size_t)cx0 * 4u + 2u, 2);
+                    memcpy(&cb11, cp1 + (size_t)cx1 * 4u, 2); memcpy(&cr11, cp1 + (size_t)cx1 * 4u + 2u, 2);
+                    Cb = (int32_t)((((cb00 >> 8) * wx0 + (cb01 >> 8) * wx1) * wy0 +
+                                    ((cb10 >> 8) * wx0 + (cb11 >> 8) * wx1) * wy1 + 8u) >> 4);
+                    Cr = (int32_t)((((cr00 >> 8) * wx0 + (cr01 >> 8) * wx1) * wy0 +
+                                    ((cr10 >> 8) * wx0 + (cr11 >> 8) * wx1) * wy1 + 8u) >> 4);
                 }
             } else {
                 Y = (int32_t)yp[x];
-                if (cp) {
-                    uint32_t cx = x >> x_shift;
-                    if (cx >= cw) cx = cw - 1u;
-                    Cb = (int32_t)cp[cx * 2u];
-                    Cr = (int32_t)cp[cx * 2u + 1u];
+                if (cp0 && cp1) {
+                    uint32_t cb00 = cp0[cx0 * 2u], cr00 = cp0[cx0 * 2u + 1u];
+                    uint32_t cb01 = cp0[cx1 * 2u], cr01 = cp0[cx1 * 2u + 1u];
+                    uint32_t cb10 = cp1[cx0 * 2u], cr10 = cp1[cx0 * 2u + 1u];
+                    uint32_t cb11 = cp1[cx1 * 2u], cr11 = cp1[cx1 * 2u + 1u];
+                    Cb = (int32_t)(((cb00 * wx0 + cb01 * wx1) * wy0 + (cb10 * wx0 + cb11 * wx1) * wy1 + 8u) >> 4);
+                    Cr = (int32_t)(((cr00 * wx0 + cr01 * wx1) * wy0 + (cr10 * wx0 + cr11 * wx1) * wy1 + 8u) >> 4);
                 }
             }
             int32_t cb = Cb - 128;
             int32_t cr = Cr - 128;
             int32_t r, g, b;
+            // macOS CoreVideo/QuartzCore defaults untagged SD (<720p) YCbCr to BT.601 and HD (>=720p) to BT.709.
+            int is_hd = (w >= 1280u || h >= 720u);
             if (video_range) {
-                // BT.709 video range: Y in [16..235], Cb/Cr in [16..240]
                 int32_t yv = 76309 * (Y - 16);
-                r = (yv + 117489 * cr + 32768) >> 16;
-                g = (yv - 13975 * cb - 34925 * cr + 32768) >> 16;
-                b = (yv + 138438 * cb + 32768) >> 16;
+                if (is_hd) {
+                    // BT.709 video range: Y in [16..235], Cb/Cr in [16..240]
+                    r = (yv + 117489 * cr + 32768) >> 16;
+                    g = (yv - 13975 * cb - 34925 * cr + 32768) >> 16;
+                    b = (yv + 138438 * cb + 32768) >> 16;
+                } else {
+                    // BT.601 video range: Y in [16..235], Cb/Cr in [16..240]
+                    r = (yv + 104597 * cr + 32768) >> 16;
+                    g = (yv - 25675 * cb - 53279 * cr + 32768) >> 16;
+                    b = (yv + 132201 * cb + 32768) >> 16;
+                }
             } else {
-                // BT.709 full range: Y, Cb, Cr in [0..255]
                 int32_t yv = Y << 16;
-                r = (yv + 103206 * cr + 32768) >> 16;
-                g = (yv - 12277 * cb - 30679 * cr + 32768) >> 16;
-                b = (yv + 121608 * cb + 32768) >> 16;
+                if (is_hd) {
+                    // BT.709 full range: Y, Cb, Cr in [0..255]
+                    r = (yv + 103206 * cr + 32768) >> 16;
+                    g = (yv - 12277 * cb - 30679 * cr + 32768) >> 16;
+                    b = (yv + 121608 * cb + 32768) >> 16;
+                } else {
+                    // BT.601 full range: Y, Cb, Cr in [0..255]
+                    r = (yv + 91881 * cr + 32768) >> 16;
+                    g = (yv - 22553 * cb - 46802 * cr + 32768) >> 16;
+                    b = (yv + 116130 * cb + 32768) >> 16;
+                }
             }
             out[x * 4u + 0u] = vk_clamp_u8(b);
             out[x * 4u + 1u] = vk_clamp_u8(g);
@@ -6214,6 +6267,43 @@ static int vk_upload_single_iosurface_tex(const VkGpuCtx *c, VkCommandBuffer cb,
     }
     if (vk_is_planar_mtl_format(tex->pixel_format) && tex->plane_count >= 2u) {
         vk_convert_planar_ycbcr_to_bgra8(tex, (uint8_t *)mapped);
+    } else if (tex->pixel_format == 240u /* MTLPixelFormatGBGR422 */ ||
+               tex->pixel_format == 241u /* MTLPixelFormatBGRG422 */) {
+        // Unpack 4:2:2 macropixels (2 bytes/pixel) into RGBA8 per Metal spec (matches CoreImage swizzle_gbra -> (Y,Cr,Cb,1)):
+        //   GBGR422 (240, 'yuvs' YUY2): [G0=Y0, R=Cb, G1=Y1, B=Cr]
+        //   BGRG422 (241, '2vuy' UYVY): [R=Cb, G0=Y0, B=Cr, G1=Y1]
+        uint32_t src_stride = tex->bytes_per_row ? tex->bytes_per_row : (tex->width * 2u);
+        uint32_t dst_stride = tex->width * 4u;
+        int is_bgrg = (tex->pixel_format == 241u);
+        for (uint32_t y = 0; y < tex->height; ++y) {
+            uint64_t src_off = (uint64_t)y * src_stride;
+            uint8_t *dst = (uint8_t *)mapped + (uint64_t)y * dst_stride;
+            if (tex->host_pixels_size && src_off + (uint64_t)tex->width * 2u > tex->host_pixels_size) {
+                memset(dst, 0, dst_stride);
+                continue;
+            }
+            const uint8_t *src = tex->host_pixels + src_off;
+            for (uint32_t x = 0; x < tex->width; x += 2u) {
+                uint8_t b0 = src[x * 2u + 0u];
+                uint8_t b1 = src[x * 2u + 1u];
+                uint8_t b2 = (x + 1u < tex->width) ? src[x * 2u + 2u] : b0;
+                uint8_t b3 = (x + 1u < tex->width) ? src[x * 2u + 3u] : b1;
+                uint8_t g0 = is_bgrg ? b1 : b0;
+                uint8_t r  = is_bgrg ? b0 : b1;
+                uint8_t b  = is_bgrg ? b2 : b3;
+                uint8_t g1 = is_bgrg ? b3 : b2;
+                dst[x * 4u + 0u] = r;
+                dst[x * 4u + 1u] = g0;
+                dst[x * 4u + 2u] = b;
+                dst[x * 4u + 3u] = 255u;
+                if (x + 1u < tex->width) {
+                    dst[(x + 1u) * 4u + 0u] = r;
+                    dst[(x + 1u) * 4u + 1u] = g1;
+                    dst[(x + 1u) * 4u + 2u] = b;
+                    dst[(x + 1u) * 4u + 3u] = 255u;
+                }
+            }
+        }
     } else {
         uint32_t dst_stride = bx * bbytes;
         uint32_t src_stride = tex->bytes_per_row ? tex->bytes_per_row : dst_stride;
