@@ -4056,6 +4056,619 @@ static void run_2d_app_wave4_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue,
     CGColorSpaceRelease(srgb);
 }
 
+// Custom CIImageProcessorKernel (real Apple CoreImage Metal plugin API used by Pixelmator/Lightroom!)
+@interface VmiaWave5CIProcessor : CIImageProcessorKernel
+@end
+@implementation VmiaWave5CIProcessor
++ (BOOL)processWithInputs:(NSArray<id<CIImageProcessorInput>> *)inputs
+                arguments:(NSDictionary<NSString *, id> *)arguments
+                   output:(id<CIImageProcessorOutput>)output
+                    error:(NSError **)error {
+    (void)arguments; (void)error;
+    id<CIImageProcessorInput> in0 = inputs.firstObject;
+    if (!in0 || !output.metalTexture || !output.metalCommandBuffer) return NO;
+    id<MTLDevice> dev = output.metalTexture.device;
+    static id<MTLComputePipelineState> cps = nil;
+    if (!cps) {
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+            @"using namespace metal;\n"
+            @"kernel void ci_proc_edge(texture2d<half, access::read> src [[texture(0)]],\n"
+            @"                         texture2d<half, access::write> dst [[texture(1)]],\n"
+            @"                         uint2 gid [[thread_position_in_grid]]) {\n"
+            @"    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;\n"
+            @"    half4 c = src.read(gid);\n"
+            @"    uint2 gx = uint2(min(gid.x + 1u, src.get_width() - 1u), gid.y);\n"
+            @"    uint2 gy = uint2(gid.x, min(gid.y + 1u, src.get_height() - 1u));\n"
+            @"    half4 dx = abs(src.read(gx) - c);\n"
+            @"    half4 dy = abs(src.read(gy) - c);\n"
+            @"    half3 outc = clamp(c.rgb * half(0.6) + (dx.rgb + dy.rgb) * half(2.0), half3(0.0), half3(1.0));\n"
+            @"    dst.write(half4(outc, half(1.0)), gid);\n"
+            @"}\n";
+        NSError *lerr = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&lerr];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"ci_proc_edge"];
+        cps = [dev newComputePipelineStateWithFunction:fn error:&lerr];
+    }
+    if (!cps) return NO;
+    id<MTLComputeCommandEncoder> enc = [output.metalCommandBuffer computeCommandEncoder];
+    [enc setComputePipelineState:cps];
+    [enc setTexture:in0.metalTexture atIndex:0];
+    [enc setTexture:output.metalTexture atIndex:1];
+    MTLSize tg = MTLSizeMake(8, 8, 1);
+    MTLSize grid = MTLSizeMake((output.metalTexture.width + 7) / 8, (output.metalTexture.height + 7) / 8, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
+    return YES;
+}
++ (CIFormat)outputFormat { return kCIFormatRGBA8; }
++ (CIFormat)formatForInputAtIndex:(int)input { (void)input; return kCIFormatRGBA8; }
+@end
+
+static void run_2d_app_wave5_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
+    fprintf(stderr, "[real_diff] === Suite 5e: 2D UI/Engine Metal Wave 5 (14 cases: app2d_137..150) ===\n");
+    const NSUInteger W = 64, H = 64;
+    id<MTLTexture> rt = make_rgba8_tex(dev, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+
+    // Compile all Wave-5 2D UI/Engine MSL shaders in one library via newLibraryWithSource:
+    NSString *msl =
+        @"#include <metal_stdlib>\n"
+        @"using namespace metal;\n"
+        @"struct VOut { float4 pos [[position]]; float2 uv; float4 col; uint layer; };\n"
+        @"vertex VOut v_quad(uint vid [[vertex_id]]) {\n"
+        @"    const float2 pts[6] = {{-1,-1},{1,-1},{-1,1},{-1,1},{1,-1},{1,1}};\n"
+        @"    const float2 uvs[6] = {{0,1},{1,1},{0,0},{0,0},{1,1},{1,0}};\n"
+        @"    VOut o; o.pos = float4(pts[vid], 0, 1); o.uv = uvs[vid]; o.col = float4(1); o.layer = 0; return o;\n"
+        @"}\n"
+        // 137: Dual-source blending (Skia / Chromium / Electron LCD subpixel text!)
+        @"struct DualOut { float4 c0 [[color(0), index(0)]]; float4 c1 [[color(0), index(1)]]; };\n"
+        @"fragment DualOut f_dual_source(VOut in [[stage_in]]) {\n"
+        @"    DualOut o;\n"
+        @"    o.c0 = float4(0.95, 0.35, 0.15, 1.0);\n"
+        @"    o.c1 = float4(in.uv.x, 1.0 - in.uv.x, in.uv.y, 1.0);\n"
+        @"    return o;\n"
+        @"}\n"
+        // 138: Programmable blending / Framebuffer fetch (Skia / Flutter Impeller!)
+        @"fragment float4 f_fb_fetch(VOut in [[stage_in]], float4 dst [[color(0)]]) {\n"
+        @"    float3 src = float3(in.uv.x, in.uv.y, 0.8);\n"
+        @"    // Difference + overlay hybrid using fetched framebuffer dst\n"
+        @"    float3 diff = abs(dst.rgb - src);\n"
+        @"    float m = step(0.5, in.uv.x);\n"
+        @"    float3 ov = mix(2.0 * dst.rgb * src, 1.0 - 2.0 * (1.0 - dst.rgb) * (1.0 - src), step(0.5, dst.rgb));\n"
+        @"    return float4(mix(diff, ov, m), 1.0);\n"
+        @"}\n"
+        // 139: Two-sided Stencil-then-Cover (Skia / Figma concave 2D vector path fill!)
+        @"vertex float4 v_pos2(const device float2 *pts [[buffer(0)]], uint vid [[vertex_id]]) {\n"
+        @"    return float4(pts[vid], 0.0, 1.0);\n"
+        @"}\n"
+        @"fragment float4 f_solid(constant float4 &col [[buffer(0)]]) { return col; }\n"
+        // 140: 2D Texture Array (multi-page glyph / icon atlas!)
+        @"fragment float4 f_tex2d_array(VOut in [[stage_in]], texture2d_array<float> arr [[texture(0)]]) {\n"
+        @"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+        @"    uint slice = (in.uv.x > 0.5 ? 1u : 0u) + (in.uv.y > 0.5 ? 2u : 0u);\n"
+        @"    float2 luv = fract(in.uv * 2.0);\n"
+        @"    return arr.sample(s, luv, slice);\n"
+        @"}\n"
+        // 141: Instanced 2D UI rects with packed vertex formats (Short2Normalized + UChar4Normalized + Half2 + PerInstance!)
+        @"struct PackedVIn {\n"
+        @"    float2 pos [[attribute(0)]];\n"
+        @"    float4 col [[attribute(1)]];\n"
+        @"    float2 instOff [[attribute(2)]];\n"
+        @"    float2 instScale [[attribute(3)]];\n"
+        @"};\n"
+        @"vertex VOut v_packed_inst(PackedVIn in [[stage_in]], uint iid [[instance_id]]) {\n"
+        @"    VOut o;\n"
+        @"    float2 p = in.pos * in.instScale + in.instOff;\n"
+        @"    o.pos = float4(p, 0.0, 1.0);\n"
+        @"    o.uv = in.pos * 0.5 + 0.5;\n"
+        @"    o.col = float4(in.col.rgb, 1.0);\n"
+        @"    o.layer = iid;\n"
+        @"    return o;\n"
+        @"}\n"
+        @"fragment float4 f_vcol(VOut in [[stage_in]]) { return in.col; }\n"
+        // 142: Constant BlendColor + ColorWriteMask
+        @"fragment float4 f_grad(VOut in [[stage_in]]) {\n"
+        @"    return float4(in.uv.x, in.uv.y, 1.0 - in.uv.x, 1.0);\n"
+        @"}\n"
+        // 143: Compute-to-Graphics SDF rounded-rect + fragment sample in same command buffer
+        @"kernel void cs_sdf_ui(texture2d<float, access::write> out [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {\n"
+        @"    if (gid.x >= 64 || gid.y >= 64) return;\n"
+        @"    float2 p = (float2(gid) + 0.5) - float2(32.0, 32.0);\n"
+        @"    float2 q = abs(p) - float2(18.0, 14.0);\n"
+        @"    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 6.0;\n"
+        @"    float cov = clamp(0.5 - d, 0.0, 1.0);\n"
+        @"    float border = clamp(1.0 - abs(d) * 0.5, 0.0, 1.0);\n"
+        @"    float3 rgb = mix(float3(0.15, 0.45, 0.9), float3(1.0, 0.85, 0.25), border);\n"
+        @"    out.write(float4(rgb * cov, cov), gid);\n"
+        @"}\n"
+        @"fragment float4 f_sample_tex(VOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+        @"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+        @"    return t.sample(s, in.uv);\n"
+        @"}\n"
+        // 144: Integer texture (R16Uint / RGBA8Uint) glyph/tile ID lookup in fragment shader
+        @"fragment float4 f_uint_tile_id(VOut in [[stage_in]], texture2d<uint> idTex [[texture(0)]]) {\n"
+        @"    uint2 coord = uint2(clamp(in.uv * 8.0, 0.0, 7.0));\n"
+        @"    uint4 idv = idTex.read(coord);\n"
+        @"    return float4(float(idv.r) / 255.0, float(idv.g) / 255.0, float(idv.b) / 255.0, 1.0);\n"
+        @"}\n"
+        // 145: 2D Half-float (half4) + fwidth / dfdx / dfdy screen-space AA vector line!
+        @"fragment half4 f_sdf_fwidth_aa(VOut in [[stage_in]]) {\n"
+        @"    float2 p = in.uv * 2.0 - 1.0;\n"
+        @"    float r = length(p) - 0.6;\n"
+        @"    float w = max(fwidth(r), 0.001);\n"
+        @"    float ring = 1.0 - smoothstep(0.08 - w, 0.08 + w, abs(r));\n"
+        @"    return half4(half3(mix(float3(0.1, 0.14, 0.22), float3(0.95, 0.75, 0.2), ring)), half(1.0));\n"
+        @"}\n"
+        // 146: Compute prefix-sum / simdgroup / threadgroup shared memory 2D box filter!
+        @"kernel void cs_tg_box_blur(texture2d<float, access::read> src [[texture(0)]],\n"
+        @"                           texture2d<float, access::write> dst [[texture(1)]],\n"
+        @"                           uint2 gid [[thread_position_in_grid]],\n"
+        @"                           uint2 lid [[thread_position_in_threadgroup]]) {\n"
+        @"    threadgroup float4 tile[10][10];\n"
+        @"    int2 base = int2(gid) - int2(lid) - int2(1, 1);\n"
+        @"    for (uint ty = lid.y; ty < 10; ty += 8) {\n"
+        @"        for (uint tx = lid.x; tx < 10; tx += 8) {\n"
+        @"            int2 sc = clamp(base + int2(tx, ty), int2(0), int2(63));\n"
+        @"            tile[ty][tx] = src.read(uint2(sc));\n"
+        @"        }\n"
+        @"    }\n"
+        @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        @"    if (gid.x >= 64 || gid.y >= 64) return;\n"
+        @"    float4 acc = float4(0);\n"
+        @"    for (int dy = 0; dy < 3; ++dy)\n"
+        @"        for (int dx = 0; dx < 3; ++dx)\n"
+        @"            acc += tile[lid.y + dy][lid.x + dx];\n"
+        @"    dst.write(acc / 9.0, gid);\n"
+        @"}\n";
+
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+    if (!lib) {
+        fprintf(stderr, "[real_diff] wave5 MSL compile failed: %s\n", err.localizedDescription.UTF8String);
+        return;
+    }
+    id<MTLFunction> vQuad = [lib newFunctionWithName:@"v_quad"];
+
+    // 137. Dual-source blending (Skia / Chromium LCD subpixel text!)
+    {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vQuad;
+        pd.fragmentFunction = [lib newFunctionWithName:@"f_dual_source"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pd.colorAttachments[0].blendingEnabled = YES;
+        pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSource1Color;
+        pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSource1Color;
+        pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+        pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+        pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorZero;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.15, 0.25, 0.55, 1.0);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        if (pso) { [enc setRenderPipelineState:pso]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6]; }
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_137_dual_source_blend", rt, W, H);
+    }
+
+    // 138. Programmable blending / Framebuffer fetch ([[color(0)]] fragment input!)
+    {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vQuad;
+        pd.fragmentFunction = [lib newFunctionWithName:@"f_fb_fetch"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.65, 0.35, 0.25, 1.0);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        if (pso) { [enc setRenderPipelineState:pso]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6]; }
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_138_framebuffer_fetch", rt, W, H);
+    }
+
+    // 139. Two-sided Stencil-then-Cover (2D concave star polygon fill!)
+    {
+        MTLTextureDescriptor *dsd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:W height:H mipmapped:NO];
+        dsd.usage = MTLTextureUsageRenderTarget;
+        dsd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> ds = [dev newTextureWithDescriptor:dsd];
+
+        // 5-pointed star fan from (0,0) -> 5 overlapping triangles (non-zero winding rule!)
+        float starPts[5][2];
+        for (int i = 0; i < 5; ++i) {
+            float a = (float)M_PI * 0.5f + (float)i * (float)(4.0 * M_PI / 5.0);
+            starPts[i][0] = cosf(a) * 0.8f;
+            starPts[i][1] = sinf(a) * 0.8f;
+        }
+        float fan[15][2];
+        for (int i = 0; i < 5; ++i) {
+            fan[i * 3 + 0][0] = 0.0f; fan[i * 3 + 0][1] = 0.0f;
+            fan[i * 3 + 1][0] = starPts[i][0]; fan[i * 3 + 1][1] = starPts[i][1];
+            fan[i * 3 + 2][0] = starPts[(i + 1) % 5][0]; fan[i * 3 + 2][1] = starPts[(i + 1) % 5][1];
+        }
+        id<MTLBuffer> vbuf = [dev newBufferWithBytes:fan length:sizeof(fan) options:MTLResourceStorageModeShared];
+
+        MTLRenderPipelineDescriptor *spd = [MTLRenderPipelineDescriptor new];
+        spd.vertexFunction = [lib newFunctionWithName:@"v_pos2"];
+        spd.fragmentFunction = nil;
+        spd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        spd.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+        spd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        spd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        id<MTLRenderPipelineState> stencilPso = [dev newRenderPipelineStateWithDescriptor:spd error:&err];
+
+        MTLRenderPipelineDescriptor *cpd = [MTLRenderPipelineDescriptor new];
+        cpd.vertexFunction = vQuad;
+        cpd.fragmentFunction = [lib newFunctionWithName:@"f_solid"];
+        cpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        cpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        cpd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        id<MTLRenderPipelineState> coverPso = [dev newRenderPipelineStateWithDescriptor:cpd error:&err];
+
+        MTLDepthStencilDescriptor *dsWrite = [MTLDepthStencilDescriptor new];
+        MTLStencilDescriptor *sf = [MTLStencilDescriptor new];
+        sf.stencilCompareFunction = MTLCompareFunctionAlways;
+        sf.depthStencilPassOperation = MTLStencilOperationIncrementWrap;
+        MTLStencilDescriptor *sb = [MTLStencilDescriptor new];
+        sb.stencilCompareFunction = MTLCompareFunctionAlways;
+        sb.depthStencilPassOperation = MTLStencilOperationDecrementWrap;
+        dsWrite.frontFaceStencil = sf;
+        dsWrite.backFaceStencil = sb;
+        id<MTLDepthStencilState> dssWrite = [dev newDepthStencilStateWithDescriptor:dsWrite];
+
+        MTLDepthStencilDescriptor *dsCover = [MTLDepthStencilDescriptor new];
+        MTLStencilDescriptor *sc = [MTLStencilDescriptor new];
+        sc.stencilCompareFunction = MTLCompareFunctionNotEqual;
+        sc.readMask = 0xFF; sc.writeMask = 0x00;
+        dsCover.frontFaceStencil = sc;
+        dsCover.backFaceStencil = sc;
+        id<MTLDepthStencilState> dssCover = [dev newDepthStencilStateWithDescriptor:dsCover];
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.12, 0.18, 1.0);
+        rpd.depthAttachment.texture = ds; rpd.depthAttachment.loadAction = MTLLoadActionClear; rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+        rpd.stencilAttachment.texture = ds; rpd.stencilAttachment.loadAction = MTLLoadActionClear; rpd.stencilAttachment.storeAction = MTLStoreActionDontCare; rpd.stencilAttachment.clearStencil = 0;
+
+        float col[4] = {0.95f, 0.72f, 0.18f, 1.0f};
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:stencilPso];
+        [enc setDepthStencilState:dssWrite];
+        [enc setVertexBuffer:vbuf offset:0 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:15];
+        [enc setRenderPipelineState:coverPso];
+        [enc setDepthStencilState:dssCover];
+        [enc setStencilReferenceValue:0];
+        [enc setFragmentBytes:col length:sizeof(col) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_139_two_sided_stencil_cover", rt, W, H);
+    }
+
+    // 140. 2D Texture Array (MTLTextureType2DArray, 4 slices!)
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+        td.textureType = MTLTextureType2DArray;
+        td.arrayLength = 4;
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> arr = [dev newTextureWithDescriptor:td];
+        uint8_t slicePx[16 * 16 * 4];
+        for (NSUInteger s = 0; s < 4; ++s) {
+            for (int y = 0; y < 16; ++y)
+                for (int x = 0; x < 16; ++x) {
+                    uint8_t *p = slicePx + (y * 16 + x) * 4;
+                    p[0] = (uint8_t)((s == 0 || s == 3) ? (x * 16) : 30);
+                    p[1] = (uint8_t)((s == 1 || s == 3) ? (y * 16) : 40);
+                    p[2] = (uint8_t)((s == 2) ? ((x + y) * 8) : 200);
+                    p[3] = 255;
+                }
+            [arr replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 slice:s withBytes:slicePx bytesPerRow:64 bytesPerImage:16 * 64];
+        }
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vQuad;
+        pd.fragmentFunction = [lib newFunctionWithName:@"f_tex2d_array"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc setFragmentTexture:arr atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_140_tex2d_array_atlas", rt, W, H);
+    }
+
+    // 141. Instanced 2D UI rects with packed vertex formats (Short2Normalized + UChar4Normalized + Half2 + PerInstance + baseInstance!)
+    {
+        struct V { int16_t x, y; uint8_t r, g, b, a; };
+        struct V verts[4] = {
+            {-32767, -32767, 240, 60, 40, 255},
+            { 32767, -32767, 60, 230, 80, 255},
+            {-32767,  32767, 40, 120, 245, 255},
+            { 32767,  32767, 245, 220, 50, 255},
+        };
+        uint16_t idxs[6] = {0, 1, 2, 2, 1, 3};
+        struct Inst { uint16_t ox, oy, sx, sy; };
+        struct Inst insts[5];
+        float offs[5][2] = {{0,0}, {-0.5f, -0.5f}, {0.5f, -0.5f}, {-0.5f, 0.5f}, {0.5f, 0.5f}};
+        for (int i = 0; i < 5; ++i) {
+            insts[i].ox = f32_to_f16_rd(offs[i][0]);
+            insts[i].oy = f32_to_f16_rd(offs[i][1]);
+            insts[i].sx = f32_to_f16_rd(0.35f);
+            insts[i].sy = f32_to_f16_rd(0.35f);
+        }
+        id<MTLBuffer> vb = [dev newBufferWithBytes:verts length:sizeof(verts) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ib = [dev newBufferWithBytes:idxs length:sizeof(idxs) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> instb = [dev newBufferWithBytes:insts length:sizeof(insts) options:MTLResourceStorageModeShared];
+
+        MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+        vd.attributes[0].format = MTLVertexFormatShort2Normalized; vd.attributes[0].offset = 0; vd.attributes[0].bufferIndex = 0;
+        vd.attributes[1].format = MTLVertexFormatUChar4Normalized; vd.attributes[1].offset = 4; vd.attributes[1].bufferIndex = 0;
+        vd.layouts[0].stride = sizeof(struct V); vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+        vd.attributes[2].format = MTLVertexFormatHalf2; vd.attributes[2].offset = 0; vd.attributes[2].bufferIndex = 1;
+        vd.attributes[3].format = MTLVertexFormatHalf2; vd.attributes[3].offset = 4; vd.attributes[3].bufferIndex = 1;
+        vd.layouts[1].stride = sizeof(struct Inst); vd.layouts[1].stepFunction = MTLVertexStepFunctionPerInstance;
+
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"v_packed_inst"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"f_vcol"];
+        pd.vertexDescriptor = vd;
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.1, 0.14, 1.0);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc setVertexBuffer:vb offset:0 atIndex:0];
+        [enc setVertexBuffer:instb offset:0 atIndex:1];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:ib indexBufferOffset:0 instanceCount:4 baseVertex:0 baseInstance:1];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_141_packed_instanced_ui", rt, W, H);
+    }
+
+    // 142. Constant BlendColor + mid-pass ScissorRects + ColorWriteMask
+    {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vQuad;
+        pd.fragmentFunction = [lib newFunctionWithName:@"f_grad"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pd.colorAttachments[0].blendingEnabled = YES;
+        pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorBlendColor;
+        pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusBlendColor;
+        pd.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskAlpha;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.2, 0.3, 0.75, 1.0);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc setBlendColorRed:0.8f green:0.4f blue:0.6f alpha:1.0f];
+        MTLScissorRect sc1 = {4, 4, 26, 56};
+        [enc setScissorRect:sc1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc setBlendColorRed:0.25f green:0.9f blue:0.5f alpha:1.0f];
+        MTLScissorRect sc2 = {34, 12, 26, 40};
+        [enc setScissorRect:sc2];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_142_blend_color_scissor_mask", rt, W, H);
+    }
+
+    // 143. Compute-to-Graphics SDF UI rounded-rect in single command buffer!
+    {
+        id<MTLTexture> sdfTex = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        id<MTLComputePipelineState> cps = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"cs_sdf_ui"] error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vQuad;
+        pd.fragmentFunction = [lib newFunctionWithName:@"f_sample_tex"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pd.colorAttachments[0].blendingEnabled = YES;
+        pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+        pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        id<MTLRenderPipelineState> rps = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> cenc = [cb computeCommandEncoder];
+        [cenc setComputePipelineState:cps];
+        [cenc setTexture:sdfTex atIndex:0];
+        [cenc dispatchThreadgroups:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [cenc endEncoding];
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.12, 0.14, 0.18, 1.0);
+        id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [renc setRenderPipelineState:rps];
+        [renc setFragmentTexture:sdfTex atIndex:0];
+        [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [renc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_143_compute_to_graphics_sdf", rt, W, H);
+    }
+
+    // 144. Integer texture (RGBA8Uint) tile-ID lookup in fragment shader
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Uint width:8 height:8 mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> uTex = [dev newTextureWithDescriptor:td];
+        uint8_t px[8 * 8 * 4];
+        for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 8; ++x) {
+                uint8_t *p = px + (y * 8 + x) * 4;
+                p[0] = (uint8_t)(x * 32 + 15); p[1] = (uint8_t)(y * 32 + 15); p[2] = (uint8_t)(((x ^ y) & 1) ? 220 : 40); p[3] = 255;
+            }
+        [uTex replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:px bytesPerRow:32];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vQuad;
+        pd.fragmentFunction = [lib newFunctionWithName:@"f_uint_tile_id"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc setFragmentTexture:uTex atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_144_uint_texture_read", rt, W, H);
+    }
+
+    // 145. Half-float fragment + fwidth() screen-space AA vector stroke!
+    {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vQuad;
+        pd.fragmentFunction = [lib newFunctionWithName:@"f_sdf_fwidth_aa"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_145_fwidth_sdf_aa", rt, W, H);
+    }
+
+    // 146. Compute threadgroup shared-memory 2D tile blur!
+    {
+        id<MTLTexture> srcT = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+        fill_test_pattern(srcT, W, H);
+        id<MTLComputePipelineState> cps = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"cs_tg_box_blur"] error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:cps];
+        [enc setTexture:srcT atIndex:0];
+        [enc setTexture:rt atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_146_compute_tg_tile_blur", rt, W, H);
+    }
+
+    // 147. MTLPixelFormatRG11B10Float HDR 2D render target!
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> rt11 = [dev newTextureWithDescriptor:td];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vQuad;
+        pd.fragmentFunction = [lib newFunctionWithName:@"f_grad"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRG11B10Float;
+        id<MTLRenderPipelineState> pso11 = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+
+        MTLRenderPipelineDescriptor *pd2 = [MTLRenderPipelineDescriptor new];
+        pd2.vertexFunction = vQuad;
+        pd2.fragmentFunction = [lib newFunctionWithName:@"f_sample_tex"];
+        pd2.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> psoCopy = [dev newRenderPipelineStateWithDescriptor:pd2 error:&err];
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd1 = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd1.colorAttachments[0].texture = rt11; rpd1.colorAttachments[0].loadAction = MTLLoadActionClear; rpd1.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e1 = [cb renderCommandEncoderWithDescriptor:rpd1];
+        [e1 setRenderPipelineState:pso11]; [e1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [e1 endEncoding];
+
+        MTLRenderPassDescriptor *rpd2 = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd2.colorAttachments[0].texture = rt; rpd2.colorAttachments[0].loadAction = MTLLoadActionClear; rpd2.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e2 = [cb renderCommandEncoderWithDescriptor:rpd2];
+        [e2 setRenderPipelineState:psoCopy]; [e2 setFragmentTexture:rt11 atIndex:0];
+        [e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [e2 endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_147_rg11b10float_hdr_rt", rt, W, H);
+    }
+
+    // 148. Custom CIImageProcessorKernel (Apple CoreImage custom Metal plugin!)
+    {
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CIContext *ciCtx = [CIContext contextWithMTLDevice:dev options:@{kCIContextWorkingColorSpace: (__bridge id)srgb}];
+        id<MTLTexture> srcT = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+        fill_test_pattern(srcT, W, H);
+        CIImage *inIm = [CIImage imageWithMTLTexture:srcT options:@{kCIImageColorSpace: (__bridge id)srgb}];
+        NSError *perr = nil;
+        CIImage *outIm = [VmiaWave5CIProcessor applyWithExtent:CGRectMake(0, 0, W, H) inputs:@[inIm] arguments:@{} error:&perr];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:outIm toMTLTexture:rt commandBuffer:cb bounds:CGRectMake(0, 0, W, H) colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_148_ci_image_processor_kernel", rt, W, H);
+        CGColorSpaceRelease(srgb);
+    }
+
+    // 149. Multi-pass LoadActionLoad + Blit copyFromTexture:toTexture: subrect!
+    {
+        id<MTLTexture> srcT = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+        fill_test_pattern(srcT, W, H);
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vQuad;
+        pd.fragmentFunction = [lib newFunctionWithName:@"f_solid"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        float bg[4] = {0.15f, 0.2f, 0.3f, 1.0f};
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso]; [enc setFragmentBytes:bg length:sizeof(bg) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromTexture:srcT sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(12, 12, 0) sourceSize:MTLSizeMake(36, 36, 1)
+                  toTexture:rt destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(14, 14, 0)];
+        [bl endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_149_render_then_blit_subrect", rt, W, H);
+    }
+
+    // 150. DrawPrimitives Indirect (GPU-driven 2D draw!)
+    {
+        MTLDrawPrimitivesIndirectArguments args = { .vertexCount = 6, .instanceCount = 1, .vertexStart = 0, .baseInstance = 0 };
+        id<MTLBuffer> indBuf = [dev newBufferWithBytes:&args length:sizeof(args) options:MTLResourceStorageModeShared];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vQuad;
+        pd.fragmentFunction = [lib newFunctionWithName:@"f_grad"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:indBuf indirectBufferOffset:0];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_150_indirect_2d_draw", rt, W, H);
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2) {
@@ -4081,6 +4694,7 @@ int main(int argc, char **argv) {
         if (strcmp(which, "all") == 0 || strcmp(which, "2d2") == 0) run_2d_app_wave2_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "2d3") == 0) run_2d_app_wave3_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "2d4") == 0) run_2d_app_wave4_suite(dev, queue, out_dir);
+        if (strcmp(which, "all") == 0 || strcmp(which, "2d5") == 0) run_2d_app_wave5_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "sk") == 0)  run_spritekit_suite(dev, queue, out_dir);
 
         if (g_manifest) fclose(g_manifest);
