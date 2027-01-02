@@ -7339,10 +7339,13 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             continue;
                         }
                         uint32_t n = (vv->kind == SPV_VAL_VEC2) ? 2u : ((vv->kind == SPV_VAL_VEC3) ? 3u : 4u);
+                        uint32_t src_vec = (vv->is_num_int_vec && tg_st_et && tg_st_et->kind == AIR_TY_INT && tg_st_et->bits == 32u)
+                                               ? spv_as_raw_int_vec_f32(&ctx, vv, vv->kind, cur_scalar)
+                                               : vv->spv_id;
                         for (uint32_t lane = 0; lane < n; ++lane) {
                             uint32_t ef = next_id++;
                             spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
-                            spv_push(&body, id_f32); spv_push(&body, ef); spv_push(&body, vv->spv_id); spv_push(&body, lane);
+                            spv_push(&body, id_f32); spv_push(&body, ef); spv_push(&body, src_vec); spv_push(&body, lane);
                             uint32_t sv_w = ef;
                             if (ek == SPV_VAL_U32) {
                                 sv_w = next_id++;
@@ -7365,6 +7368,11 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         }
                     } else {
                         uint32_t val_id;
+                        int is_i32_ivec_tg = (ins->type_idx < mod->type_count &&
+                                              mod->types[ins->type_idx].kind == AIR_TY_VEC &&
+                                              mod->types[ins->type_idx].elem_type < mod->type_count &&
+                                              mod->types[mod->types[ins->type_idx].elem_type].kind == AIR_TY_INT &&
+                                              mod->types[mod->types[ins->type_idx].elem_type].bits == 32u);
                         if (ek == SPV_VAL_U32 && vv && vv->kind == SPV_VAL_F32 && vv->spv_id) {
                             val_id = next_id++;
                             spv_op(&body, SPV_OP_BITCAST, 4);
@@ -7374,6 +7382,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                             val_id = next_id++;
                             spv_op(&body, SPV_OP_BITCAST, 4);
                             spv_push(&body, id_f32); spv_push(&body, val_id); spv_push(&body, uval);
+                        } else if (is_i32_ivec_tg && vv && vv->is_num_int_vec && ek >= SPV_VAL_VEC2 && ek <= SPV_VAL_VEC4) {
+                            val_id = spv_as_raw_int_vec_f32(&ctx, vv, ek, cur_scalar);
                         } else {
                             val_id = spv_as_kind(&ctx, vv, ek, cur_scalar);
                         }
@@ -7408,10 +7418,18 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         spv_op(&body, SPV_OP_STORE, 3); spv_push(&body, p1); spv_push(&body, f1);
                     } else if (ek == SPV_VAL_F32 && vv && vv->spv_id &&
                         (vv->kind == SPV_VAL_VEC2 || vv->kind == SPV_VAL_VEC3 || vv->kind == SPV_VAL_VEC4)) {
+                        int is_i32_ivec_la = (ins->type_idx < mod->type_count &&
+                                              mod->types[ins->type_idx].kind == AIR_TY_VEC &&
+                                              mod->types[ins->type_idx].elem_type < mod->type_count &&
+                                              mod->types[mod->types[ins->type_idx].elem_type].kind == AIR_TY_INT &&
+                                              mod->types[mod->types[ins->type_idx].elem_type].bits == 32u);
+                        uint32_t src_vec = (vv->is_num_int_vec && is_i32_ivec_la)
+                                               ? spv_as_raw_int_vec_f32(&ctx, vv, vv->kind, cur_scalar)
+                                               : vv->spv_id;
                         uint32_t n = (vv->kind == SPV_VAL_VEC2) ? 2u : ((vv->kind == SPV_VAL_VEC3) ? 3u : 4u);
                         for (uint32_t lane = 0; lane < n; ++lane) {
                             uint32_t ef = next_id++;
-                            spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, ef); spv_push(&body, vv->spv_id); spv_push(&body, lane);
+                            spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, ef); spv_push(&body, src_vec); spv_push(&body, lane);
                             uint32_t li = idx_id;
                             if (lane > 0u) {
                                 uint32_t cl = spv_emit_u32_const(&ctx, lane);
@@ -7428,19 +7446,25 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         spv_op(&body, SPV_OP_ACCESS_CHAIN, 5); spv_push(&body, id_ptr_fn_f32); spv_push(&body, aptr); spv_push(&body, local_arr_var[k]); spv_push(&body, idx_id);
                         spv_op(&body, SPV_OP_STORE, 3); spv_push(&body, aptr); spv_push(&body, bc);
                     } else {
-                        uint32_t val_id = spv_as_kind(&ctx, vv, ek, cur_scalar);
                         int is_sub32_ivec_st = (ins->type_idx < mod->type_count &&
                                                 mod->types[ins->type_idx].kind == AIR_TY_VEC &&
                                                 mod->types[ins->type_idx].elem_type < mod->type_count &&
                                                 mod->types[mod->types[ins->type_idx].elem_type].kind == AIR_TY_INT &&
                                                 mod->types[mod->types[ins->type_idx].elem_type].bits < 32u);
-                        if (has_int_vec_ops && !is_sub32_ivec_st && vv && vv->is_num_int_vec && ek >= SPV_VAL_VEC2 && ek <= SPV_VAL_VEC4) {
-                            uint32_t vn = (ek == SPV_VAL_VEC2) ? 2u : ((ek == SPV_VAL_VEC3) ? 3u : 4u);
-                            uint32_t iv = spv_as_int_vec(&ctx, vv, vn, vv->is_num_int_vec == 2 ? 1 : 0);
-                            uint32_t bv = next_id++;
-                            spv_op(&body, SPV_OP_BITCAST, 4);
-                            spv_push(&body, spv_kind_type_id(&ctx, ek)); spv_push(&body, bv); spv_push(&body, iv);
-                            val_id = bv;
+                        uint32_t val_id;
+                        if (!is_sub32_ivec_st && vv && vv->is_num_int_vec && ek >= SPV_VAL_VEC2 && ek <= SPV_VAL_VEC4) {
+                            if (has_int_vec_ops) {
+                                uint32_t vn = (ek == SPV_VAL_VEC2) ? 2u : ((ek == SPV_VAL_VEC3) ? 3u : 4u);
+                                uint32_t iv = spv_as_int_vec(&ctx, vv, vn, vv->is_num_int_vec == 2 ? 1 : 0);
+                                uint32_t bv = next_id++;
+                                spv_op(&body, SPV_OP_BITCAST, 4);
+                                spv_push(&body, spv_kind_type_id(&ctx, ek)); spv_push(&body, bv); spv_push(&body, iv);
+                                val_id = bv;
+                            } else {
+                                val_id = spv_as_raw_int_vec_f32(&ctx, vv, ek, cur_scalar);
+                            }
+                        } else {
+                            val_id = spv_as_kind(&ctx, vv, ek, cur_scalar);
                         }
                         uint32_t aptr = next_id++;
                         spv_op(&body, SPV_OP_ACCESS_CHAIN, 5);
@@ -7470,7 +7494,14 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         ssa_vals[ptr_ssa].fn_var_kind = (uint8_t)vk;
                     }
                     SpvValKind ak = (SpvValKind)ssa_vals[ptr_ssa].fn_var_kind;
-                    uint32_t val_id = spv_as_kind(&ctx, vv, ak, cur_scalar);
+                    int is_i32_ivec_al = (ins->type_idx < mod->type_count &&
+                                          mod->types[ins->type_idx].kind == AIR_TY_VEC &&
+                                          mod->types[ins->type_idx].elem_type < mod->type_count &&
+                                          mod->types[mod->types[ins->type_idx].elem_type].kind == AIR_TY_INT &&
+                                          mod->types[mod->types[ins->type_idx].elem_type].bits == 32u);
+                    uint32_t val_id = (is_i32_ivec_al && vv && vv->is_num_int_vec && ak >= SPV_VAL_VEC2 && ak <= SPV_VAL_VEC4)
+                                          ? spv_as_raw_int_vec_f32(&ctx, vv, ak, cur_scalar)
+                                          : spv_as_kind(&ctx, vv, ak, cur_scalar);
                     spv_op(&body, SPV_OP_STORE, 3);
                     spv_push(&body, ssa_vals[ptr_ssa].spv_id);
                     spv_push(&body, val_id);
