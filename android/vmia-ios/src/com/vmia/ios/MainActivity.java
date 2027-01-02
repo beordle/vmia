@@ -672,6 +672,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 }
                 ahbActive = true;
                 long lastHudMs = 0L;
+                long fpsWinMs = System.currentTimeMillis();
+                long fpsWinFrames = frameCount;
+                int curFps = 0;
                 while (running && ahbClientFd == cfd) {
                     int slot = nativeAhbWaitSlot(cfd);
                     if (slot < 0) break;
@@ -679,10 +682,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     frameCount++;
                     drawHardwareFrame(slot);
                     long nowMs = System.currentTimeMillis();
+                    if (nowMs - fpsWinMs >= 1000L) {
+                        curFps = (int) Math.round((frameCount - fpsWinFrames) * 1000.0 / (nowMs - fpsWinMs));
+                        fpsWinMs = nowMs;
+                        fpsWinFrames = frameCount;
+                    }
                     if (nowMs - lastHudMs >= 200L) {
                         lastHudMs = nowMs;
                         long sec = (nowMs - bootStartMs) / 1000L;
-                        setStatus("iOS GPU · " + sec + "s · " + frameCount + "f");
+                        setStatus("iOS GPU · " + sec + "s · " + curFps + "fps · " + frameCount + "f");
                     }
                 }
                 nativeAhbClose(cfd);
