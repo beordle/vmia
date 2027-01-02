@@ -3704,16 +3704,30 @@ static uint32_t vk_mtl_pixel_format(uint32_t mtl_fmt, uint32_t *out_bpp, uint32_
         if (out_swiz) { out_swiz[0] = 1; out_swiz[1] = 1; out_swiz[2] = 1; out_swiz[3] = 3; } // ZERO, ZERO, ZERO, R
         return VK_FORMAT_R8_UNORM;
     }
-    if (mtl_fmt == 10u || mtl_fmt == 11u) { // MTLPixelFormatR8Unorm(_sRGB)
+    if (mtl_fmt == 10u) { // MTLPixelFormatR8Unorm
         if (out_bpp) *out_bpp = 1u;
         if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 1; out_swiz[2] = 1; out_swiz[3] = 2; } // R, ZERO, ZERO, ONE
         return VK_FORMAT_R8_UNORM;
     }
-    if (mtl_fmt == 30u || mtl_fmt == 31u) { // MTLPixelFormatRG8Unorm(_sRGB)
+    if (mtl_fmt == 11u) { // MTLPixelFormatR8Unorm_sRGB
+        if (out_bpp) *out_bpp = 1u;
+        if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 1; out_swiz[2] = 1; out_swiz[3] = 2; } // R, ZERO, ZERO, ONE
+        return 15u; // VK_FORMAT_R8_SRGB
+    }
+    if (mtl_fmt == 30u) { // MTLPixelFormatRG8Unorm
         if (out_bpp) *out_bpp = 2u;
         if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 4; out_swiz[2] = 1; out_swiz[3] = 2; } // R, G, ZERO, ONE
         return 16u; // VK_FORMAT_R8G8_UNORM
     }
+    if (mtl_fmt == 31u) { // MTLPixelFormatRG8Unorm_sRGB
+        if (out_bpp) *out_bpp = 2u;
+        if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 4; out_swiz[2] = 1; out_swiz[3] = 2; } // R, G, ZERO, ONE
+        return 22u; // VK_FORMAT_R8G8_SRGB
+    }
+    if (mtl_fmt == 40u) { if (out_bpp) *out_bpp = 2u; return 4u; } // MTLPixelFormatB5G6R5Unorm -> VK_FORMAT_R5G6B5_UNORM_PACK16
+    if (mtl_fmt == 41u) { if (out_bpp) *out_bpp = 2u; return 6u; } // MTLPixelFormatA1BGR5Unorm -> VK_FORMAT_R5G5B5A1_UNORM_PACK16
+    if (mtl_fmt == 42u) { if (out_bpp) *out_bpp = 2u; return 2u; } // MTLPixelFormatABGR4Unorm -> VK_FORMAT_R4G4B4A4_UNORM_PACK16
+    if (mtl_fmt == 43u) { if (out_bpp) *out_bpp = 2u; return 8u; } // MTLPixelFormatBGR5A1Unorm -> VK_FORMAT_A1R5G5B5_UNORM_PACK16
     if (mtl_fmt == 20u) { // MTLPixelFormatR16Unorm
         if (out_bpp) *out_bpp = 2u;
         if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 1; out_swiz[2] = 1; out_swiz[3] = 2; }
@@ -3769,8 +3783,8 @@ static uint32_t vk_mtl_pixel_format(uint32_t mtl_fmt, uint32_t *out_bpp, uint32_
         if (out_bpp) *out_bpp = 8u;
         return 96u; // VK_FORMAT_R16G16B16A16_SINT
     }
-    if (mtl_fmt == 115u || mtl_fmt == 550u || mtl_fmt == 552u || mtl_fmt == 554u || mtl_fmt == 555u) {
-        // MTLPixelFormatRGBA16Float and extended-range BGRA10_XR / BGR10_XR (preserve values outside [0,1])
+    if (mtl_fmt == 115u || mtl_fmt == 550u || mtl_fmt == 552u || mtl_fmt == 553u || mtl_fmt == 554u || mtl_fmt == 555u) {
+        // MTLPixelFormatRGBA16Float and extended-range BGRA10_XR(_sRGB) / BGR10_XR(_sRGB) (preserve values outside [0,1])
         if (out_bpp) *out_bpp = 8u;
         return VK_FORMAT_R16G16B16A16_SFLOAT;
     }
