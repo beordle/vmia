@@ -9520,6 +9520,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             .imageExtent = {uw, uh, ud},
                         };
                         c->cmd_copy_buf_to_img(cb, sb->buf, dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+                        dt->rt_initialized = 1;
                         vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                         if (dt->host_pixels && dt->sample_count == 1u && vk_ensure_readback_buf(c, dt) && c->cmd_copy_img_to_buf) {
                             vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);

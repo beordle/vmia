@@ -222,8 +222,9 @@ typedef struct {
     int64_t handle;
 } DarwinSurfaceBacking;
 
-static uint32_t create_surface_backing(Instance *instance, uint64_t page, const DarwinSurfaceLayout *layout,
-                                       uint32_t host_id, const uint8_t *pixels, uint32_t stride,
+static uint32_t create_surface_backing(Instance *instance, const GuestMemory *memory, uint64_t page,
+                                       const DarwinSurfaceLayout *layout, uint32_t host_id,
+                                       const uint8_t *pixels, uint32_t stride,
                                        DarwinSurfaceBacking *backing) {
     // The first page carries the kernel's geometry. Only the control and pixel pages enter guest VM.
     uint64_t size = 2 * page + layout->size;
@@ -234,10 +235,18 @@ static uint32_t create_surface_backing(Instance *instance, uint64_t page, const 
     if (!error) {
         *(DarwinSurfaceMeta *)view = (DarwinSurfaceMeta){.layout = *layout, .host_id = host_id};
         view[page + SURFACE_CASTING_OFFSET] = layout->pixel_size_casting_allowed;
-        if (pixels)
+        if (pixels) {
             for (uint32_t row = 0; row < layout->height; ++row)
                 memcpy(view + 2 * page + row * (size_t)layout->bytes_per_row, pixels + row * (size_t)stride,
                        layout->bytes_per_row);
+        } else if (layout->address && memory) {
+            uint64_t copy_len = layout->alloc_size ? layout->alloc_size
+                                                   : (uint64_t)layout->bytes_per_row * layout->height;
+            if (copy_len > layout->size) copy_len = layout->size;
+            if (copy_len && guest_copy_in(memory, layout->address, view + 2 * page, (size_t)copy_len)) {
+                memset(view + 2 * page, 0, (size_t)copy_len);
+            }
+        }
     }
     host_memory_unmap(view, size);
     if (!error) {
@@ -273,7 +282,7 @@ uint32_t kernel_darwin_surface_create(KernelTask *task, const DarwinHost *darwin
     }
     layout = &resolved;
     DarwinSurfaceBacking backing;
-    uint32_t status = create_surface_backing(instance, memory->page_size, layout, host_id, NULL, 0, &backing);
+    uint32_t status = create_surface_backing(instance, memory, memory->page_size, layout, host_id, NULL, 0, &backing);
     if (status) {
         if (host_ref && darwin->surface_release_host) darwin->surface_release_host(host_ref);
         return status;
@@ -333,7 +342,7 @@ static uint32_t copy_frame_backing(KernelTask *task, const DarwinHost *darwin, K
     uint32_t status = DARWIN_IO_RETURN_VM_ERROR;
     if (view) {
         DarwinSurfaceBacking backing;
-        status = create_surface_backing(instance, page, &layout, 0, view + 2 * page, source_layout->bytes_per_row,
+        status = create_surface_backing(instance, NULL, page, &layout, 0, view + 2 * page, source_layout->bytes_per_row,
                                         &backing);
         if (!status) {
             if (darwin && darwin->scanout_present)
@@ -393,7 +402,7 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, const DarwinHost *darwi
     if (surface->host_ref && surface->copy_host_pixels) {
         uint64_t page = task->process->memory->page_size;
         DarwinSurfaceBacking backing;
-        status = create_surface_backing(instance, page, &display, 0, NULL, 0, &backing);
+        status = create_surface_backing(instance, NULL, page, &display, 0, NULL, 0, &backing);
         if (!status) {
             uint64_t total = 2 * page + display.size;
             uint8_t *view = host_memory_map(backing.handle, total);

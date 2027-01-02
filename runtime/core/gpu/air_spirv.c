@@ -1030,7 +1030,8 @@ typedef struct {
     uint8_t has_const_u32;
     int8_t res_slot;      // buffer / texture / sampler slot (0..15) or -1
     uint8_t field_count;  // for SPV_VAL_AGG
-    uint32_t fields[16];  // for SPV_VAL_AGG: SPIR-V SSA IDs
+    uint32_t fields[16];  // for SPV_VAL_AGG: SPIR-V SSA IDs (or AIR SSA ID for AGG/TEX/SMP/PTR)
+    uint32_t field_ssa[16]; // for SPV_VAL_AGG: source AIR SSA ID per field
     uint8_t fkind[16];    // for SPV_VAL_AGG: SpvValKind per field
     uint32_t def_bb;      // basic block where spv_id was defined (UINT32_MAX = entry/global/const)
     uint32_t fn_var_id;   // Function-scope OpVariable ID for cross-block SSA transport (0 if local)
@@ -1838,6 +1839,12 @@ static const SpvVal *spv_read_val(SpvEmitCtx *c, SpvVal *vals, size_t cap, uint3
                                   uint32_t cur_bb, SpvVal *tmp_out) {
     if (!vals || id >= cap) return NULL;
     SpvVal *v = &vals[id];
+    // Texture and sampler handles are compile-time descriptor slots (UniformConstant), never
+    // runtime Function-scope OpVariables. Return them directly across all basic blocks even if
+    // the pre-pass conservatively allocated a fallback fn_var_id for an opaque pointer type.
+    if (v->kind == SPV_VAL_TEX || v->kind == SPV_VAL_SMP) {
+        return v;
+    }
     // Note: fn_var_id is ONLY allocated for instruction-defined SSA values used across basic blocks.
     // Even if the defining BB has a higher index than cur_bb (e.g. a loop exit BB placed before
     // the loop body BB in LLVM IR), v->def_bb is still 0/UINT32_MAX when cur_bb is emitted, so we
@@ -8807,14 +8814,82 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     out->translated_insts++;
                 }
             } else if (ins->op == AIR_OP_EXTRACTVAL && ins->op_count >= 2) {
-                const SpvVal *av = READ_V(ins->ops[0], tv0);
+                const SpvVal *av = (ins->ops[0] < ssa_cap && ssa_vals && ssa_vals[ins->ops[0]].kind == SPV_VAL_AGG)
+                                       ? &ssa_vals[ins->ops[0]]
+                                       : READ_V(ins->ops[0], tv0);
                 uint32_t fidx = ins->ops[1];
-                if (av && av->kind == SPV_VAL_AGG && (!use_cfg || av->def_bb == cur_bb_tag) &&
-                    fidx < av->field_count && av->fields[fidx]) {
+                if (av && av->kind == SPV_VAL_AGG && fidx < av->field_count) {
                     SpvValKind fk = (SpvValKind)av->fkind[fidx];
-                    PUB_V(this_val, fk, av->fields[fidx]);
-                    if (fk == SPV_VAL_F32) cur_scalar = av->fields[fidx];
-                    else if (fk == SPV_VAL_VEC4) cur_vec4 = av->fields[fidx];
+                    if (fk == SPV_VAL_TEX || fk == SPV_VAL_SMP) {
+                        uint32_t src_ssa = av->fields[fidx];
+                        if (src_ssa < ssa_cap && ssa_vals && ssa_vals[src_ssa].kind == fk) {
+                            spv_set_val(ssa_vals, ssa_cap, this_val, fk, 0u);
+                            if (this_val < ssa_cap && ssa_vals) {
+                                ssa_vals[this_val].res_slot = ssa_vals[src_ssa].res_slot;
+                                ssa_vals[this_val].has_const_u32 = ssa_vals[src_ssa].has_const_u32;
+                                ssa_vals[this_val].const_u32 = ssa_vals[src_ssa].const_u32;
+                                ssa_vals[this_val].def_bb = cur_bb_tag;
+                            }
+                        } else {
+                            PUB_V(this_val, SPV_VAL_F32, cur_scalar);
+                        }
+                    } else if (fk == SPV_VAL_AGG) {
+                        uint32_t src_ssa = av->fields[fidx];
+                        if (src_ssa < ssa_cap && ssa_vals && ssa_vals[src_ssa].kind == SPV_VAL_AGG &&
+                            this_val < ssa_cap) {
+                            uint32_t saved_fv = ssa_vals[this_val].fn_var_id;
+                            SpvValKind saved_fk = ssa_vals[this_val].fn_var_kind;
+                            ssa_vals[this_val] = ssa_vals[src_ssa];
+                            ssa_vals[this_val].fn_var_id = saved_fv;
+                            ssa_vals[this_val].fn_var_kind = saved_fk;
+                        } else {
+                            PUB_V(this_val, SPV_VAL_F32, cur_scalar);
+                        }
+                    } else if (fk == SPV_VAL_PTR) {
+                        const SpvVal *pv_f = READ_V(av->fields[fidx], tv1);
+                        if (pv_f && pv_f->kind == SPV_VAL_PTR) {
+                            uint32_t ptr_spv = (!use_cfg || pv_f->def_bb == cur_bb_tag) ? pv_f->spv_id : 0u;
+                            PUB_V(this_val, SPV_VAL_PTR, ptr_spv);
+                            if (this_val < ssa_cap && ssa_vals) {
+                                ssa_vals[this_val].res_slot = pv_f->res_slot;
+                                ssa_vals[this_val].has_const_u32 = pv_f->has_const_u32;
+                                ssa_vals[this_val].const_u32 = pv_f->const_u32;
+                                ssa_vals[this_val].ptr_byte_rem = pv_f->ptr_byte_rem;
+                                if (pv_f->ptr_word_id || pv_f->fn_var_id) {
+                                    ssa_vals[this_val].ptr_word_id = spv_ptr_word_id(&ctx, stage, pv_f, cur_bb_tag);
+                                }
+                                spv_store_ptr_fn_var(&ctx, ssa_vals, ssa_cap, this_val, stage, cur_bb_tag);
+                            }
+                        } else {
+                            PUB_V(this_val, SPV_VAL_F32, cur_scalar);
+                        }
+                    } else if ((!use_cfg || av->def_bb == cur_bb_tag || av->def_bb == UINT32_MAX) &&
+                               av->fields[fidx]) {
+                        PUB_V(this_val, fk, av->fields[fidx]);
+                        if (fk == SPV_VAL_F32) cur_scalar = av->fields[fidx];
+                        else if (fk == SPV_VAL_VEC4) cur_vec4 = av->fields[fidx];
+                    } else if (av->field_ssa[fidx] != 0u) {
+                        const SpvVal *fv = READ_V(av->field_ssa[fidx], tv1);
+                        if (fv && fv->kind >= SPV_VAL_F32 && fv->kind <= SPV_VAL_VEC4 && fv->spv_id) {
+                            PUB_V(this_val, fv->kind, fv->spv_id);
+                            if (fv->kind == SPV_VAL_F32) cur_scalar = fv->spv_id;
+                            else if (fv->kind == SPV_VAL_VEC4) cur_vec4 = fv->spv_id;
+                        } else {
+                            PUB_V(this_val, SPV_VAL_F32, cur_scalar);
+                        }
+                    } else {
+                        PUB_V(this_val, SPV_VAL_F32, cur_scalar);
+                    }
+                } else if (av && (av->kind == SPV_VAL_TEX || av->kind == SPV_VAL_SMP)) {
+                    // Metal texture2d / sampler wrapper structs are 1-field aggregates around the opaque handle:
+                    // extractvalue(tex_or_smp, 0) unwraps the handle while preserving its descriptor slot.
+                    spv_set_val(ssa_vals, ssa_cap, this_val, av->kind, 0u);
+                    if (this_val < ssa_cap && ssa_vals) {
+                        ssa_vals[this_val].res_slot = av->res_slot;
+                        ssa_vals[this_val].has_const_u32 = av->has_const_u32;
+                        ssa_vals[this_val].const_u32 = av->const_u32;
+                        ssa_vals[this_val].def_bb = cur_bb_tag;
+                    }
                 } else if (av && (av->kind == SPV_VAL_VEC4 || av->kind == SPV_VAL_VEC3 || av->kind == SPV_VAL_VEC2 || av->kind == SPV_VAL_F32) && av->spv_id) {
                     // Apple AIR texture sample/read returns struct { vec4/float color, i8 residency }; field 0 is the color/depth value.
                     if (fidx == 0u) {
@@ -8832,18 +8907,23 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 }
                 out->translated_insts++;
             } else if (ins->op == AIR_OP_INSERTVAL && ins->op_count >= 3) {
-                const SpvVal *av = READ_V(ins->ops[0], tv0);
-                const SpvVal *ev = READ_V(ins->ops[1], tv1);
+                const SpvVal *av = (ins->ops[0] < ssa_cap && ssa_vals && ssa_vals[ins->ops[0]].kind == SPV_VAL_AGG)
+                                       ? &ssa_vals[ins->ops[0]]
+                                       : READ_V(ins->ops[0], tv0);
+                const SpvVal *ev = (ins->ops[1] < ssa_cap && ssa_vals && ssa_vals[ins->ops[1]].kind == SPV_VAL_AGG)
+                                       ? &ssa_vals[ins->ops[1]]
+                                       : READ_V(ins->ops[1], tv1);
                 uint32_t fidx = ins->ops[2];
                 if (this_val < ssa_cap && ssa_vals) {
                     SpvVal agg;
-                    if (av && av->kind == SPV_VAL_AGG && (!use_cfg || av->def_bb == cur_bb_tag)) agg = *av;
+                    if (av && av->kind == SPV_VAL_AGG) agg = *av;
                     else {
                         memset(&agg, 0, sizeof(agg));
                         agg.kind = SPV_VAL_AGG;
                         agg.res_slot = -1;
                         if (av && av->kind != SPV_VAL_NONE && av->kind <= SPV_VAL_VEC4 && av->spv_id && fidx > 0u) {
                             agg.fields[0] = av->spv_id;
+                            agg.field_ssa[0] = ins->ops[0];
                             agg.fkind[0] = (uint8_t)av->kind;
                             agg.field_count = 1u;
                         }
@@ -8852,9 +8932,11 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     agg.fn_var_id = ssa_vals[this_val].fn_var_id;
                     agg.fn_var_kind = ssa_vals[this_val].fn_var_kind;
                     if (fidx < 16) {
-                        if (ev && ev->kind == SPV_VAL_AGG) {
+                        if (ev && (ev->kind == SPV_VAL_AGG || ev->kind == SPV_VAL_TEX ||
+                                   ev->kind == SPV_VAL_SMP || ev->kind == SPV_VAL_PTR)) {
                             agg.fields[fidx] = ins->ops[1];
-                            agg.fkind[fidx] = (uint8_t)SPV_VAL_AGG;
+                            agg.field_ssa[fidx] = ins->ops[1];
+                            agg.fkind[fidx] = (uint8_t)ev->kind;
                         } else if (ev && ev->kind != SPV_VAL_NONE && ev->kind <= SPV_VAL_VEC4) {
                             uint32_t fspv = ev->spv_id;
                             uint8_t fkind_out = (uint8_t)ev->kind;
@@ -8895,9 +8977,11 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                                 }
                             }
                             agg.fields[fidx] = fspv;
+                            agg.field_ssa[fidx] = ins->ops[1];
                             agg.fkind[fidx] = fkind_out;
                         } else {
                             agg.fields[fidx] = cur_scalar;
+                            agg.field_ssa[fidx] = 0u;
                             agg.fkind[fidx] = (uint8_t)SPV_VAL_F32;
                         }
                         if (fidx + 1 > agg.field_count) agg.field_count = (uint8_t)(fidx + 1);

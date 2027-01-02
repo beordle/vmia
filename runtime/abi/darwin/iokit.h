@@ -109,6 +109,8 @@ typedef struct {
 typedef struct {
     uint32_t width, height, bytes_per_element, bytes_per_row, pixel_format;
     uint64_t size;
+    uint64_t address;
+    uint64_t alloc_size;
     uint8_t pixel_size_casting_allowed;
     uint32_t window_id;
     uint32_t scale;
