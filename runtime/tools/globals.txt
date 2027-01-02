@@ -156,6 +156,7 @@ host/vulkan/air_llvm.c g_llvm host  the host's libLLVM and its entry points, loa
 host/vulkan/air_llvm.c g_llvm_lock host  guards its loading
 host/vulkan/gpu_vk.c g_vk_cache_dir host  where this host process keeps compiled shaders, set once before any (kernel_gpu_vulkan_set_cache_dir)
 host/vulkan/gpu_vk.c g_vk_trace host  --debug darwin-gpu-trace, set once
+host/vulkan/gpu_vk.c g_vk_perf host  --debug darwin-gpu-trace=perf, set once
 host/vulkan/gpu_vk.c g_vk_sws_handle host  dlopen handle of bundled libvk_swiftshader.so, kept open across probe and worker init
 host/vulkan/gpu_vk.c warned_no_llvm host  that the host's lack of libLLVM was said, once
 host/vulkan/gpu_vk.c g_last_vk_ctx host  the Vulkan context this host process made last, whose picture an AHardwareBuffer shows

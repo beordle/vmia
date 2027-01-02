@@ -1021,7 +1021,7 @@ static const DarwinHost *linux_darwin_host(void) {
             else kernel_gpu_vulkan_set_air_mode(0);
         }
         const char *gtrace_opt = debug_option("darwin-gpu-trace");
-        if (gtrace_opt) kernel_gpu_vulkan_set_trace(atoi(gtrace_opt));
+        if (gtrace_opt) kernel_gpu_vulkan_set_trace(strcmp(gtrace_opt, "perf") == 0 ? -1 : atoi(gtrace_opt));
         const char *gpu_opt = debug_option("darwin-gpu");
         if (!gpu_opt || strcmp(gpu_opt, "auto") == 0 || strcmp(gpu_opt, "vulkan") == 0) {
 #ifdef __ANDROID__
@@ -4712,7 +4712,7 @@ const DebugOptionInfo linux_worker_debug_options[] = {
     {"darwin-virtual-events", "SPEC", "script virtual WindowServer input events (e.g. click:X,Y;key:0x24)"},
     {"darwin-gpu", "auto|vulkan|soft", "select Darwin guest GPU backend (vulkan probes host Vulkan/Lavapipe, soft uses core software)"},
     {"darwin-air", "auto|c|llvm", "select AIR->SPIR-V translator backend (auto prefers host libLLVM, c forces pure-C Route A, llvm forces Route B)"},
-    {"darwin-gpu-trace", "0|1|2|3", "trace Vulkan render passes, pipelines, draw calls (3 enables shadow cache check)"},
+    {"darwin-gpu-trace", "0|1|2|3|perf", "trace Vulkan render passes, pipelines, draw calls (3 enables shadow cache check, perf logs [vk-perf] only)"},
     {"darwin-jetsam-budget", "N", "dynamic live process budget for Android managed jetsam (0=unlimited, default 32 on Android)"},
     {"darwin-service-trace", NULL, "trace Darwin Mach/XPC service lookups and RPCs to stderr"},
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},

@@ -1458,6 +1458,7 @@ static void vk_function_release(VkGpuCtx *c, VkGpuFunction *fn) {
 }
 
 static int g_vk_trace = 0;
+static int g_vk_perf = 0;
 static char g_vk_cache_dir[512];
 
 static VmiaDlHandle vk_open_swiftshader(void) {
@@ -2925,7 +2926,13 @@ void kernel_gpu_vulkan_set_air_mode(int mode) {
 }
 
 void kernel_gpu_vulkan_set_trace(int level) {
-    g_vk_trace = level;
+    if (level < 0) {
+        g_vk_perf = 1;
+        g_vk_trace = 0;
+    } else {
+        g_vk_trace = level;
+        g_vk_perf = (level >= 1) ? 1 : 0;
+    }
 }
 
 void kernel_gpu_vulkan_set_cache_dir(const char *dir) {
@@ -6807,7 +6814,7 @@ static void vk_sync_buffer_host_to_dev(VkGpuCtx *c, VkGpuBuffer *b) {
     }
     if (c->async_inflight_seq && b->last_sync_seq == c->async_inflight_seq) vk_async_drain(c);
     b->last_sync_seq = c->submit_seq;
-    int64_t t0 = g_vk_trace >= 1 ? vk_now_ns() : 0;
+    int64_t t0 = g_vk_perf ? vk_now_ns() : 0;
     if (b->mapped) {
         memcpy(b->mapped, b->host_va, (size_t)b->length);
         if (can_hash) {
@@ -6815,7 +6822,7 @@ static void vk_sync_buffer_host_to_dev(VkGpuCtx *c, VkGpuBuffer *b) {
             b->last_sync_h1 = h1;
             b->has_synced = 1;
         }
-        if (g_vk_trace >= 1) { g_vk_perf_h2d_ns += vk_now_ns() - t0; g_vk_perf_h2d_bytes += b->length; }
+        if (g_vk_perf) { g_vk_perf_h2d_ns += vk_now_ns() - t0; g_vk_perf_h2d_bytes += b->length; }
         return;
     }
     if (!c->map_mem || !c->unmap_mem) return;
@@ -6823,7 +6830,7 @@ static void vk_sync_buffer_host_to_dev(VkGpuCtx *c, VkGpuBuffer *b) {
     if (c->map_mem(c->device, b->mem, 0, b->length, 0, &mapped) == VK_SUCCESS && mapped) {
         memcpy(mapped, b->host_va, (size_t)b->length);
         c->unmap_mem(c->device, b->mem);
-        if (g_vk_trace >= 1) { g_vk_perf_h2d_ns += vk_now_ns() - t0; g_vk_perf_h2d_bytes += b->length; }
+        if (g_vk_perf) { g_vk_perf_h2d_ns += vk_now_ns() - t0; g_vk_perf_h2d_bytes += b->length; }
     }
 }
 
@@ -6968,9 +6975,9 @@ static void vk_desc_batch_flush(VkGpuCtx *c) {
             w->pImageInfo = &c->ds_batch_iis[(uintptr_t)w->pImageInfo];
         }
     }
-    int64_t t0 = g_vk_trace >= 1 ? vk_now_ns() : 0;
+    int64_t t0 = g_vk_perf ? vk_now_ns() : 0;
     c->update_desc_sets(c->device, c->ds_batch_nw, c->ds_batch_ws, 0, NULL);
-    if (g_vk_trace >= 1) { g_vk_perf_desc_ns += vk_now_ns() - t0; g_vk_perf_desc_nw += c->ds_batch_nw; }
+    if (g_vk_perf) { g_vk_perf_desc_ns += vk_now_ns() - t0; g_vk_perf_desc_nw += c->ds_batch_nw; }
     c->ds_batch_nw = 0;
     c->ds_batch_nbi = 0;
     c->ds_batch_nii = 0;
@@ -8025,8 +8032,8 @@ static void vk_tess_decode_attr(const uint8_t *src, uint32_t fmt, uint32_t dst[4
 static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, size_t len, uint64_t *fence) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     int vk_rendered = 0;
-    int64_t t_start = g_vk_trace >= 1 ? vk_now_ns() : 0;
-    if (g_vk_trace >= 1) { g_vk_perf_h2d_ns = 0; g_vk_perf_ios_ns = 0; g_vk_perf_desc_ns = 0; g_vk_perf_h2d_bytes = 0; g_vk_perf_desc_nw = 0; }
+    int64_t t_start = g_vk_perf ? vk_now_ns() : 0;
+    if (g_vk_perf) { g_vk_perf_h2d_ns = 0; g_vk_perf_ios_ns = 0; g_vk_perf_desc_ns = 0; g_vk_perf_h2d_bytes = 0; g_vk_perf_desc_nw = 0; }
     vk_ctx_lock(c);
     if (c) ++c->submit_seq;
     VkCommandPool sub_pool = (c && c->frame_slots[c->frame_slot].cmd_pool)
@@ -8076,21 +8083,24 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         VkGpuTexture *sampled_texs[64] = {0};
         size_t sampled_last_off[64] = {0};
         uint32_t sampled_tex_n = 0;
+        VkGpuTexture *rt_write_texs[64] = {0};
+        size_t rt_write_last_off[64] = {0};
+        uint32_t rt_write_n = 0;
         int cur_rt_elided = 0;
-        if (vk_is_ahb_compositor(c) && gctx) {
+        if (gctx && g_vk_trace < 2) {
             const uint8_t *sp = (const uint8_t *)cmd;
             const uint8_t *send = sp + len;
             while (sp + sizeof(VmiaGpuCmdHeader) <= send) {
                 VmiaGpuCmdHeader sh;
                 memcpy(&sh, sp, sizeof(sh));
                 if (sh.size < sizeof(VmiaGpuCmdHeader) || sh.size > (size_t)(send - sp)) break;
+                size_t cur_off = (size_t)(sp - (const uint8_t *)cmd);
                 if ((sh.op == VMIA_GPU_CMD_SET_VERTEX_TEXTURE || sh.op == VMIA_GPU_CMD_SET_FRAGMENT_TEXTURE ||
                      sh.op == VMIA_GPU_CMD_SET_COMPUTE_TEXTURE) && sh.size >= sizeof(VmiaGpuCmdBindSlot)) {
                     VmiaGpuCmdBindSlot bs;
                     memcpy(&bs, sp, sizeof(bs));
                     VkGpuTexture *st = (VkGpuTexture *)kernel_gpu_lookup(gctx, bs.handle, VMIA_GPU_OBJ_TEXTURE);
                     if (st) {
-                        size_t cur_off = (size_t)(sp - (const uint8_t *)cmd);
                         int found = 0;
                         for (uint32_t si = 0; si < sampled_tex_n; ++si) {
                             if (sampled_texs[si] == st) {
@@ -8103,6 +8113,31 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             sampled_texs[sampled_tex_n] = st;
                             sampled_last_off[sampled_tex_n] = cur_off;
                             sampled_tex_n++;
+                        }
+                    }
+                } else if (sh.op == VMIA_GPU_CMD_BEGIN_RENDER_PASS && sh.size >= sizeof(VmiaGpuCmdBeginRenderPass)) {
+                    VmiaGpuCmdBeginRenderPass srp;
+                    memcpy(&srp, sp, sizeof(srp));
+                    uint32_t nc = srp.color_count < 8u ? srp.color_count : 8u;
+                    for (uint32_t ci = 0; ci < nc; ++ci) {
+                        uint32_t hs[2] = {srp.colors[ci].texture, srp.colors[ci].resolve_texture};
+                        for (int hi = 0; hi < 2; ++hi) {
+                            if (!hs[hi]) continue;
+                            VkGpuTexture *wt = (VkGpuTexture *)kernel_gpu_lookup(gctx, hs[hi], VMIA_GPU_OBJ_TEXTURE);
+                            if (!wt) continue;
+                            int found = 0;
+                            for (uint32_t wi = 0; wi < rt_write_n; ++wi) {
+                                if (rt_write_texs[wi] == wt) {
+                                    rt_write_last_off[wi] = cur_off;
+                                    found = 1;
+                                    break;
+                                }
+                            }
+                            if (!found && rt_write_n < 64u) {
+                                rt_write_texs[rt_write_n] = wt;
+                                rt_write_last_off[rt_write_n] = cur_off;
+                                rt_write_n++;
+                            }
                         }
                     }
                 }
@@ -8472,9 +8507,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         if (cb && !iosurface_uploaded) {
                             iosurface_uploaded = 1;
                             ios_uploaded = 1;
-                            int64_t ti0 = g_vk_trace >= 1 ? vk_now_ns() : 0;
+                            int64_t ti0 = g_vk_perf ? vk_now_ns() : 0;
                             stat_ftex += vk_upload_iosurface_textures(c, gctx, cb, cmd, len, rt);
-                            if (g_vk_trace >= 1) g_vk_perf_ios_ns += vk_now_ns() - ti0;
+                            if (g_vk_perf) g_vk_perf_ios_ns += vk_now_ns() - ti0;
                         }
                         if (cb) {
                             if (c->is_adreno_5xx && c->cmd_clear_color_image) {
@@ -10775,6 +10810,12 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         if (sampled_texs[si] == cur_resolve_rt) resolve_elide_rb = 1;
                     }
                 }
+                for (uint32_t wi = 0; wi < rt_write_n; ++wi) {
+                    if (rt_write_last_off[wi] > cur_cmd_off) {
+                        if (rt_write_texs[wi] == cur_rt) rt_elide_rb = 1;
+                        if (rt_write_texs[wi] == cur_resolve_rt) resolve_elide_rb = 1;
+                    }
+                }
                 cur_rt_elided = rt_elide_rb;
                 if (cur_rt && cur_rt->img && cur_rt->sample_count > 1u) {
                     for (uint32_t ci = 0; ci < cur_natt && ci < 8u; ++ci) {
@@ -11809,13 +11850,13 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 }
             }
 #endif
-            int64_t t_sub = g_vk_trace >= 1 ? vk_now_ns() : 0;
+            int64_t t_sub = g_vk_perf ? vk_now_ns() : 0;
             VkFence sf = (cb && c->sync_submit_fence && c->reset_fences && c->wait_fences) ? c->sync_submit_fence : 0;
             if (sf) (void)c->reset_fences(c->device, 1, &sf);
             if (cb && c->queue_submit(c->queue, 1, &si, sf) == VK_SUCCESS) {
                 if (sf) (void)c->wait_fences(c->device, 1, &sf, 1u, UINT64_MAX);
                 else (void)c->queue_wait_idle(c->queue);
-                int64_t t_wait = g_vk_trace >= 1 ? vk_now_ns() : 0;
+                int64_t t_wait = g_vk_perf ? vk_now_ns() : 0;
                 if (g_vk_trace >= 2) {
                     fprintf(stderr, "[vk-submit] queue_wait_idle done\n");
                     fflush(stderr);
@@ -11892,9 +11933,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         }
                     }
                 }
-                if (g_vk_trace >= 1) {
+                if (g_vk_perf) {
                     int64_t t_end = vk_now_ns();
-                    if (t_end - t_start >= 15000000LL) {
+                    if (t_end - t_start >= (g_vk_trace == 0 ? 5000000LL : 15000000LL)) {
                         fprintf(stderr, "[vk-perf] total=%.1fms enc=%.1fms(h2d=%.1fms/%lluKB ios=%.1fms desc=%.1fms/%u) wait=%.1fms rb=%.1fms draws=%u idx=%u rb_rt=%u rb_buf=%u\n",
                                 (double)(t_end - t_start) / 1e6, (double)(t_sub - t_start) / 1e6,
                                 (double)g_vk_perf_h2d_ns / 1e6, (unsigned long long)(g_vk_perf_h2d_bytes >> 10),
@@ -11902,6 +11943,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 (double)g_vk_perf_desc_ns / 1e6, g_vk_perf_desc_nw,
                                 (double)(t_wait - t_sub) / 1e6, (double)(t_end - t_wait) / 1e6,
                                 stat_draws, stat_indexed, readback_rt_n, readback_buf_n);
+                        fflush(stderr);
                     }
                 }
             }
