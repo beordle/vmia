@@ -11815,7 +11815,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                  tmp_view_count > 0u || tmp_img_count > 0u || readback_buf_n > 0u);
             for (uint32_t bi = 0; !has_sync_post && bi < VMIA_VK_MAX_BUFFERS; ++bi)
                 if (cur_cbs[bi]) has_sync_post = 1;
-            if (c->async_ready && g_vk_trace < 2 && !has_sync_post) {
+            if (c->async_ready && vk_is_ahb_compositor(c) && g_vk_trace < 2 && !has_sync_post) {
                 if (c->async_ready == 1) {
                     if (pthread_create(&c->async_thread, NULL, vk_async_worker, c) == 0) {
                         c->async_ready = 2;
