@@ -4394,7 +4394,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         var_sampled_tex = next_id++;
         var_has_sampled = next_id++;
         id_c_exit_bb = spv_emit_u32_const(&ctx, 0xFFFFFFFFu);
-        id_c_max_trip = spv_emit_u32_const(&ctx, 4096u);
+        id_c_max_trip = spv_emit_u32_const(&ctx, 65536u);
         uint32_t u32_vars[4] = {var_cur_bb, var_prev_bb, var_trip, var_has_sampled};
         for (int vi = 0; vi < 4; ++vi) {
             if (use_struct_dag && vi < 3) continue;
@@ -10376,6 +10376,48 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     } else {
                         uint32_t lhs = is_signed ? spv_as_i32(&ctx, vl, id_c_i32_zero) : spv_as_u32(&ctx, vl, id_c_u32_zero);
                         uint32_t rhs = is_signed ? spv_as_i32(&ctx, vr, id_c_i32_zero) : spv_as_u32(&ctx, vr, id_c_u32_zero);
+                        uint32_t cmp_bits = 32u;
+                        for (uint32_t oi = 0; oi < ins->op_count && oi < 2u && cmp_bits == 32u; ++oi) {
+                            uint32_t op_id = ins->ops[oi];
+                            if (op_id >= mod->global_val_base && op_id < mod->global_val_base + mod->const_count) {
+                                uint32_t ti = mod->consts[op_id - mod->global_val_base].type_idx;
+                                if (ti < mod->type_count && mod->types[ti].kind == AIR_TY_INT &&
+                                    (mod->types[ti].bits == 8u || mod->types[ti].bits == 16u)) {
+                                    cmp_bits = mod->types[ti].bits;
+                                }
+                            } else {
+                                for (size_t di = 0; di < mod->inst_count; ++di) {
+                                    if (mod->insts[di].ssa_id == op_id && mod->insts[di].type_idx < mod->type_count) {
+                                        const AirType *st = &mod->types[mod->insts[di].type_idx];
+                                        if (st->kind == AIR_TY_INT && (st->bits == 8u || st->bits == 16u)) {
+                                            cmp_bits = st->bits;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (cmp_bits == 8u || cmp_bits == 16u) {
+                            if (is_signed) {
+                                uint32_t c_nb = spv_emit_u32_const(&ctx, cmp_bits);
+                                uint32_t sl = next_id++, sr = next_id++;
+                                spv_op(&body, SPV_OP_BIT_FIELD_S_EXTRACT, 6);
+                                spv_push(&body, id_i32); spv_push(&body, sl); spv_push(&body, lhs);
+                                spv_push(&body, id_c_u32_zero); spv_push(&body, c_nb);
+                                spv_op(&body, SPV_OP_BIT_FIELD_S_EXTRACT, 6);
+                                spv_push(&body, id_i32); spv_push(&body, sr); spv_push(&body, rhs);
+                                spv_push(&body, id_c_u32_zero); spv_push(&body, c_nb);
+                                lhs = sl; rhs = sr;
+                            } else {
+                                uint32_t cm = spv_emit_u32_const(&ctx, (1u << cmp_bits) - 1u);
+                                uint32_t ml = next_id++, mr = next_id++;
+                                spv_op(&body, SPV_OP_BITWISE_AND, 5);
+                                spv_push(&body, id_u32); spv_push(&body, ml); spv_push(&body, lhs); spv_push(&body, cm);
+                                spv_op(&body, SPV_OP_BITWISE_AND, 5);
+                                spv_push(&body, id_u32); spv_push(&body, mr); spv_push(&body, rhs); spv_push(&body, cm);
+                                lhs = ml; rhs = mr;
+                            }
+                        }
                         spv_op(&body, cmp_op, 5);
                         spv_push(&body, id_bool);
                         spv_push(&body, bres);

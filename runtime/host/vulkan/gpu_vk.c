@@ -5435,8 +5435,8 @@ static void *vk_sampler_create(void *ctx, const VmiaGpuSamplerDesc *d) {
             .addressModeW = vk_mtl_address_mode(d->r_address),
             .minLod = d->has_lod_clamp ? d->lod_min_clamp : 0.0f,
             .maxLod = (d->mip_filter == 0u) ? 0.0f : (d->has_lod_clamp ? d->lod_max_clamp : 16.0f),
-            .anisotropyEnable = (c->has_anisotropy && d->max_anisotropy > 1u) ? 1u : 0u,
-            .maxAnisotropy = (c->has_anisotropy && d->max_anisotropy > 1u)
+            .anisotropyEnable = (c->has_anisotropy && d->mip_filter != 0u && d->max_anisotropy > 1u) ? 1u : 0u,
+            .maxAnisotropy = (c->has_anisotropy && d->mip_filter != 0u && d->max_anisotropy > 1u)
                                  ? (float)(d->max_anisotropy > 16u ? 16u : d->max_anisotropy) : 1.0f,
             .compareEnable = (d->compare_function != 0u) ? 1u : 0u,
             .compareOp = (d->compare_function <= 7u) ? d->compare_function : 0u,
@@ -10178,6 +10178,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
                         if (shadow_cache) { shadow_cache->pc = pc; shadow_cache->pc_valid = 1; }
                         pc_dirty = 0;
+                    }
+                    if (g_vk_trace >= 2) {
+                        fprintf(stderr, "[vk-dispatch] cs=%s grid=%ux%ux%u wg=%ux%ux%u ind=%d\n",
+                                cur_comp_pso ? cur_comp_pso->vname : "?", dgx, dgy, dgz, dtx, dty, dtz, is_ind);
                     }
                     if (is_ind && ind_buf) {
                         c->cmd_dispatch_indirect(cb, ind_buf->buf, ind_off);
