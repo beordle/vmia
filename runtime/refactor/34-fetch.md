@@ -27,7 +27,8 @@ TLS 管的是"连得上、不被看见"，不是"内容对"。
 
 ```
 cli/install.c        取哪个 URL、写到哪（instance_file_*：整个出现或不出现）、校验 SHA-256、解包
-core/fetch/fetch.c   一次取：选代理、CONNECT 隧道、TLS、请求、读响应、跟重定向
+core/fetch/fetch.c   取文件和文件的一段：跟重定向、NO_PROXY、长度限制
+core/fetch/session.c 对一个服务器的请求：选代理、CONNECT 隧道、TLS、发请求、读响应、保留连接（第 9 节）
 core/fetch/http.c    HTTP/1.1 响应的读取器：按到来的字节推进的状态机
 core/fetch/url.c     URL 解析与相对引用的解析（RFC 3986）
 core/fetch/tls.c     Mbed TLS 的客户端：握手、按宿主的方式验证证书链
@@ -73,8 +74,8 @@ Apple ARM64 目标在编译器声明 SHA2 和 NEON 时启用 Mbed TLS 自带的
 AES-GCM 与 ChaCha20-Poly1305；签名 ECDSA、RSA PKCS#1 v1.5 与 RSA-PSS（TLS 1.3 的 RSA 服务器必须用 PSS，
 少了它握手会被对方以 alert 断开）。没有重协商、会话票据、压缩。
 
-**HTTP/1.1 客户端**（`core/fetch/http.h` 逐条写明）：每个连接只发一个 GET，带 `Connection: close` 与
-`Accept-Encoding: identity`。这一条本身就排除了请求走私：走私要在同一个连接上让两方对消息边界的理解
+**HTTP/1.1 客户端**（`core/fetch/http.h` 逐条写明）：取文件时每个连接只发一个 GET，带 `Connection: close` 与
+`Accept-Encoding: identity`（保留连接的请求见第 9 节）。这一条本身就排除了请求走私：走私要在同一个连接上让两方对消息边界的理解
 不一致，这里连接上只有一个响应。读取器还：
 
 - 只认 `HTTP/1.1`、`HTTP/1.0` 状态行；跳过至多 16 个 1xx，拒绝 101。
@@ -130,3 +131,15 @@ AES-GCM 与 ChaCha20-Poly1305；签名 ECDSA、RSA PKCS#1 v1.5 与 RSA-PSS（TLS
   还解不开。
 - PAC 与代理自动探测；SOCKS 代理；HTTPS 代理（到代理本身的 TLS）。
 - `vmia pull`（OCI 仓库）会在这一层之上加令牌、分层与续传。
+
+## 9. 保留连接的请求（`core/fetch/session.h`）
+
+vmia 向 HTTP 服务器要的一切都从这里走：取文件、按范围读快照、cloudfs 的两个存储（63-cloudfs.md 第 8 节）。一个会话对一个
+服务器，一次一个请求，上一个的回答读完才发下一个，不做流水线。方法、额外的头、正文由调用者给；2xx 的正文和其他状态的正文
+各有一个去处，没有人要的正文不读，连接随之关掉。
+
+- 回答的结尾以 `http.c` 判断的为准。回答之后多出来的字节没有请求对应，连接就不再用，所以不会把它当成下一个回答。
+- 服务器会关掉闲置的连接。请求发在保留的连接上、一个字节的回答都没有就断了，换新连接再发一次；所以只能发“到两次也没关系”
+  的请求。其他失败都交给调用者。
+- 一个 `FetchClient` 的会话共用设置、根证书和随机数发生器。Mbed TLS 没有编入线程支持，所以同一进程里的 https 请求要由
+  调用者保证一次一个。

@@ -256,6 +256,27 @@ static void test_run_root(void) {
     done(&line);
 }
 
+static void test_cloudfs(void) {
+    char message[256];
+    static const RunHost host = {.platform = "linux/amd64", .cloudfs = true}, other = {.platform = "linux/amd64"};
+    Line line = parse("run", "--root", "/", "-v", "/srv/s1:/root/.codex:cloudfs=2G", "/bin/true", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_STR(line.command.spec.mounts[0].host, "/srv/s1");
+    CHECK_STR(line.command.spec.mounts[0].guest, "/root/.codex");
+    CHECK_EQ(line.command.spec.mounts[0].cloudfs, (uint64_t)2 << 30);
+    CHECK_EQ(run_spec_check(&line.command.spec, &host, message, sizeof(message)), 0);
+    CHECK(run_spec_check(&line.command.spec, &other, message, sizeof(message)) != 0);
+    done(&line);
+    line = parse("run", "--root", "/", "-v", "/s:/d:ro,cloudfs=512M", "/bin/true", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(run_spec_check(&line.command.spec, &host, message, sizeof(message)) != 0);
+    done(&line);
+    // Not a size: then it is no mode, and part of the guest's path, which has to be absolute.
+    line = parse("run", "--root", "/", "-v", "/s:/d:cloudfs=2X", "/bin/true", NULL);
+    CHECK(line.result != 0 || !line.command.spec.mounts[0].cloudfs);
+    done(&line);
+}
+
 static void test_mounts(void) {
     Line line = parse("run", "-v", "/data:/mnt/data", "-v", "/etc/ssl:/etc/ssl:ro", "-v", "C:\\work:/work:rw,cache=none",
                       "-v", "/a:b:/c", "alpine", NULL);
@@ -669,6 +690,30 @@ static void test_instances(void) {
     CHECK_REFUSED(parse("snapshot", "web", NULL), "name and a file");
     CHECK_REFUSED(parse("snapshot", "--quit", "web", "f", NULL), "unknown option --quit");
 
+    line = parse("volume", "web", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_VOLUME);
+    CHECK_STR(line.command.names.items[0], "web");
+    CHECK(!line.command.volume);
+    done(&line);
+    line = parse("volume", "web", "/root/.codex", "500M", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_STR(line.command.volume, "/root/.codex");
+    CHECK(line.command.limit == 500ull << 20);
+    done(&line);
+    CHECK_REFUSED(parse("volume", NULL), "needs an instance's name");
+    CHECK_REFUSED(parse("volume", "web", "/a", NULL), "a guest path and a size");
+    CHECK_REFUSED(parse("volume", "web", "a", "1G", NULL), "not an absolute guest path");
+    CHECK_REFUSED(parse("volume", "web", "/a", "0", NULL), "not a size");
+
+    line = parse("wait", "web", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_WAIT);
+    CHECK_STR(line.command.names.items[0], "web");
+    done(&line);
+    CHECK_REFUSED(parse("wait", NULL), "needs an instance's name");
+    CHECK_REFUSED(parse("wait", "a", "b", NULL), "needs an instance's name");
+
     line = parse("stop", "a", "b", NULL);
     CHECK_EQ(line.result, 0);
     CHECK_EQ(line.command.kind, VMIA_STOP);
@@ -948,6 +993,7 @@ int main(void) {
     test_run_image();
     test_run_root();
     test_mounts();
+    test_cloudfs();
     test_settings();
     test_host();
     test_environment();

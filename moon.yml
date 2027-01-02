@@ -1109,6 +1109,10 @@ tasks:
       OUT6="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 3 3)"
       echo "$OUT6"
       test "$OUT6" = 'MM_CHURN_OK 3'
+      # Memory given back by one thread and handed to another that makes no system call.
+      OUT9="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 3 4)"
+      echo "$OUT9"
+      test "$OUT9" = 'MM_CHURN_OK 3'
       # A process with 1800 MiB written and a second thread spawns and forks: the fork shares what it
       # wrote, it copies nothing (section 4.0.1; a copy left no memory for the instance, status 125).
       OUT7="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/spawn_big 1800 3)"

@@ -35,6 +35,10 @@ static int emit_data(void *context, const void *data, size_t size) {
     return 0;
 }
 
+int kernel_control_send_data(const ControlStream *stream, const void *data, size_t size) {
+    return emit_data((void *)(uintptr_t)stream, data, size);
+}
+
 void kernel_control_answer(const ControlStream *stream, int error, const char *message) {
     if (error) send_frame(stream, CONTROL_FAILED, message, strnlen(message, CONTROL_MESSAGE_BYTES - 1));
     else send_frame(stream, CONTROL_DONE, NULL, 0);
@@ -58,6 +62,26 @@ int kernel_control_read_command(const ControlStream *stream, char *line) {
 
 int kernel_control_is_stop(const char *line) { return !strcmp(line, "stop"); }
 
+int kernel_control_is_wait(const char *line) { return !strcmp(line, "wait"); }
+
+int kernel_control_tell_end(const ControlStream *stream, const ControlEnd *end) {
+    static const char *const words[] = {
+        [CONTROL_ENDED_EXITED] = "exited",           [CONTROL_ENDED_KILLED] = "killed",
+        [CONTROL_ENDED_STOPPED] = "stopped",         [CONTROL_ENDED_NOT_STARTED] = "not-started",
+        [CONTROL_ENDED_TAKEN_OVER] = "taken-over",   [CONTROL_ENDED_UNSAVED] = "unsaved",
+    };
+    char line[CONTROL_LINE_BYTES];
+    const char *message = end->message ? end->message : "";
+    int size = snprintf(line, sizeof(line) - 1, "%d %s%s%s", end->status, words[end->reason], *message ? " " : "", message);
+    if (size < 0) return -LINUX_EINVAL;
+    if ((size_t)size > sizeof(line) - 2) size = sizeof(line) - 2;
+    for (int i = 0; i < size; ++i)
+        if (line[i] == '\n') line[i] = ' '; // one line, whatever the message is
+    line[size] = '\n';
+    int error = send_frame(stream, CONTROL_DATA, line, (size_t)size + 1);
+    return error ? error : send_frame(stream, CONTROL_DONE, NULL, 0);
+}
+
 void kernel_control_serve(const ControlStream *stream, const ControlHost *host) {
     char line[CONTROL_LINE_BYTES];
     if (!kernel_control_read_command(stream, line)) kernel_control_serve_command(stream, line, host);
@@ -65,12 +89,19 @@ void kernel_control_serve(const ControlStream *stream, const ControlHost *host) 
 
 void kernel_control_serve_command(const ControlStream *stream, const char *line, const ControlHost *host) {
     char message[CONTROL_MESSAGE_BYTES] = "";
-    static const char same_cpu_word[] = " same-cpu";
-    size_t word = strcspn(line, " ");
-    int same_cpu = !strcmp(line + word, same_cpu_word);
-    int exits = (same_cpu || !line[word]) && word == 13 && !memcmp(line, "snapshot-exit", 13);
-    if (exits || ((same_cpu || !line[word]) && word == 8 && !memcmp(line, "snapshot", 8))) {
-        int error = host->take(host->host, same_cpu, emit_data, (void *)stream, message, sizeof(message));
+    static const char mappable_word[] = " mappable", same_cpu_word[] = " same-cpu";
+    size_t word = strcspn(line, " "), options = word;
+    int mappable = !strncmp(line + options, mappable_word, sizeof(mappable_word) - 1);
+    if (mappable) options += sizeof(mappable_word) - 1;
+    int same_cpu = !strcmp(line + options, same_cpu_word), known = same_cpu || !line[options];
+    int exits = known && word == 13 && !memcmp(line, "snapshot-exit", 13);
+    if (exits || (known && word == 8 && !memcmp(line, "snapshot", 8))) {
+        if (mappable && !host->take_mappable) {
+            answer(stream, -LINUX_ENOTSUP, "this host has no mappable snapshots");
+            return;
+        }
+        int error = (mappable ? host->take_mappable : host->take)(host->host, same_cpu, emit_data, (void *)stream,
+                                                                  message, sizeof(message));
         if (error && !*message) snprintf(message, sizeof(message), "the snapshot failed (%d)", error);
         answer(stream, error, message);
         // The instance ends only once the client says the file is whole.
@@ -120,9 +151,9 @@ int kernel_control_request(const ControlStream *stream, const char *command, con
             for (size_t part; size; size -= part) {
                 part = size < sizeof(data) ? size : sizeof(data);
                 if ((error = stream->read(stream->stream, data, part)))
-                    return broken(message, capacity, "the instance went away while it sent the snapshot", error);
+                    return broken(message, capacity, "the instance went away while it sent its answer", error);
                 if ((error = sink->write(sink->sink, data, part)))
-                    return broken(message, capacity, "cannot write the snapshot", error);
+                    return broken(message, capacity, "cannot write the instance's answer", error);
             }
         } else if (header[0] == CONTROL_FAILED && size < CONTROL_MESSAGE_BYTES) {
             char text[CONTROL_MESSAGE_BYTES] = "";

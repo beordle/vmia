@@ -28,8 +28,11 @@ core/fd/files.c threads host  which spare a thread starts at
 core/fd/owner.c owners host  a cache of owners' answers
 core/fs/dcache.c cache host  the path cache
 core/fs/dcache.c generation host  the path cache's generation
+core/fs/dcache.c own_changes host  changes under way, without an instance
 core/fs/dcache.c stripes host  the path cache's locks
+core/fs/dcache.c wide_changes host  the path cache's count of changes
 core/fs/indexfs.c reported host  a diagnostic said once
+core/fs/dir_lock.c own_locks host  directory locks, without an instance
 core/fs/overlayfs.c next_device host  device numbers this process hands out, unique in it
 core/fs/tmpfs.c next_device host  device numbers this process hands out, unique in it
 core/instance/control.c data host  the buffer a control session copies a snapshot's bytes through, one session at a time
@@ -68,8 +71,8 @@ host/linux/broker.c broker_no_openat2 host  whether the host lacks openat2, latc
 host/linux/broker.c cancel_installed host  once per host process: the FIFO open cancel handler is installed
 host/linux/broker.c cache instance  the instance's file of kept translations, which the broker names and its first process reads and writes (refactor/30-persistent-translations.md)
 host/linux/broker.c channel host  this process's connection to the instance's broker
-host/linux/broker.c control_clients host  the broker's connections to the instance's control socket (PosixControlClients), each until its line is whole
 host/linux/broker.c control_pair host  the broker's end of the control socket pair
+host/linux/broker.c stop_asked instance  whether a client asked for the end, which is then why it ends
 host/linux/broker.c dials host  the connections the broker dials for the instance's members
 host/linux/broker.c inprocess_wake host  the in-process broker thread's wake
 host/linux/broker.c member_cache host  pidfd-backed member() lookup cache in the broker
@@ -85,6 +88,13 @@ host/linux/broker.c stop_latest instance  the time that deadline is never put of
 host/linux/broker.c stop_written instance  what the first process had written of its translations when the deadline was last put off
 host/linux/broker.c stop_host host  how the in-process broker stops its host process as a job
 host/linux/broker.c watch host  this process's connection to the instance's broker
+host/linux/cloudfs_commit.c volume_count instance  how many of volumes there are
+host/linux/cloudfs_commit.c end_the_instance instance  what linux_cloudfs_start was given
+host/linux/cloudfs_commit.c volumes instance  the cloudfs volumes that the broker commits, opened before its first guest process
+host/linux/cloudfs_commit.c being_opened instance  the cloudfs volume that is being opened, which the control channel answers about already
+host/linux/cloudfs_commit.c volumes_lock instance  guards volumes, volume_count and being_opened between the opening and the thread that answers meanwhile
+host/linux/cloudfs_mount.c lower host  dir_fs's operations as cloudfs wraps them, filled in once
+host/linux/cloudfs_mount.c operations host  the file system's operations, hostfs's with cloudfs's own, filled in once
 host/linux/host_process.c keeper host  the keeper of this host process's address space, which the instance knows by host pid (KernelKeepers)
 host/linux/interp_x86_64.c engine host  the interpreter engine's settings
 host/linux/leak_check.c forked_stack host  the stack of the thread that forked, for the child's leak scan
@@ -102,11 +112,13 @@ host/linux/shadow_x86_64.c self_mem host  /proc/self/mem, the view that write_gu
 host/linux/shadow_share.c shared host  the shared translation banks, which one engine of the host process holds
 host/linux/signals.c host host  the worker's side of the host's signals (LinuxSignalsHost), which a signal handler, taking no context, reaches the guest through
 host/linux/signals.c host_system host  the host's tables (Host) the worker's processes share: one host process, one set of host primitives
+host/linux/spawn_limit.c reported host  that this host process has said which limits refuse it threads
 host/linux/window_memory.c window_host host  what guest windows ask of this host (its page size, read once)
 host/linux/zygote.c start host  the zygote's start of a worker
 host/linux/zygote.c clients host  the zygote's exec clients, each waiting for the end of the process it started
 host/linux/zygote.c worker_end host  the zygote's pipe ends
 host/linux/zygote.c zygote_end host  the zygote's pipe ends
+host/posix/cloudfs_servers.c requests host  lets one request of this process to the servers go at a time
 host/posix/control.c held_commands host  the commands of the control channel this host process carries out, whose descriptors a fork's child closes
 host/posix/control.c held_lock host  guards held_commands and their descriptors, across a fork
 host/posix/control.c held_once host  starts held_commands' fork handlers
@@ -119,6 +131,7 @@ host/common/gdb_rsp_host.c g_client_fd host  the debugger's connection, a host d
 host/common/gdb_rsp_host.c g_listen_fd host  the debugger's listening socket, a host descriptor
 host/posix/host_events.c file_fd host  how host events find a descriptor's host file
 host/posix/host_events.c registry host  the epoll instances of this host process, which every guest process's descriptor table names (KernelEpollRegistry); each call names its caller's table
+host/posix/host_file.c guards instance  who watches the writes of an owner's files (host_file_set_guard), set before the first guest process
 host/posix/host_file.c known host  host facts probed once
 host/posix/host_file.c missing host  host facts probed once
 host/posix/host_file.c serial_ports instance  the instance's serial ports (--serial), set once before its first process runs

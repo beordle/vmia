@@ -244,10 +244,10 @@ static int carry_out(int argc, char **argv) {
     case VMIA_RM:
         return environment_rm(state_dir, &command.names);
     case VMIA_SNAPSHOT: {
-        char word[32];
+        char word[48];
         const char *action = command.defer_sync ? "-hold-deferred" : command.hold ? "-hold" :
                              command.exit_after ? "-exit" : "";
-        snprintf(word, sizeof(word), "snapshot%s%s", action,
+        snprintf(word, sizeof(word), "snapshot%s%s%s", action, command.mappable ? " mappable" : "",
                  command.same_cpu ? " same-cpu" : "");
         if (command.output && !strncmp(command.output, "tcp://", 6)) {
             char tmp_snap[4096];
@@ -279,8 +279,19 @@ static int carry_out(int argc, char **argv) {
         }
         return 0;
     }
+    case VMIA_VOLUME: {
+        char line[CONTROL_LINE_BYTES] = "volumes";
+        if (command.volume && snprintf(line, sizeof(line), "volume-limit %llu %s", (unsigned long long)command.limit,
+                                       command.volume) >= (int)sizeof(line)) {
+            fputs("vmia: the guest path is too long\n", stderr);
+            return EXIT_USAGE;
+        }
+        return request_each(state_dir, &command.names, line, NULL);
+    }
     case VMIA_STOP:
         return request_each(state_dir, &command.names, "stop", NULL);
+    case VMIA_WAIT:
+        return request_each(state_dir, &command.names, "wait", NULL);
     case VMIA_EXEC:
         return exec_in(&command.spec, command.names.items[0], state_dir);
     case VMIA_DEVICE: {

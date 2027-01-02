@@ -17,7 +17,10 @@ enum {
 typedef NommuCodeWatch WasmCodeWatch;
 typedef NommuSpace WasmSpace;
 
-// Fresh zeroed pages from WebAssembly linear memory (memory.grow); never returned to the host.
+// Fresh zeroed pages from WebAssembly linear memory; never returned to the host. First those that the
+// embedder made the memory with beyond the module's own, then memory.grow: WebKit writes zeroes over
+// what a shared memory grows by, so that all of it takes room at once, and leaves alone what a memory
+// is made with. Tables that are mostly never used are only free there.
 void *wasm_memory_fresh(size_t bytes);
 
 typedef struct WasmMemoryStats {
@@ -27,6 +30,7 @@ typedef struct WasmMemoryStats {
     uint64_t dedup_hits;     // cumulative 64 KiB chunks deduplicated via dedup_ro
     uint64_t dedup_indexed;  // live 64 KiB RO chunks currently indexed in ro_table
     uint64_t table_bytes;    // cumulative bytes carved for GuestPaged tables
+    uint64_t untaken_bytes;  // what the memory was made with and wasm_memory_fresh has not given out
 } WasmMemoryStats;
 
 void wasm_memory_stats(WasmMemoryStats *out);
@@ -43,8 +47,8 @@ size_t wasm_memory_quarantine_count(void);
 void wasm_memory_drain_quarantine(void);
 
 int wasm_space_init(WasmSpace *space, size_t page_size);
-// How often memory of `space` has moved without a change of its mappings: a chunk made its own
-// (GuestPaged.moves), or two of the same bytes made one. A thread that keeps host addresses of the
+// How often memory of `space` has moved: a chunk made its own or its mappings changed
+// (GuestPaged.moves), or two chunks of the same bytes made one. A thread that keeps host addresses of the
 // space keeps this with them, and drops them when it is another: it only goes up.
 static inline uint64_t wasm_space_moves(const WasmSpace *space) {
     return atomic_load_explicit(&space->paged.moves, memory_order_acquire) + wasm_memory_dedup_gen();

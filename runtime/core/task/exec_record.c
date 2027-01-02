@@ -32,6 +32,9 @@ enum {
 
 // How the program's file travels: open, as a descriptor's does, or else by its path, which the new
 // worker opens again and takes only when it is the same file (its identity).
+// In HANDOFF_DESCRIPTOR's flags, beside GUEST_FD_*, and in PROGRAM_OPEN: the open file has GuestFdResource.read_only.
+static const uint32_t DESCRIPTOR_READ_ONLY = 1u << 31;
+
 enum {
     PROGRAM_OPEN = 1, // then the open file (put_file)
     PROGRAM_NAMED,    // then u64 device, inode, size, mtime (s, ns), ctime (s, ns)
@@ -220,7 +223,7 @@ int kernel_handoff_put_files(KernelHandoff *handoff, const KernelFiles *files, u
         if ((how & KERNEL_HANDOFF_EXEC) && (flags & GUEST_FD_CLOEXEC)) continue;
         snapshot_begin(out, HANDOFF_DESCRIPTOR, 0);
         snapshot_put_u32(out, (uint32_t)fd);
-        snapshot_put_u32(out, (uint32_t)flags);
+        snapshot_put_u32(out, (uint32_t)flags | (guest_file_resource(file)->read_only ? DESCRIPTOR_READ_ONLY : 0));
         size_t index = 0;
         while (index < count && written[index].file != file) ++index;
         if (index < count) {
@@ -350,6 +353,8 @@ static int get_descriptor(SnapshotReader *in, KernelFiles *files, KernelProcess 
     int shared;
     int error = in->error ? in->error : get_file(in, files, process, host, handles, count, &resource, &shared);
     if (error) return error;
+    resource.read_only = (flags & DESCRIPTOR_READ_ONLY) != 0;
+    flags &= ~DESCRIPTOR_READ_ONLY;
     if (shared >= 0) return guest_fd_dup_exact(files->table, shared, fd, flags) < 0 ? -LINUX_EMFILE : 0;
     return guest_fd_install(files->table, fd, resource, flags) < 0 ? -LINUX_EMFILE : 0;
 }
@@ -402,7 +407,7 @@ static int put_program(KernelHandoff *handoff, const KernelFiles *files, const K
     put_strings(out, exec->argc, exec->argv);
     put_strings(out, exec->envc, exec->envp);
     size_t mark = out->used;
-    snapshot_put_u32(out, PROGRAM_OPEN);
+    snapshot_put_u32(out, PROGRAM_OPEN | (guest_file_resource(exec->file)->read_only ? DESCRIPTOR_READ_ONLY : 0));
     int put = put_file(handoff, files, guest_file_resource(exec->file), 0);
     if (!put) {
         KernelStat status;
@@ -630,13 +635,15 @@ static int get_program(SnapshotReader *in, KernelFiles *files, KernelProcess *pr
     int error = in->error ? in->error : get_strings(in, &exec->argc, &exec->argv);
     if (!error) error = get_strings(in, &exec->envc, &exec->envp);
     if (error) return error;
-    if (snapshot_get_u32(in) == PROGRAM_NAMED) {
+    uint32_t form = snapshot_get_u32(in);
+    if (form == PROGRAM_NAMED) {
         error = in->error ? in->error : kernel_files_load(files, exec->program, &exec->contents, &exec->file);
         return error ? error : get_identity(in, exec->file);
     }
     GuestFdResource resource;
     int shared;
     if ((error = get_file(in, files, process, host, handles, count, &resource, &shared))) return error;
+    resource.read_only = (form & DESCRIPTOR_READ_ONLY) != 0;
     if (shared >= 0 || !(exec->file = guest_file_create(files->table, resource))) return -LINUX_EINVAL;
     return kernel_file_load(exec->file, &exec->contents);
 }

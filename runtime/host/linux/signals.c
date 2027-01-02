@@ -18,6 +18,7 @@
 #include "core/task/vfork.h"
 #include "core/task/process_set.h"
 #include "core/util/debug_options.h"
+#include "spawn_limit.h"
 #include "syscall_filter.h"
 #include "../posix/host_file.h"
 
@@ -502,7 +503,9 @@ static pid_t async_thread(LinuxSignals *signals) {
         pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
         sem_init(&signals->watch_started, 0, 0);
         sem_init(&signals->watch_ended, 0, 0);
-        if (!pthread_create(&thread, &attributes, async_main, signals))
+        int error = pthread_create(&thread, &attributes, async_main, signals);
+        if (error) linux_spawn_limit_report(error);
+        else
             while (sem_wait(&signals->watch_started) && errno == EINTR) {}
         pthread_attr_destroy(&attributes);
         pthread_sigmask(SIG_SETMASK, &previous, NULL);

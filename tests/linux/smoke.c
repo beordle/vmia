@@ -750,33 +750,51 @@ static void check_external(void) {
 // own and one they share in a directory only the lower layer has, and walks and lists beside it.
 enum { OVERLAY_THREADS = 4, OVERLAY_ROUNDS = 25 };
 
+// The step a thread failed at, as it saw it: "" while none did.
+static char overlay_failed[OVERLAY_THREADS][160];
+
+#define OVERLAY_STEP(ok)                                                                                       \
+    do {                                                                                                       \
+        errno = 0;                                                                                             \
+        if (!(ok)) {                                                                                           \
+            snprintf(overlay_failed[self], sizeof overlay_failed[self], "thread %d round %d: %s: errno %d",    \
+                     (int)self, round, #ok, errno);                                                            \
+            return NULL;                                                                                       \
+        }                                                                                                      \
+    } while (0)
+
 static void *overlay_worker(void *argument) {
-    intptr_t self = (intptr_t)argument, failed = 0;
+    intptr_t self = (intptr_t)argument;
     char path[64], text[8];
-    for (int round = 0; round < OVERLAY_ROUNDS && !failed; ++round) {
-        int fd = open("/opt/g", O_RDWR);
-        failed |= fd < 0 || pread(fd, text, sizeof(text), 0) != 1 || text[0] != 'g';
-        if (fd >= 0) close(fd);
+    for (int round = 0; round < OVERLAY_ROUNDS; ++round) {
+        int fd;
+        OVERLAY_STEP((fd = open("/opt/g", O_RDWR)) >= 0);
+        ssize_t got = pread(fd, text, sizeof(text), 0);
+        close(fd);
+        OVERLAY_STEP(got == 1 && text[0] == 'g');
         snprintf(path, sizeof(path), "/var/t%d-%d", (int)self, round);
-        failed |= !write_file(path, O_CREAT | O_EXCL, "t");
-        fd = open("/var/shared", O_WRONLY | O_CREAT, 0644);
-        failed |= fd < 0;
-        if (fd >= 0) close(fd);
+        OVERLAY_STEP(write_file(path, O_CREAT | O_EXCL, "t"));
+        OVERLAY_STEP((fd = open("/var/shared", O_WRONLY | O_CREAT, 0644)) >= 0);
+        close(fd);
         struct stat status;
-        failed |= stat("/usr/lib/a", &status) != 0 || stat("/opt/deep/f", &status) != 0 || stat(path, &status) != 0;
-        failed |= count_entries("/var") < 4 || count_entries("/opt") < 4;
+        OVERLAY_STEP(!stat("/usr/lib/a", &status));
+        OVERLAY_STEP(!stat("/opt/deep/f", &status));
+        OVERLAY_STEP(!stat(path, &status));
+        OVERLAY_STEP(count_entries("/var") >= 4);
+        OVERLAY_STEP(count_entries("/opt") >= 4);
     }
-    return (void *)failed;
+    return NULL;
 }
 
 static void check_overlay_threads(void) {
     pthread_t threads[OVERLAY_THREADS];
-    int started = 0, failed = 0;
+    int started = 0;
+    const char *failed = "";
     for (intptr_t i = 0; i < OVERLAY_THREADS; ++i)
         started += !pthread_create(&threads[i], NULL, overlay_worker, (void *)i);
     for (int i = 0; i < started; ++i) {
-        void *result;
-        failed |= pthread_join(threads[i], &result) || result;
+        pthread_join(threads[i], NULL);
+        if (!*failed) failed = overlay_failed[i];
     }
     // Every thread's files, and the shared one once; then the directory as it was.
     int count = count_entries("/var"), removed = 0;
@@ -787,10 +805,14 @@ static void check_overlay_threads(void) {
             removed += !unlink(path);
         }
     removed += !unlink("/var/shared");
-    report("overlay-threads", started == OVERLAY_THREADS && !failed && !strcmp(contents("/opt/g"), "g") &&
+    int same = !strcmp(contents("/opt/g"), "g"), left = count_entries("/var");
+    char detail[320];
+    snprintf(detail, sizeof detail,
+             "threads copy up, create, walk and list at once: %d started, %s; then %d entries, %d removed, %d left, /opt/g %s",
+             started, *failed ? failed : "no step failed", count, removed, left, same ? "as it was" : "changed");
+    report("overlay-threads", started == OVERLAY_THREADS && !*failed && same &&
                                   count == 2 + 1 + 1 + OVERLAY_THREADS * OVERLAY_ROUNDS &&
-                                  removed == 1 + OVERLAY_THREADS * OVERLAY_ROUNDS && count_entries("/var") == 3,
-           "threads copy up, create, walk and list at once");
+                                  removed == 1 + OVERLAY_THREADS * OVERLAY_ROUNDS && left == 3, detail);
 }
 
 // What a child changes in the overlay, the parent sees at once, though it resolved the same paths

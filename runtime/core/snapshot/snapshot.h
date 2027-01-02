@@ -106,6 +106,10 @@ enum {
     SNAPSHOT_LIMITS = 34,
     // Session-level content-addressed cold-page payload pool referenced by SNAPSHOT_LAZY_TOC v1.
     SNAPSHOT_SESSION_COLD_POOL = 35,
+    // Optional: nothing but length, so that the bytes of the PAGES section right after it start at a
+    // page of the file, where a restore may map them copy on write (KernelSnapshotSave.mappable,
+    // KernelSnapshotRestore.pages_file). A reader without it copies them, as any pages.
+    SNAPSHOT_PAGES_ALIGN = 36,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
@@ -121,6 +125,7 @@ typedef struct SnapshotWriter {
     // Takes the next `size` bytes of the stream. Returns 0 or a negative Linux errno.
     int (*emit)(void *context, const void *data, size_t size);
     void *context;
+    uint64_t written;      // bytes emitted: where the stream is
     unsigned char *buffer; // the open section's payload, emitted when it ends
     size_t used, capacity;
     uint32_t type, flags;  // the open section's
@@ -431,9 +436,9 @@ typedef struct KernelSnapshotSave {
     int (*untouched)(void *host, uint64_t start, uint64_t size, unsigned char *map);
     // A host may read file-backed pages through an API that reports a mapping fault as an error.
     int (*read_file_page)(void *host, const void *address, void *page, size_t size);
-    // Reports the guest path and current identity of a shared regular file mapping, after
-    // flushing its pages. Optional on hosts that do not save these mappings.
-    int (*mapped_file)(void *host, const GuestRegion *region, char *path, size_t cap, KernelStat *status);
+    // Reports the guest path a regular file was mapped shared by, after flushing the mapping's pages.
+    // It does not open the file (mapped_file_verify). Optional on hosts that do not save these mappings.
+    int (*mapped_file)(void *host, const GuestRegion *region, char *path, size_t cap);
     void *host;
     // For kernel_snapshot_take, which lists the threads itself: what the host keeps of `task`, a
     // thread of the process, out of its KernelTask: `thread`'s tls, gs_base and clear_child_tid.
@@ -447,6 +452,10 @@ typedef struct KernelSnapshotSave {
     // When nonzero, compress 64 KiB page runs with built-in LZ4 (SNAPSHOT_PAGES_COMPRESSED)
     // whenever compression shrinks the section; falls back to RAW SNAPSHOT_PAGES otherwise.
     int compress_blocks;
+    // When nonzero (without compress_blocks), private memory is written as long runs that start at pages
+    // of the stream (SNAPSHOT_PAGES_ALIGN): a local file that restores map, sharing what they do not
+    // write. For a process's own image only: in a session's the stream's start is not the file's.
+    int mappable;
     // When nonzero, stream compressed/raw page sections directly to the writer without
     // buffering all Tier-1/2 cold pages in an in-memory SnapshotBuffer (avoids wasm32 OOM).
     int stream_direct;
@@ -558,6 +567,11 @@ struct KernelSnapshotRestore {
     // are registered for on-demand faulting instead of copied eagerly into guest memory; source_base
     // is the byte offset of the snapshot stream's start within the pager's SnapshotSource.
     struct SnapshotLazy *lazy;
+    // Optional: the file whose bytes `data` is (kernel_snapshot_restore), whole, for MmHost.map. Pages
+    // written for it (KernelSnapshotSave.mappable) are then mapped private from it instead of copied,
+    // and every process restored from the file shares those it does not write. The file must stay as it
+    // is while they run.
+    const MmSource *pages_file;
     // Local pagers whose fault path can temporarily expose a writable view.
     // Prefault code and mutable memory before releasing multiple threads.
     int prefault_threads;

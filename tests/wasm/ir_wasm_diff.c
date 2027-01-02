@@ -68,6 +68,8 @@ static int spread_write(void *w, uint64_t address, const void *in, size_t size) 
     return 0;
 }
 
+static int runs_alone;
+
 // The imports "vmia" "helper", "vmia" "op" and "vmia" "access", as the worker exports them.
 __attribute__((export_name("ir_wasm_diff_helper"))) uint64_t helper_import(uint32_t id, uint32_t state, uint64_t a,
                                                                             uint64_t b, uint64_t c) {
@@ -82,7 +84,9 @@ __attribute__((export_name("ir_wasm_diff_access"))) uint32_t access_import(uint3
                                                                             uint32_t size) {
     IrWasmContext *c = (IrWasmContext *)(uintptr_t)context;
     if (size & IR_WASM_ACCESS_EXTENT) return ir_wasm_extent(c, address, size);
-    uint32_t host = ir_wasm_access(c, address, size);
+    // Now and then as where the pages around are still to come (worker/wasm_aot_rt.c). An access of two
+    // chunks is one of the run they are in, or the interpreter's.
+    uint32_t host = ir_wasm_run(c, address, size, runs_alone);
     return host || !spread ? host : spread_access((const GuestWindow *)(uintptr_t)c->window, address, size);
 }
 // Where the blocks go in the table: the runner grows it by MAX_BLOCKS and says where.
@@ -498,15 +502,26 @@ static void run_interp(const IrBlock *const *blocks, unsigned count, unsigned fi
     }
 }
 
+static uint32_t moves; // of the window's memory
+static unsigned stats_arena, stats_arenas; // runs with an arena; how often it was another than the last
+
 static void run_wasm(const IrBlock *const *blocks, unsigned count, unsigned first, int fuel, unsigned char *state,
                      Outcome *out) {
     context->state = (uint32_t)(uintptr_t)state;
     context->load = (uint32_t)(uintptr_t)paged_b.load;
     context->store = (uint32_t)(uintptr_t)paged_b.store;
     context->window = (uint32_t)(uintptr_t)&paged_b;
+    context->moves = (uint32_t)(uintptr_t)&moves;
     context->jumps = (uint32_t)(uintptr_t)jumps;
     context->jump_mask = JUMP_SLOTS - 1;
     memset(&context->exit, 0xa5, sizeof context->exit);
+    static uint64_t last;
+    runs_alone = rn(16) == 0;
+    if (rn(8) == 0) ir_wasm_arena_restore(context); // as when a context is prepared
+    if (context->arena_limit) {
+        ++stats_arena;
+        if (last != context->arena_va) ++stats_arenas, last = context->arena_va;
+    }
     // As a worker does before each run (worker/wasm_aot_rt.h); its extents last, as the mappings do.
     memset(context->refused, 0, sizeof context->refused);
     for (unsigned i = 0; i < JUMP_SLOTS; ++i) jumps[i].pc = ir_wasm_jump_empty(i), jumps[i].function = 0;
@@ -522,6 +537,7 @@ static void run_wasm(const IrBlock *const *blocks, unsigned count, unsigned firs
     ir_wasm_exit(context, pc, &out->exit);
     out->blocks = 0;
     out->fuel = context->fuel;
+    ir_wasm_ran(context, rn(4) ? (uint32_t)(fuel - out->fuel) : rn(1 << 18)); // or as if it had run long
     if (kind != out->exit.kind) {
         fprintf(stderr, "the block returned %u, its exit says %u\n", kind, out->exit.kind);
         out->exit.kind = 0xff;
@@ -722,7 +738,7 @@ static int compare_pair(const IrBlock *const *interp_blocks, const IrBlock *cons
     if ((stats_cases & 15u) == 0) {
         unsigned char saved[WINDOW];
         memcpy(saved, window_a, WINDOW);
-        uint32_t flags = IR_WASM_F_COMPACT | IR_WASM_F_ACCESS_TEMPLATE | IR_WASM_F_EDGE_REGS;
+        uint32_t flags = IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS;
         if (compare_at(interp_blocks, wasm_blocks, count, state0, state_size, compared, interp, first, fuel, flags, NULL))
             return 1;
         memcpy(window_a, saved, WINDOW);
@@ -736,7 +752,7 @@ static int compare_pair(const IrBlock *const *interp_blocks, const IrBlock *cons
                     edges[plan.count++] = (IrWasmEdge){.from = b->pc, .to = b->term.pc_false};
             }
             if (compare_at(interp_blocks, wasm_blocks, count, state0, state_size, compared, interp, first, fuel,
-                           IR_WASM_F_COMPACT | IR_WASM_F_ACCESS_TEMPLATE, &plan)) return 1;
+                           IR_WASM_F_COMPACT, &plan)) return 1;
             memcpy(window_a, saved, WINDOW);
         }
     }
@@ -871,9 +887,7 @@ static int check_fixed(const IrBlock *const *list, unsigned n, const unsigned ch
             return 1;
         }
     }
-    const uint32_t modes[] = {IR_WASM_F_ACCESS_TEMPLATE, IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS,
-                              IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS | IR_WASM_F_ACCESS_TEMPLATE,
-                              IR_WASM_F_AGGRESSIVE, 0};
+    const uint32_t modes[] = {0, IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS, IR_WASM_F_AGGRESSIVE, 0};
     unsigned char saved[WINDOW];
     memcpy(saved, window_a, WINDOW);
     for (size_t m = 0; m < sizeof modes / sizeof modes[0]; ++m) {
@@ -1014,7 +1028,7 @@ static int check_cold_recovery(IrBlock *orig, IrBlock *opt, IrInterp *interp) {
             memcpy(state + 16, &addr, sizeof addr);
             if (compare_at(a, b, 1, state, STATE, STATE, interp, 0, 1, 0, NULL) ||
                 compare_at(a, b, 1, state, STATE, STATE, interp, 0, 1,
-                           IR_WASM_F_COMPACT | IR_WASM_F_ACCESS_TEMPLATE, NULL)) return 1;
+                           IR_WASM_F_COMPACT, NULL)) return 1;
         }
         // The same optimized IR with hints removed must encode differently.
         // Otherwise an encoder that always computes eagerly could pass.
@@ -1572,6 +1586,40 @@ static GuestWindow spread_window(uint64_t size) {
                          .store = slot + 2 * chunks, .pages = pages};
 }
 
+// What a program's system calls do: pages of a few chunks are mapped, protected and unmapped, alike in
+// both windows, and what the context kept is forgotten (worker/wasm_aot_rt.h).
+static void spread_remap(IrInterp *interp) {
+    enum { PAGES = WINDOW >> GUEST_WINDOW_PAGE_SHIFT };
+    static const uint8_t kinds[] = {READ_WRITE, READ_WRITE, READ_WRITE, READ_ONLY, 0, READ_WRITE | GUEST_WINDOW_PAGE_LAZY};
+    static const struct { uint8_t high; uint16_t chunk; } at[] = {{0, 7}, {0, 9}, {0, 1}, {1, 0}};
+    unsigned which = rn(sizeof at / sizeof at[0]), whole = rn(4) == 0;
+    uint8_t bits[PAGES], all = 0xff;
+    for (unsigned i = 0; i < PAGES; ++i) {
+        bits[i] = whole ? READ_WRITE : i && rn(4) ? bits[i - 1] : kinds[rn(sizeof kinds)];
+        all &= bits[i] & GUEST_WINDOW_PAGE_LAZY ? 0 : bits[i];
+    }
+    for (int b = 0; b < 2; ++b) {
+        GuestWindow *w = at[which].high ? (b ? &band_b : &band_a) : b ? &paged_b : &paged_a;
+        uint32_t chunk = at[which].chunk;
+        memcpy((uint8_t *)(uintptr_t)w->pages + (size_t)chunk * PAGES, bits, PAGES);
+        ((uintptr_t *)(uintptr_t)w->load)[chunk] = all & GUEST_WINDOW_PAGE_READ ? w->slot[chunk] : 0;
+        ((uintptr_t *)(uintptr_t)w->store)[chunk] = all & GUEST_WINDOW_PAGE_WRITE ? w->slot[chunk] : 0;
+    }
+    ir_interp_invalidate(interp);
+#ifdef __wasm_atomics__
+    int counted = rn(2);
+#else
+    int counted = 0; // one worker: nobody else writes while the code runs
+#endif
+    if (counted) { // as another thread's first write to a chunk: the code sees the count
+        ++moves;
+    } else {
+        memset(context->run, 0, sizeof context->run);
+        memset(context->extent, 0, sizeof context->extent);
+    }
+    ir_wasm_arena_restore(context);
+}
+
 static void spread_start(void) {
     spread = 1, window_bytes = (size_t)SPREAD_CHUNKS * WINDOW;
     window_a = aligned_alloc(16, window_bytes), window_b = aligned_alloc(16, window_bytes);
@@ -1771,6 +1819,38 @@ static int check_loop_plans(IrBlock *b) {
     return 0;
 }
 
+// A few accesses off one register about where the arena begins or ends, or any page does: what the
+// first may do says nothing of the others.
+static int check_edges(IrBlock *orig, IrBlock *opt, IrInterp *interp, unsigned char *state) {
+    const IrBlock *orig_list[] = {orig}, *opt_list[] = {opt};
+    uint64_t at = rn(2) ? (rn(2) ? 0x70000 : 0x90000) + ((uint64_t)rn(17) << GUEST_WINDOW_PAGE_SHIFT) : context->arena_va;
+    if (at == context->arena_va && rn(2)) at += context->arena_limit + IR_WASM_RUN_TAIL;
+    at += (uint64_t)((int64_t)rn(400) - 200);
+    memcpy(state + POINTERS, &at, 8);
+    uint64_t saved_rng = rng;
+    for (int k = 0; k < 2; ++k) {
+        IrBlock *b = k ? opt : orig;
+        rng = saved_rng;
+        ir_block_reset(b, 0x1000);
+        for (unsigned i = 0, n = 2 + rn(4); i < n; ++i) {
+            ir_begin_insn(b, 0x1000 + 4 * i);
+            static const int near[] = {8, 200, 0x1100, 0x7000};
+            int most = near[rn(4)];
+            IrType ty = types[rn(4)];
+            IrValue p = sum_of(b, ir_get(b, IR_I64, POINTERS), (uint64_t)((int64_t)rn(2 * (unsigned)most) - most));
+            if (rn(2)) {
+                IrValue v = ir_load(b, ty, p, 0);
+                ir_put(b, DATA + 8 * rn(4), ty == IR_I64 ? v : ir_conv(b, IR_ZEXT, IR_I64, v));
+            } else {
+                IrValue v = ir_get(b, IR_I64, DATA + 8 * rn(4));
+                ir_store(b, p, ty == IR_I64 ? v : ir_conv(b, IR_TRUNC, ty, v), 0);
+            }
+        }
+        ir_term_jump(b, OUTSIDE);
+    }
+    return compare_at(orig_list, opt_list, 1, state, STATE, STATE, interp, 0, 100, rn(2) ? IR_WASM_F_COMPACT : 0, NULL);
+}
+
 static int run_loop_cases(unsigned count) {
     guest = &small_guest;
     spread_start();
@@ -1814,18 +1894,28 @@ static int run_loop_cases(unsigned count) {
         *band = rn(2) ? (IrWasmBand){.base = spread_band, .load = (uint32_t)(uintptr_t)band_b.load, .store = (uint32_t)(uintptr_t)band_b.store}
                       : (IrWasmBand){0};
         uint32_t flags = (rn(2) ? IR_WASM_F_LOOP_CHECK : 0) | (rn(4) ? 0 : IR_WASM_F_PIC) |
-                         (rn(3) ? 0 : IR_WASM_F_COMPACT | IR_WASM_F_ACCESS_TEMPLATE);
+                         (rn(3) ? 0 : IR_WASM_F_COMPACT);
         reentries = rn(4);
+        if (c && rn(4) == 0) spread_remap(&interp);
         // Now and then each fuel, so that it runs out everywhere.
         for (int fuel = c % 64 ? (int)(1 + rn(3000)) : 1; fuel; fuel = c % 64 || fuel == 64 ? 0 : fuel + 1)
             if (compare_at(orig_list, opt_list, n, state, STATE, STATE, &interp, 0, fuel, flags, NULL)) {
                 fprintf(stderr, "loop case %u\n", c);
                 return 1;
             }
+        if (check_edges(&orig[0], &opt[0], &interp, state)) {
+            fprintf(stderr, "edge case %u\n", c);
+            return 1;
+        }
     }
     const uint32_t *counted = context->loop_count;
     printf("  loops that look at no address: entered %u times, %u by an extent, %u at the end of the memory, %u not for want of it\n",
            counted[IR_WASM_LOOP_ENTERED], counted[IR_WASM_LOOP_EXTENT], counted[IR_WASM_LOOP_SPENT], counted[IR_WASM_LOOP_REFUSED]);
+    printf("  the arena: %u runs with one, %u times another\n", stats_arena, stats_arenas);
+    if (count >= 1000 && (!stats_arena || stats_arenas < 10)) {
+        fprintf(stderr, "no arena, or always one: the cases do not test it\n");
+        return 1;
+    }
     for (int i = 0; count >= 1000 && i < 4; ++i)
         if (!counted[i]) {
             fprintf(stderr, "none of one kind: the cases do not test it\n");

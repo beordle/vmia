@@ -77,14 +77,6 @@ static uint32_t holder_token(const KernelProcessTable *table) {
 
 static KernelPidRecord *find_unlocked(KernelPidTable *records, int32_t id);
 
-// The slot the `index`th look for `id` reads, of `used`: from the id's own slot on, wrapping, as
-// a record is put in the first free slot from there (free_slot).
-static unsigned probe(int32_t id, unsigned index, unsigned used) {
-    unsigned home = (unsigned)id & SLOT_MASK;
-    unsigned slot = (home < used ? home : 0) + index;
-    return slot < used ? slot : slot - used;
-}
-
 // Whether the process that holds the lock is gone, as far as the host can tell.
 static int holder_gone(KernelProcessTable *table, uint32_t holder) {
     if (!table->host || !table->host->alive || holder == HOST_LOCK_BIT) return 0;
@@ -251,6 +243,8 @@ void kernel_ptable_unlock_member_word(_Atomic uint32_t *word) {
 
 int kernel_ptable_may_ask_broker(void) { return thread_locks_held == thread_member_locks_held; }
 
+int kernel_ptable_holds_member_word(void) { return thread_member_locks_held != 0; }
+
 void kernel_ptable_exit_begin(KernelProcessTable *table) {
     atomic_store_explicit(&local_exiting, 1, memory_order_seq_cst);
     for (unsigned spins = 0; spins < 1000000u; ++spins) {
@@ -304,12 +298,12 @@ static void add_hangup(Notices *notices, int32_t pgid, int cont) {
 
 // ---- Records ------------------------------------------------------------------------------------
 
-// Without the table's lock, for holder_gone(): it looks at every slot, from the one the id hashes to on.
+// Without the table's lock, for holder_gone(): it looks at every slot that ever held a record.
 static KernelPidRecord *find_unlocked(KernelPidTable *records, int32_t id) {
     if (id <= 0) return NULL;
     unsigned used = used_slots(records);
     for (unsigned index = 0; index < used; ++index) {
-        KernelPidRecord *record = &records->records[probe(id, index, used)];
+        KernelPidRecord *record = &records->records[index];
         if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_FREE &&
             __atomic_load_n(&record->id, __ATOMIC_RELAXED) == id)
             return record;
@@ -335,12 +329,16 @@ static int in_use(KernelPidTable *records, int32_t id) {
     return 0;
 }
 
-static KernelPidRecord *free_slot(KernelPidTable *records, int32_t id) {
-    unsigned used = used_slots(records);
-    for (unsigned index = 0; index < KERNEL_PID_SLOTS; ++index) {
-        unsigned slot = ((unsigned)id + index) & SLOT_MASK;
-        if (slot < used && records->records[slot].state != KERNEL_PID_FREE) continue;
-        if (slot >= used) __atomic_store_n(&records->used, slot + 1, __ATOMIC_RELEASE);
+// The lowest free slot, or NULL. The memory a slot takes, here and in the arrays beside the records, is
+// not given back: so the table takes what the most threads and processes at one time needed, however
+// many ids the instance hands out.
+static KernelPidRecord *free_slot(KernelPidTable *records) {
+    for (unsigned first = 0; first < KERNEL_PID_SLOTS; first += 64) {
+        uint64_t free = ~records->live_bitmap[first >> 6];
+        if (!free) continue;
+        unsigned slot = first + (unsigned)__builtin_ctzll(free);
+        if (slot >= KERNEL_PID_SLOTS) break; // a table of less than a word's slots
+        if (slot >= used_slots(records)) __atomic_store_n(&records->used, slot + 1, __ATOMIC_RELEASE);
         return &records->records[slot];
     }
     return NULL;
@@ -493,7 +491,7 @@ int kernel_ptable_check(const KernelPidTable *records) {
 int kernel_ptable_insert(KernelPidTable *records, const KernelPidRecord *record, const KernelPidProgram *program) {
     if (record->id <= 0 || record->state == KERNEL_PID_FREE) return -LINUX_EINVAL;
     if (find(records, record->id)) return -LINUX_EEXIST;
-    KernelPidRecord *slot = free_slot(records, record->id);
+    KernelPidRecord *slot = free_slot(records);
     if (!slot) return -LINUX_EAGAIN;
     *slot = *record;
     slot->id_next = slot->id_prev = 0;
@@ -739,7 +737,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
         // register that process with its native PID.
         if (!pid && creator && result == 1) result = allocate(records);
     }
-    KernelPidRecord *record = result > 0 ? free_slot(records, result) : NULL;
+    KernelPidRecord *record = result > 0 ? free_slot(records) : NULL;
     if (result > 0 && !record) result = -LINUX_EAGAIN;
     uint16_t ids[KERNEL_PID_NS_DEPTH] = {0};
     if (record) {
@@ -828,7 +826,7 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int32_
     const KernelPidRecord *creator = creator_tid ? find(records, creator_tid) : NULL;
     if (!creator || creator->tgid != tgid) creator = process;
     int32_t tid = process ? allocate(records) : -LINUX_ESRCH;
-    KernelPidRecord *record = tid > 0 ? free_slot(records, tid) : NULL;
+    KernelPidRecord *record = tid > 0 ? free_slot(records) : NULL;
     if (tid > 0 && !record) tid = -LINUX_EAGAIN;
     uint16_t ids[KERNEL_PID_NS_DEPTH] = {0};
     if (record) {
@@ -1688,12 +1686,12 @@ void kernel_ptable_set_sleeping(KernelProcessTable *table, int32_t tid, uint32_t
     if (*slot > KERNEL_PID_SLOTS || __atomic_load_n(&records[*slot].id, __ATOMIC_RELAXED) != tid) {
         unsigned index = 0, used = used_slots(table->records);
         for (; index < used; ++index) {
-            const KernelPidRecord *record = &records[probe((int32_t)tid, index, used)];
+            const KernelPidRecord *record = &records[index];
             if (__atomic_load_n(&record->id, __ATOMIC_RELAXED) == tid &&
                 __atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_FREE)
                 break;
         }
-        *slot = index == used ? KERNEL_PID_SLOTS : probe((int32_t)tid, index, used);
+        *slot = index == used ? KERNEL_PID_SLOTS : index;
         if (*slot == KERNEL_PID_SLOTS) return;
     }
     if (sleeping) {
@@ -2185,7 +2183,7 @@ _Atomic uint32_t *kernel_ptable_work(KernelProcessTable *table, int32_t tid) {
     KernelPidRecord *records = table->records->records;
     unsigned used = used_slots(table->records);
     for (unsigned index = 0; index < used; ++index) {
-        KernelPidRecord *record = &records[probe(tid, index, used)];
+        KernelPidRecord *record = &records[index];
         if (__atomic_load_n(&record->id, __ATOMIC_RELAXED) == tid &&
             __atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_FREE)
             return &record->work;
@@ -2349,7 +2347,7 @@ int kernel_ptable_terminal_background(KernelProcessTable *table, int32_t pid, ui
 static KernelPidRecord *peek_process(KernelPidTable *records, int32_t pid) {
     unsigned used = used_slots(records);
     for (unsigned index = 0; pid > 0 && index < used; ++index) {
-        KernelPidRecord *record = &records->records[probe(pid, index, used)];
+        KernelPidRecord *record = &records->records[index];
         if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_FREE &&
             __atomic_load_n(&record->id, __ATOMIC_RELAXED) == pid &&
             __atomic_load_n(&record->kind, __ATOMIC_RELAXED) == KERNEL_PID_PROCESS)
@@ -2728,7 +2726,7 @@ void kernel_ptable_dying(KernelProcessTable *table, int32_t pid, int signal) {
     KernelPidRecord *records = table->records->records;
     unsigned used = used_slots(table->records);
     for (unsigned index = 0; index < used; ++index) {
-        KernelPidRecord *record = &records[probe(pid, index, used)];
+        KernelPidRecord *record = &records[index];
         if (__atomic_load_n(&record->id, __ATOMIC_RELAXED) == pid &&
             __atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_FREE) {
             __atomic_store_n(&record->fatal_signal, (uint32_t)signal & 0x7f, __ATOMIC_RELEASE);

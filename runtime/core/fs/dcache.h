@@ -39,9 +39,25 @@
 //               Without a revalidate operation, as NONE.
 //
 // Journal order: a change is reported after the file system made it, and a process reads the
-// journal before every resolution, so a process that learns of a change from another (a pipe, a
+// journal before it trusts an entry, so a process that learns of a change from another (a pipe, a
 // wait) and then resolves a path sees it. A process that falls more than the journal's length
 // behind, or reads an entry that is being overwritten, forgets everything.
+//
+// ---- Changes under way --------------------------------------------------------------------------
+//
+// Between a change's effect in the file system and its report, a thread that asked the file system
+// knows of the change and one that asks its cache does not: a file one thread made in a directory
+// would be missing for the next. So a change is announced to the whole instance before its effect
+// and until its report is out (kernel_dcache_changing, kernel_change_end; KernelDcacheChanges in the
+// instance's shared memory), and while it is, no entry it is about is used: the file system is asked.
+// The order is what makes it right. The changer: announce, effect, report, end. A reader: the
+// announcements, then the journal, then whether its entry is still in the cache. An announcement that is gone has its report in
+// the journal; one not there yet had no effect that anyone could have seen.
+//
+// An announcement excludes no one and is waited for by no one. One that is too many for its table is
+// not lost but counted (`crowd`), and every entry is asked for while it lasts. A process that is
+// killed leaves its own: whoever reports its death reports a flush for them and takes them away
+// (kernel_dcache_process_gone).
 
 #include "core/fd/files.h"
 
@@ -65,9 +81,32 @@ typedef struct {
     _Atomic uint64_t hash;     // the name's (kernel_dcache_name_hash)
 } KernelDcacheEvent;
 
+// What a change under way is about.
+typedef enum {
+    KERNEL_CHANGE_ANY,  // everything
+    KERNEL_CHANGE_NODE, // what a directory is in its file system (kernel_dcache_changed_node)
+    KERNEL_CHANGE_FILE, // a file known by its identity (kernel_dcache_changed_inode)
+    KERNEL_CHANGE_NAME, // a name in a directory (kernel_dcache_changed)
+} KernelChangeKind;
+
+// The first groups are the kinds' own; the names share the others, by their hash.
+enum { KERNEL_CHANGE_GROUPS = 8, KERNEL_CHANGE_GROUP = 64 };
+
+typedef struct {
+    _Atomic uint64_t owner; // whose it is (a guest pid and 1 << 32), or 0: free
+    _Atomic uint64_t dev, ino, hash;
+} KernelDcacheChange;
+
+typedef struct KernelDcacheChanges {
+    _Atomic uint64_t active[KERNEL_CHANGE_GROUPS]; // the places in use whose keys are written
+    _Atomic uint32_t crowd;                        // changes that found no place
+    KernelDcacheChange places[KERNEL_CHANGE_GROUPS][KERNEL_CHANGE_GROUP];
+} KernelDcacheChanges;
+
 typedef struct {
     _Atomic uint64_t head; // events written so far
     KernelDcacheEvent events[KERNEL_DCACHE_JOURNAL];
+    KernelDcacheChanges changes;
 } KernelDcacheJournal;
 
 // ---- Entries ------------------------------------------------------------------------------------
@@ -86,20 +125,25 @@ KernelFsCachePolicy kernel_dcache_policy(const struct KernelMount *mount, const 
 void kernel_dcache_sync(KernelDcacheJournal *journal);
 
 // The entry for `name` in directory `dir` of `mount`'s file system, with a reference the caller
-// gives back with kernel_dcache_put, or NULL. A REVALIDATE entry is checked first (through `node`,
+// gives back with kernel_dcache_put, or NULL. A TRUST entry is used only after the changes under way
+// and the instance's journal were looked at; a REVALIDATE entry is checked first (through `node`,
 // the directory), and dropped when it is stale.
 KernelDentry *kernel_dcache_find(const struct KernelMount *mount, KernelFsCachePolicy policy, KernelNodeId dir,
                                  KernelFsNode node, const char *name);
-// Records what lookup said of `name` in `dir`: `error` 0 with its stat and, for a directory, the
-// node (`child`, which the cache takes; has_child 0 without one), or -LINUX_ENOENT for a negative
-// entry. Returns the entry with a reference, or NULL when nothing was kept (the node is then
-// still the caller's).
+// How many changes that may touch `name` in `dir` this process has applied, its own and those the
+// journal brought. Read before a lookup asks the file system, for kernel_dcache_add.
+uint64_t kernel_dcache_changes(KernelNodeId dir, const char *name);
+// Records what lookup said of `name` in `dir`, unless a change came since `changes` was read (the
+// answer may be from before it, and the change will not be reported again): `error` 0 with its stat
+// and, for a directory, the node (`child`, which the cache takes; has_child 0 without one), or
+// -LINUX_ENOENT for a negative entry. Returns the entry with a reference, or NULL when nothing was
+// kept (the node is then still the caller's).
 KernelDentry *kernel_dcache_add(const struct KernelMount *mount, KernelFsCachePolicy policy, KernelNodeId dir,
-                                const char *name, int error, const KernelStat *status, KernelFsNode child,
-                                int has_child);
+                                const char *name, uint64_t changes, int error, const KernelStat *status,
+                                KernelFsNode child, int has_child);
 // Gives the directory node to an entry that has none (its node was let go to keep the number of
-// open nodes down); the cache takes it. Returns 0, or -1 when the entry had one already (the
-// caller still owns `child`).
+// open nodes down); the cache takes it. Returns 0, or -1 when the entry has one already
+// (kernel_dentry_node) or is in the cache no more (the caller still owns `child`).
 int kernel_dcache_set_node(KernelDentry *entry, KernelFsNode child);
 void kernel_dcache_hold(KernelDentry *entry);
 void kernel_dcache_put(KernelDentry *entry);
@@ -131,6 +175,16 @@ void kernel_dcache_changed_node(KernelDcacheJournal *journal, KernelNodeId dir);
 // since the node was last checked. Read after kernel_dcache_sync, it covers every change made
 // before that resolution began.
 uint64_t kernel_dcache_generation(void);
+// The generation as it is now, the journal read first, for a node about to be used; returns
+// whether a change to what a directory is is under way: an unmoved generation then says nothing.
+int kernel_dcache_unsettled(uint64_t *generation);
+// Announces a change about to be made ("Changes under way"), in `journal` or, without one, to this
+// process: of `id` (with KERNEL_CHANGE_NAME a directory, whose entry `name` it is).
+// kernel_change_end (core/fs/fs.h) ends it.
+void kernel_dcache_changing(KernelDcacheJournal *journal, KernelChangeKind kind, KernelNodeId id, const char *name,
+                            KernelChange *change);
+// Guest process `pid` is gone, and its host process with it: reports what it may have changed.
+void kernel_dcache_process_gone(KernelDcacheJournal *journal, int32_t pid);
 // Forgets everything (a restored process; a file system that goes away), and reports it in
 // `journal` when one is given.
 void kernel_dcache_flush(KernelDcacheJournal *journal);

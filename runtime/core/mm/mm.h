@@ -40,6 +40,10 @@ int mm_validate_mremap(const GuestMemory *memory,
 
 // Copy up to `bytes` from readable pages of [src_guest, src_guest+bytes) into `dst_host`.
 // Unreadable (PROT_NONE) sub-ranges are left zeroed.
+// The region at `start` (the stack too) has pages in a snapshot's file (GUEST_SNAPSHOT_PAGES): a
+// restore's, before it maps them there. 0 or a negative Linux errno.
+int mm_mark_snapshot_pages(GuestMemory *memory, uint64_t start);
+
 void mm_copy_readable(const GuestMemory *memory, void *dst_host, uint64_t src_guest, uint64_t bytes);
 
 // Region bookkeeping for hosts that map guest memory at guest addresses. The host changes its

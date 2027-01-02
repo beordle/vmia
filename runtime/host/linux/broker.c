@@ -1,7 +1,9 @@
 // The Linux worker's instance broker (broker.h): the broker process, and a member's side of it.
 
 #include "broker.h"
+#include "host/linux/cloudfs.h"
 #include "host_process.h"
+#include "spawn_limit.h"
 #include "syscall_filter.h"
 #include "core/instance/broker.h"
 #include "core/instance/broker_role.h"
@@ -29,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -106,6 +109,7 @@ static void watch_on_thread(void) {
     }
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (error) {
+        linux_spawn_limit_report(error);
         errno = error;
         fail("cannot watch the broker");
     }
@@ -360,7 +364,8 @@ typedef struct {
 static struct {
     KernelLocalInstance instance; // the shared memory, which the broker reports deaths into
     pid_t first;                  // guest pid 1's host process
-    PosixControlName control;     // the instance's name, which the broker answers at
+    int first_pidfd;
+    LinuxInstanceControl *control; // the instance's name, which the broker answers at; NULL: the broker is in-process
     int caged;                    // worker-side flag: seccomp cage active
     int deny_net;                 // broker-side flag: --egress deny active
     BioShm *shm;                  // MAP_SHARED metadata channel between broker and all workers
@@ -1642,6 +1647,10 @@ typedef struct {
     char file[2 * CACHE_NAME_BYTES + 2];       // its name in the directory: the build's, "-", name
     char temporary[2 * CACHE_NAME_BYTES + 32]; // the one it writes, "" when none is open
     uint64_t room;                             // the budget its writer was told (ROOM), 0 before
+    int found;                                 // OPEN found a file: the one with these numbers
+    dev_t device;
+    ino_t inode;
+    int claimed, claim; // CLAIM was granted; the file found, locked until it is replaced (-1: none was)
 } BrokerCacheFile;
 
 static struct {
@@ -1695,6 +1704,35 @@ static int cache_name_valid(const char *name, size_t length) {
     return 1;
 }
 
+// CLAIM: the lock (flock) on the file OPEN found is the right to put another in its place. It is the
+// file's, not the name's, so who comes once it was replaced sees that by the name. Where none was
+// found there is nothing to lock: each of several first instances may write one, until one is there.
+static int cache_claim(int directory, BrokerCacheFile *file) {
+    if (file->claimed) return 0;
+    int fd = openat(directory, file->file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC), error = 0;
+    struct stat status;
+    if (fd < 0) {
+        if (errno != ENOENT) return -errno; // gone, with the directory's budget: as if none was found
+    } else if (flock(fd, LOCK_EX | LOCK_NB) && errno == EWOULDBLOCK) {
+        error = -EBUSY;
+    } else if (!file->found || fstatat(directory, file->file, &status, AT_SYMLINK_NOFOLLOW) ||
+               status.st_dev != file->device || status.st_ino != file->inode) {
+        error = -ESTALE; // looked at with the lock held: who had it before may have replaced the file
+    }
+    if (error) {
+        close(fd);
+        return error;
+    }
+    file->claimed = 1;
+    file->claim = fd;
+    return 0;
+}
+
+static void cache_unclaim(BrokerCacheFile *file) {
+    if (file->claimed && file->claim >= 0) close(file->claim);
+    file->claimed = 0;
+}
+
 // One step of LinuxBrokerCache for the instance's first process: 0 (with a descriptor in *out for
 // OPEN and WRITE), or a negative errno.
 static int cache_serve(LinuxBrokerCache step, uint32_t which, const char *name, size_t length, int *out,
@@ -1727,7 +1765,16 @@ static int cache_serve(LinuxBrokerCache step, uint32_t which, const char *name, 
     switch (step) {
     case LINUX_BROKER_CACHE_OPEN:
         *out = openat(directory, file->file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (*out < 0) error = -errno;
+        if (*out < 0) {
+            error = -errno;
+        } else {
+            struct stat status;
+            file->found = !fstat(*out, &status);
+            if (file->found) {
+                file->device = status.st_dev;
+                file->inode = status.st_ino;
+            }
+        }
         break;
     case LINUX_BROKER_CACHE_TAKEN:
         // Taken now: the least recently taken go first (posix_cache_directory_trim).
@@ -1736,6 +1783,9 @@ static int cache_serve(LinuxBrokerCache step, uint32_t which, const char *name, 
     case LINUX_BROKER_CACHE_REFUSED:
         // Not one this build can take: it never will.
         if (unlinkat(directory, file->file, 0)) error = -errno;
+        break;
+    case LINUX_BROKER_CACHE_CLAIM:
+        error = cache_claim(directory, file);
         break;
     case LINUX_BROKER_CACHE_WRITE:
         if (file->temporary[0]) unlinkat(directory, file->temporary, 0);
@@ -1764,6 +1814,7 @@ static int cache_serve(LinuxBrokerCache step, uint32_t which, const char *name, 
         if (!error && posix_cache_directory_trim(directory, file->file, file->room ? file->room : cache.budget,
                                                  cache.build))
             error = -EFBIG;
+        cache_unclaim(file);
         break;
     case LINUX_BROKER_CACHE_ROOM:
         // What the directory may take once the file to be written has replaced this instance's.
@@ -1777,6 +1828,7 @@ static int cache_serve(LinuxBrokerCache step, uint32_t which, const char *name, 
         if (file->temporary[0]) unlinkat(directory, file->temporary, 0);
         file->temporary[0] = 0;
         if (step == LINUX_BROKER_CACHE_DROP) unlinkat(directory, file->file, 0);
+        cache_unclaim(file);
         break;
     default:
         error = -EINVAL;
@@ -2874,11 +2926,14 @@ static void kill_member(void *context, int64_t host) {
     close(pidfd);
 }
 
+// Somebody asked for the end, with `stop`.
+static int stop_asked;
+
 // The instance ends with its first process: every member goes, by its watch first (the watch's
 // write end closes), then a kill for each one the table knows, in case one cannot run its watch.
 static _Noreturn void end_instance(int status) {
     // Nothing answers at the name from here on.
-    posix_control_release(&broker.control);
+    posix_control_release(&broker.control->name);
     for (unsigned i = 0; i < BIO_DIRECT_SHARDS; ++i) posix_direct_shard_stop(&broker.direct_shards[i]);
     if (broker.shm) {
         atomic_store_explicit(&broker.shm->shutdown, 1, memory_order_release);
@@ -2894,6 +2949,20 @@ static _Noreturn void end_instance(int status) {
     // The instance's processes are all in the broker's host process group (the guest's groups are
     // the process table's).
     while (waitpid(0, NULL, __WALL) > 0 || errno == EINTR) {}
+    // Nobody changes the volumes any more. What could not be kept is an error of an instance that had none.
+    // One that lost a session was ended for it, whatever its status says.
+    char message[CONTROL_MESSAGE_BYTES];
+    const CloudfsEnd kept = linux_cloudfs_finish(message, sizeof(message));
+    const int failed = kept == CLOUDFS_TAKEN_OVER || (kept && WIFEXITED(status) && !WEXITSTATUS(status));
+    linux_instance_control_tell(
+        broker.control, &(ControlEnd){.reason = kept == CLOUDFS_TAKEN_OVER ? CONTROL_ENDED_TAKEN_OVER
+                                                : kept                     ? CONTROL_ENDED_UNSAVED
+                                                : stop_asked               ? CONTROL_ENDED_STOPPED
+                                                : WIFEXITED(status)        ? CONTROL_ENDED_EXITED
+                                                                           : CONTROL_ENDED_KILLED,
+                                      .status = failed ? EXIT_BROKER_FAILURE : kernel_control_shell_status(status),
+                                      .message = message});
+    if (failed) _exit(EXIT_BROKER_FAILURE);
     if (WIFSIGNALED(status)) {
         int signal = WTERMSIG(status);
         struct rlimit none = {0, 0};
@@ -2942,10 +3011,6 @@ static void follow_first(void) {
     (void)signal(SIGTSTP, SIG_IGN);
 }
 
-// The clients of the control channel (core/instance/control.h) that have not said what they want
-// yet (host/posix/control.h): the broker never waits for one.
-static PosixControlClients control_clients;
-
 // When the broker ends the instance itself after a `stop` it handed the first process, should
 // that process not have ended by then (CLOCK_MONOTONIC, ns; 0: no stop is under way).
 static uint64_t stop_deadline;
@@ -2986,14 +3051,25 @@ static uint64_t monotonic_now(void) {
 // As SIGKILL ends pid 1: the broker reaps it and ends the instance with its status.
 static void kill_first(void) { kill(broker.first, SIGKILL); }
 
+// The same from another thread than the one that reaps, for which the number may be another process's by now.
+static void kill_first_from_thread(void) {
+    if (syscall(SYS_pidfd_send_signal, broker.first_pidfd, SIGKILL, NULL, 0) && errno != ESRCH) kill_first();
+}
+
 // The command `line` of `client` is whole: it goes to the first process with the connection.
 // `stop` too, which keeps what the instance shared, answers and ends pid 1 as SIGKILL does (the
 // worker's ControlHost.stop); but the instance must end whatever its first process is doing, so
 // the broker ends it itself when it cannot hand the command over or pid 1 is still there at the
 // deadline (a frozen or stuck process).
-static void carry_out_control(int client, const char *line) {
+static void carry_out_control(void *context, int client, const char *line) {
+    (void)context;
     ControlStream stream = posix_control_stream(&client);
+    if (linux_cloudfs_control(&stream, line)) { // this process's own business
+        close(client);
+        return;
+    }
     int stop = kernel_control_is_stop(line);
+    stop_asked |= stop;
     int error = posix_control_hand(control_pair, client, line);
     if (stop && error) {
         kernel_control_answer(&stream, 0, "");
@@ -3063,16 +3139,14 @@ static _Noreturn void serve(int realtime) {
     int signals = signalfd(-1, &handled, SFD_CLOEXEC | SFD_NONBLOCK);
     if (signals < 0) fail("cannot take signals");
     reap_children(); // pid 1 may have ended already
-    enum { FIXED = 4 + POSIX_CONTROL_PENDING };
+    enum { FIXED = 3 + LINUX_CONTROL_POLLS };
     static struct pollfd pollers[FIXED + KERNEL_DIALS];
-    posix_control_clients_init(&control_clients);
     static KernelDialerWait dials[KERNEL_DIALS];
     for (;;) {
         pollers[0] = (struct pollfd){.fd = channel, .events = POLLIN};
         pollers[1] = (struct pollfd){.fd = signals, .events = POLLIN};
         pollers[2] = (struct pollfd){.fd = realtime, .events = POLLIN};
-        pollers[3] = (struct pollfd){.fd = broker.control.listener, .events = POLLIN}; // -1: none
-        posix_control_clients_waits(&control_clients, pollers + 4);
+        linux_instance_control_polls(broker.control, pollers + 3); // the broker never waits for a client
         size_t count = kernel_broker_dial_waits(&role, dials, KERNEL_DIALS);
         for (size_t i = 0; i < count; ++i)
             pollers[FIXED + i] = (struct pollfd){
@@ -3085,12 +3159,7 @@ static _Noreturn void serve(int realtime) {
             if (pollers[FIXED + i].revents) kernel_broker_dial_step(&role, dials[i].socket);
         if (pollers[2].revents & POLLIN) realtime_ready(realtime);
         if (pollers[0].revents & POLLIN) serve_request();
-        for (size_t i = 0; i < POSIX_CONTROL_PENDING; ++i) {
-            char line[CONTROL_LINE_BYTES];
-            int client = pollers[4 + i].revents ? posix_control_clients_read(&control_clients, i, line) : -1;
-            if (client >= 0) carry_out_control(client, line);
-        }
-        if (pollers[3].revents & POLLIN) posix_control_clients_accept(&control_clients, broker.control.listener);
+        linux_instance_control_serve(broker.control, pollers + 3, carry_out_control, NULL);
         if (pollers[1].revents & POLLIN) {
             struct signalfd_siginfo info;
             while (read(signals, &info, sizeof(info)) == (ssize_t)sizeof(info))
@@ -3111,12 +3180,13 @@ static void raise_file_limit(void) {
 }
 
 void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host, char *egress,
-                        PosixControlName *control) {
+                        LinuxInstanceControl *control) {
+    const int named = control->name.listener >= 0;
     int ends[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends)) fail("cannot make the channel");
     int handed[2] = {-1, -1};
-    if (control && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handed)) fail("cannot make the control channel");
-    broker.control = control ? *control : (PosixControlName){.listener = -1, .directory = -1};
+    if (named && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handed)) fail("cannot make the control channel");
+    broker.control = control;
     int watched[2];
     if (pipe2(watched, O_CLOEXEC)) fail("cannot make the watch");
     int on = 1;
@@ -3152,7 +3222,10 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     for (unsigned i = 0; i < BIO_DIR_TABLE_CAP; ++i) atomic_store_explicit(&broker.dir_fds[i], -1, memory_order_relaxed);
     fflush(NULL);
     pid_t first = fork();
-    if (first < 0) fail("cannot start the first process");
+    if (first < 0) {
+        linux_spawn_limit_report(errno);
+        fail("cannot start the first process");
+    }
     if (!first) {
         close(ends[0]);
         close(watched[1]);
@@ -3160,15 +3233,15 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
         channel = ends[1];
         watch = watched[0];
         // The name is the broker's to answer at; this process takes what the broker hands it.
-        if (control) {
-            posix_control_forget(control);
+        linux_instance_control_forget(control);
+        if (named) {
             close(handed[0]);
             control_pair = handed[1];
         }
         linux_broker_watch();
         return;
     }
-    if (control) {
+    if (named) {
         close(handed[1]);
         control_pair = handed[0];
     }
@@ -3181,6 +3254,8 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     // From here this process only serves and reaps: it waits for no word a member asks under.
     broker.instance.processes.broker = 1;
     start_shm_thread();
+    broker.first_pidfd = broker_pidfd_open(first);
+    linux_cloudfs_start(&broker.instance.processes, kill_first_from_thread);
     // The setting is read: its text, which may hold credentials, leaves this process's memory
     // (and its command line, where the text is).
     if (egress) memset(egress, 0, strlen(egress));
@@ -3300,6 +3375,7 @@ void linux_broker_start_inprocess(Instance *instance, const char *egress, void (
     }
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (error) {
+        linux_spawn_limit_report(error);
         errno = error;
         fail("cannot start the broker's thread");
     }

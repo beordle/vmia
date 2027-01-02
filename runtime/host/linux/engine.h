@@ -241,7 +241,7 @@ void linux_shadow_mapped_file(LinuxEngineSpace *space, uint64_t start, uint64_t 
 // The banks in which the instance's processes share translations (engine/shadow/x86_64.h,
 // X86SharedBanks), made by the instance's first worker before it forks anything, at the same
 // address in every worker that descends from it; LinuxEngineConfig.code_share then shares through
-// them. Not for a restored process, whose memory may need the addresses. --debug shadow-no-share:
+// them. A restored process makes them once its memory has the addresses it needs. --debug shadow-no-share:
 // none, and the processes translate each for itself.
 //
 // With them, what an earlier instance of the same `program` (the instance's first, as the worker was

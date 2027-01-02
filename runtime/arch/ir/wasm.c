@@ -80,7 +80,7 @@ enum {
     OP_RETURN = 0x0f, OP_CALL = 0x10, OP_CALL_INDIRECT = 0x11,
     OP_RETURN_CALL = 0x12, OP_RETURN_CALL_INDIRECT = 0x13, OP_DROP = 0x1a, OP_SELECT = 0x1b, OP_SELECT_T = 0x1c,
     OP_LOCAL_GET = 0x20, OP_LOCAL_SET = 0x21, OP_LOCAL_TEE = 0x22, OP_GLOBAL_GET = 0x23, OP_GLOBAL_SET = 0x24,
-    OP_I32_LOAD = 0x28, OP_I64_LOAD = 0x29, OP_I32_LOAD8_U = 0x2d, OP_I32_LOAD16_U = 0x2f,
+    OP_I32_LOAD = 0x28, OP_I64_LOAD = 0x29, OP_I32_LOAD8_U = 0x2d, OP_I32_LOAD16_U = 0x2f, OP_I64_LOAD32_U = 0x35,
     OP_I32_STORE = 0x36, OP_I64_STORE = 0x37, OP_I32_STORE8 = 0x3a, OP_I32_STORE16 = 0x3b,
     OP_I32_CONST = 0x41, OP_I64_CONST = 0x42,
     OP_I32_EQZ = 0x45, OP_I32_EQ = 0x46, OP_I32_NE = 0x47, OP_I32_LT_S = 0x48, OP_I32_LT_U = 0x49, OP_I32_GT_S = 0x4a,
@@ -224,7 +224,6 @@ typedef struct {
     int spin_loop;  // spin-wait loop (PAUSE/YIELD/WFE or read-only wait): accelerate fuel burn
     IrWasmPaths *paths;
     uint32_t side_op; // one-based IR_EXIT_IF index for a profiled side exit
-    int access_template;
     int cross_tail; // allow cross-module return_call_indirect via shared table 0 (non-WebKit hosts)
     int detached;   // table 0 is the module's own; other modules through FN_JUMP (IR_WASM_F_DETACHED)
     int aggressive; // opt-in offline aggressive AOT (IR_WASM_F_AGGRESSIVE)
@@ -235,7 +234,7 @@ typedef struct {
     uint32_t ndef;
     // Intra-block Software-TLB CSE (reuses 64 KiB chunk base across same-base accesses).
     uint32_t addr_slots;
-    uint32_t addr_base[ADDR_CACHE], addr_off[ADDR_CACHE];
+    uint32_t addr_base[ADDR_CACHE], addr_off[ADDR_CACHE], addr_limit[ADDR_CACHE];
     AddrSlot addr_cache[ADDR_CACHE];
     uint32_t addr_n;
     // Loop-invariant Software-TLB cache (hoisted before OP_LOOP for self_loop & nested_loop).
@@ -401,10 +400,33 @@ static void store_state_i64(Fn *f, uint32_t off, uint32_t val_local) {
     if (ov) hot_reload(f, ov);
 }
 
+// Where the run of the address in i64 local `addr` is kept, for reads, less offsetof(IrWasmContext,
+// run), into i32 local `out`; run_field(store, field) is where its field is from there.
+#define run_field(store, field) \
+    ((uint32_t)(offsetof(IrWasmContext, run) + ((store) ? sizeof(((IrWasmContext *)0)->run[0]) : 0) + offsetof(IrWasmRun, field)))
+static void run_lookup(Fn *f, uint32_t context, uint32_t addr, uint32_t out) {
+    get(f, context);
+    get(f, addr), i64c(f, 8), op(f, OP_I64_SHR_U), op(f, OP_I32_WRAP_I64);
+    get(f, addr), i64c(f, 15), op(f, OP_I64_SHR_U), op(f, OP_I32_WRAP_I64), op(f, OP_I32_XOR);
+    i32c(f, (IR_WASM_RUNS - 1) * (int)sizeof(IrWasmRun)), op(f, OP_I32_AND), op(f, OP_I32_ADD), set(f, out);
+}
+
+// Leaves whether the window's memory has moved since the runs were made. Without shared memory nothing
+// moves it while the code runs.
+static void runs_moved(Fn *f, uint32_t context) {
+#ifdef __wasm_atomics__
+    get(f, context), mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, moves)), mem(f, OP_I32_LOAD, 0);
+    get(f, context), mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, moves_seen)), op(f, OP_I32_NE);
+#else
+    (void)context;
+    i32c(f, 0);
+#endif
+}
+
 // Fast non-faulting host address lookup for bulk ops: sets `out32` to host ptr (0 on miss)
-// and `avail32` to contiguous remaining bytes in the 64 KiB chunk (table hit) or 4 KiB page (TLB hit).
+// and `avail32` to contiguous remaining bytes in the 64 KiB chunk (table hit) or the run of pages.
 static void host_bulk_fast(Fn *f, uint32_t addr64, int store, uint32_t out32, uint32_t avail32) {
-    uint32_t tlb_ptr = f->t32[1];
+    uint32_t run_ptr = f->t32[1];
     i32c(f, 0), set(f, out32);
     i32c(f, 0), set(f, avail32);
     get(f, addr64), i64c(f, 32), op(f, OP_I64_SHR_U), op(f, OP_I64_EQZ);
@@ -421,27 +443,18 @@ static void host_bulk_fast(Fn *f, uint32_t addr64, int store, uint32_t out32, ui
     op(f, OP_END);
     get(f, out32), op(f, OP_I32_EQZ);
     if_(f, T_EMPTY);
-    get(f, L_CONTEXT);
-    get(f, addr64), i64c(f, 8), op(f, OP_I64_SHR_U), op(f, OP_I32_WRAP_I64);
-    get(f, addr64), i64c(f, 16), op(f, OP_I64_SHR_U), op(f, OP_I32_WRAP_I64), op(f, OP_I32_XOR);
-    i32c(f, 0xff0), op(f, OP_I32_AND), op(f, OP_I32_ADD), tee(f, tlb_ptr);
-    mem(f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmContext, tlb[0].page));
-    get(f, addr64), i64c(f, ~UINT64_C(0xfff)), op(f, OP_I64_AND), i64c(f, 1), op(f, OP_I64_OR);
-    op(f, OP_I64_EQ);
+    run_lookup(f, L_CONTEXT, addr64, run_ptr);
+    get(f, addr64), get(f, run_ptr), mem(f, OP_I64_LOAD, run_field(store, low)), op(f, OP_I64_SUB);
+    get(f, run_ptr), mem(f, OP_I64_LOAD32_U, run_field(store, limit)), op(f, OP_I64_LT_U);
+    runs_moved(f, L_CONTEXT), op(f, OP_I32_EQZ), op(f, OP_I32_AND);
     if_(f, T_EMPTY);
-    get(f, tlb_ptr);
-    mem(f, OP_I32_LOAD, (uint32_t)(offsetof(IrWasmContext, tlb[0]) +
-                                   (store ? offsetof(IrWasmTlb, write) : offsetof(IrWasmTlb, read))));
-    tee(f, out32);
-    if_(f, T_EMPTY);
-    i32c(f, 4096);
-    get(f, addr64), op(f, OP_I32_WRAP_I64), i32c(f, 0xfff), op(f, OP_I32_AND);
+    get(f, run_ptr), mem(f, OP_I32_LOAD, run_field(store, limit)), i32c(f, IR_WASM_RUN_TAIL), op(f, OP_I32_ADD);
+    get(f, addr64), get(f, run_ptr), mem(f, OP_I64_LOAD, run_field(store, low)), op(f, OP_I64_SUB), op(f, OP_I32_WRAP_I64);
     op(f, OP_I32_SUB), set(f, avail32);
+    get(f, addr64), op(f, OP_I32_WRAP_I64), get(f, run_ptr), mem(f, OP_I32_LOAD, run_field(store, delta)), op(f, OP_I32_ADD);
+    set(f, out32);
     op(f, OP_END);
-    op(f, OP_END);
-    op(f, OP_END);
-    get(f, out32);
-    if_(f, T_EMPTY);
+    op(f, OP_ELSE);
     get(f, out32);
     get(f, addr64), op(f, OP_I32_WRAP_I64), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(f, OP_I32_AND);
     op(f, OP_I32_ADD), set(f, out32);
@@ -724,11 +737,12 @@ static uint64_t exit_word(IrExitKind kind, unsigned code, unsigned hint, unsigne
 }
 
 // Private helpers follow the public entries, then internal block bodies and PC lookup.
-enum { COMMON_HELPERS = 4, HOT_HELPERS = COMMON_HELPERS + 3, STORE_DELTA = 4 };
+enum { COMMON_HELPERS = 5, HOT_HELPERS = COMMON_HELPERS + 3, STORE_DELTA = 4 };
 static uint32_t fn_leave(const Fn *f) { return imported_functions(f->detached) + (uint32_t)f->count; }
 static uint32_t fn_mem_slow(const Fn *f) { return fn_leave(f) + 1; }
 static uint32_t fn_chunk(const Fn *f) { return fn_leave(f) + 2; }
 static uint32_t fn_extent(const Fn *f) { return fn_leave(f) + 3; }
+static uint32_t fn_mem_access(const Fn *f) { return fn_leave(f) + 4; }
 static uint32_t fn_stack_slow(const Fn *f) { return fn_leave(f) + COMMON_HELPERS; }
 static uint32_t fn_flush(const Fn *f) { return fn_stack_slow(f) + 1; }
 static uint32_t fn_flags(const Fn *f) { return fn_flush(f) + 1; }
@@ -777,6 +791,11 @@ static void exit_begin(Fn *f, uint64_t pc, int from_local, uint32_t local) {
     get(f, L_FUEL);
     if (from_local) get(f, local);
     else emit_pc(f, pc);
+}
+
+// The thread waits for another in a loop (IrWasmContext.spun).
+static void mark_spun(Fn *f) {
+    get(f, L_CONTEXT), i32c(f, 1), mem(f, OP_I32_STORE, (uint32_t)offsetof(IrWasmContext, spun));
 }
 
 // ... and ends: the block tail-calls `leave` (a function of its own module), which writes the exit
@@ -1369,6 +1388,15 @@ static void loop_address(Fn *f, const IrOp *o, uint32_t address, uint32_t size, 
     get(f, f->slot);
 }
 
+// The memory a record of the address cache holds: its host address (addr_base), where in it the
+// record's address is (addr_off), and the offsets below which an access of up to IR_WASM_RUN_TAIL + 1
+// bytes lies in it (addr_limit). Here a whole chunk, f->off in it; or none.
+static void record_chunk(Fn *f, int slot) {
+    get(f, f->off), set(f, f->addr_off[slot]);
+    i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - IR_WASM_RUN_TAIL), set(f, f->addr_limit[slot]);
+}
+static void record_none(Fn *f, int slot) { i32c(f, 0), set(f, f->addr_limit[slot]); }
+
 // The host address of `size` bytes at the guest address in i64 local `address`, on the stack, for a
 // read (or, `store`, a write too), after the checks that fault: misalignment (IR_MEM_ALIGNED), then
 // intra-block Software-TLB CSE reuse if the same base was already resolved in this block, else
@@ -1385,6 +1413,17 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
         if_unlikely(f, T_EMPTY);
         fault(f, o, IR_FAULT_GENERAL, write_misaligned, address);
         op(f, OP_END);
+    }
+
+    // One of more bytes than the runs leave at their end (IR_LOAD_STATE of FXRSTOR's) asks at once.
+    if (size > IR_WASM_RUN_TAIL + 1 && !f->streams) {
+        get(f, L_CONTEXT), get(f, address), i32c(f, (int32_t)(size | (store ? IR_WASM_ACCESS_STORE : 0)));
+        op(f, OP_CALL), uleb(f->b, fn_mem_access(f)), tee(f, f->slot), op(f, OP_I32_EQZ);
+        if_unlikely(f, T_EMPTY);
+        fault(f, o, IR_FAULT_MAPERR, write_outside, address);
+        op(f, OP_END);
+        get(f, f->slot);
+        return;
     }
 
     if (f->streams) {
@@ -1405,8 +1444,8 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
                     get(f, f->addr_off[e->slot]);
                     if (delta != 0) i32c(f, delta), op(f, OP_I32_ADD);
                     tee(f, f->off);
-                    i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - (int64_t)size);
-                    op(f, OP_I32_LE_U);
+                    get(f, f->addr_limit[e->slot]);
+                    op(f, OP_I32_LT_U);
                     if_likely(f, T_I32);
                     get(f, f->addr_base[e->slot]), get(f, f->off), op(f, OP_I32_ADD);
                     op(f, OP_ELSE);
@@ -1459,11 +1498,11 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
         if_likely(f, T_I32);
         if (record_slot >= 0) {
             op(f, OP_GLOBAL_GET), uleb(f->b, g_base), set(f, f->addr_base[record_slot]);
-            get(f, f->off), set(f, f->addr_off[record_slot]);
+            record_chunk(f, record_slot);
         }
         op(f, OP_GLOBAL_GET), uleb(f->b, g_base), get(f, f->off), op(f, OP_I32_ADD);
         op(f, OP_ELSE);
-        if (record_slot >= 0) i32c(f, 0x100000), set(f, f->addr_off[record_slot]);
+        if (record_slot >= 0) record_none(f, record_slot);
         get(f, L_CONTEXT);
         get(f, address);
         i32c(f, (int32_t)(size | (store ? IR_WASM_ACCESS_STORE : 0) | (is_tls ? STACK_SLOW_TLS : 0)));
@@ -1486,20 +1525,22 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
         get(f, f->arena_limit), op(f, OP_I64_LT_U);
         if_(f, T_I32);
         if (record_slot >= 0) {
-            get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(f, OP_I32_AND),
-                set(f, f->addr_off[record_slot]);
-            get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, -(1 << IR_WASM_CHUNK_SHIFT)), op(f, OP_I32_AND),
-                get(f, f->arena_delta), op(f, OP_I32_ADD), set(f, f->addr_base[record_slot]);
+            // From the arena's start to its end, which may both lie within a chunk.
+            get(f, address), get(f, f->arena_va), op(f, OP_I64_SUB), op(f, OP_I32_WRAP_I64), set(f, f->addr_off[record_slot]);
+            get(f, f->arena_va), op(f, OP_I32_WRAP_I64), get(f, f->arena_delta), op(f, OP_I32_ADD),
+                set(f, f->addr_base[record_slot]);
+            get(f, f->arena_limit), op(f, OP_I32_WRAP_I64), set(f, f->addr_limit[record_slot]);
         }
         get(f, address), op(f, OP_I32_WRAP_I64), get(f, f->arena_delta), op(f, OP_I32_ADD);
         op(f, OP_ELSE);
     }
 
-    // Keep arena hits inline. Only the caller knows the fault PC and live state.
-    // Callers caching a chunk need its base, so keep their original path too.
-    if (f->access_template && !f->block->compat && !f->has_loop_tlb && record_slot < 0) {
-        get(f, L_CONTEXT), get(f, address), i32c(f, (size << 3) | (store ? STORE_DELTA : 0));
-        op(f, OP_CALL), uleb(f->b, fn_chunk(f)), tee(f, f->slot), op(f, OP_I32_EQZ);
+    // Past the arena: the module's mem_slow, whose code every access shares. Only the caller knows the
+    // fault's pc and what is live there. A loop's code keeps the chunks it is in, so it asks for those.
+    if (!f->block->compat && !f->has_loop_tlb) {
+        if (record_slot >= 0) record_none(f, record_slot);
+        get(f, L_CONTEXT), get(f, address), i32c(f, (int32_t)(size | (store ? IR_WASM_ACCESS_STORE : 0)));
+        op(f, OP_CALL), uleb(f->b, fn_mem_slow(f)), tee(f, f->slot), op(f, OP_I32_EQZ);
         if_unlikely(f, T_EMPTY);
         fault(f, o, IR_FAULT_MAPERR, write_outside, address);
         op(f, OP_END);
@@ -1524,7 +1565,7 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
         if_(f, T_I32);
         if (record_slot >= 0) {
             get(f, l_base), set(f, f->addr_base[record_slot]);
-            get(f, f->off), set(f, f->addr_off[record_slot]);
+            record_chunk(f, record_slot);
         }
         get(f, l_base), get(f, f->off), op(f, OP_I32_ADD);
         op(f, OP_ELSE);
@@ -1549,7 +1590,7 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
     if (size > 1) // a byte cannot run past its chunk
         get(f, f->off), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - (int64_t)size), op(f, OP_I32_GT_U), op(f, OP_I32_OR);
     if_unlikely(f, T_I32);
-    if (record_slot >= 0) i32c(f, 0x100000), set(f, f->addr_off[record_slot]);
+    if (record_slot >= 0) record_none(f, record_slot);
     get(f, L_CONTEXT);
     get(f, address);
     i32c(f, (int32_t)(size | (store ? IR_WASM_ACCESS_STORE : 0)));
@@ -1570,7 +1611,7 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
     }
     if (record_slot >= 0) {
         get(f, f->slot), set(f, f->addr_base[record_slot]);
-        get(f, f->off), set(f, f->addr_off[record_slot]);
+        record_chunk(f, record_slot);
     }
     get(f, f->slot), get(f, f->off), op(f, OP_I32_ADD);
     op(f, OP_END);
@@ -3138,6 +3179,7 @@ static void terminator(Fn *f) {
                 }
                 get(f, f->t32[0]);
                 if_unlikely(f, T_EMPTY);
+                if (step > 1) mark_spun(f);
                 exit_begin(f, back_pc, 0, 0);
                 i64c(f, 0);
                 exit_end(f, IR_EXIT_JUMP, 0, 0, 0, 0);
@@ -3436,7 +3478,6 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                     const IrFlagsPlan *plan, IrWasmPaths *paths, Buffer *out, Hints *hints, const char **why) {
     Fn f = {.b = out, .hints = hints, .paths = paths, .block = blocks[index], .blocks = blocks, .order = order, .count = count,
             .nhot = nhot, .mod_nhot = nhot, .hot_dirty = nhot ? ((1u << nhot) - 1u) : 0,
-            .access_template = (flags & IR_WASM_F_ACCESS_TEMPLATE) != 0,
             .cross_tail = (flags & IR_WASM_F_CROSS_TAIL) != 0,
             .detached = (flags & IR_WASM_F_DETACHED) != 0,
             .aggressive = (flags & IR_WASM_F_AGGRESSIVE) != 0,
@@ -3607,7 +3648,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     int has_arena = (uses_load || uses_store) && (self_loop || nested_loop || dl.kind || aggressive || load_ops + store_ops >= 2);
     f.has_arena = has_arena;
     uint32_t addr_slots = (load_ops + store_ops >= 2) ? ADDR_CACHE : 0;
-    uint32_t n32 = 5 + (has_loop_tlb ? (loop_ld_slots + 1u) : 0u) + (has_arena ? 1u : 0u) + 2u * addr_slots + TEMP32 +
+    uint32_t n32 = 5 + (has_loop_tlb ? (loop_ld_slots + 1u) : 0u) + (has_arena ? 1u : 0u) + 3u * addr_slots + TEMP32 +
                    (flags_locals ? 1u : 0u);
     uint32_t n64 = nloop_hot_i64 + (has_loop_tlb ? (loop_ld_slots + 1u) : 0u) + (has_arena ? 2u : 0u) + TEMP64 +
                    (flags_locals ? IR_FLAGS_LEAVES : 0u);
@@ -3641,7 +3682,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     f.addr_slots = addr_slots;
     for (uint32_t s = 0; s < addr_slots; ++s) {
         f.addr_base[s] = next32++;
-        f.addr_off[s] = next32++;
+        f.addr_off[s] = next32++, f.addr_limit[s] = next32++;
     }
     if (addr_slots && max_nops) {
         f.sym = malloc(max_nops * sizeof(*f.sym));
@@ -3993,6 +4034,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                     i32c(&f, step), set(&f, L_FUEL);
                     op(&f, OP_END);
                     get(&f, L_FUEL), i32c(&f, step), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+                    mark_spun(&f);
                 }
             }
             uint32_t end = f.side_op ? f.side_op - 1 : trace[t]->nops;
@@ -4337,7 +4379,6 @@ static int region_function(const IrBlock *const *blocks, const uint32_t *order, 
     RegionFrame frame = {0};
     Fn f = {.b = out, .hints = hints, .blocks = blocks, .order = order, .count = count,
             .nhot = nhot, .mod_nhot = nhot, .hot_dirty = (1u << nhot) - 1u,
-            .access_template = (flags & IR_WASM_F_ACCESS_TEMPLATE) != 0,
             .cross_tail = (flags & IR_WASM_F_CROSS_TAIL) != 0,
             .detached = (flags & IR_WASM_F_DETACHED) != 0,
             .aggressive = (flags & IR_WASM_F_AGGRESSIVE) != 0,
@@ -4397,7 +4438,7 @@ static int region_function(const IrBlock *const *blocks, const uint32_t *order, 
     int tlb = r->loops && loads + stores, arena = loads + stores > 0;
     f.has_loop_tlb = tlb, f.loop_ld_slots = tlb ? (loads > 1 ? 2 : 1) : 0, f.has_arena = arena;
     f.addr_slots = loads + stores > 1 ? ADDR_CACHE : 0;
-    uint32_t n32 = 5 + (tlb ? f.loop_ld_slots + 1u : 0u) + (arena ? 1u : 0u) + 2 * f.addr_slots + TEMP32 + (pending ? 1u : 0u) +
+    uint32_t n32 = 5 + (tlb ? f.loop_ld_slots + 1u : 0u) + (arena ? 1u : 0u) + 3 * f.addr_slots + TEMP32 + (pending ? 1u : 0u) +
                    (planned ? 2 + IR_LOOP_STREAMS + 3 * planned : 0u);
     uint32_t n64 = f.nhot - nhot + (tlb ? f.loop_ld_slots + 1u : 0u) + (arena ? 2u : 0u) + TEMP64 + 3 +
                    (pending ? IR_FLAGS_LEAVES : 0u);
@@ -4409,7 +4450,7 @@ static int region_function(const IrBlock *const *blocks, const uint32_t *order, 
         f.loop_st_base = next32++, f.loop_st_chunk = next64++;
     }
     if (arena) f.arena_delta = next32++, f.arena_va = next64++, f.arena_limit = next64++;
-    for (uint32_t s = 0; s < f.addr_slots; ++s) f.addr_base[s] = next32++, f.addr_off[s] = next32++;
+    for (uint32_t s = 0; s < f.addr_slots; ++s) f.addr_base[s] = next32++, f.addr_off[s] = next32++, f.addr_limit[s] = next32++;
     for (int t = 0; t < TEMP32; ++t) f.t32[t] = next32++;
     if (planned) {
         f.loop_floor = next32++, f.loop_t = next32++;
@@ -4647,85 +4688,85 @@ static void leave(const IrGuest *guest, Buffer *out) {
     op(&f, OP_END);
 }
 
-// mem_slow, of type (i32 context, i64 addr, i32 size_and_store) -> i32 host_addr: checks the
-// 2-way set-associative 4 KiB page TLB (128 sets x 2 ways) first, else calls the imported
-// `vmia.access` (OP_CALL, never OP_RETURN_CALL across instances: Safari/JSC safe). Shared by
-// every block in the module.
-static void mem_slow(Buffer *out) {
-    Fn f = {.b = out};
-    enum { CONTEXT = 0, ADDR = 1, FLAGS = 2, TLB_PTR = 3, SLOT = 4, SZ = 5, PAGE = 6 };
-    uleb(out, 2);
-    uleb(out, 3), put(out, T_I32); // TLB_PTR, SLOT, SZ
-    uleb(out, 1), put(out, T_I64); // PAGE
-    get(&f, FLAGS), i32c(&f, IR_WASM_ACCESS_STORE - 1), op(&f, OP_I32_AND), set(&f, SZ);
-    get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, 0xfff), op(&f, OP_I32_AND);
-    i32c(&f, 4096), get(&f, SZ), op(&f, OP_I32_SUB), op(&f, OP_I32_LE_U);
-    if_(&f, T_EMPTY);
-    // TLB_PTR = context + ((((addr >> 12) ^ (addr >> 19)) & 127) << 5)
-    get(&f, CONTEXT);
-    get(&f, ADDR), i64c(&f, 7), op(&f, OP_I64_SHR_U), op(&f, OP_I32_WRAP_I64);
-    get(&f, ADDR), i64c(&f, 14), op(&f, OP_I64_SHR_U), op(&f, OP_I32_WRAP_I64), op(&f, OP_I32_XOR);
-    i32c(&f, 0xfe0), op(&f, OP_I32_AND), op(&f, OP_I32_ADD), tee(&f, TLB_PTR);
-    // PAGE = (addr & ~0xfff) | 1
-    get(&f, ADDR), i64c(&f, ~UINT64_C(0xfff)), op(&f, OP_I64_AND), i64c(&f, 1), op(&f, OP_I64_OR), set(&f, PAGE);
-    // Way 0
-    mem(&f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmContext, tlb[0].page));
-    get(&f, PAGE), op(&f, OP_I64_EQ);
-    if_(&f, T_EMPTY);
-    get(&f, FLAGS), i32c(&f, IR_WASM_ACCESS_STORE), op(&f, OP_I32_AND);
-    if_(&f, T_I32);
-    get(&f, TLB_PTR), mem(&f, OP_I32_LOAD, (uint32_t)(offsetof(IrWasmContext, tlb[0]) + offsetof(IrWasmTlb, write)));
-    op(&f, OP_ELSE);
-    get(&f, TLB_PTR), mem(&f, OP_I32_LOAD, (uint32_t)(offsetof(IrWasmContext, tlb[0]) + offsetof(IrWasmTlb, read)));
+// An access past the arena, in a function of (context, addr, ...): while the arena is being chosen, and
+// for a while now and then (wasm.h, IrWasmContext.arena_sample), counts it, and `leave`s the function
+// at the one that ir_wasm_run is to look at. The count stays 1 until it has, whoever asks before. At
+// other times one load and one branch. `t` is an i32 local.
+static void sampled(Fn *f, uint32_t t, void (*leave)(Fn *f)) {
+    enum { CONTEXT = 0 };
+    uint32_t at = (uint32_t)offsetof(IrWasmContext, arena_sample);
+    get(f, CONTEXT), mem(f, OP_I32_LOAD, at), tee(f, t);
+    if_unlikely(f, T_EMPTY);
+    get(f, t), i32c(f, 1), op(f, OP_I32_EQ);
+    if_unlikely(f, T_EMPTY);
+    leave(f);
+    op(f, OP_END);
+    get(f, CONTEXT), get(f, t), i32c(f, 1), op(f, OP_I32_SUB), mem(f, OP_I32_STORE, at);
+    op(f, OP_END);
+}
+
+static void leave_to_access(Fn *f) { get(f, 0), get(f, 1), get(f, 2), op(f, OP_RETURN_CALL), uleb(f->b, fn_mem_access(f)); }
+static void leave_without(Fn *f) { i32c(f, 0), op(f, OP_RETURN); }
+
+// mem_slow, of type (i32 context, i64 addr, i32 size_and_store) -> i32 host_addr, or 0: in the run the
+// address is in (wasm.h, "Runs of pages"), else what mem_access says, which keeps the run and also
+// looks at an access every so often. Shared by every block in the module.
+static void mem_slow(size_t count, int detached, Buffer *out) {
+    Fn f = {.b = out, .count = count, .detached = detached};
+    enum { CONTEXT = 0, ADDR = 1, FLAGS = 2, RUN = 3, OFF = 4 };
+    _Static_assert(IR_WASM_ACCESS_STORE >> 19 == sizeof(((IrWasmContext *)0)->run[0]), "a write's runs by the bit that says so");
+    uleb(out, 2), uleb(out, 1), put(out, T_I32), uleb(out, 1), put(out, T_I64); // RUN, OFF
+    sampled(&f, RUN, leave_to_access);
+#ifdef __wasm_atomics__
+    runs_moved(&f, CONTEXT);
+    if_unlikely(&f, T_EMPTY);
+    leave_to_access(&f);
     op(&f, OP_END);
-    tee(&f, SLOT);
-    if_(&f, T_EMPTY);
-    get(&f, SLOT);
-    get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(&f, OP_I32_AND);
-    op(&f, OP_I32_ADD);
+#endif
+    run_lookup(&f, CONTEXT, ADDR, RUN);
+    get(&f, RUN), get(&f, FLAGS), i32c(&f, 19), op(&f, OP_I32_SHR_U), i32c(&f, (int)sizeof(((IrWasmContext *)0)->run[0])), op(&f, OP_I32_AND);
+    op(&f, OP_I32_ADD), set(&f, RUN);
+    // One comparison for any size, and only at the run's end what it leaves out (RUN_TAIL).
+    get(&f, ADDR), get(&f, RUN), mem(&f, OP_I64_LOAD, run_field(0, low)), op(&f, OP_I64_SUB), tee(&f, OFF);
+    get(&f, RUN), mem(&f, OP_I64_LOAD32_U, run_field(0, limit)), op(&f, OP_I64_LT_U);
+    if_likely(&f, T_EMPTY);
+    get(&f, ADDR), op(&f, OP_I32_WRAP_I64), get(&f, RUN), mem(&f, OP_I32_LOAD, run_field(0, delta)), op(&f, OP_I32_ADD);
     op(&f, OP_RETURN);
     op(&f, OP_END);
-    op(&f, OP_END);
-    // Way 1
-    get(&f, TLB_PTR), mem(&f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmContext, tlb[1].page));
-    get(&f, PAGE), op(&f, OP_I64_EQ);
-    if_(&f, T_EMPTY);
-    get(&f, FLAGS), i32c(&f, IR_WASM_ACCESS_STORE), op(&f, OP_I32_AND);
-    if_(&f, T_I32);
-    get(&f, TLB_PTR), mem(&f, OP_I32_LOAD, (uint32_t)(offsetof(IrWasmContext, tlb[1]) + offsetof(IrWasmTlb, write)));
-    op(&f, OP_ELSE);
-    get(&f, TLB_PTR), mem(&f, OP_I32_LOAD, (uint32_t)(offsetof(IrWasmContext, tlb[1]) + offsetof(IrWasmTlb, read)));
-    op(&f, OP_END);
-    tee(&f, SLOT);
-    if_(&f, T_EMPTY);
-    get(&f, SLOT);
-    get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(&f, OP_I32_AND);
-    op(&f, OP_I32_ADD);
+    get(&f, OFF), i64c(&f, IR_WASM_RUN_TAIL), op(&f, OP_I64_SUB);
+    get(&f, RUN), mem(&f, OP_I64_LOAD32_U, run_field(0, limit)), op(&f, OP_I64_LT_U);
+    get(&f, OFF), get(&f, FLAGS), i32c(&f, IR_WASM_ACCESS_STORE - 1), op(&f, OP_I32_AND), op(&f, OP_I64_EXTEND_I32_U), op(&f, OP_I64_ADD);
+    get(&f, RUN), mem(&f, OP_I64_LOAD32_U, run_field(0, limit)), i64c(&f, IR_WASM_RUN_TAIL), op(&f, OP_I64_ADD), op(&f, OP_I64_LE_U);
+    op(&f, OP_I32_AND);
+    if_unlikely(&f, T_EMPTY);
+    get(&f, ADDR), op(&f, OP_I32_WRAP_I64), get(&f, RUN), mem(&f, OP_I32_LOAD, run_field(0, delta)), op(&f, OP_I32_ADD);
     op(&f, OP_RETURN);
     op(&f, OP_END);
-    op(&f, OP_END);
-    op(&f, OP_END);
-    get(&f, CONTEXT), get(&f, ADDR), get(&f, FLAGS);
-    op(&f, OP_CALL);
-    uleb(out, FN_ACCESS);
+    leave_to_access(&f);
     op(&f, OP_END);
 }
 
-// Shared by ordinary 64-bit accesses and stack/TLS misses. The arena, loop TLB and
-// address-cache hits stay inline. Return a chunk base or zero; the caller still checks
-// crossing, permissions and faults at the original instruction. TABLE selects load/store.
-// In template mode the high bits carry an optional access size. Size zero
-// preserves the base-only contract for stack/TLS, loop and address caches.
-static void chunk_base(size_t count, int access_template, int detached, Buffer *out) {
+// mem_access, of mem_slow's type: what the imported `vmia.access` says (OP_CALL, never OP_RETURN_CALL
+// across instances: Safari/JSC safe). A function of its own, so that mem_slow calls none and needs no
+// frame.
+static void mem_access(Buffer *out) {
+    Fn f = {.b = out};
+    uleb(out, 0);
+    get(&f, 0), get(&f, 1), get(&f, 2), op(&f, OP_CALL), uleb(out, FN_ACCESS);
+    op(&f, OP_END);
+}
+
+// chunk_base, of type (i32 context, i64 addr, i32 table) -> i32: the entry of the address's chunk in
+// the load table, or (`table` STORE_DELTA) the store table, or 0. The caller looks at whether the
+// access stays in the chunk, and what to do without an entry; an access to be looked at gets none, so
+// that it goes where that is done.
+static void chunk_base(Buffer *out) {
     _Static_assert(offsetof(IrWasmContext, store) == offsetof(IrWasmContext, load) + STORE_DELTA &&
                    offsetof(IrWasmBand, store) == offsetof(IrWasmBand, load) + STORE_DELTA, "table offsets");
-    Fn f = {.b = out, .count = count, .detached = detached};
-    enum { CONTEXT = 0, ADDR = 1, TABLE = 2, SLOT = 3, BAND_PTR = 4, SIZE = 5, OFF = 6 };
-    uleb(out, 1), uleb(out, access_template ? 4 : 2), put(out, T_I32);
-    if (access_template) {
-        get(&f, TABLE), i32c(&f, 3), op(&f, OP_I32_SHR_U), set(&f, SIZE);
-        get(&f, TABLE), i32c(&f, STORE_DELTA), op(&f, OP_I32_AND), set(&f, TABLE);
-    }
+    Fn f = {.b = out};
+    enum { CONTEXT = 0, ADDR = 1, TABLE = 2, SLOT = 3, BAND_PTR = 4 };
+    uleb(out, 1), uleb(out, 2), put(out, T_I32);
+    sampled(&f, BAND_PTR, leave_without); // SLOT is 0 until it is set
     get(&f, ADDR), i64c(&f, 32), op(&f, OP_I64_SHR_U), op(&f, OP_I64_EQZ);
     if_(&f, T_EMPTY);
     get(&f, CONTEXT), get(&f, TABLE), op(&f, OP_I32_ADD), mem(&f, OP_I32_LOAD, offsetof(IrWasmContext, load));
@@ -4752,22 +4793,6 @@ static void chunk_base(size_t count, int access_template, int detached, Buffer *
     op(&f, OP_END);
     op(&f, OP_END);
     op(&f, OP_END);
-
-    if (access_template) {
-        get(&f, SIZE);
-        if_(&f, T_EMPTY);
-        get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, (1 << IR_WASM_CHUNK_SHIFT) - 1);
-        op(&f, OP_I32_AND), tee(&f, OFF);
-        i32c(&f, 1 << IR_WASM_CHUNK_SHIFT), get(&f, SIZE), op(&f, OP_I32_SUB), op(&f, OP_I32_GT_U);
-        get(&f, SLOT), op(&f, OP_I32_EQZ), op(&f, OP_I32_OR);
-        if_(&f, T_EMPTY);
-        get(&f, CONTEXT), get(&f, ADDR), get(&f, SIZE);
-        i32c(&f, IR_WASM_ACCESS_STORE), i32c(&f, 0), get(&f, TABLE), op(&f, OP_SELECT), op(&f, OP_I32_OR);
-        op(&f, OP_RETURN_CALL), uleb(out, fn_mem_slow(&f));
-        op(&f, OP_END);
-        get(&f, SLOT), get(&f, OFF), op(&f, OP_I32_ADD), op(&f, OP_RETURN);
-        op(&f, OP_END);
-    }
     get(&f, SLOT);
     op(&f, OP_END);
 }
@@ -5061,6 +5086,7 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
     uleb(&body, TYPE_ACCESS); // mem_slow
     uleb(&body, TYPE_ACCESS); // chunk_base
     uleb(&body, TYPE_ACCESS); // extent
+    uleb(&body, TYPE_ACCESS); // mem_access
     if (nhot) {
         uleb(&body, TYPE_ACCESS); // stack_slow
         uleb(&body, TYPE_FLUSH);
@@ -5160,15 +5186,19 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
         if (code_end(&code)) failed = 1;
     }
     if (!failed) {
-        mem_slow(&code.fn);
+        mem_slow(count, detached, &code.fn);
         if (code_end(&code)) failed = 1;
     }
     if (!failed) {
-        chunk_base(count, (flags & IR_WASM_F_ACCESS_TEMPLATE) != 0, detached, &code.fn);
+        chunk_base(&code.fn);
         if (code_end(&code)) failed = 1;
     }
     if (!failed) {
         extent(count, detached, (flags & IR_WASM_F_LOOP_CHECK) != 0, &code.fn);
+        if (code_end(&code)) failed = 1;
+    }
+    if (!failed) {
+        mem_access(&code.fn);
         if (code_end(&code)) failed = 1;
     }
     if (nhot && !failed) {
@@ -5251,10 +5281,124 @@ uint32_t ir_wasm_access(const IrWasmContext *context, uint64_t address, uint32_t
     return (uint32_t)guest_window_paged_access(window, address, size & ~(uint32_t)IR_WASM_ACCESS_STORE, need);
 }
 
+// The run that may be written around `address`, as far as ARENA_REACH on each side. 0: none.
+enum {
+    ARENA_REACH = 1 << 28, RUN_REACH = 1 << 24, // on each side of the address
+    ARENA_EVERY = 13, ARENA_POLLS = 64, // while there is no arena: one access in so many votes, up to so many
+    // Every so many blocks the accesses past the arena are counted for a while: when there are so many
+    // in so few blocks, the program has gone on to other memory, and the arena is chosen anew. Twice as
+    // many blocks each time that chooses the same one: its accesses are divided so.
+    ARENA_AGAIN = 1 << 16, ARENA_AGAIN_MOST = 1 << 20, ARENA_WATCH = 1 << 14, ARENA_PAST = 1 << 10,
+};
+static int arena_run(const IrWasmContext *context, uint64_t address, GuestWindowExtent *run) {
+    return guest_window_paged_extent((const GuestWindow *)(uintptr_t)context->window, address, 1,
+                                     GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE, ARENA_REACH, run);
+}
+
+static void arena_choose(IrWasmContext *context) {
+    context->arena_limit = 0, context->arena_chosen = 0;
+    context->arena_polls = 0, context->arena_sample = ARENA_EVERY;
+    memset(context->vote, 0, sizeof context->vote);
+}
+
+static void arena_set(IrWasmContext *context, const GuestWindowExtent *run) {
+    context->arena_va = run->low;
+    context->arena_limit = (uint32_t)run->bytes - IR_WASM_RUN_TAIL;
+    context->arena_delta = (uint32_t)run->host - (uint32_t)run->low;
+}
+
+// The access IrWasmContext.arena_sample counted down to. With an arena: too many go past it. With none,
+// it is one of ARENA_EVERY: it votes for its run, and after enough of them the run with the most votes
+// is the arena.
+static void arena_look(IrWasmContext *context, uint64_t address) {
+    if (context->arena_chosen) {
+        arena_choose(context);
+        return;
+    }
+    context->arena_sample = ARENA_EVERY;
+    int at = -1;
+    for (int i = 0; i < IR_WASM_ARENA_VOTES && at < 0; ++i)
+        if (address - context->vote[i].low < context->vote[i].bytes) at = i;
+    GuestWindowExtent run;
+    if (at < 0 && arena_run(context, address, &run)) {
+        for (int i = 0; i < IR_WASM_ARENA_VOTES && at < 0; ++i)
+            if (!context->vote[i].hits) at = i;
+        if (at >= 0) context->vote[at].low = run.low, context->vote[at].bytes = (uint32_t)run.bytes;
+        else // a run seldom met makes room in time
+            for (int i = 0; i < IR_WASM_ARENA_VOTES; ++i) --context->vote[i].hits;
+    }
+    if (at >= 0) ++context->vote[at].hits;
+    if (++context->arena_polls < ARENA_POLLS) return;
+    int most = 0;
+    for (int i = 1; i < IR_WASM_ARENA_VOTES; ++i)
+        if (context->vote[i].hits > context->vote[most].hits) most = i;
+    // Of runs about as good, the largest: else chance would choose each time.
+    uint32_t enough = context->vote[most].hits / 2;
+    for (int i = 0; i < IR_WASM_ARENA_VOTES; ++i)
+        if (context->vote[i].hits > enough && context->vote[i].bytes > context->vote[most].bytes) most = i;
+    int same = context->arena_at - context->vote[most].low < context->vote[most].bytes;
+    context->arena_wait = !same ? ARENA_AGAIN : context->arena_wait < ARENA_AGAIN_MOST ? 2 * context->arena_wait : ARENA_AGAIN_MOST;
+    context->arena_chosen = 1, context->arena_sample = 0, context->arena_blocks = 0;
+    context->arena_at = context->vote[most].low;
+    // The pages may have changed since the vote; no run there is none to compare with.
+    if (context->vote[most].hits && arena_run(context, context->arena_at, &run)) arena_set(context, &run);
+}
+
+void ir_wasm_ran(IrWasmContext *context, uint32_t blocks) {
+    context->arena_blocks += blocks;
+    if (!context->arena_chosen || context->arena_blocks < (context->arena_sample ? ARENA_WATCH : context->arena_wait)) return;
+    context->arena_blocks = 0, context->arena_sample = context->arena_sample ? 0 : ARENA_PAST;
+}
+
+void ir_wasm_arena_restore(IrWasmContext *context) {
+    GuestWindowExtent run;
+    context->arena_limit = 0;
+    if (context->arena_chosen && arena_run(context, context->arena_at, &run)) arena_set(context, &run);
+    else if (context->arena_chosen || !context->arena_sample) arena_choose(context); // gone; or a new context
+}
+
+// The runs and extents made before memory of the window moved go. The count is read before the tables,
+// so that a move meanwhile is seen the next time.
+static void forget_moved(IrWasmContext *context) {
+    uint32_t moves = __atomic_load_n((const uint32_t *)(uintptr_t)context->moves, __ATOMIC_ACQUIRE);
+    if (moves == context->moves_seen) return;
+    memset(context->run, 0, sizeof context->run);
+    memset(context->extent, 0, sizeof context->extent);
+    context->moves_seen = moves;
+}
+
+uint32_t ir_wasm_run(IrWasmContext *context, uint64_t address, uint32_t size, int alone) {
+    enum { PAGE = 1 << GUEST_WINDOW_PAGE_SHIFT };
+    const GuestWindow *window = (const GuestWindow *)(uintptr_t)context->window;
+    uint32_t bytes = size & ~(uint32_t)IR_WASM_ACCESS_STORE, store = (size & IR_WASM_ACCESS_STORE) != 0;
+    unsigned need = GUEST_WINDOW_PAGE_READ | (store ? GUEST_WINDOW_PAGE_WRITE : 0);
+    GuestWindowExtent run;
+    uint32_t host = 0;
+    forget_moved(context);
+    if (alone || !guest_window_paged_extent(window, address, bytes, need, RUN_REACH, &run)) {
+        // The page alone: what is around it is still to come, or it is one apart (guest_paged_apart.h).
+        uint32_t in_page = (uint32_t)(address & (PAGE - 1));
+        host = ir_wasm_access(context, address, size);
+        run = (GuestWindowExtent){.low = address - in_page, .bytes = host && in_page + bytes <= PAGE ? PAGE : 0,
+                                  .host = host - in_page};
+    } else {
+        host = (uint32_t)(run.host + (uintptr_t)(address - run.low));
+    }
+    if (run.bytes) {
+        uint32_t slot = ir_wasm_run_slot(address);
+        IrWasmRun kept = {.low = run.low, .limit = (uint32_t)run.bytes - IR_WASM_RUN_TAIL, .delta = (uint32_t)run.host - (uint32_t)run.low};
+        context->run[0][slot] = kept; // what may be written may be read
+        if (store) context->run[1][slot] = kept;
+    }
+    if (context->arena_sample == 1) arena_look(context, address);
+    return host;
+}
+
 uint32_t ir_wasm_extent(IrWasmContext *context, uint64_t address, uint32_t size) {
     enum { REACH = 1 << IR_WASM_CHUNK_SHIFT, KEPT = sizeof context->extent / sizeof context->extent[0] };
     uint32_t bytes = size & (IR_WASM_ACCESS_EXTENT - 1), store = (size & IR_WASM_ACCESS_STORE) != 0;
     const IrWasmExtent *found = NULL;
+    forget_moved(context);
     for (uint32_t i = 0; i < KEPT && !found; ++i) {
         const IrWasmExtent *e = &context->extent[i];
         if (e->store >= store && address - e->low < e->bytes && e->bytes - (uint32_t)(address - e->low) >= bytes) found = e;

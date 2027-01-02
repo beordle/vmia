@@ -311,6 +311,10 @@ typedef struct {
 // Nothing for any other file.
 void kernel_devfs_give_terminal(KernelDevFs *fs, const GuestFdResource *file);
 
+// The files of /dev came from a snapshot, before any program of it runs: /dev/sysgenid, if a program
+// has looked for it, reads one more than when the snapshot was taken.
+int kernel_devfs_restored(KernelDevFs *fs);
+
 extern const KernelFsOps kernel_devfs_ops;
 
 // Opens the character device `major`:`minor` as a device node of another file system names it

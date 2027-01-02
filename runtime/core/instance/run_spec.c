@@ -152,6 +152,16 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
         for (size_t i = 0; i < spec->mount_count; ++i)
             if (spec->mounts[i].cache != RUN_CACHE_DEFAULT) return unavailable(message, capacity, "-v with cache=");
     }
+    for (size_t i = 0; i < spec->mount_count; ++i) {
+        const RunMount *mount = &spec->mounts[i];
+        if (!mount->cloudfs) continue;
+        if (!host->cloudfs) return unavailable(message, capacity, "-v with cloudfs=");
+        if (mount->read_only || mount->cache != RUN_CACHE_DEFAULT)
+            return refuse(message, capacity, "-v", "cloudfs= takes no other mode");
+        // The volume's first contents are read from the snapshot before anything runs.
+        if (spec->restore && strstr(spec->restore, "://"))
+            return refuse(message, capacity, "-v", "cloudfs= goes with a snapshot in a local file");
+    }
     // The root. No host carries an image yet but the empty one, where it has that, and the images
     // by name of a host that has them.
     bool pack = spec->root_kind == RUN_ROOT_PACK;

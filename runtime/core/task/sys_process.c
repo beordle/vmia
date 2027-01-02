@@ -1,4 +1,5 @@
 #include "abi/guest_abi.h"
+#include "core/task/observe.h"
 #include "core/task/policy.h"
 #include "core/tty/pty.h"
 #include "core/task/sys_process.h"
@@ -314,6 +315,7 @@ void kernel_task_exit(KernelTask *task) {
     if (!table) return;
     robust_exit(task);
     kernel_binder_thread_gone(task->process->instance, task->process->pid, task->tid);
+    kernel_observe_unbind(task);
     kernel_ptable_remove_thread_status(table, task->tid, task->exit_code);
     tell_pidfds(task->process->instance);
 }

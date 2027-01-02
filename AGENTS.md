@@ -88,8 +88,9 @@ same file restores in the Windows x64 worker, and in the x86_64 slice of macOS's
 | `--root DIR[:MODE]` | host directory that is the guest's `/`; MODE: `ro`, `immutable`, `cache=trust\|revalidate\|none`. A file is a rootfs pack (`tools/pack_rootfs.py`, supported on Linux, macOS and Windows): changes stay in memory, `:ro` is the pack alone |
 | `--upper DIR` | writable upper directory over the root, directory or pack, which is then never written (overlay, `core/fs/root.h`) |
 | `-v HOST:GUEST[:ro]` | a host directory inside the guest |
+| `-v STORE:GUEST:cloudfs=SIZE` | a directory whose files are kept in STORE and outlive the machine's copy of them, of which at most SIZE (`512M`, `2G`) is here (Linux x86-64 hosts; `runtime/refactor/63-cloudfs.md`) |
 | `-w DIR`, `-e NAME[=VALUE]`, `--user UID[:GID]` | working directory, environment, identity |
-| `--name NAME` | the name `vmia exec`, `vmia snapshot` and `vmia stop` find the instance by |
+| `--name NAME` | the name `vmia exec`, `vmia volume`, `vmia snapshot`, `vmia stop` and `vmia wait` find the instance by |
 | `-t`, `--tty-size COLSxROWS` | a terminal for the guest: the caller's own, or where vmia makes one (WebAssembly) one of that size |
 | `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3-crypto`, …; default: the best named one the host has (WebAssembly: `x86-64-v2`, and nothing above `x86-64-v3-crypto`); `host` cannot be snapshotted for another machine |
 | `--engine auto\|hv\|shadow` | execution engine: `auto` (host default), `hv` (Apple `Hypervisor.framework` M:N engine on macOS arm64), or `shadow` |
@@ -104,7 +105,9 @@ same file restores in the Windows x64 worker, and in the x86_64 slice of macOS's
 The only environment variable vmia reads for itself is `VMIA_HOME`, its state directory (default `~/.vmia`):
 the sockets of named instances and the translations kept between runs.
 
-`vmia ps` lists the running instances that have a name, and `vmia stop NAME` ends one.
+`vmia ps` lists the running instances that have a name, and `vmia stop NAME` ends one. `vmia wait NAME` prints why one ended, once it
+has (`STATUS REASON [MESSAGE]`; `runtime/refactor/31-cli.md`, section 5.4; Linux). `vmia volume NAME` says what
+its cloudfs volumes take of this machine, and `vmia volume NAME GUEST SIZE` changes how much one may take.
 `vmia exec [-i] [-t] [-w DIR] [-e ...] [--user ...] NAME PROGRAM [ARG...]` starts one more process in a
 named instance: it has no parent there and a session of its own, its
 environment is built as `vmia run` builds one (not the instance's), stdin is `/dev/null` unless
@@ -320,8 +323,8 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
 
 - Process creation is the slowest thing the runtime does (fork about 10×, fork+exec about 20×
   native on Linux); shell-heavy workloads show it.
-- A snapshot is refused while the instance has a FUSE mount, a shared mapping of a host file (a
-  glibc program may map its gconv cache so: under `--root /` on such a host), an AF_UNIX socket it
+- A snapshot is refused while the instance has a FUSE mount, on Windows a shared mapping of a host
+  file (Linux and macOS save it by path, and a restore wants the file unchanged), an AF_UNIX socket it
   cannot carry (descriptors in flight in it, connections not yet accepted) or a file of the GPU's
   drivers open or mapped shared (a private mapping, as `dlopen` leaves, is saved as memory), and of a guest that sees the host's own CPU (`--cpu host`) unless
   `vmia snapshot --same-cpu`. Pseudo-terminals are saved with their line state (`run -t`, the

@@ -39,6 +39,15 @@
 //     interpreter, which says which fault it is, if any (an access across chunks is none).
 //     IR_MEM_ALIGNED's misalignment faults first (IR_FAULT_GENERAL). An access happens whole or not
 //     at all.
+//   - Runs of pages: a chunk whose pages do not all allow the access has no entry, though most of a
+//     small program's data and heap may lie in such chunks. So the code keeps, for each kind of
+//     access, the runs of pages (IrWasmRun) that its accesses lay in, by the number of the page, and
+//     looks there; "access" makes them, from what the window says of each page. One run that may be
+//     written is the arena, which the blocks compare with in line: the one most accesses lie in, as
+//     counted while there is none. Runs hold until the window changes (whoever changes it makes the
+//     context forget them) or memory of it moves. Another thread's first write to a chunk moves it
+//     while the code runs, so with shared memory the code compares IrWasmContext.moves before each
+//     use of a run; the arena is of chunks that are written in place, which none moves.
 //   - Leaving: the guest's program counter goes into the state (IrGuest.pc_offset) and how the block
 //     left into the context's exit (IrWasmContext.exit, as IrExit says it), then the block returns
 //     the exit's kind. A jump to a block of the same module is a tail call (return_call) instead;
@@ -63,13 +72,16 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 17,            // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 25,            // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
     IR_WASM_ACCESS_EXTENT = 1 << 29, // there too: how far around it may be accessed as well (ir_wasm_extent)
     IR_WASM_MODULE_BLOCKS = 4096, // the most blocks a module holds (refactor/39-aot.md, section 3)
     IR_WASM_CROSS_DEPTH_MAX = 10, // max non-tail cross-module call_indirect depth (WebKit/JSC safe)
+    IR_WASM_RUNS = 128,           // the runs a context keeps for each kind of access: a power of two
+    IR_WASM_RUN_TAIL = 63,        // the widest access but a few of whole register files is of one byte more
+    IR_WASM_ARENA_VOTES = 8,      // the runs that may become the arena at once ("Runs of pages")
 };
 
 // Cached 64 MiB high-address band for inline 47-bit paged lookup (base == 0: empty).
@@ -80,13 +92,14 @@ typedef struct IrWasmBand {
 } IrWasmBand;
 _Static_assert(sizeof(IrWasmBand) == 16, "IrWasmBand layout is the blocks'");
 
-// Direct-mapped 4 KiB page TLB for mixed-permission (APART) chunks and high-band misses.
-typedef struct IrWasmTlb {
-    uint64_t page;  // (guest & ~0xfff) | 1; 0 when empty
-    uint32_t read;  // host chunk base for read, or 0
-    uint32_t write; // host chunk base for write, or 0
-} IrWasmTlb;
-_Static_assert(sizeof(IrWasmTlb) == 16, "IrWasmTlb layout is the blocks'");
+// Guest pages that follow each other on the host as they do for the guest and that allow one kind of
+// access as they are ("Runs of pages" above). limit == 0: none.
+typedef struct IrWasmRun {
+    uint64_t low;   // guest address
+    uint32_t limit; // its bytes less IR_WASM_RUN_TAIL: an access that begins below lies in it
+    uint32_t delta; // host address less guest address, in 32 bits
+} IrWasmRun;
+_Static_assert(sizeof(IrWasmRun) == 16, "IrWasmRun's layout is the blocks'");
 
 // Pages next to each other for the guest and on the host, each of which may be read, or written too
 // (ir_wasm_extent).
@@ -118,29 +131,40 @@ typedef struct IrWasmContext {
         uint32_t insn; // IrExit.insn, of the block that left
         uint64_t info; // IR_EXIT_TRAP: its info; IR_EXIT_FAULT: the address
     } exit;
-    // Contiguous RW arena direct-map window: when (uint64_t)(addr - arena_va) < arena_limit,
-    // host_addr = (uint32_t)addr + arena_delta with zero soft-TLB lookup. arena_limit == 0 disables.
+    // The arena: when (uint64_t)(addr - arena_va) < arena_limit, host_addr = (uint32_t)addr +
+    // arena_delta, for reads and writes of up to IR_WASM_RUN_TAIL + 1 bytes. arena_limit == 0: there is none.
     uint64_t arena_va;
     uint32_t arena_limit;
     uint32_t arena_delta;
     IrWasmBand bands[8]; // direct-mapped 64 MiB high-address band caches ((base >> 26) & 7)
-    IrWasmTlb tlb[256];  // 2-way set-associative 4 KiB page TLB (128 sets x 2 ways)
+    IrWasmRun run[2][IR_WASM_RUNS]; // of reads, of writes; the run of an address at ir_wasm_run_slot
     uint32_t cross_depth; // current non-tail cross-module call_indirect depth (WebKit/JSC fallback)
-    uint32_t cross_pad;
+    // Set by code that burnt its fuel as it waits for another thread (a loop with PAUSE, or one that
+    // only reads memory): whoever runs it lets the others run first (kernel_sched_give_up), and clears it.
+    uint32_t spun;
     uint64_t pc_delta;    // runtime region_start - compiled region_start (for IR_WASM_F_PIC modules)
     uint32_t extent_behind, extent_ahead; // the last answer's (ir_wasm_extent): bytes before and from its address on
     // Page and kind of access of a loop's addresses that had no extent, so that a loop entered over
     // and over asks once. It holds nothing back but speed, and is cleared before each run.
     uint32_t refused[16];
-    IrWasmExtent extent[8]; // the last answers; as long as `tlb` holds
+    IrWasmExtent extent[8]; // the last answers; as long as `run` holds
     uint32_t extent_next, extent_pad;
     uint32_t loop_count[4]; // IR_WASM_F_LOOP_CHECK: how often each IrWasmLoopCount
+    // Which run is the arena (ir_wasm_run). These stay when the context is made anew.
+    uint32_t arena_sample; // the accesses past the arena until one is looked at; 0: none is
+    uint32_t arena_polls;  // those that voted
+    uint64_t arena_at;    // an address in the chosen run, when `arena_chosen`
+    uint32_t arena_chosen, arena_blocks; // whether it is chosen; the blocks run since it was, or since it was last asked
+    uint32_t arena_wait;   // the blocks until it is asked again
+    uint32_t moves_seen;   // *moves when the runs and extents were made
+    uint32_t moves;        // the address of a count of the moves of the window's memory (GuestPaged.moves)
+    uint32_t moves_pad;
+    struct { uint64_t low; uint32_t bytes, hits; } vote[IR_WASM_ARENA_VOTES];
 } IrWasmContext;
-_Static_assert(sizeof(IrWasmContext) == 4592, "the context's layout is the blocks'");
+_Static_assert(sizeof(IrWasmContext) == 4760, "the context's layout is the blocks'");
 
-// Base index (way 0) of the 2-way set for `addr`; way 1 is at +1.
-static inline uint32_t ir_wasm_tlb_set(uint64_t addr) {
-    return (uint32_t)((((addr >> 12) ^ (addr >> 19)) & 127u) << 1);
+static inline uint32_t ir_wasm_run_slot(uint64_t addr) {
+    return (uint32_t)((addr >> 12) ^ (addr >> 19)) & (IR_WASM_RUNS - 1u);
 }
 
 enum { IR_WASM_EXIT_WRITE = 1, IR_WASM_EXIT_STACK = 2 };
@@ -176,6 +200,16 @@ uint64_t ir_wasm_op(uint32_t opcode, uint64_t a, uint64_t b, uint64_t c);
 // allow (guest_window_paged_access), or 0. In the module's memory: a context is wasm32's.
 uint32_t ir_wasm_access(const IrWasmContext *context, uint64_t address, uint32_t size);
 
+// As ir_wasm_access, and keeps the run of pages the access lies in for the code to find; of its own
+// page alone when `alone`. While there is no arena, it chooses one (IrWasmContext.arena_sample).
+uint32_t ir_wasm_run(IrWasmContext *context, uint64_t address, uint32_t size, int alone);
+
+// So many blocks ran with the context: every so often it sees whether the arena is still a good one.
+void ir_wasm_ran(IrWasmContext *context, uint32_t blocks);
+
+// The context has a window and no runs yet: the arena chosen before, where the window still has it.
+void ir_wasm_arena_restore(IrWasmContext *context);
+
 // The same import with IR_WASM_ACCESS_EXTENT (and IR_WASM_ACCESS_STORE): the host address of [address,
 // address + size) when all of it may be accessed so in one piece, with how much around it may too in
 // the context's extent_behind and extent_ahead; or 0. It changes nothing but what the context keeps
@@ -209,7 +243,6 @@ enum {
     // table (V8 12.4, Node 22) can then let go of a module once table 0 no longer holds its blocks.
     IR_WASM_F_DETACHED = 1u << 5,
     IR_WASM_F_AGGRESSIVE = 1u << 4, // opt-in offline aggressive AOT: superblock fusion, inverted loops, full reg promotion & arena hoisting
-    IR_WASM_F_ACCESS_TEMPLATE = 1u << 2, // share checked guest address translation
     IR_WASM_F_EDGE_REGS = 1u << 3, // permit edge-selected private parameters in small compact batches
     IR_WASM_F_COMPACT = 1u << 1, // use the public block ABI internally, retaining loop-local promotion
     IR_WASM_F_CROSS_TAIL = 1u << 0, // allow cross-instance return_call_indirect via table 0 (non-WebKit hosts)

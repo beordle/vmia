@@ -283,9 +283,9 @@ static int is_line_state(ReadState state) {
            state == READ_TRAILER;
 }
 
-// Bytes of the body, to the sink when the response is a success.
+// Bytes of the body, to the sink.
 static int deliver(HttpReader *reader, const unsigned char *data, size_t size) {
-    if (!reader->has_body_sink || reader->status < 200 || reader->status >= 300) return 0;
+    if (!reader->has_body_sink) return 0;
     if (reader->body.write(reader->body.context, data, size))
         return fail(reader, HTTP_SINK, "the body could not be written");
     return 0;

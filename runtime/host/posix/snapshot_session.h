@@ -42,10 +42,13 @@ void posix_snapshot_debug_hold_ends(Instance *inst);
 int posix_snapshot_collect_live_pids(Instance *inst, int32_t leader_pid, uint32_t pids[SNAPSHOT_SESSION_LIMIT],
                                      unsigned *count_out);
 
-// Leader Phase 1 (FREEZING -> all peers FROZEN) and Phase 2 (CAPTURING -> all peers CAPTURED).
-// Returns 0 on success, or a negative Linux errno on failure (with `err_msg` populated).
-int posix_snapshot_leader_prepare(Instance *inst, int same_cpu, const uint32_t *pids, unsigned count, char *err_msg,
-                                  size_t err_cap);
+// The leader's two steps, each 0 or a negative Linux errno with why in `err_msg`. The first returns once
+// every guest thread of the instance is stopped, FREEZING to all peers FROZEN: what the members share but
+// none of them saves is taken between the two. The second has each peer save itself, CAPTURING to all
+// peers CAPTURED.
+int posix_snapshot_leader_freeze(Instance *inst, int same_cpu, const uint32_t *pids, unsigned count, char *err_msg,
+                                 size_t err_cap);
+int posix_snapshot_leader_capture(Instance *inst, char *err_msg, size_t err_cap);
 
 // Leader: fetches a captured peer's snapshot image from the broker into `out_buf`.
 // Returns 0 on success, or a negative Linux errno on failure (with `err_msg` populated).

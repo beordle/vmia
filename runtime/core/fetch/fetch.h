@@ -66,14 +66,11 @@ typedef struct {
     char etag[256];        // ETag header returned by server, or ""
 } FetchRangeResult;
 
-// Fetches exact byte range [req->offset, req->offset + req->length) from `url` into `out`.
-// Returns 0 on 206 Partial Content with exact length, or -1 with why in `message`.
-int fetch_range(const FetchSettings *settings, const char *url, const FetchRangeRequest *req,
-                void *out, FetchRangeResult *res, char *message, size_t capacity);
-
 // Reusable HTTP/1.1 Keep-Alive Range session: keeps the TCP + TLS connection open across
 // consecutive Range requests (eliminating 2 RTTs of TCP+TLS handshake per cold page fault),
-// automatically reconnecting once if the server closes an idle connection and caching 3xx redirects.
+// reconnecting once if the server closed an idle connection (core/fetch/session.h), and remembering where
+// it was redirected to. fetch_range_session_read gives exactly the bytes asked for: 0 on a 206, else -1
+// with why in `message`.
 // Not internally synchronized; callers sharing one session across threads serialize access.
 typedef struct FetchRangeSession FetchRangeSession;
 

@@ -180,17 +180,26 @@ static int commit_space(void *context, size_t index, size_t code, size_t cells) 
 
 static uintptr_t stub(const unsigned char *bank, size_t which) { return (uintptr_t)bank + which * X86_STUB_BYTES; }
 
-// Address space for a bank, preferably within +-1 GiB of guest address `hint` (0: anywhere), so
-// that RIP-relative operands keep a disp32; NULL when there is none.
-static void *allocate_bank(X86ShadowSpace *engine, uintptr_t hint) {
+// Address space for a bank at one of a few places from `from` on, less than 1 GiB above it; NULL
+// when they are all taken.
+static void *allocate_bank_after(X86ShadowSpace *engine, uintptr_t from) {
     void *mem = NULL;
-    if (hint) {
-        uintptr_t base = (hint + (64u << 20)) & ~(uintptr_t)((1u << 20) - 1);
-        for (int tries = 0; tries < 8 && !mem; ++tries) {
-            uintptr_t candidate = base + (uintptr_t)tries * (128u << 20);
-            if (candidate < UINT64_C(0x00007fff00000000)) mem = engine->host.allocate_code(candidate, X86_BANK_BYTES);
-        }
+    uintptr_t base = (from + (1u << 20) - 1) & ~(uintptr_t)((1u << 20) - 1);
+    for (int tries = 0; tries < 8 && !mem; ++tries) {
+        uintptr_t candidate = base + (uintptr_t)tries * (128u << 20);
+        if (candidate < UINT64_C(0x00007fff00000000)) mem = engine->host.allocate_code(candidate, X86_BANK_BYTES);
     }
+    return mem;
+}
+
+// Address space for a bank, preferably within +-1 GiB of guest address `hint` (0: anywhere), so
+// that RIP-relative operands keep a disp32; else within reach of the shared banks, where there are
+// any, so that its code links to theirs (link_block: a direct branch out of a `jmp rel32`'s reach
+// comes back to the engine each time it is taken); else anywhere. NULL when there is none.
+static void *allocate_bank(X86ShadowSpace *engine, uintptr_t hint) {
+    void *mem = hint ? allocate_bank_after(engine, hint + (64u << 20)) : NULL;
+    if (!mem && engine->share.count)
+        mem = allocate_bank_after(engine, engine->share.base + engine->share.count * X86_BANK_BYTES);
     return mem ? mem : engine->host.allocate_code(0, X86_BANK_BYTES);
 }
 
@@ -2445,12 +2454,19 @@ static X86Block *share_publish_locked(X86ShadowSpace *engine, X86CodeSpace *spac
 
 // The region of the shared block whose code holds `site`: this process's record of the block, or
 // the index's (a link another process wrote may have led the thread into a block this one never
-// looked up). 0 when there is none.
-static uint32_t share_site_region(X86ShadowSpace *engine, uintptr_t site) {
+// looked up). 0 when there is none. The block's code is [*code, *code + *bytes).
+static uint32_t share_site_region(X86ShadowSpace *engine, uintptr_t site, uintptr_t *code, size_t *bytes) {
     const X86Block *b = indexed_block_at(engine, site, 0);
-    if (b) return b->shared ? b->region : 0;
+    if (b) {
+        *code = b->shadow_pc - X86_BLOCK_HEADER_BYTES;
+        *bytes = b->code_bytes;
+        return b->shared ? b->region : 0;
+    }
     ShadowShareHit hit;
-    return shadow_share_locate(&engine->share, site, X86_MAX_BLOCK_BYTES, &hit) ? hit.entry->region : 0;
+    if (!shadow_share_locate(&engine->share, site, X86_MAX_BLOCK_BYTES, &hit)) return 0;
+    *code = hit.code;
+    *bytes = hit.entry->code_bytes;
+    return hit.entry->region;
 }
 
 // Whether guest_rip is code of region `region` as this process has it.
@@ -2475,6 +2491,17 @@ static int share_quiet(X86ShadowSpace *engine, uintptr_t site) {
 
 static void share_quiet_add(X86ShadowSpace *engine, uintptr_t site) {
     __atomic_store_n(&engine->share_x86.quiet[quiet_slot(site)], site, __ATOMIC_RELAXED);
+}
+
+// Takes the instance's lock word, when it is free, to change shared code [code, code + bytes), which
+// is then the instance's own (ShadowSharedBanks.own_code). 0 when the change is not to be made.
+static int share_begin_change(X86ShadowSpace *engine, uintptr_t site, uintptr_t code, size_t bytes) {
+    const X86SharedBanks *banks = engine->share.banks;
+    if (!banks->try_lock()) return 0;
+    if (!banks->own_code || !banks->own_code(code, bytes)) return 1;
+    banks->unlock();
+    share_quiet_add(engine, site);
+    return 0;
 }
 
 static void share_quiet_clear(X86ShadowSpace *engine) {
@@ -2675,12 +2702,14 @@ static void share_changed_locked(X86ShadowSpace *engine, uint64_t start, uint64_
 // block of the branch's region: then b is the same translation at the same address in every process
 // that runs the branch. Otherwise this process asks no more (share_quiet).
 static void share_link_locked(X86ShadowSpace *engine, uintptr_t patch_site, const X86Block *b) {
-    uint32_t region = share_site_region(engine, patch_site);
+    uintptr_t code;
+    size_t bytes;
+    uint32_t region = share_site_region(engine, patch_site, &code, &bytes);
     if (!region || !b->shared || b->region != region) {
         share_quiet_add(engine, patch_site);
         return;
     }
-    if (!engine->share.banks->try_lock()) return;
+    if (!share_begin_change(engine, patch_site, code, bytes)) return;
     int32_t orig_rel, new_rel;
     if (rel32_to(patch_site, b->shadow_pc, &orig_rel, &new_rel)) {
         set_code32(engine, patch_site, new_rel);
@@ -2885,6 +2914,7 @@ static void learn_site_in(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_
         int32_t orig_rel, new_rel;
         int64_t compare = -(int64_t)(b ? b->guest_rip : 0);
         int choice = learn_choice(engine, region, b);
+        assert(choice != LEARN_LINK || b); // only a block is linked to
         ++engine->stats.inline_sites;
         // A link in shared code is never undone (share_leave_locked): it has no DirectPatch.
         if (choice == LEARN_LINK && (c.wide || (compare >= INT32_MIN && compare <= INT32_MAX)) &&
@@ -2938,8 +2968,10 @@ static void learn_site(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_t l
         learn_site_in(engine, learn_jump, link_jump, b, 0);
         return;
     }
-    uint32_t region = share_site_region(engine, learn_jump);
-    if (!region || !engine->share.banks->try_lock()) return;
+    uintptr_t code;
+    size_t bytes;
+    uint32_t region = share_site_region(engine, learn_jump, &code, &bytes);
+    if (!region || !share_begin_change(engine, learn_jump, code, bytes)) return;
     learn_site_in(engine, learn_jump, link_jump, b, region);
     engine->share.banks->unlock();
 }

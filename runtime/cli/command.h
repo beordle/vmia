@@ -15,7 +15,9 @@ typedef enum {
     VMIA_EXEC,     // one more process in a running instance
     VMIA_PS,
     VMIA_STOP,
+    VMIA_WAIT,     // until an instance has ended, and why it did
     VMIA_RM,
+    VMIA_VOLUME,   // what the volumes of a running instance take of this machine, and how much they may
     VMIA_SNAPSHOT, // a running instance into a file
     VMIA_PREFLIGHT, // inspect local snapshot mounts without restoring
     VMIA_RESTORE,  // an instance from a snapshot
@@ -44,10 +46,14 @@ typedef struct {
     // (vmia_restore_remote_host).
     bool yes;
 
-    // exec, snapshot: the one instance. stop, rm: one or more.
+    // exec, snapshot, volume, wait: the one instance. stop, rm: one or more.
     RunStrings names;
     bool all;   // ps -a
     bool force; // rm -f
+
+    // volume: the volume at this guest path is to take at most so many bytes. NULL: none is changed.
+    const char *volume;
+    uint64_t limit;
 
     // snapshot: the file to write, whether the instance ends once it is published, and whether
     // the snapshot may be one that only resumes on a CPU like this one (an instance that is shown
@@ -56,6 +62,7 @@ typedef struct {
     const char *output;
     bool exit_after, hold, defer_sync;
     bool same_cpu;
+    bool mappable; // --mappable: restores map the file and share its memory
 
     // compile: the executable to start from (NULL for the running one), and what it is to carry.
     const char *template_path;

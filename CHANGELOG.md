@@ -16,6 +16,36 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- `vmia snapshot --mappable NAME FILE` writes a snapshot to start many instances from: `vmia restore`
+  maps its memory instead of reading it, and the instances share what they do not write
+  (`runtime/refactor/11-snapshot.md`).
+- `vmia snapshot` of an instance with `cloudfs=` volumes whose STORE names servers (`STORE/remote`) keeps
+  their files of that moment in the object store, and `vmia restore -v STORE:GUEST:cloudfs=SIZE` starts a
+  new session from memory and files alike (`runtime/refactor/63-cloudfs.md`, section 11).
+- `vmia wait NAME` prints why an instance ended, once it has: among others `taken-over`, when another instance has
+  opened its cloudfs session, and `not-started` (Linux hosts; `runtime/refactor/31-cli.md`, section 5.4).
+- An instance that is started while the servers of its cloudfs session are away waits for them, instead of ending
+  after a few seconds; `vmia volume` and `vmia stop` reach it meanwhile.
+- On Linux, instances of one program settle on less memory of their own: what an instance adds to the kept
+  translations' code goes into their file for the next ones too, where every instance added it again in a copy
+  of its own (`runtime/refactor/30-persistent-translations.md`, section 4.1).
+- On Linux, a snapshot holds a program's writable shared mappings of host files, such as those of an
+  open SQLite database in WAL mode, and a restore maps the files again when they have not changed
+  (`runtime/refactor/11-snapshot.md`).
+- On Linux, instances of one program run the translated code kept from an earlier run from its one
+  file, instead of each holding a copy, and instances restored from one snapshot file do too
+  (`runtime/refactor/27-shared-translations.md`, section 17).
+- `/dev/sysgenid` counts how many times an instance was started from a snapshot, so that a program
+  can tell and renew random state of its own, which instances of one snapshot otherwise share.
+  AWS-LC uses it as it is; Node needs a few lines in the program (`runtime/refactor/11-snapshot.md`).
+- `vmia run -v STORE:GUEST:cloudfs=SIZE` (x86-64 Linux hosts): a directory whose files are kept in STORE as
+  versions, apart from this machine's working copy. What was synced is in the store, an instance that is killed
+  loses no write, the next one that opens STORE takes over and ends the one that had it, and SIZE is the most the working copy may take:
+  what is in the store and was not used for long makes room, and is fetched when it is read again. A file keeps its
+  inode number on every machine. `vmia volume NAME [GUEST SIZE]`
+  shows what a running instance's volumes take, and changes the most they may.
+  Versions are compressed. STORE keeps them itself, or its file `remote` names an S3 bucket and a metadata proxy
+  that do, and then any machine can go on from them (`runtime/refactor/63-cloudfs.md`).
 - arm64 and arm64e macOS programs, command-line and graphical, on Linux x86-64 hosts, as on Linux
   AArch64 ones: their code is translated, and their Metal drawing goes through the host's Vulkan (a
   hardware driver or Mesa's Lavapipe; its shader compiler needs the host's libLLVM). The files of
@@ -288,9 +318,15 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- In WebAssembly and on macOS's hypervisor engine, a thread that waits for input is answered sooner
+  beside threads that compute: threads take turns by the CPU time they have used, 3 ms at a time
+  (`runtime/refactor/36-scheduler.md`, section 3).
 - The browser page shows its first prompt sooner: the root file system comes compressed (3.5 MB in place
   of 8.0 for Alpine's), and the code made ahead of time comes while the shell already runs. On an
   emulated 50 Mbit/s connection in headless Chromium the first visit's prompt took 1.7 s in place of 3.0.
+- In WebAssembly, translated code finds memory whose pages differ in what they allow as whole runs of
+  pages, and compares first with the run the program uses most: filling an array in `awk` takes 29 % less
+  time, a counting loop in `sh` 9 % less (Node 22; `runtime/refactor/39-aot.md`, section 10.17).
 - In WebAssembly, starting a program and leaving one no longer goes through the whole address space:
   a shell script that runs small commands is about 2.5 times faster. Programs that map and unmap memory
   all the time are faster too (`awk` with an array by about 14%).
@@ -456,6 +492,41 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- A file of a read-only root, a read-only `-v` or the root under `--upper` that a program opened to read can no
+  longer be changed through that descriptor on macOS, Windows and WebAssembly hosts: its mode, owner, times and
+  extended attributes answer `EROFS` there as well. On Linux hosts vmia refused already. Not run on macOS or
+  Windows yet (`runtime/refactor/63-overlay-objects.md`, section 7.5).
+- With `--upper` and in `vmia shell`, processes that change one name at once no longer undo or repeat
+  each other's change: of two renames or removals of a file one succeeds, a file removed while another
+  process changes it stays removed, and a directory is not removed from under a file just made in it
+  (`runtime/refactor/63-overlay-objects.md`, section 5.5).
+- With `--upper` and in `vmia shell`, a directory that was removed has no names any more for a process
+  that stands in it or has it open, also when another one has its name by then: files that the root
+  underneath has there showed again. A path walk that met the removal could find them too
+  (`runtime/refactor/63-overlay-objects.md`, section 6.1).
+- With `--upper`, two directories of the root that lie on two of the host's file systems and have one inode
+  number there, as the roots of two mounts often do, are no longer taken for each other: a file made in
+  one could be found in the other.
+- `open` with `O_CREAT` makes the file when another process removes it at that moment, where it could fail with
+  `ENOENT` under `--upper`.
+- `link` of a name that does not exist fails with `ENOENT`, as on Linux, whatever is wrong with the new name, and
+  of `file/` with `ENOTDIR`.
+- With `--upper` and in `vmia shell`, a file made in a directory while another process is copying that
+  directory to the upper layer no longer seems missing for a moment
+  (`runtime/refactor/63-overlay-objects.md`, section 5.4).
+- With `--upper`, making and removing files relative to an open directory or the working directory no
+  longer makes the instance forget every path it knew.
+- Setting or removing a directory's POSIX ACL takes effect at once for users who had walked through the
+  directory before, on the file systems whose names the instance keeps in its cache.
+- With `--upper` and in `vmia shell`, a file that was deleted no longer comes back when vmia is killed, or
+  the disk is full, in the middle of creating, renaming or removing something under its name
+  (`runtime/refactor/63-overlay-objects.md`, section 4).
+- On Linux hosts, `vmia` says what to raise when the host refuses an instance another thread or process:
+  the limits of the container or service, of the user and of the machine. It said only "Resource
+  temporarily unavailable" when it could not start, and nothing when a program inside met the limit.
+- Threads of one program that open, create and list files under the same directories at once no longer
+  get `ENOMEM` or `ENOTDIR` now and then, nor a directory that was just made reported missing
+  (`runtime/refactor/18-path-resolution.md`, section 3).
 - On x86-64 Linux hosts a program whose threads signal one another no longer hangs now and then at
   100 % of a CPU: an interruption that came late could make every later wait of a thread start again
   for ever (`runtime/refactor/05-engine.md`).

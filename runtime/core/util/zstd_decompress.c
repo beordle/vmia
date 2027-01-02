@@ -7,3 +7,8 @@ int kernel_zstd_decompress(const void *src, size_t src_len, void *dst, size_t ds
     if (ZSTD_isError(got) || got != dst_len) return -1;
     return 0;
 }
+
+size_t kernel_zstd_decompress_some(const void *src, size_t src_len, void *dst, size_t capacity) {
+    size_t got = ZSTD_decompress(dst, capacity, src, src_len);
+    return ZSTD_isError(got) ? 0 : got;
+}

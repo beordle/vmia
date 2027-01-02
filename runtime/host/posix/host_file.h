@@ -37,12 +37,68 @@ extern const KernelSnapshotFileKind host_file_snapshot_kinds[2];
 int host_file_open(int fd, const void *owner, const KernelBlockHooks *block, GuestFdResource *out);
 void host_file_set_owner_reader(GuestFdResource *resource, int (*read)(const void *, int, KernelOwner *));
 
+typedef struct {
+    int fd;
+    uint64_t inode;
+    int64_t offset;
+    uint64_t length;
+    int wait;      // `begin_read` may wait; else it says -LINUX_EAGAIN
+    uint64_t seen; // the guard's own
+} HostFileRead;
+
+// Who hears of every change to the files of a file system before it is made, and may refuse it: for
+// one that keeps an account of them, and has some of their bytes elsewhere (host/linux/cloudfs.h). What changes them by path is the file
+// system's own to tell; an open file's changes are told here.
+typedef enum {
+    HOST_FILE_WRITE,      // `length` bytes at `offset`, or fewer: `begin` may make it less
+    HOST_FILE_RESIZE,     // to `offset` bytes
+    HOST_FILE_ATTRIBUTES, // its mode, owner, times or extended attributes
+} HostFileChangeKind;
+
+typedef struct {
+    HostFileChangeKind kind;
+    int fd;
+    int64_t offset; // a write's; -1: where the file's position is, or its end for O_APPEND, filled in by `begin`
+    uint64_t length;
+    int synchronous; // a write's file is open with O_SYNC or O_DSYNC: `sync` follows it (`begin` says)
+    uint64_t size, reserved; // the guard's own, from `begin` to `end`
+    int again;               // the guard's own, from one attempt to the next; 0 for the first
+} HostFileChange;
+
+typedef struct {
+    void *context;
+    // 0, after which no other change to the file system is made until `end`; or a negative Linux errno, and
+    // the change is not made.
+    int (*begin)(void *context, HostFileChange *change);
+    // `result`: the bytes written, 0, or an error. Whether a write is to be attempted once more, from `begin` on.
+    int (*end)(void *context, HostFileChange *change, int64_t result);
+    // Around a read: 0 once the bytes are in the file. Then, whether they may have gone from it meanwhile, and are to
+    // be read again.
+    int (*begin_read)(void *context, HostFileRead *read);
+    int (*end_read)(void *context, const HostFileRead *read);
+    // Before the file is mapped, or its descriptor given to a loader that maps it: its bytes are there from now on.
+    // `writable`: they may change through the mapping, unseen.
+    int (*map)(void *context, int fd, int writable);
+    int (*sync)(void *context, int fd); // fsync, in place of the host's
+    void (*stat)(void *context, KernelStat *status); // corrects what the host said
+    uint64_t (*number)(void *context, uint64_t inode); // what the guest knows the host's inode number by, in a listing
+    void (*statfs)(void *context, KernelStatfs *status);
+} HostFileGuard;
+
+// Every file opened for `owner` from now on has `guard` (host_file_open). Set before the first; `guard`
+// lives as long as the process.
+void host_file_set_guard(const void *owner, const HostFileGuard *guard);
+// `resource`, a host file, is about to be mapped, `writable` when shared and writable: 0, or why it cannot be.
+int host_file_prepare_mapping(const GuestFdResource *resource, int writable);
+
 // The owner and the host descriptor of a host file; NULL and -1 when `resource` is not one.
 // A host directory's open file: the hostfs over that directory (core/fs/hostfs.h), which its listing
 // asks before it reads records. NULL: none.
 void host_file_set_hostfs(GuestFdResource *resource, KernelHostfs *hostfs);
 const void *host_file_owner(const GuestFdResource *resource);
 int host_file_fd(const GuestFdResource *resource);
+// How coarse the file system of `fd` keeps change times (KernelFileOps.time_granularity).
+int64_t host_file_fd_time_granularity(int fd);
 // Performs get/set/list/remove extended attribute operations on host descriptor `fd`,
 // hiding VMIA's internal `user.vmia.*` attributes from the guest.
 int64_t host_file_fd_xattr(int fd, KernelXattrOperation op, const char *name, void *value, size_t size, unsigned flags);

@@ -114,7 +114,7 @@
 #    on PATH) or a root file system it only builds; and the IR's WebAssembly back end agrees with the
 #    IR interpreter on random IR and on x86-64 blocks lifted from VMIA_TEST_ROOTFS's busybox
 #    and checks SSE arithmetic, comparisons, shuffles, conversions, dot products and square roots,
-#    mixed-module calls (also of the live JIT's detached modules), returns, shared memory-access templates, edge registers, measured branch
+#    mixed-module calls (also of the live JIT's detached modules), returns, shared memory-access code, edge registers, measured branch
 #    specialization, profile isolation, scratch-only helper writes, cold SSA recovery, flags left pending
 #    between blocks and code size
 #    (tests/wasm/ir_diff.sh, tests/wasm/ir_wasm_diff.c,
@@ -686,7 +686,7 @@ check_A() {
         return
     fi
     sed 's/^/  /' "$out/A.workflows.log"
-    files="$(find "$runtime/core" "$runtime/personality" -type f -name '*.c' | LC_ALL=C sort) $(runtime_sources "$runtime" host-linux)"
+    files="$(find "$runtime/core" "$runtime/personality" -type f -name '*.c' | LC_ALL=C sort) $(runtime_sources "$runtime" host-linux cloudfs)"
     # core/fetch includes Mbed TLS through the [fetch] section's include path.
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
     if ! compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \

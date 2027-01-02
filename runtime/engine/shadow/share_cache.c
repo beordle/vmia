@@ -115,15 +115,33 @@ long shadow_cache_load(const ShadowCacheBanks *banks, ShadowCacheRead read, void
     return entries;
 }
 
-ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, long loaded, uint64_t limit, ShadowCacheWrite write,
+// The instance's processes share these banks: no other made them, and some process attached to them.
+static int banks_shared(const ShadowCacheBanks *banks) {
+    const ShadowShareArea *area = banks->area;
+    return area->format == SHADOW_SHARE_FORMAT && area->base == banks->base && area->bank_count == banks->count;
+}
+
+int shadow_cache_outgrown(const ShadowCacheBanks *banks, long loaded, uint64_t changed) {
+    const ShadowShareArea *area = banks->area;
+    int outgrown = 0;
+    banks->lock();
+    if (banks_shared(banks)) {
+        uint64_t code = 0;
+        for (uint32_t i = 0; i < area->bank_count; ++i) code += bank_code_bytes(area->banks[i].code);
+        outgrown = (long)area->entry_count >= loaded + SHADOW_CACHE_GROWTH + loaded / 16 ||
+                   (changed >= SHADOW_CACHE_CHANGED && changed >= code / 32);
+    }
+    banks->unlock();
+    return outgrown;
+}
+
+ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, uint64_t limit, ShadowCacheWrite write,
                              void *context) {
     ShadowShareArea *area = banks->area;
-    ShadowCacheSaved result = SHADOW_CACHE_UNCHANGED;
+    ShadowCacheSaved result = SHADOW_CACHE_FAILED;
     unsigned char *index = NULL;
     banks->lock();
-    if (area->format != SHADOW_SHARE_FORMAT || area->base != banks->base || area->bank_count != banks->count ||
-        (long)area->entry_count < loaded + SHADOW_CACHE_GROWTH + loaded / 16)
-        goto done;
+    if (!banks_shared(banks)) goto done;
     ShadowCacheHeader header = {.magic = SHADOW_CACHE_MAGIC, .format = SHADOW_CACHE_FORMAT, .bank_count = area->bank_count,
                              .base = banks->position_independent ? 0 : (uint64_t)banks->base, .area_bytes = sizeof(ShadowShareArea),
                              .entry_bytes = sizeof(ShadowShareEntry), .region_bytes = sizeof(ShadowShareRegionKey)};
@@ -135,30 +153,14 @@ ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, long loaded, u
         code += cb;
         padded_code += page_up(cb);
     }
-    // Explicit byte budget (limit) is always enforced.
-    if (code > limit) {
-        result = SHADOW_CACHE_TOO_LARGE;
-        goto done;
-    }
-    // Bank-capacity watermark (refactor/30-persistent-translations.md section 4.5):
-    // - On a warm run whose loaded translations saw low reuse (e.g. ASLR changing library load
-    //   addresses), enforce the strict capacity/2 cap and drop the stale file so it cannot crowd
-    //   out fresh translations in later runs.
-    // - On a cold run or a high-hit deterministic run (e.g. fixed-address dyld_shared_cache),
-    //   allow up to 3/4 of bank capacity; if a high-hit session grows beyond that watermark,
-    //   keep the existing warm cache file intact (SHADOW_CACHE_UNCHANGED) instead of deleting it.
     uint64_t capacity = (uint64_t)area->bank_count * bank_code_bytes(banks->layout.code_end);
-    uint32_t adopted = __atomic_load_n(&area->adopted_loaded, __ATOMIC_RELAXED);
-    int high_hit = loaded > 0 && adopted >= (uint32_t)(loaded / 16) + 1u;
-    uint64_t watermark = (loaded == 0 || high_hit) ? (capacity * 3) / 4 : capacity / 2;
-    if (code > watermark) {
-        result = high_hit ? SHADOW_CACHE_UNCHANGED : SHADOW_CACHE_TOO_LARGE;
+    if (code > limit || code > (capacity * 3) / 4) {
+        result = SHADOW_CACHE_TOO_LARGE;
         goto done;
     }
     header.index_bytes = shadow_share_export(area, NULL, 0);
     uint64_t index_end = sizeof(header) + header.index_bytes;
     header.total_bytes = page_up(index_end) + padded_code;
-    result = SHADOW_CACHE_FAILED;
     if (!(index = malloc(header.index_bytes)) || shadow_share_export(area, index, header.index_bytes) != header.index_bytes ||
         write(context, &header, sizeof(header)) || write(context, index, header.index_bytes) ||
         write_pad(write, context, page_up(index_end) - index_end))

@@ -140,6 +140,7 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rw_whole.c" -o "$out/rw_whole"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/mount_race.c" -o "$out/mount_race"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/file_mount.c" -o "$out/file_mount"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/cloudfs.c" -o "$out/cloudfs"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/sparse.c" -o "$out/sparse"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
@@ -166,7 +167,11 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 # open(O_CREAT) at RLIMIT_NOFILE: EMFILE, and no file made. Self-checking; the native kernel is its
 # oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/emfile_create.c" -o "$out/emfile_create"
+# The host's limit on threads and processes, met by an instance (host/linux/spawn_limit.h).
+"$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/spawn_limit.c" -o "$out/spawn_limit"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_many.c" -o "$out/nofile_many"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/overlay_race.c" -o "$out/overlay_race"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/readonly_fd.c" -o "$out/readonly_fd"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_inherit.c" -o "$out/nofile_inherit"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/memfd_many.c" -o "$out/memfd_many"
 # mmap, mprotect, madvise and munmap among 32768 mappings cost what they cost among 64: the region
@@ -268,6 +273,7 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=3 "$here/dlopen.c" -o "$out/libdlopen3.so"
 # Translations the instance's processes share, and two libraries of the same size to load in either
 # order (runtime/refactor/27-shared-translations.md).
+"${CC:-cc}" -O1 "$here/cache_links.c" -o "$out/cache_links"
 "${CC:-cc}" -O1 -pthread "$here/share.c" -o "$out/share" -ldl
 "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=1 "$here/share.c" -o "$out/libshare_a.so"
 "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=2 "$here/share.c" -o "$out/libshare_b.so"
@@ -279,7 +285,9 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 # Snapshots, FUSE and AF_UNIX sockets in the guest.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot.c" -o "$out/snapshot"
 "${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot_memory.c" -o "$out/snapshot_memory"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit_calls_shared.c" -o "$out/jit_calls_shared"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rights.c" -o "$out/rights"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/../android/devices.c" -o "$out/android-devices"
@@ -1102,6 +1110,18 @@ else
         '[ "$(cache_taken shadow-cache-warm)" -ge 500 ] &&
          [ $(( 4 * $(cache_blocks shadow-cache-warm) )) -le "$(cache_blocks shadow-cache-cold)" ]'
 fi
+# Kept translations run from their file, which no process writes: processes that fork and link code
+# there at once each go on in what one of them changed (runtime/refactor/27-shared-translations.md, 17).
+cache_forks='f() { i=0; s=0; while [ $i -lt 3000 ]; do s=$((s + i % 7)); i=$((i + 1)); done; echo $1 $s; }
+    for n in 1 2 3 4 5 6; do f $n & done; wait; /bin/ls / >/dev/null; f 7'
+for name in shadow-cache-cold-forks shadow-cache-warm-forks shadow-cache-warm-forks; do
+    expect $name 0 env VMIA_HOME="$cache_home" $cached --debug shadow-trace --debug shadow-stats --root / \
+        /bin/sh -c "$cache_forks"
+    for n in 1 2 3 4 5 6 7; do expect_line $name stdout "$n 8994"; done
+done
+[ "$sharing" = 0 ] ||
+    share_check shadow-cache-warm-forks "the later run took the first one's translations" \
+        '[ "$(cache_taken shadow-cache-warm-forks)" -ge 500 ]'
 cp "$out/libdlopen3.so" "$out/libcache.so.new" && mv "$out/libcache.so.new" "$out/libcache.so"
 cache_run shadow-cache-renamed "$out/libcache.so"
 expect_line shadow-cache-renamed stdout 'value 3'
@@ -1135,6 +1155,21 @@ expect shadow-cache-stopped 0 env VMIA_HOME="$cache_home" $cached --debug shadow
         '[ "$(cache_taken shadow-cache-stopped)" -ge 100 ]'
 # An instance whose processes all sleep wakes no thread of vmia (tests/linux/idle_quiet.sh).
 expect shadow-idle-quiet 0 sh "$here/idle_quiet.sh" "$vmia" "$out"
+# A volume that cloudfs keeps outlives its instance, however that ends (tests/linux/cloudfs.sh).
+for case in restore threads kill large takeover outage servers moved ends apart ahead resize template snapshot; do
+    expect shadow-cloudfs-$case 0 timeout 120 sh "$here/cloudfs.sh" "$vmia" "$out/cloudfs" "$out" $case
+done
+if unshare -rm true 2>/dev/null; then
+    expect shadow-cloudfs-full 0 timeout 120 sh "$here/cloudfs.sh" "$vmia" "$out/cloudfs" "$out" full
+else
+    printf 'shadow-cloudfs-full: skipped (this user may not mount)\n'
+fi
+# With an object store nobody here wrote, when there is one (tests/linux/versitygw.sh makes one).
+if [ -n "${VMIA_TEST_S3_URL:-}${VMIA_TEST_VERSITYGW:-}" ]; then
+    expect shadow-cloudfs-s3 0 timeout 300 sh "$here/cloudfs.sh" "$vmia" "$out/cloudfs" "$out" s3
+else
+    printf 'shadow-cloudfs-s3: skipped (no VMIA_TEST_VERSITYGW or VMIA_TEST_S3_URL)\n'
+fi
 # Instances at once keep theirs each: the file is one of them, whole. Which of the three find a file
 # depends on how they interleave (one that starts after another has kept its own takes that one,
 # design section 4.2), so each writes its own log; none of them may find a file that is not whole,
@@ -1149,6 +1184,28 @@ expect_line shadow-cache-concurrent stdout 'value 2'
     share_check shadow-cache-concurrent "the file is whole" \
         '! cat "$out"/shadow-cache-concurrent.each.*.err | grep -q "^vmia-x86-shadow: -1 kept translations taken" &&
          [ "$(cache_taken shadow-cache-concurrent)" -ge 500 ]'
+# What an instance changes of kept code is its own copy, so a file is written again for that alone
+# (runtime/engine/shadow/share_cache.h, shadow_cache_outgrown): the run after the first translates next
+# to nothing but links a branch of each of the program's functions (cache_links.c), and the run after
+# that finds them linked. Of three that take the first file at once, one writes the next.
+rm -rf "$cache_home"
+cache_links="env VMIA_HOME=$cache_home $cached --debug shadow-trace --debug shadow-stats --root / $out/cache_links"
+cache_linked() { sed -n 's/^vmia-x86-shadow: stats //p' "$out/$1.err" | tail -n 1 | tr ' ' '\n' | sed -n 's/^direct_patches=//p'; }
+expect shadow-cache-links-cold 0 $cache_links 1
+expect shadow-cache-links 0 sh -c '
+    each=$1; shift
+    for i in 1 2 3; do "$@" >"$each.$i.out" 2>"$each.$i.err" & done; wait
+    cat "$each".[123].out
+    echo saved $(cat "$each".[123].err | grep -c "translations kept in .*: saved")' \
+    - "$out/shadow-cache-links.each" $cache_links 0
+expect shadow-cache-linked 0 $cache_links 0
+expect_line shadow-cache-linked stdout 'ran 8000'
+if [ "$sharing" = 1 ]; then
+    expect_line shadow-cache-links stdout 'saved 1'
+    share_check shadow-cache-linked "the run after takes the links too" \
+        '[ "$(cache_linked shadow-cache-linked)" -le 100 ] &&
+         grep -q "translations kept in .*: nothing new" "$out/shadow-cache-linked.err"'
+fi
 # The directory is held to a budget (runtime/core/util/cache_budget.h): when a new file takes it over,
 # the least recently taken go, and a file alone larger than the budget is not kept. Here a fixed one
 # (--debug translation-cache-limit) a byte short of the first two files: the third evicts the first.
@@ -1216,6 +1273,13 @@ for change in patch reload fixed; do
          [ \$(share_stat shadow-share-$change 2 shared_exits) = 0 ] &&
          [ \$(( \$(share_stat shadow-share-$change 1 shared_adopted) > \$(share_stat shadow-share-$change 3 shared_adopted) )) = $sharing ]"
 done
+# Code a program made calls the program's shared text two million times: linked, though its bank is the
+# process's own, so that few of the calls come back to the engine (allocate_bank, x86_64.c).
+expect share-reach-host 0 "$out/jit_calls_shared"
+expect shadow-share-reach 0 $run --debug shadow-trap-sites=1 --root / "$out/jit_calls_shared"
+expect_line shadow-share-reach stdout 'sum 2000000'
+share_check shadow-share-reach "the calls are linked" \
+    '[ "$(sed -n "s/.*trap-sites at .* s: \([0-9]*\) at .*/\1/p" "$out/shadow-share-reach.err" | head -n 1)" -lt 100000 ]'
 # A process that left sharing shares again after execve: it leaves twice.
 expect share-rejoin-host 0 "$out/share" rejoin first
 expect shadow-share-rejoin 0 $run --debug shadow-stats --root / "$out/share" rejoin first
@@ -1495,6 +1559,11 @@ expect shadow-emfile_create 0 $run --root / "$out/emfile_create"
 expect_line shadow-emfile_create stdout "emfile_create ok"
 expect shadow-emfile_create-window 0 $run --debug window=chunked --root / "$out/emfile_create"
 expect_line shadow-emfile_create-window stdout "emfile_create ok"
+# Every guest thread is a host thread: at the host's limit the guest gets EAGAIN, and vmia says once
+# which limits there are, whether it could not start or was running.
+expect shadow-spawn_limit-start 0 python3 "$here/spawn_limit.py" start $run --root / "$out/spawn_limit"
+expect shadow-spawn_limit 0 python3 "$here/spawn_limit.py" running $run --root / "$out/spawn_limit"
+expect_line shadow-spawn_limit stdout "spawn_limit ok"
 # RLIMIT_NOFILE is the caller's, and the descriptor table grows to it: the worker's was a fixed
 # 4096 entries, cur = max, and Wine's server, which holds a memfd for each section of each client,
 # ran out of descriptors under Chromium (refactor/03-files.md, "描述符表有多大"). The test is told
@@ -2094,6 +2163,27 @@ expect "shadow-overlay-layers" 0 sh -c 'cd "$1" && test "$(cat lower/etc/issue)"
     test "$(cat upper/bin/ls)" = new && test -f upper/etc/dir/.wh..wh..opq && test -f upper/etc/issue && ! test -e upper/usr2 &&
     test -f lower/opt/deep/f && test -f upper/usr/lib/f && test -f upper/opt/deep/new && test -e upper/opt/.wh.g' \
     sh "$layers"
+# Processes that change one name at once (core/fs/dir_lock.h): natively, then over a lower layer.
+mkdir -p "$layers/race/bin" "$layers/race/d"
+"$out/overlay_race" make "$layers/race/d"
+cp "$out/overlay_race" "$layers/race/bin/"
+expect native-overlay_race 0 over_empty "$layers/race-native" sh -c '"$1" make "$2" && "$1" run "$2"' \
+    sh "$out/overlay_race" "$layers/race-native"
+expect_line native-overlay_race stdout "overlay_race ok"
+expect shadow-overlay_race 0 over_empty "$layers/race-upper" $run --upper $layers/race-upper --root $layers/race /bin/overlay_race run /d
+expect_line shadow-overlay_race stdout "overlay_race ok"
+# A descriptor opened to read where nothing is changed changes nothing. Its native oracle is a read-only
+# bind mount, which takes root: run by hand (refactor/63-overlay-objects.md, section 7.5).
+mkdir -p "$layers/kept/bin" "$layers/kept/m"
+cp "$out/readonly_fd" "$layers/kept/bin/"
+echo kept >"$layers/kept/f"
+for place in "--root $layers/kept:ro /bin/readonly_fd /f" \
+    "--root $layers/kept --upper $layers/kept-upper /bin/readonly_fd /f" \
+    "--root $layers/kept -v $layers/kept:/m:ro /bin/readonly_fd /m/f"; do
+    # shellcheck disable=SC2086
+    expect shadow-readonly_fd 0 over_empty "$layers/kept-upper" $run $place
+    expect_line shadow-readonly_fd stdout "readonly_fd ok"
+done
 
 # An immutable root (--root DIR:immutable, core/fs/indexfs.h): the same lower layer with
 # links and a FIFO, read-only, its names and stats from memory. Every entry looks as it does without
@@ -3054,6 +3144,56 @@ for program in snapshot snapshot_dynamic; do
         failed="$failed $test_name-continued"
     fi
 done
+# A snapshot whose restores map its file (--mappable): twice from one file, which stays as it was; and
+# one of an instance started so, whose memory is still in that file.
+test_name=shadow-snapshot-mappable
+snapshot_options=--mappable
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot_memory"
+if selected "$test_name"; then
+    cp "$out/$test_name.snap" "$out/$test_name-before.snap"
+    for again in 1 2; do
+        expect "$test_name" 0 timeout 30 $restore --root / "$out/$test_name.snap"
+        expect_line "$test_name" stdout done
+        if grep FAILED "$out/$test_name.out"; then failed="$failed $test_name-memory-$again"; fi
+    done
+    cmp "$out/$test_name.snap" "$out/$test_name-before.snap" || failed="$failed $test_name-file"
+fi
+# The instances of one snapshot file share the translations the first of them kept, and what a
+# program finds in its memory is the same with them.
+test_name=shadow-snapshot-mappable-cache
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot_memory"
+if selected "$test_name"; then
+    rm -rf "$out/snapshot-cache-home"
+    sleep 1 # a file written this moment is not one to know code by (core/task/image.h)
+    cached_restore="$vmia restore"
+    [ "$sharing" = 1 ] || cached_restore="$cached_restore --debug shadow-no-share"
+    for again in 1 2 3; do
+        expect "$test_name" 0 timeout 30 env VMIA_HOME="$out/snapshot-cache-home" $cached_restore \
+            --debug shadow-trace --root / "$out/$test_name.snap"
+        expect_line "$test_name" stdout done
+        if grep FAILED "$out/$test_name.out"; then failed="$failed $test_name-memory-$again"; fi
+    done
+    [ "$sharing" = 0 ] ||
+        share_check "$test_name" "a later restore took the first one's translations" \
+            '[ "$(cache_taken shadow-snapshot-mappable-cache)" -ge 50 ]'
+fi
+test_name=shadow-snapshot-mappable-again
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot_memory" twice
+if selected "$test_name"; then
+    $restore --name "$test_name" --root / "$out/$test_name.snap" >"$out/$test_name-second.out" 2>&1 </dev/null &
+    guest=$!
+    for options in --mappable ''; do
+        # shellcheck disable=SC2086 # options without spaces
+        wait_line "$out/$test_name-second.out" again &&
+            expect "$test_name" 0 timeout 30 "$vmia" snapshot $options "$test_name" "$out/$test_name-second.snap"
+        expect "$test_name" 0 timeout 30 $restore --root / "$out/$test_name-second.snap"
+        expect_line "$test_name" stdout done
+        if grep FAILED "$out/$test_name.out"; then failed="$failed $test_name-memory"; fi
+    done
+    kill -9 "$guest" 2>/dev/null || :
+    wait "$guest" 2>/dev/null || :
+fi
+snapshot_options=
 # The same, kicked between its attach to the engine and the restore of its registers, as a busy host
 # now and then delivers the SIGWINCH a restored terminal sends (vmia restore of the browser page's
 # Save, check H): it once ended the worker with SIGSEGV before the guest ran.
@@ -3472,14 +3612,28 @@ expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
 expect_line "$test_name" stdout 'child 7'
 expect_line "$test_name" stdout PASSED
 done
-# What a snapshot cannot hold is refused, and the guest goes on: a shared file mapping, and the
-# host's own CPU unless the snapshot may restore only on this CPU.
+# What a snapshot cannot hold is refused, and the guest goes on: the host's own CPU, unless the
+# snapshot may restore only on this CPU.
 test_name=snapshot-host-cpu
 snapshot_run "$test_name" 'count 5' --cpu host --root / "$out/snapshot" counter 60
 expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: the guest sees the host.s own CPU: .*'
+# A writable shared mapping of a host file, with the locks a program holds on it, as SQLite's -shm is: the
+# file is mapped again and is the same file to the guest; one that changed since is refused, and so is
+# another file in its place.
 test_name=snapshot-shared-file
-snapshot_run "$test_name" 'count 5' --cpu x86-64-v2 --root / "$out/snapshot" mapped "$out/$test_name.map"
-expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: a shared file mapping at 0x[0-9a-f]*: only shared mappings of tmpfs files are saved'
+rm -f "$out/$test_name.go" "$out/$test_name.map"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" mapped-rw "$out/$test_name.map" "$out/$test_name.go"
+if selected "$test_name"; then
+    cp -p "$out/$test_name.map" "$out/$test_name.kept"
+    touch "$out/$test_name.go"
+fi
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout PASSED
+expect "$test_name-stale" 125 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name-stale" stderr 'vmia: cannot restore .*: mapped file .* changed since capture'
+if selected "$test_name"; then mv "$out/$test_name.kept" "$out/$test_name.map"; fi
+expect "$test_name-other" 125 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name-other" stderr 'vmia: cannot restore .*: mapped file .* changed since capture'
 # A read-only shared mapping of a host file opened O_RDONLY (such as glibc's gconv-modules.cache)
 # is saved by path + offset + identity + SHA-256, restored as read-only shared, and refused if changed.
 test_name=snapshot-shared-file-ro
@@ -3738,8 +3892,7 @@ expect_line shadow-inprocess-window-named stdout '0'
 # A snapshot of an instance that holds one guest process in its one host process goes on in a new
 # instance (without a window); one that holds more is saved as a session, as snapshot-processes is
 # without a window (refactor/11-snapshot.md, "会话快照模型"): a shell and the child it waits for go
-# on together. The root is the test rootfs: under --root / a glibc sleep maps its gconv cache shared,
-# which a snapshot refuses (snapshot-shared-file; 90-known-defects.md).
+# on together. The root is the test rootfs.
 test_name=shadow-inprocess-window-snapshot
 snapshot_run "$test_name" 'count 10' --debug window=chunked --cpu x86-64-v2 --root / "$out/snapshot" counter 60
 expect shadow-inprocess-window-snapshot 0 $restore --root / "$out/shadow-inprocess-window-snapshot.snap"

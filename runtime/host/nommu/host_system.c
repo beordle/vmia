@@ -1,6 +1,7 @@
 // The WebAssembly host's primitives for core/ (host/wasm/host_system.h).
 
 #include "host/nommu/host_system.h"
+#include "core/sched/sched.h"
 #include "core/task/task.h"
 #include "host/nommu/events.h"
 
@@ -22,7 +23,7 @@ static void signal_posted(KernelProcess *process) { (void)process; }
 static void interrupt_task(KernelTask *task) { atomic_store(&worker->thread_of(task)->kicked, 1); }
 
 static int cpu_time(KernelTask *task, uint64_t *user_ns, uint64_t *system_ns) {
-    *user_ns = worker->thread_of(task)->cpu_ns;
+    *user_ns = task->sched ? task->sched->cpu_ns : 0;
     *system_ns = 0;
     return 0;
 }

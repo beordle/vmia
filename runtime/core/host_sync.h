@@ -29,11 +29,24 @@
 //
 // Hosts: host/posix (types for Darwin and Linux), host/darwin, host/linux, host/win32.
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include "core/task/clock.h"
 #include "host_sync_host.h"
+
+// atomic_thread_fence, but for ThreadSanitizer, which does not model fences (GCC refuses them there):
+// its build goes without. What such a fence orders is atomic on both sides, a sequence lock's count
+// and the relaxed fields it covers, so that there is no data race to report either way; the order
+// itself is not something that build checks.
+static inline void kernel_fence(memory_order order) {
+#if defined(__SANITIZE_THREAD__)
+    (void)order;
+#else
+    atomic_thread_fence(order);
+#endif
+}
 
 // A mutex that passes itself to its waiters in turn where the host can, so that a thread that
 // lets go of it and takes it again at once does not starve the others (Darwin's

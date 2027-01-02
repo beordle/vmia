@@ -1,6 +1,7 @@
 // The bands of a paged guest address space (guest_paged_bands.h).
 
 #include "guest_paged_bands.h"
+#include "core/host_sync.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -45,9 +46,7 @@ GuestPagedBand *guest_paged_bands_find(const GuestPagedBands *bands, uint64_t gu
         const GuestPagedBandTable *table = LOAD(&bands->table);
         GuestPagedBand *band = table && !(before & 1) ? probe(table, key) : NULL;
         if (band) return band;
-#if !defined(__SANITIZE_THREAD__)
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-#endif
+        kernel_fence(memory_order_acquire);
         if (!(before & 1) && __atomic_load_n(&bands->changes, __ATOMIC_ACQUIRE) == before) return NULL;
     }
 #endif
@@ -127,9 +126,7 @@ static void take_out(GuestPagedBands *bands, const GuestPagedBand *band) {
     size_t mask = table->slots - 1, hole = home(table->slots, key_of(band));
     while (table->slot[hole] != band) hole = (hole + 1) & mask;
     __atomic_store_n(&bands->changes, bands->changes + 1, __ATOMIC_RELEASE);
-#if !defined(__SANITIZE_THREAD__)
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-#endif
+    kernel_fence(memory_order_release);
     STORE(&table->slot[hole], NULL);
     for (size_t at = (hole + 1) & mask; table->slot[at]; at = (at + 1) & mask) {
         size_t want = home(table->slots, key_of(table->slot[at]));

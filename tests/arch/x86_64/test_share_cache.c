@@ -98,21 +98,34 @@ int main(void) {
 
     Buffer file = {0};
     // Four entries: too few to be worth a file (SHADOW_CACHE_GROWTH).
-    CHECK_EQ(shadow_cache_save(&old, 0, UINT64_MAX, buffer_write, &file), SHADOW_CACHE_UNCHANGED);
-    CHECK_EQ(file.size, 0);
+    CHECK(!shadow_cache_outgrown(&old, 0, 0));
     for (unsigned i = 0; i < SHADOW_CACHE_GROWTH; ++i) {
         ShadowShareEntry entry = {.region = kept_region, .fingerprint = fingerprint, .code = code_at + 400 + 40 * i,
                                .code_bytes = 40, .guest_bytes = 16};
         CHECK(shadow_share_publish(area, 0x7f0000001100 + 16 * i, &entry) != NULL);
     }
     // Not grown enough beyond what a file held.
-    CHECK_EQ(shadow_cache_save(&old, 5, UINT64_MAX, buffer_write, &file), SHADOW_CACHE_UNCHANGED);
-    CHECK_EQ(shadow_cache_save(&old, 0, 4095, buffer_write, &file), SHADOW_CACHE_TOO_LARGE);
+    CHECK(shadow_cache_outgrown(&old, 0, 0));
+    CHECK(!shadow_cache_outgrown(&old, 5, 0));
+    // Or changed enough of what the file held: a megabyte, and a thirty-second of all the code.
+    CHECK(!shadow_cache_outgrown(&old, 5, SHADOW_CACHE_CHANGED - 1));
+    CHECK(shadow_cache_outgrown(&old, 5, SHADOW_CACHE_CHANGED));
+    area->banks[0].code = CODE_END;
+    CHECK(!shadow_cache_outgrown(&old, 5, SHADOW_CACHE_CHANGED));
+    CHECK(shadow_cache_outgrown(&old, 5, 2 * SHADOW_CACHE_CHANGED));
+    area->banks[0].code = code_at + 4096;
+    // Banks of others are nobody's to keep.
+    ShadowCacheBanks elsewhere = old;
+    elsewhere.base += SHADOW_SHARED_BANK_BYTES;
+    CHECK(!shadow_cache_outgrown(&elsewhere, 0, UINT64_MAX));
+    CHECK_EQ(shadow_cache_save(&elsewhere, UINT64_MAX, buffer_write, &file), SHADOW_CACHE_FAILED);
+    CHECK_EQ(file.size, 0);
+    CHECK_EQ(shadow_cache_save(&old, 4095, buffer_write, &file), SHADOW_CACHE_TOO_LARGE);
     // More than half of what the banks could hold: the next instance would start with them that full.
     ShadowCacheBanks cramped = old;
     cramped.layout.code_end = SHADOW_SHARED_HEADER_BYTES + 4096;
-    CHECK_EQ(shadow_cache_save(&cramped, 0, UINT64_MAX, buffer_write, &file), SHADOW_CACHE_TOO_LARGE);
-    CHECK_EQ(shadow_cache_save(&old, 0, UINT64_MAX, buffer_write, &file), SHADOW_CACHE_SAVED);
+    CHECK_EQ(shadow_cache_save(&cramped, UINT64_MAX, buffer_write, &file), SHADOW_CACHE_TOO_LARGE);
+    CHECK_EQ(shadow_cache_save(&old, UINT64_MAX, buffer_write, &file), SHADOW_CACHE_SAVED);
 
     // Back in a new instance's banks: the host file's blocks, their code where it was, and what each
     // bank handed out; not the image's.

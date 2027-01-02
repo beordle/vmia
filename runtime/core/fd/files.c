@@ -268,8 +268,13 @@ int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribut
         error = absolute_path(mount, node, name, sizeof(name));
         if (!error) error = check(context, name, kernel_mount_relative_path(mount, name), &status);
     }
-    if (!error) error = mount->ops->set_dir_attribute(mount->fs, node, attribute, value, label);
-    if (!error) kernel_files_file_changed(&status);
+    if (!error) {
+        KernelChange change;
+        kernel_files_file_changing(&status, &change);
+        error = mount->ops->set_dir_attribute(mount->fs, node, attribute, value, label);
+        if (!error) kernel_files_file_changed(&status);
+        kernel_change_end(&change);
+    }
     release_node(mount, node);
     return error;
 }
@@ -302,8 +307,13 @@ int kernel_files_set_file_flags(KernelFiles *files, int fd, const char *path, ui
         error = kernel_path_guest_name(&resolved, name, sizeof(name));
         if (!error) error = check(context, name, kernel_mount_relative_path(mount, name), &status);
     }
-    if (!error) error = mount->ops->set_file_flags(mount->fs, resolved.node, resolved.rest, value, nofollow);
-    if (!error) kernel_files_file_changed(&status);
+    if (!error) {
+        KernelChange change;
+        kernel_files_file_changing(&status, &change);
+        error = mount->ops->set_file_flags(mount->fs, resolved.node, resolved.rest, value, nofollow);
+        if (!error) kernel_files_file_changed(&status);
+        kernel_change_end(&change);
+    }
     kernel_path_release(&resolved);
     return error;
 }
@@ -581,7 +591,7 @@ static int identify(Resolve *at) {
     if (at->policy == KERNEL_FS_CACHE_NONE || at->sub[0]) return 0;
     KernelStat status;
     if (at->mount->ops->stat(at->mount->fs, at->here.node, "", 1, &status)) return 0;
-    at->here.id = (KernelNodeId){status.dev, status.ino};
+    at->here.id = kernel_node_id(&status);
     at->here.has_id = 1;
     at->here.status = status;
     at->here.has_status = 1;
@@ -629,28 +639,37 @@ static int lookup_entry(Resolve *at, const char *name, KernelStat *out, ResolveL
                 kernel_dcache_changed(NULL, mount, at->here.id, name);
                 return error == -LINUX_ESTALE ? lookup_entry(at, name, out, child, fresh) : error;
             }
-            if (kernel_dcache_set_node(entry, node)) release_node(mount, node);
-            if (!kernel_dentry_node(entry, &node)) {
-                kernel_dcache_put(entry);
-                return -LINUX_ENOMEM;
+            if (kernel_dcache_set_node(entry, node)) {
+                // Another walk gave it one, which serves this walk too; or the entry left the cache
+                // meanwhile (a change, or another walk's newer answer): the node is this walk's then.
+                KernelFsNode theirs;
+                if (kernel_dentry_node(entry, &theirs)) {
+                    release_node(mount, node);
+                    node = theirs;
+                } else {
+                    kernel_dcache_put(entry);
+                    entry = NULL;
+                }
             }
         }
-        *child = (ResolveLevel){.node = node, .dentry = entry, .id = {out->dev, out->ino}, .has_id = 1,
+        *child = (ResolveLevel){.node = node, .owned = !entry, .dentry = entry, .id = kernel_node_id(out), .has_id = 1,
                                 .has_status = 1, .status = *out};
         return 0;
     }
     KernelFsNode node = {0};
+    uint64_t changes = cached ? kernel_dcache_changes(at->here.id, name) : 0;
     int error = mount->ops->lookup(mount->fs, at->here.node, name, out, child ? &node : NULL);
     if (fresh) *fresh = 1;
     int has_node = child && !error && is_dir(out);
-    entry = cached ? kernel_dcache_add(mount, at->policy, at->here.id, name, error, out, node, has_node) : NULL;
+    entry = cached ? kernel_dcache_add(mount, at->policy, at->here.id, name, changes, error, out, node, has_node)
+                   : NULL;
     if (error || !has_node) {
         kernel_dcache_put(entry);
         // A directory found with a child asked for always fills *child (has_node).
         assert(error || !child || !is_dir(out));
         return error;
     }
-    *child = (ResolveLevel){.node = node, .owned = !entry, .dentry = entry, .id = {out->dev, out->ino},
+    *child = (ResolveLevel){.node = node, .owned = !entry, .dentry = entry, .id = kernel_node_id(out),
                             .has_id = 1, .has_status = 1, .status = *out};
     return 0;
 }
@@ -685,9 +704,10 @@ static int at_root(Resolve *at) {
     if (root->mount != at->mount) return 0;
     if (!at->sub[0] && at->here.node.handle == root->node.handle && at->here.node.aux == root->node.aux) return 1;
     KernelStat status;
-    return root->has_id && at->mount->ops->stat &&
-           !at->mount->ops->stat(at->mount->fs, at->here.node, at->sub, 1, &status) &&
-           status.dev == root->id.dev && status.ino == root->id.ino;
+    if (!root->has_id || !at->mount->ops->stat || at->mount->ops->stat(at->mount->fs, at->here.node, at->sub, 1, &status))
+        return 0;
+    KernelNodeId here = kernel_node_id(&status);
+    return here.dev == root->id.dev && here.ino == root->id.ino;
 }
 
 // "..": the directory above where the walk is. At the root it stays, but RESOLVE_BENEATH's scope
@@ -1227,7 +1247,7 @@ static void enter_scope(Resolve *at) {
     scope->has_id = at->here.has_id;
     scope->id = at->here.id;
     if (!scope->has_id && at->mount->ops->stat && !at->mount->ops->stat(at->mount->fs, at->here.node, "", 1, &status)) {
-        scope->id = (KernelNodeId){status.dev, status.ino};
+        scope->id = kernel_node_id(&status);
         scope->has_id = 1;
     }
     at->root = scope;
@@ -1405,6 +1425,30 @@ void kernel_path_changed(const KernelPath *path) {
     else kernel_dcache_changed(journal, mount, path->id, path->rest);
 }
 
+void kernel_path_changing(KernelPath *path, KernelChange *change) {
+    *change = (KernelChange){0};
+    const KernelMount *mount = kernel_path_mount(path);
+    KernelDcacheJournal *journal = kernel_dcache_current_journal();
+    // A walk of one name from a descriptor or the working directory need not know who the directory
+    // is, but the announcement and the report do: without it they are about everything.
+    KernelStat status;
+    if (!path->has_id && mount && mount->ops->lookup && mount->ops->stat && !strchr(path->rest, '/') &&
+        !mount->ops->stat(mount->fs, path->node, "", 1, &status)) {
+        path->id = kernel_node_id(&status);
+        path->has_id = 1;
+    }
+    if (!mount || kernel_dcache_policy(mount, journal) != KERNEL_FS_CACHE_TRUST) return; // no other is used unasked
+    if (path->has_id && !*path->rest) kernel_dcache_changing(journal, KERNEL_CHANGE_FILE, path->id, NULL, change);
+    else if (!path->has_id || strchr(path->rest, '/'))
+        kernel_dcache_changing(journal, KERNEL_CHANGE_ANY, (KernelNodeId){0}, NULL, change);
+    else kernel_dcache_changing(journal, KERNEL_CHANGE_NAME, path->id, path->rest, change);
+}
+
+void kernel_path_change_end(const KernelPath *path, KernelChange *change) {
+    kernel_path_changed(path);
+    kernel_change_end(change);
+}
+
 int kernel_files_directory_info(KernelFiles *files, int fd, char *out, size_t cap, KernelStat *status) {
     const KernelMount *mount;
     KernelFsNode node;
@@ -1512,7 +1556,7 @@ int kernel_files_set_root(KernelFiles *files, const KernelMount *mount, KernelOp
         kernel_opened_release(opened);
         return error ? error : -LINUX_ENOTDIR;
     }
-    root.id = (KernelNodeId){status.dev, status.ino};
+    root.id = kernel_node_id(&status);
     root.has_id = 1;
     GuestFileDescription *file = opened->existing ? opened->existing : guest_file_create(files->table, opened->resource);
     *opened = (KernelOpened){0};
@@ -1571,6 +1615,10 @@ uint32_t kernel_files_mount_key(const KernelFiles *files, const GuestFdResource 
 uint32_t kernel_files_mount_flags(const KernelFiles *files, const GuestFdResource *file) {
     const KernelMount *mount = kernel_files_file_mount(files, file);
     return mount ? mount->flags : 0;
+}
+
+int kernel_files_read_only(const KernelFiles *files, const GuestFdResource *file) {
+    return file->read_only || (kernel_files_mount_flags(files, file) & KERNEL_MOUNT_READ_ONLY) != 0;
 }
 
 // A file another process sent, opened again here through the same mount: the mount it is of.

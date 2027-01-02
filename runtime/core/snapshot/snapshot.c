@@ -49,6 +49,8 @@ static const unsigned char magic[8] = {'V', 'M', 'I', 'A', 'S', 'N', 'A', 'P'};
 
 enum {
     PAGES_PER_SECTION = 64,     // a PAGES section's most pages: its buffer stays small
+    MAPPABLE_PAGES = 4096,      // one that a restore maps: each is a mapping of the host's, of which it has few
+    MAPPABLE_GAP = 16,          // and the most zero pages it goes on over, for the same reason
     UNTOUCHED_CHUNK = 1 << 16,  // pages asked about at a time (KernelSnapshotSave.untouched)
     LINUX_SEEK_SET = 0, LINUX_SEEK_CUR = 1,
     STAT_TYPE = 0170000, STAT_SOCKET = 0140000,
@@ -77,7 +79,9 @@ static uint64_t get_le(const unsigned char *in, size_t bytes) {
 }
 
 static void emit(SnapshotWriter *writer, const void *data, size_t size) {
-    if (!writer->error && size) writer->error = writer->emit(writer->context, data, size);
+    if (writer->error || !size) return;
+    writer->error = writer->emit(writer->context, data, size);
+    writer->written += size;
 }
 
 void snapshot_writer_init(SnapshotWriter *writer, int (*emit_fn)(void *context, const void *data, size_t size),
@@ -120,6 +124,13 @@ void snapshot_put_bytes(SnapshotWriter *writer, const void *data, size_t size) {
     reserve(writer, size);
     if (writer->error || !size) return;
     memcpy(writer->buffer + writer->used, data, size);
+    writer->used += size;
+}
+
+static void snapshot_put_zeros(SnapshotWriter *writer, size_t size) {
+    reserve(writer, size);
+    if (writer->error || !size) return;
+    memset(writer->buffer + writer->used, 0, size);
     writer->used += size;
 }
 
@@ -762,6 +773,19 @@ static void begin_pages(SnapshotWriter *out, uint32_t type, GuestRegion region) 
     snapshot_begin(out, type, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(inaccessible(region) ? PAGES_HIDDEN : 0));
 }
 
+// begin_pages, of pages from guest address `start` on; `mappable`: whose bytes start at a page of the stream.
+static void begin_page_run(SnapshotWriter *out, GuestRegion region, uint64_t start, size_t page, int mappable) {
+    enum { SECTION_HEADER = 16, RUN_HEADER = 8 };
+    if (mappable) {
+        uint64_t bytes = out->written + 2 * SECTION_HEADER + RUN_HEADER;
+        snapshot_begin(out, SNAPSHOT_PAGES_ALIGN, 0);
+        snapshot_put_zeros(out, (size_t)(-bytes & (page - 1)));
+        snapshot_end(out);
+    }
+    begin_pages(out, SNAPSHOT_PAGES, region);
+    snapshot_put_u64(out, start);
+}
+
 static void put_pack_run(SnapshotWriter *out, GuestRegion region, uint64_t start, uint64_t offset, uint64_t length) {
     begin_pages(out, SNAPSHOT_PACK_PAGES, region);
     snapshot_put_u64(out, start);
@@ -789,7 +813,10 @@ static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, Snapsh
     int use_unwritten = piece && piece->kind == REGION_RW_FILE_REBASED &&
                         !(region.permissions & GUEST_ANONYMOUS) && !(region.permissions & GUEST_SHARED) &&
                         space->host && space->host->unwritten;
-    int has_untouched = (save->untouched != NULL) || (space->host && space->host->untouched != NULL);
+    // A page still in the snapshot's file it was restored from has bytes, though the process has not
+    // touched it: the host's word on that says nothing there.
+    int has_untouched = !(region.permissions & GUEST_SNAPSHOT_PAGES) &&
+                        (save->untouched || (space->host && space->host->untouched));
     if (use_unwritten || (has_untouched && (region.permissions & GUEST_ANONYMOUS) && !(region.permissions & GUEST_SHARED))) {
         untouched = malloc(UNTOUCHED_CHUNK);
         if (!untouched) { free(staging); return -LINUX_ENOMEM; }
@@ -818,6 +845,10 @@ static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, Snapsh
     uint64_t pack_start = 0, pack_offset = 0, pack_length = 0;
     uint64_t run_start = 0;
     uint64_t run_pages = 0;
+    const int mappable = save->mappable && !run_cap_pages && !piece && !inaccessible(region) &&
+                         !(region.permissions & (GUEST_SHARED | GUEST_WIPEONFORK));
+    const uint64_t most_pages = mappable ? MAPPABLE_PAGES : PAGES_PER_SECTION;
+    uint64_t gap = 0; // zero pages since the open run's last page
     for (uint64_t chunk = 0; chunk < pages && !error; chunk += UNTOUCHED_CHUNK) {
         uint64_t count = pages - chunk < UNTOUCHED_CHUNK ? pages - chunk : UNTOUCHED_CHUNK;
         uint64_t chunk_start = region.start.value + chunk * page;
@@ -958,19 +989,24 @@ static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, Snapsh
                     run_pages = 0;
                 }
             } else {
+                if (mappable && zero && run_pages && ++gap <= MAPPABLE_GAP && address + page != region.start.value + region.size)
+                    continue;
                 if (!zero) {
-                    if (!run_pages) {
-                        begin_pages(out, SNAPSHOT_PAGES, region);
-                        snapshot_put_u64(out, address);
+                    if (gap && run_pages + gap >= most_pages) {
+                        snapshot_end(out);
+                        run_pages = 0;
                     }
+                    if (!run_pages) begin_page_run(out, region, address, page, mappable);
+                    else snapshot_put_zeros(out, (size_t)gap * page), run_pages += gap;
+                    gap = 0;
                     snapshot_put_bytes(out, contents, page);
                     ++run_pages;
                     if (emitted_pages) ++(*emitted_pages);
                 }
-                if (run_pages && (zero || run_pages == PAGES_PER_SECTION || address + page == region.start.value + region.size)) {
+                if (run_pages && (zero || run_pages == most_pages || address + page == region.start.value + region.size)) {
                     // u64 start, then the pages; their number is the payload's size.
                     snapshot_end(out);
-                    run_pages = 0;
+                    run_pages = gap = 0;
                 }
             }
         }
@@ -1002,6 +1038,12 @@ static int held_run(const KernelSnapshotSave *save, uint64_t start, uint64_t siz
     const MmSpace *space = save->memory;
     *first = start;
     *length = 0;
+    size_t index;
+    if (mm_find_region(space->memory, start, &index) &&
+        (guest_region_at(space->memory, index)->permissions & GUEST_SNAPSHOT_PAGES)) {
+        *length = size; // any page may be in the file (put_pages_range); the zero ones are not written
+        return 0;
+    }
     if (space->host && space->host->held && !space->host->held(space, start, size, first, length)) return 0;
     *first = start;
     *length = 0;
@@ -1051,11 +1093,16 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, S
     return error;
 }
 
+// How many bytes of a file of `size` bytes the `length` from `offset` on hold.
+static uint64_t mapped_file_length(uint64_t size, uint64_t offset, uint64_t length) {
+    if (offset >= size) return 0;
+    return length < size - offset ? length : size - offset;
+}
+
 static int mapped_file_digest(const GuestFdResource *file, uint64_t size, uint64_t offset, uint64_t length,
                               unsigned char digest[SHA256_DIGEST_BYTES]) {
     if (!file->ops->pread) return -LINUX_ENOTSUP;
-    if (offset < size && length > size - offset) length = size - offset;
-    if (offset >= size) length = 0;
+    length = mapped_file_length(size, offset, length);
     Sha256 hash;
     sha256_init(&hash);
     unsigned char buffer[16384];
@@ -1199,6 +1246,45 @@ static void memory_plan_destroy(MemoryPlan *plan) {
     plan->item_count = plan->item_capacity = 0;
 }
 
+// The file at `path` that `region` maps shared: that it is still the one mapped, what stat says of it, and
+// the digest of what the region shows of it. The file is not opened: closing it again would drop the
+// record locks the process holds on it, as any close does (fcntl_locking(2)), and SQLite holds one on
+// each -shm it maps. The mapping is a view of the file, so its bytes are read there.
+static int mapped_file_verify(const KernelSnapshotSave *save, GuestRegion region, const char *path, KernelStat *file,
+                              unsigned char digest[SHA256_DIGEST_BYTES]) {
+    const MmSpace *space = save->memory;
+    const GuestMemory *memory = space->memory;
+    char name[KERNEL_PATH_MAX];
+    snprintf(name, sizeof(name), "%s", path);
+    KernelObjectKey key;
+    int error = memory->objects ? kernel_object_key(memory->objects, region.object, &key) : -LINUX_ENOTSUP;
+    if (!error) error = kernel_files_stat_named(save->files, KERNEL_AT_FDCWD, name, 0, file, NULL, NULL, 0);
+    if (error) return error;
+    if ((file->mode & STAT_TYPE) != 0100000 || file->size < 0 || key.kind != KERNEL_OBJECT_HOST_FILE ||
+        key.key[0] != file->dev || key.key[1] != file->ino)
+        return -LINUX_ESTALE;
+    uint64_t length = mapped_file_length((uint64_t)file->size, region.offset, region.size);
+    unsigned access = region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
+    int opened = length && !(access & GUEST_READ) && !memory->paged;
+    if (opened && (error = space->host->protect(space, region.start.value, region.size, access | GUEST_READ))) return error;
+    Sha256 hash;
+    sha256_init(&hash);
+    for (uint64_t done = 0; done < length; done += memory->page_size) {
+        const void *page = guest_memory_data(memory, region.start.value + done);
+        if (!page) {
+            error = -LINUX_EFAULT;
+            break;
+        }
+        sha256_update(&hash, page, length - done < memory->page_size ? (size_t)(length - done) : memory->page_size);
+    }
+    sha256_final(&hash, digest);
+    if (opened) {
+        int restored = space->host->protect(space, region.start.value, region.size, access);
+        if (!error) error = restored;
+    }
+    return error;
+}
+
 // Classifies and splits all guest memory regions once so put_memory_regions() and
 // put_memory_pages() operate on the exact same PlannedRegion list.
 static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
@@ -1294,7 +1380,7 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
                              (unsigned long long)region.start.value);
         }
         if (external) {
-            int err = save->mapped_file(save->host, &region, path, sizeof(path), &file);
+            int err = save->mapped_file(save->host, &region, path, sizeof(path));
             if (err) {
                 if (loose) external = false;
                 else if (err == -LINUX_ENOTSUP && !(region.permissions & GUEST_SHARED_NO_WRITE))
@@ -1306,16 +1392,7 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
             }
         }
         if (external) {
-            GuestFileDescription *mapping;
-            int err = kernel_files_open(save->files, path, KOPEN_RDONLY | KOPEN_NONBLOCK, &mapping);
-            if (err) return FAIL(save, err, "cannot reopen mapped file %s", path);
-            KernelStat current;
-            const GuestFdResource *resource = guest_file_resource(mapping);
-            if (!resource->ops->stat || resource->ops->stat(resource->metadata, &current) ||
-                (current.mode & STAT_TYPE) != 0100000 || current.dev != file.dev || current.ino != file.ino ||
-                current.size < 0 || current.size != file.size) err = -LINUX_ESTALE;
-            else err = mapped_file_digest(resource, (uint64_t)file.size, region.offset, region.size, digest);
-            guest_file_release(mapping);
+            int err = mapped_file_verify(save, region, path, &file, digest);
             if (err) return FAIL(save, err, "cannot verify mapped file %s", path);
             PlannedRegion item = {.region = region, .kind = REGION_PATH_FILE, .stack = (uint8_t)stack, .file = file};
             memcpy(item.digest, digest, sizeof(digest));
@@ -1379,7 +1456,7 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, con
         begin_section(out, SNAPSHOT_REGION);
         snapshot_put_u64(out, region.start.value);
         snapshot_put_u64(out, region.size);
-        snapshot_put_u32(out, region.permissions & ~(unsigned)GUEST_FILE_PAGES); // how this host maps it
+        snapshot_put_u32(out, region.permissions & ~(unsigned)GUEST_HOST_PAGES); // how this host maps it
         snapshot_put_u8(out, item->stack);
         switch (item->kind) {
         case REGION_RO_FILE:
@@ -1855,8 +1932,8 @@ static int put_path_file(KernelSnapshotSave *save, SnapshotWriter *out, const Gu
     // An overlay's merged directory past its first name is at a name's cookie, which version 0
     // read as the number of an entry: version 1 says so (path_kind), and a build that reads
     // version 0 alone refuses it. Elsewhere the two are one, and the record stays version 0.
-    KernelNodeId merged;
-    unsigned version = offset > 2 && kernel_overlayfs_directory_id(file, &merged) ? 1 : 0;
+    uint64_t backing_dev, backing_ino;
+    unsigned version = offset > 2 && kernel_overlayfs_directory_backing(file, &backing_dev, &backing_ino) ? 1 : 0;
     snapshot_put_u32(out, image ? KERNEL_SNAPSHOT_FILE_IMAGE : KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_PATH, version));
     snapshot_put_string(out, path);
     snapshot_put_u64(out, flags < 0 ? KOPEN_RDONLY : (uint64_t)flags);
@@ -2316,6 +2393,7 @@ typedef struct {
     size_t lazy_toc_count;
     KernelTask **tasks;
     size_t task_count, task_capacity;
+    bool aligned; // the section before was SNAPSHOT_PAGES_ALIGN
 } RestoreState;
 
 static int grow(void **array, size_t *capacity, size_t count, size_t element) {
@@ -2600,7 +2678,7 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
     // One field at a time: the stream's order.
     region.start.value = snapshot_get_u64(in);
     region.size = snapshot_get_u64(in);
-    region.permissions = snapshot_get_u32(in) & ~(uint32_t)GUEST_FILE_PAGES; // the restore's own (guest.h)
+    region.permissions = snapshot_get_u32(in) & ~(uint32_t)GUEST_HOST_PAGES; // the restore's own (guest.h)
     int stack = snapshot_get_u8(in) != 0;
     const MmSpace *space = restore->memory;
     size_t page = space->memory->page_size;
@@ -2734,8 +2812,25 @@ static int restore_pack_pages(KernelSnapshotRestore *restore, RestoreState *stat
     return FAIL(restore, -LINUX_EINVAL, "pack pages outside restored memory");
 }
 
+static int restore_pages_align(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
+    (void)restore, (void)version, (void)in;
+    state->aligned = true;
+    return 0;
+}
+
+// Maps the `bytes` of pages at `offset` of the snapshot's file where they belong. Whether the host did:
+// one whose pages are larger than the guest's may not, and they are copied.
+static bool map_pages(KernelSnapshotRestore *restore, uint64_t start, size_t bytes, uint64_t offset) {
+    const MmSpace *space = restore->memory;
+    // finish_memory gives it the region's access.
+    return !mm_mark_snapshot_pages(space->memory, start) &&
+           !space->host->map(space, start, bytes, GUEST_READ | GUEST_WRITE, MM_REPLACE, restore->pages_file, offset);
+}
+
 static int restore_pages(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
     (void)version;
+    const bool aligned = state->aligned;
+    state->aligned = false;
     uint64_t start = snapshot_get_u64(in);
     size_t page = restore->memory->memory->page_size;
     size_t bytes = in->size - in->position;
@@ -2756,6 +2851,10 @@ static int restore_pages(KernelSnapshotRestore *restore, RestoreState *state, ui
                                      (unsigned long long)start);
                 return 0;
             }
+            uint64_t offset = state->stream ? (uint64_t)(in->data + in->position - state->stream->data) : 0;
+            if (aligned && restore->pages_file && state->stream && !(offset % page) && !inaccessible(region) &&
+                !(region.permissions & GUEST_SHARED) && map_pages(restore, start, bytes, offset))
+                return 0;
             int error = open_inaccessible(restore, region, start, bytes);
             if (error) return error;
             forget_origin(restore, start, bytes);
@@ -3102,6 +3201,8 @@ static int restore_tmpfs(KernelSnapshotRestore *restore, RestoreState *state, ui
     state->tmpfs[state->tmpfs_count++] = fs;
     error = kernel_tmpfs_snapshot_restore(fs, in);
     if (error == -LINUX_EEXIST) return FAIL(restore, error, "the tmpfs %s holds files already here", name);
+    const KernelMount *mount = tmpfs_mount_named(restore->files, name);
+    if (!error && mount->ops == &kernel_devfs_ops) error = kernel_devfs_restored(mount->fs);
     return error ? FAIL(restore, error, "cannot restore the files of the tmpfs %s (%d)", name, error) : 0;
 }
 
@@ -3189,6 +3290,7 @@ static int share_core_file(Instance *instance, unsigned id, int image, GuestFdRe
     if (error) kernel_object_put(objects, object);
     else {
         adopted.mount_id = resource->mount_id; // the same file, at the same place
+        adopted.read_only = resource->read_only;
         guest_resource_close(*resource);
         *resource = adopted;
     }
@@ -3914,6 +4016,7 @@ static const struct {
     {SNAPSHOT_REGION, 0, "region", restore_region},
     // PAGES_HIDDEN (1): the bytes of a mapping that allows no access, written only there (begin_pages)
     {SNAPSHOT_PAGES, PAGES_HIDDEN, "pages", restore_pages},
+    {SNAPSHOT_PAGES_ALIGN, 0, "page alignment", restore_pages_align},
     {SNAPSHOT_PACK_PAGES, PAGES_HIDDEN, "pinned pack pages", restore_pack_pages},
     {SNAPSHOT_PAGES_COMPRESSED, PAGES_HIDDEN, "compressed pages", restore_pages_compressed},
     {SNAPSHOT_BASE_REF, 0, "base reference", restore_base_ref},

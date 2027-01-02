@@ -20,6 +20,7 @@
 #include "core/instance/code_share.h"
 #include "core/ipc/sysvipc.h"
 #include "core/fs/dcache.h"
+#include "core/fs/dir_lock.h"
 #include "core/fd/fd_table.h"
 #include "core/fd/file_lock.h"
 #include "core/fs/fuse/conn.h"
@@ -86,6 +87,13 @@ typedef struct {
 // the host's functions are NULL where no broker serves them, and the loopback network and egress
 // where the instance has none.
 typedef struct Instance Instance;
+
+// What /dev/vmia (core/fs/vmia_ctl.h) and msync ask of a volume that is kept outside the instance.
+typedef struct {
+    void *context;
+    int (*status)(void *context, char *out, size_t capacity); // one line of KEY=VALUE, without its end
+    int (*commit)(void *context); // 0 once every change made before is kept, or a negative Linux errno
+} InstanceWorkspace;
 // vm.mmap_rnd_bits and vm.mmap_rnd_compat_bits (core/fs/procfs.c): the instance's policy, as
 // Linux's sysctls hold it, in the range Linux's configuration gives the guest's architecture
 // (CONFIG_ARCH_MMAP_RND_[COMPAT_]BITS_MIN and _MAX). Its minimum is what it reads before anyone
@@ -131,8 +139,8 @@ struct Instance {
     const struct HostSwap *swap;
     // Audio playback device (/dev/dsp, core/audio/dsp.h): NULL where the instance has none.
     struct KernelAudio *audio;
-    // Transactional cloud workspace (core/fs/cloudfs.h): NULL where none is attached.
-    struct KernelCloudFs *workspace;
+    // A volume whose contents are kept outside the instance (host/linux/cloudfs.h); .status NULL: none.
+    InstanceWorkspace workspace;
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
     KernelKmsg *kmsg;             // the kernel's log, /dev/kmsg's (core/fs/kmsg.h)
@@ -215,6 +223,8 @@ struct Instance {
     // The journal of changes to names the directory entry cache keeps (core/fs/dcache.h), through
     // which a process hears of what the others changed.
     KernelDcacheJournal *dcache;
+    // The locks of the directories of its overlays (core/fs/dir_lock.h).
+    KernelDirLocks *dir_locks;
     // The instance's objects (core/instance/object.h), which its processes' shared mappings hold, and the
     // table where the futexes of those mappings wait (core/event/futex.h).
     KernelObjects *objects;
@@ -279,8 +289,8 @@ static inline KernelPerf *kernel_process_perf(const KernelProcess *process) {
 // record, KernelCodeShare), then the channel and pipe payloads, then the index of those
 // translations (KernelCodeShareArea). Both are host state of the live instance: no snapshot saves
 // or restores them, so they never hold another instance's lock word or the broker's hold ids of
-// another broker; a restored process does not share, and its fork children find what this
-// instance's own processes recorded, or nothing. The channels' message bytes
+// another broker; a restored process and its fork children find what this instance's own
+// processes recorded, or nothing. The channels' message bytes
 // (KernelChannelPayloads) are attached separately by kernel_channels_attach. Both payload areas
 // are transient: no snapshot ever saves them. Today a snapshot saves `processes`, `dns` and the
 // files of the tmpfs mounts of `tmpfs` (not the records' bytes), and refuses while a runtime mount
@@ -328,6 +338,7 @@ typedef struct {
     KernelLeaseTable leases;
     KernelTmpStore tmpfs;
     KernelDcacheJournal dcache; // host state too: what the directory entry caches forget
+    KernelDirLocks dir_locks;   // host state too: held within a call
     GuestHostCpu host_cpu;      // host state too: the host's CPU, read once (abi/cpu_model.h)
     KernelObjectTable objects;      // host state too: a snapshot records what a mapping maps
     KernelImageTable images;        // host state too: program images (core/task/image.h)

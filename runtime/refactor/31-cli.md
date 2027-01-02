@@ -47,7 +47,9 @@ vmia shell [选项] [--] [CMD [ARG...]]   默认环境里的 shell 或一条命�
 vmia run   [选项] (IMAGE | --root DIR) [--] [CMD [ARG...]]
 vmia exec  [选项] NAME CMD [ARG...]     在运行中的实例里再启动一个进程
 vmia ps [-a]
+vmia volume NAME [GUEST SIZE]          cloudfs 卷占多少本机的盘，改它的上限（63-cloudfs.md 第 10 节）
 vmia stop NAME...
+vmia wait NAME                         等它结束，打印原因（第 5.4 节）
 vmia rm [-f] NAME...
 vmia snapshot [--exit] [--same-cpu] NAME FILE   实例继续运行；--exit 在文件发布后结束它
 vmia restore [选项] FILE               FILE 可以是本地路径或 s3://BUCKET/KEY
@@ -239,7 +241,7 @@ vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAM
 `-d` 的意思和 Docker 的相同：命令在实例跑起来之后就返回，实例不再属于调用者的终端。三个宿主做法相同，只是"另起一个进程"的原语不同；共同的规则在 `core/instance/launch.h` 的 `instance_run` 注释里。
 
 - **名字和日志由命令行定。** 不跟调用者的实例只能凭名字找到，所以 `-d` 没有 `--name` 时 `cli/main.c` 起一个：`vmia-` 加 12 个十六进制数字（`host_random_bytes`，`core/host_sync.h`：宿主的随机数，`getrandom`、`arc4random_buf`、`BCryptGenRandom`）。guest 的标准输入是空的（`/dev/null`、`NUL`），标准输出和错误，连同 vmia 自己的诊断，写进 `$VMIA_HOME/logs/NAME.log`（`RunSpec.log`，每次运行截断重写）。还没有 `vmia logs`：日志就是这个文件。
-- **什么时候算"跑起来"。** 第一个进程的程序已经找到、装好、马上要执行（恢复时是快照已经装好、马上要继续），并且实例的名字已经在应答。这时调用者打印名字、以 0 退出，`vmia ps`、`exec`、`stop`、`snapshot` 立刻可用。在这之前失败（程序不存在、根打不开、名字被占用）是命令本身的失败：日志里的内容转到调用者的标准错误，退出码是实例的（通常 125），与不带 `-d` 时看到的一样。
+- **什么时候算"跑起来"。** 第一个进程的程序已经找到、装好、马上要执行（恢复时是快照已经装好、马上要继续），并且实例的名字已经在应答。这时调用者打印名字、以 0 退出，`vmia ps`、`exec`、`stop`、`snapshot` 立刻可用。cloudfs 的存储连不上时会一直等，`-d` 也就不返回。在这之前失败（程序不存在、根打不开、名字被占用）是命令本身的失败：日志里的内容转到调用者的标准错误，退出码是实例的（通常 125），与不带 `-d` 时看到的一样。
 - **"跑起来"由离程序最近的那一方说。** 调用者和实例之间是一个管道，实例在上面写一个字节；在它写之前所有持有写端的进程都结束了，调用者读到 EOF，就是失败。Linux：`instance_run` 一开始 `fork`（`host/posix/detach.c` 的 `posix_detach`），子进程 `setsid`、换掉标准流后照常启动实例，worker 在 `linux_program_install` 之后（恢复时在 `start_control` 之后）调 `posix_detach_ready`；zygote 是在这之前 fork 的，也持有写端，但它随实例结束，不影响失败时的 EOF。macOS：同样的 `posix_detach`，但程序是 sandbox 里的 worker 装的，所以写端经 supervisor 交给第一个 worker（请求的 `options` 位 `OPTION_READY`，描述符排在最后，worker 里是 `WORKER_READY_FD`，启动记录里的 `ready` 告诉它有这个描述符），worker 在找到程序、装好之后（`worker_start_ready`；恢复时在 `fixed_native_restore` 装好快照之后）写。Windows 没有 fork：调用者以 `vmia.exe --detached READY NAME 原来的命令行` 起自己的一个副本（`host/win32/launcher.c` 的 `start_detached`），`DETACHED_PROCESS`、新的进程组、尽量脱离调用者的 job，标准句柄是 `NUL` 和日志，只继承这三个句柄；副本照常解析命令行（名字用 `instance_detached_name` 交回，不再另起），把写端复制进第一个 worker 的选项（`WindowsWorkerOptions.ready`），worker 在进入 guest 之前写（`windows_worker_ready`）。
 - **测试。** `tests/linux/run.sh` 的 `detached`；wine 下 `tools/wine_smoke.sh` 的 detached；macOS 只编译过。
 
@@ -259,6 +261,31 @@ vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAM
 一行安装脚本的 `--restore URL`（`install.sh`、`install.ps1`，`51-release.md` 第 3.1 节）在下载任何东西之前
 按同样的规则问（它只收 https），问过以后以 `vmia restore --yes` 运行，不问第二次。验证：`tests/cli` 的
 `test_restore_trust`，以及本机手工在伪终端里答 n 和 y、无终端时被拒；Windows 和 macOS 只编译过。
+
+### 5.4 `vmia wait`：实例为什么结束
+
+退出码说不清原因：会话被接管和根本没启动都是 125。上层要按原因决定怎么办，但不该去猜日志。`vmia wait NAME` 连着控制通道，实例结束时得到一行
+`STATUS REASON [MESSAGE]`：
+
+| REASON | 意思 |
+| --- | --- |
+| `exited` | 第一个进程自己退出 |
+| `killed` | 第一个进程被信号结束 |
+| `stopped` | 有人用了 `vmia stop` |
+| `not-started` | 按给的参数启动不了，例如卷打不开、快照和会话不匹配 |
+| `taken-over` | 它的某个 cloudfs 会话被别的实例打开了 |
+| `unsaved` | 结束了，但有些改动只在这台机器上 |
+
+`STATUS` 与实例自己的退出状态相同（信号是 128 加信号的编号）。前两列是协议，不会改；`MESSAGE` 是给人看的。得到这一行时 `vmia wait` 返回 0；
+没有这个实例返回 1；实例没说原因就没了（例如 broker 被 `kill -9`）返回 125。
+
+- **很早就应答。** Linux 上名字在打开 cloudfs 卷之前就占好，那时 broker 还没有：一个临时的线程先应答 `wait`、`stop`、`volume`，卷打开后连同
+  已经连上的客户端一起交给 broker（`host/linux/instance_control.{h,c}`）。其他命令答复“还没有启动”。
+- **很快就失败的赶不上。** 实例在客户端连上之前就结束的话，没有人可以告诉：`vmia wait` 说没有这个实例，原因只在标准错误里。会话被接管只可能发生在取得会话之后，
+  所以一直连着的上层不会错过它。
+- **broker 开始之后的启动失败**（例如程序不存在）算第一个进程退出，即 `125 exited`。
+- **原因只在一处说。** broker 在 `end_instance`；在它之前是 worker 的 `end_start`，所有启动失败都走那里。格式在 `core/instance/control.h`（`ControlEnd`）。
+- 目前只有 Linux，而且不包括 broker 在进程内的实例（`--debug window`）。macOS 和 Windows 会答复不认识这个命令。
 
 ## 6. 镜像和状态目录
 

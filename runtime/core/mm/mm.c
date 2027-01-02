@@ -1068,6 +1068,56 @@ static int fill_grown(const MmSpace *space, uint64_t start, uint64_t size, unsig
     return error;
 }
 
+int mm_mark_snapshot_pages(GuestMemory *memory, uint64_t start) {
+    size_t index;
+    if (memory->stack.size && start - memory->stack.start.value < memory->stack.size) {
+        memory->stack.permissions |= GUEST_SNAPSHOT_PAGES;
+        return 0;
+    }
+    if (!mm_find_region(memory, start, &index)) return -LINUX_EFAULT;
+    const GuestRegion region = *guest_region_at(memory, index);
+    if (region.permissions & GUEST_SNAPSHOT_PAGES) return 0;
+    return record(memory, region.start.value, region.size, RECORD_FLAGS, GUEST_SNAPSHOT_PAGES, GUEST_SNAPSHOT_PAGES,
+                  no_object, 0, NULL, 0, (GuestMapping){0});
+}
+
+// [start, start + size), in a region with `permissions` of GUEST_SNAPSHOT_PAGES, becomes one mapping of
+// new zeroed memory, with what the guest asked of it. The region's mark stays, so that the region does:
+// Linux has one mapping there, and mremap takes one.
+static int replace_snapshot_pages(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions) {
+    int error = space->host->map(space, start, size, mm_host_access(permissions), MM_REPLACE, NULL, 0);
+    if (!error && (permissions & GUEST_DONTFORK)) error = space->host->advise(space, start, size, MADV_DONTFORK);
+    if (!error && (permissions & GUEST_WIPEONFORK)) error = space->host->advise(space, start, size, MADV_WIPEONFORK);
+    return error;
+}
+
+// The same, with the bytes that are there: a copy made elsewhere and moved into place. For memory the
+// guest does not write meanwhile: what mremap takes away, or what it only now prepares.
+static int own_snapshot_pages(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions) {
+    const MmHost *host = space->host;
+    const unsigned access = mm_host_access(permissions), writable = GUEST_READ | GUEST_WRITE;
+    if (!host->move) return -LINUX_ENOMEM;
+    MmPlacement request = {.arena = arena_of(space), .size = size, .alignment = alignment_of(space, permissions)};
+    int64_t copy = place(space, request, 0, writable, 0, NULL, 0);
+    if (copy < 0) return (int)copy;
+    int error = access & GUEST_READ ? 0 : host->protect(space, start, size, access | GUEST_READ);
+    for (uint64_t done = 0; !error && done < size;) {
+        uint64_t piece = guest_memory_piece(space->memory, (uint64_t)copy + done, (size_t)(size - done));
+        uint64_t from = guest_memory_piece(space->memory, start + done, (size_t)piece);
+        memcpy(guest_memory_data(space->memory, (uint64_t)copy + done), guest_memory_data(space->memory, start + done), (size_t)from);
+        done += from;
+    }
+    if (!error && access != writable) error = host->protect(space, (uint64_t)copy, size, access);
+    if (!error) error = host->move(space, (uint64_t)copy, size, start, size, 0);
+    if (error) {
+        host->unmap(space, (uint64_t)copy, size);
+        if (!(access & GUEST_READ)) (void)host->protect(space, start, size, access);
+        return error;
+    }
+    if (permissions & GUEST_DONTFORK) error = host->advise(space, start, size, MADV_DONTFORK);
+    return error;
+}
+
 // Moves the mapping [old, old + old_size), one region with `permissions`, to `target` (MREMAP_FIXED:
 // replacing what is there) or else to a free range, and records the move. Returns the new address
 // or a negative Linux errno. A private mapping of `file` (NULL: none) from `file_offset` on stays one
@@ -1196,8 +1246,10 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
     if (!moves) {
         uint64_t tail = old + old_size, grow = new_size - old_size;
         if (in_window(space, tail, grow) && mm_range_free(memory, tail, grow)) {
-            error = space->host->move ? space->host->move(space, old, old_size, old, new_size, 0)
-                                      : space->host->map(space, tail, grow, mm_host_access(permissions), 0, NULL, 0);
+            // The rest of a snapshot's page stays where it is, and new memory follows it.
+            const int grows = space->host->move && !(permissions & GUEST_SNAPSHOT_PAGES);
+            error = grows ? space->host->move(space, old, old_size, old, new_size, 0)
+                          : space->host->map(space, tail, grow, mm_host_access(permissions), 0, NULL, 0);
             // The grown part holds the file's bytes where the host did not grow it from the file. Failing
             // that, it goes again: the mapping is as it was, as Linux leaves it when its mremap fails.
             int filled = error ? 0 : fill_grown(space, tail, grow, permissions, advanced(mapping, old_size));
@@ -1207,7 +1259,7 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
             }
             if (!error) {
                 // A file mapping the host grew goes on in the file; one it grew with new memory does not.
-                MmFile *file = space->host->move ? region.file : NULL;
+                MmFile *file = grows ? region.file : NULL;
                 error = record(memory, tail, grow, RECORD_MAP, permissions, 0, region.object,
                                region.offset + (tail - region.start.value), file,
                                region.file_offset + (tail - region.start.value), advanced(mapping, old_size));
@@ -1217,6 +1269,10 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
             }
         }
         if (!(flags & LINUX_MREMAP_MAYMOVE)) return -LINUX_ENOMEM;
+    }
+    if (permissions & GUEST_SNAPSHOT_PAGES) {
+        if ((error = own_snapshot_pages(space, old, old_size, permissions))) return error;
+        permissions &= ~(unsigned)GUEST_SNAPSHOT_PAGES; // where it goes, all of it is anonymous
     }
     // The file stays held while the old range goes.
     region_hold(&region);
@@ -1267,6 +1323,27 @@ static int discards(uint64_t advice) {
            advice == MADV_DONTNEED_LOCKED;
 }
 
+// Before `advice` that a snapshot's page (GUEST_SNAPSHOT_PAGES) would not take as anonymous memory does:
+// such pages in [start, start + size) become it, empty for advice that discards, else with their bytes.
+static int prepare_snapshot_pages(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice) {
+    const GuestMemory *memory = space->memory;
+    const uint64_t end = start + size;
+    const GuestRegion *stack = memory->stack.size && memory->stack.start.value < end &&
+                               start < memory->stack.start.value + memory->stack.size ? &memory->stack : NULL;
+    int error = 0;
+    for (const GuestRegion *r = guest_region_overlapping(memory, start, end, NULL); !error && (r || stack);) {
+        const GuestRegion region = r ? *r : *stack;
+        if (region.permissions & GUEST_SNAPSHOT_PAGES) {
+            uint64_t low = region.start.value > start ? region.start.value : start;
+            uint64_t high = region.start.value + region.size < end ? region.start.value + region.size : end;
+            error = (discards(advice) ? replace_snapshot_pages : own_snapshot_pages)(space, low, high - low, region.permissions);
+        }
+        if (!r) break;
+        r = guest_region_overlapping(memory, start, end, r);
+    }
+    return error;
+}
+
 int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t advice) {
     uint64_t mask = page_mask(space);
     if ((start & mask) || length > UINT64_MAX - mask) return -LINUX_EINVAL;
@@ -1285,6 +1362,10 @@ int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t ad
     }
     unsigned flag = advice == MADV_DONTFORK || advice == MADV_DOFORK ? GUEST_DONTFORK :
                     advice == MADV_WIPEONFORK || advice == MADV_KEEPONFORK ? GUEST_WIPEONFORK : 0;
+    if (discards(advice) || advice == MADV_WIPEONFORK) {
+        int error = prepare_snapshot_pages(space, start, size, advice);
+        if (error) return error;
+    }
     if (!flag) return space->host->advise(space, start, size, advice);
     return fork_advice(space, start, size, advice, flag,
                        advice == MADV_DONTFORK || advice == MADV_WIPEONFORK ? flag : 0);
@@ -1673,7 +1754,8 @@ static int fork_region(const MmSpace *child, const MmSpace *parent, GuestRegion 
         // Else it is mapped writable for the copy, then given its access.
         const unsigned first = child->host->copy ? access : GUEST_READ | GUEST_WRITE;
         error = child->host->map(child, start, size, first, MM_REPLACE, NULL, 0);
-        int kind = stack || (region.permissions & GUEST_ANONYMOUS) ? COPY_TOUCHED : COPY_ALL;
+        // A page in a snapshot's file has bytes whether or not the parent touched it.
+        int kind = !(region.permissions & GUEST_SNAPSHOT_PAGES) && (stack || (region.permissions & GUEST_ANONYMOUS)) ? COPY_TOUCHED : COPY_ALL;
         if (!error && !(region.permissions & GUEST_WIPEONFORK) && child->host->copy)
             error = child->host->copy(child, start, size, parent);
         else if (!error && !(region.permissions & GUEST_WIPEONFORK) && (region.permissions & GUEST_READ))
@@ -1682,7 +1764,7 @@ static int fork_region(const MmSpace *child, const MmSpace *parent, GuestRegion 
             error = copy_hidden(child, parent, region, kind);
         if (!error && access != first) error = child->host->protect(child, start, size, access);
         region.file = NULL; // the child's is anonymous memory
-        region.permissions &= ~(unsigned)GUEST_FILE_PAGES;
+        region.permissions &= ~(unsigned)GUEST_HOST_PAGES;
     }
     if (error) return error;
     if (stack) {

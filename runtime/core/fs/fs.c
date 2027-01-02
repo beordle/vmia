@@ -67,13 +67,40 @@ void kernel_opened_release(KernelOpened *opened) {
     *opened = (KernelOpened){0};
 }
 
+KernelNodeId kernel_node_id_on(uint64_t dev, uint64_t ino, uint64_t backing_dev, uint64_t backing_ino) {
+    // `dev` is one of a few small numbers and `ino` has nearly all of backing_ino; the products spread
+    // the rest over the word.
+    uint64_t mixed = (backing_dev + 1) * UINT64_C(0x9e3779b97f4a7c15);
+    mixed = (mixed ^ mixed >> 32 ^ backing_ino >> 56) * UINT64_C(0xff51afd7ed558ccd);
+    return (KernelNodeId){mixed ^ mixed >> 32 ^ dev, ino};
+}
+
+KernelNodeId kernel_node_id(const KernelStat *status) {
+    return status->file_flags & KERNEL_FILE_BACKING_ID
+               ? kernel_node_id_on(status->dev, status->ino, status->backing_dev, status->backing_ino)
+               : (KernelNodeId){status->dev, status->ino};
+}
+
 void kernel_files_file_changed(const KernelStat *status) {
-    kernel_dcache_changed_inode(kernel_dcache_current_journal(), (KernelNodeId){status->dev, status->ino});
+    kernel_dcache_changed_inode(kernel_dcache_current_journal(), kernel_node_id(status));
 }
 
 void kernel_files_entry_changed(KernelNodeId dir, const char *name) { kernel_dcache_changed(kernel_dcache_current_journal(), NULL, dir, name); }
 
 void kernel_files_node_changed(KernelNodeId dir) { kernel_dcache_changed_node(kernel_dcache_current_journal(), dir); }
+
+void kernel_files_file_changing(const KernelStat *status, KernelChange *change) {
+    kernel_dcache_changing(kernel_dcache_current_journal(), KERNEL_CHANGE_FILE,
+                           kernel_node_id(status), NULL, change);
+}
+
+void kernel_files_entry_changing(KernelNodeId dir, const char *name, KernelChange *change) {
+    kernel_dcache_changing(kernel_dcache_current_journal(), KERNEL_CHANGE_NAME, dir, name, change);
+}
+
+void kernel_files_node_changing(KernelNodeId dir, KernelChange *change) {
+    kernel_dcache_changing(kernel_dcache_current_journal(), KERNEL_CHANGE_NODE, dir, NULL, change);
+}
 
 // ---- Helpers for file systems -----------------------------------------------------------------
 

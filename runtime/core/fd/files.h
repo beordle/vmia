@@ -310,6 +310,10 @@ int kernel_files_set_file_flags(KernelFiles *files, int fd, const char *path, ui
 // those of the instance's mount namespace their record's id.
 uint32_t kernel_files_mount_key(const KernelFiles *files, const GuestFdResource *file);
 uint32_t kernel_files_mount_flags(const KernelFiles *files, const GuestFdResource *file);
+// Whether open file `file` lies where nothing is changed (GuestFdResource.read_only, or a read-only
+// mount): its mode, owner, times and attributes then answer EROFS, and so does opening it again to write.
+// The host is no judge of that: it opened the file to read and would change these all the same.
+int kernel_files_read_only(const KernelFiles *files, const GuestFdResource *file);
 int kernel_files_adopt(const KernelFiles *files, uint32_t key, int64_t handle, uint64_t kflags, GuestFdResource *out);
 int kernel_files_adopt_description(const KernelFiles *files, uint32_t key, struct Instance *instance, KernelObjectId id,
                                    uint64_t identity, GuestFdResource *out);
@@ -382,5 +386,12 @@ void kernel_path_stamp(const KernelPath *path, GuestFdResource *file);
 // cache (core/fs/dcache.h) knew of it is forgotten, in this process and, through the instance's
 // journal, in the others.
 void kernel_path_changed(const KernelPath *path);
+// Around a call to the file system that may change what `path` names, so that no process of the
+// instance goes by what it knew of it meanwhile (core/fs/dcache.h, "Changes under way"):
+// kernel_path_change_end reports it, when the call failed too: a file system may have made something
+// and taken it away again, and another process may have seen it in between.
+// kernel_path_changing learns who the path's directory is, when the walk did not (has_id).
+void kernel_path_changing(KernelPath *path, KernelChange *change);
+void kernel_path_change_end(const KernelPath *path, KernelChange *change);
 
 #endif

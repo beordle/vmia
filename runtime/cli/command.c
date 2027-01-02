@@ -15,8 +15,10 @@ const char vmia_usage[] =
     "       vmia trace waits FILE --chain TID [--json]\n"
     "       vmia ps [-a]\n"
     "       vmia stop NAME...\n"
+    "       vmia wait NAME   until it ends, and prints why: STATUS REASON [MESSAGE]\n"
     "       vmia rm [-f] NAME...\n"
-    "       vmia snapshot [--exit | --hold [--defer-sync]] [--same-cpu] NAME FILE\n"
+    "       vmia snapshot [--exit | --hold [--defer-sync]] [--same-cpu] [--mappable] NAME FILE\n"
+    "       vmia volume NAME [GUEST SIZE]   what its cloudfs volumes take here; at most SIZE from now on\n"
     "       vmia preflight [--root DIR_OR_PACK[:MODE]] [-v HOST:GUEST[:MODE]]... FILE\n"
     "       vmia restore [OPTIONS] [--remap /GUEST]... [--yes] FILE|URL   (without --root: the pack it names)\n"
     "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
@@ -26,7 +28,7 @@ const char vmia_usage[] =
     "       vmia images | commit | device ...\n"
     "\n"
     "Options of run and shell (restore takes those that describe the host, not the program):\n"
-    "  --name NAME                 the name exec, snapshot and stop find the instance by\n"
+    "  --name NAME                 the name exec, volume, snapshot, stop and wait find the instance by\n"
     "  -i, -t, -d, --rm            standard input, a terminal, in the background, remove when it ends\n"
     "  --tty-size COLUMNSxROWS     the size of the terminal -t gives, where vmia makes it (the browser's)\n"
     "  --standby SHA256|-          wait for a grant, with - read the digest after pinning the pack\n"
@@ -60,7 +62,8 @@ const char vmia_usage[] =
     "  --trace[=CATEGORIES]        trace system calls and Binder: fs, net, mem, proc, sig, sync, binder\n"
     "  --debug KEY[=VALUE]         a debugging switch; --debug help lists them\n"
     "\n"
-    "MODE is a list of ro, rw, immutable and cache=trust|revalidate|none, separated by commas.\n"
+    "MODE is a list of ro, rw, immutable and cache=trust|revalidate|none, separated by commas;\n"
+    "of -v also cloudfs=SIZE (as 2G): HOST keeps the files, at most SIZE of them on this machine.\n"
     "The guest starts with PATH, HOME, TERM and LANG of its own, and what -e and --env-host add.\n"
     "A COMMAND without a slash is looked for in the guest's PATH.\n"
     "\n"
@@ -151,6 +154,18 @@ static int wrong(const Report *report, const char *format, ...) {
 
 static int no_memory(const Report *report) { return wrong(report, "out of memory"); }
 
+// A size such as 512M or 2G (K, M, G, T, of 1024), `length` characters: 0 when it is none.
+static uint64_t take_size(const char *text, size_t length) {
+    static const char units[] = "KMGT";
+    uint64_t size = 0;
+    size_t digits = strspn(text, "0123456789");
+    if (!digits || digits > 9 || digits > length || length > digits + 1) return 0;
+    for (size_t i = 0; i < digits; ++i) size = size * 10 + (uint64_t)(text[i] - '0');
+    const char *unit = length > digits ? strchr(units, text[digits]) : NULL;
+    if (length > digits && !unit) return 0;
+    return unit ? size << (10 * (unit - units + 1)) : size;
+}
+
 // Takes a mount's mode, a list such as "ro,cache=none". Returns 1 when every word of it is one, 0
 // when one is not, and -1 when the words contradict each other.
 static int take_mode(char *mode, RunMount *mount) {
@@ -165,7 +180,9 @@ static int take_mode(char *mode, RunMount *mount) {
         else if (length == 11 && !memcmp(word, "cache=trust", 11)) result.cache = RUN_CACHE_TRUST;
         else if (length == 16 && !memcmp(word, "cache=revalidate", 16)) result.cache = RUN_CACHE_REVALIDATE;
         else if (length == 10 && !memcmp(word, "cache=none", 10)) result.cache = RUN_CACHE_NONE;
-        else return 0;
+        else if (length > 8 && !memcmp(word, "cloudfs=", 8)) {
+            if (!(result.cloudfs = take_size(word + 8, length - 8))) return 0;
+        } else return 0;
     }
     if (result.immutable) {
         if (result.cache != RUN_CACHE_DEFAULT) return -1;
@@ -182,6 +199,7 @@ static int take_mount(const Report *report, const char *option, char *text, bool
     *mount = (RunMount){.host = text, .guest = "/"};
     char *colon = strrchr(text, ':');
     int mode = colon ? take_mode(colon + 1, mount) : 0;
+    if (mode > 0 && mount->cloudfs && !with_guest) return wrong(report, "%s: cloudfs= is for -v", option);
     if (mode < 0) return wrong(report, "%s: immutable keeps every name, and takes no cache policy", option);
     if (mode) *colon = 0;
     if (with_guest) {
@@ -555,6 +573,26 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
         if (at == argc) return wrong(&report, "%s needs an instance's name", word);
         return take_rest(&report, argc, argv, at, &command->names);
     }
+    if (!strcmp(word, "wait")) {
+        command->kind = VMIA_WAIT;
+        if (take_flags(&report, word, (const char *[]){NULL}, argc, argv, &at, &found)) return -1;
+        if (argc - at != 1) return wrong(&report, "wait needs an instance's name");
+        return run_strings_add(&command->names, argv[at]) ? no_memory(&report) : 0;
+    }
+    if (!strcmp(word, "volume")) {
+        command->kind = VMIA_VOLUME;
+        if (take_flags(&report, word, (const char *[]){NULL}, argc, argv, &at, &found)) return -1;
+        if (argc - at != 1 && argc - at != 3)
+            return wrong(&report, "volume needs an instance's name, and to set a limit a guest path and a size");
+        if (argc - at == 3) {
+            command->volume = argv[at + 1];
+            if (*command->volume != '/' || strchr(command->volume, '\n'))
+                return wrong(&report, "volume: %s is not an absolute guest path", command->volume);
+            if (!(command->limit = take_size(argv[at + 2], strlen(argv[at + 2]))))
+                return wrong(&report, "volume: %s is not a size, as 512M or 2G", argv[at + 2]);
+        }
+        return run_strings_add(&command->names, argv[at]) ? no_memory(&report) : 0;
+    }
     if (!strcmp(word, "snapshot-darwin")) {
         command->kind = VMIA_SNAPSHOT;
         const char *control = NULL, *output = NULL;
@@ -578,14 +616,17 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
     }
     if (!strcmp(word, "snapshot")) {
         command->kind = VMIA_SNAPSHOT;
-        const char *flags[] = {"--exit", "--same-cpu", "--hold", "--defer-sync", "--stop", NULL};
+        const char *flags[] = {"--exit", "--same-cpu", "--hold", "--defer-sync", "--stop", "--mappable", NULL};
         if (take_flags(&report, word, flags, argc, argv, &at, &found)) return -1;
+        command->mappable = found & 32;
         command->exit_after = (found & 1) || (found & 16);
         command->same_cpu = found & 2;
         if (argc - at != 2) return wrong(&report, "snapshot needs an instance's name and a file");
         command->hold = found & 4;
         command->defer_sync = found & 8;
         if (command->defer_sync && !command->hold) return wrong(&report, "--defer-sync requires --hold");
+        if (command->mappable && (command->hold || strstr(argv[at + 1], "://")))
+            return wrong(&report, "--mappable writes a local file, without --hold");
         if (command->hold && (command->exit_after || command->same_cpu || strstr(argv[at + 1], "://")))
             return wrong(&report, "--hold requires a portable snapshot to a local file without --exit");
         command->output = argv[at + 1];

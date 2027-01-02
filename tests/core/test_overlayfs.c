@@ -89,6 +89,8 @@ static void setup(void) {
     CHECK_EQ(kernel_overlayfs_init(&overlay, upper, lowers, 2), 0);
     CHECK(kernel_files_mount(&files, "/", &kernel_overlayfs_ops, &overlay, kernel_overlayfs_root(&overlay), 0));
     CHECK(kernel_files_mount(&files, "/upper", &kernel_tmpfs_ops, &upper_fs, (KernelFsNode){0}, 0));
+    CHECK(kernel_files_mount(&files, "/read-only", &kernel_tmpfs_ops, &middle_fs, (KernelFsNode){0},
+                             KERNEL_MOUNT_READ_ONLY));
     CHECK(kernel_files_mount(&files, "/middle", &kernel_tmpfs_ops, &middle_fs, (KernelFsNode){0}, 0));
 }
 
@@ -461,6 +463,43 @@ static void test_stat(void) {
     CHECK_EQ(((LinuxStatfs *)host(buffer))->f_type, 0x794c7630);
 }
 
+// Every change through descriptor `fd` that needs no writable description: EROFS.
+static void check_unchangeable(uint64_t fd) {
+    const uint64_t attribute[6] = {fd, guest_string("user.t"), guest_string("x"), 1, 0, KFILE_XATTR_FD};
+    CHECK_EQ(call(KFILE_FCHMOD, fd, 0600, 0, 0, 0), -LINUX_EROFS);
+    CHECK_EQ(call(KFILE_FCHOWN, fd, 7, 7, 0, 0), -LINUX_EROFS);
+    CHECK_EQ(call(KFILE_UTIMENSAT, fd, 0, 0, 0, 0), -LINUX_EROFS);
+    CHECK_EQ(kernel_files_operation(&files, &memory, KFILE_SETXATTR, attribute), -LINUX_EROFS);
+    CHECK_EQ(kernel_files_operation(&files, &memory, KFILE_REMOVEXATTR, attribute), -LINUX_EROFS);
+}
+
+// A descriptor of a lower layer's file, opened to read, changes nothing of it, though the layer's own
+// file system would (GuestFdResource.read_only); nor does one of a read-only mount.
+static void test_lower_descriptor(void) {
+    make_file("/middle/bin/kept", "kept");
+    LinuxStatX86_64 before, after;
+    CHECK_EQ(stat_path("/middle/bin/kept", &before), 0);
+    int64_t fd = open_path("/bin/kept", KOPEN_RDONLY, 0);
+    CHECK(fd >= 0);
+    check_unchangeable((uint64_t)fd);
+    close_fd(fd);
+    fd = open_path("/read-only/bin/kept", KOPEN_RDONLY, 0);
+    CHECK(fd >= 0);
+    check_unchangeable((uint64_t)fd);
+    close_fd(fd);
+    CHECK_EQ(stat_path("/middle/bin/kept", &after), 0);
+    CHECK(after.st_mode == before.st_mode && after.st_uid == before.st_uid && after.st_ctime_sec == before.st_ctime_sec &&
+          after.st_ctime_nsec == before.st_ctime_nsec);
+    // The upper layer's own file is one like any other.
+    CHECK_EQ(change_mode("/bin/kept", 0640), 0);
+    fd = open_path("/bin/kept", KOPEN_RDONLY, 0);
+    CHECK_EQ(call(KFILE_FCHMOD, (uint64_t)fd, 0600, 0, 0, 0), 0);
+    close_fd(fd);
+    CHECK_EQ(stat_path("/bin/kept", &after), 0);
+    CHECK_EQ(after.st_mode, 0100600);
+    CHECK_EQ(unlink_at("/bin/kept", 0), 0);
+}
+
 static void test_copy_up(void) {
     // A read before the copy-up keeps reading what it opened.
     int64_t reader = open_path("/etc/hosts", KOPEN_RDONLY, 0);
@@ -520,10 +559,11 @@ static void test_whiteouts(void) {
     CHECK(!strcmp(listing("/bin"), ". .. busybox sh "));
     CHECK(exists("/upper/bin/.wh.ls"));
     CHECK_EQ(unlink_at("/bin/ls", 0), -LINUX_ENOENT);
-    // A new file where the whiteout is takes the name back.
+    // A new file where the whiteout is takes the name back; the whiteout goes on hiding the image's.
     make_file("/bin/ls", "new-ls");
     CHECK(!strcmp(contents("/bin/ls"), "new-ls"));
-    CHECK(!exists("/upper/bin/.wh.ls"));
+    CHECK(!strcmp(listing("/bin"), ". .. busybox ls sh "));
+    CHECK(exists("/upper/bin/.wh.ls"));
     // Removing a file only the upper layer has leaves no whiteout.
     CHECK_EQ(unlink_at("/etc/new", 0), 0);
     CHECK(!exists("/upper/etc/.wh.new"));
@@ -807,6 +847,7 @@ int main(void) {
     test_merge();
     test_stat();
     test_copy_up();
+    test_lower_descriptor();
     test_whiteouts();
     test_directories();
     test_rename();

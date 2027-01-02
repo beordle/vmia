@@ -1,8 +1,12 @@
-# Zstandard's decoder, vendored unchanged (refactor/31-cli.md, section 2.1: why vmia carries a
+# Zstandard, vendored unchanged: its decoder, and the encoder cloudfs compresses with
+# (refactor/63-cloudfs.md, section 4). The decoder (refactor/31-cli.md, section 2.1: why vmia carries a
 # decoder rather than call a host program or library). lib/ holds exactly the files upstream's
-# build/single_file_libs/zstddeclib-in.c amalgamates, and the headers they include, copied from the
+# build/single_file_libs/zstddeclib-in.c amalgamates, and lib/compress/ but for zstdmt_compress.*
+# (threads), with the headers they include, copied from the
 # release tarball as they are: never edit them. zstd_decoder.c, beside lib/, is vmia's own and the
-# one compilation unit built of them, with zstddeclib-in.c's settings.
+# unit built of the decoder's, with zstddeclib-in.c's settings; zstd_encoder.c is the encoder's.
+# lib/compress/ was copied on 2026-12-31 from the crate zstd-sys 2.0.16+zstd.1.5.7 (crates.io), whose
+# lib/common and lib/decompress are byte for byte those of the tarball below, not from the tarball.
 #
 # To update: fetch the release tarball, check its sha256 against upstream's .sha256 file, copy the
 # same files from its lib/ over these, and update version, sha256 and tree below. tree is the
@@ -21,4 +25,5 @@ include    lib/common/{portability_macros,xxhash,zstd_deps,zstd_internal,zstd_tr
 include    lib/common/{debug,entropy_common,error_private,fse_decompress,xxhash,zstd_common}.c
 include    lib/decompress/{huf_decompress,zstd_ddict,zstd_decompress,zstd_decompress_block}.c
 include    lib/decompress/{zstd_ddict,zstd_decompress_block,zstd_decompress_internal}.h
-tree       98ddd0c863171b253dca6c04942a6eb11e9ff672db9f061b6cae141fbeaa8d3a
+include    lib/compress/*.{c,h} but zstdmt_compress.{c,h}
+tree       97f0e11c27ef4b87f61973f337621b78d6fe1accf9f618279f95093026802812

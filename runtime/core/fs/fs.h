@@ -23,11 +23,16 @@ typedef struct {
     uint32_t aux;
 } KernelFsNode;
 
-// Who a directory is in its file system: its st_dev and st_ino, what the directory entry cache
-// (core/fs/dcache.h) knows its entries by.
+// Who a file or directory is, for the directory entry cache (core/fs/dcache.h), its journal and the locks
+// of directories: made by kernel_node_id or kernel_node_id_on alone.
 typedef struct {
     uint64_t dev, ino;
 } KernelNodeId;
+
+// By the st_dev and st_ino of a stat. Where these are numbers made up for a directory that merges others
+// (KERNEL_FILE_BACKING_ID), several may have one number: the file it stands for is part of who it is.
+KernelNodeId kernel_node_id(const KernelStat *status);
+KernelNodeId kernel_node_id_on(uint64_t dev, uint64_t ino, uint64_t backing_dev, uint64_t backing_ino);
 
 // What opening a path produced: a fresh open file, or a retained reference to an open
 // file for a filesystem that provides aliases. Exactly one of the two is set.
@@ -291,6 +296,18 @@ void kernel_files_file_changed(const KernelStat *status);
 // `dir` itself became something else in its file system (kernel_dcache_changed_node, core/fs/dcache.h).
 void kernel_files_entry_changed(KernelNodeId dir, const char *name);
 void kernel_files_node_changed(KernelNodeId dir);
+
+// A change under way, which the whole instance knows of (core/fs/dcache.h, "Changes under way"):
+// from before its effect until after its report. Zeroed says nothing.
+typedef struct {
+    struct KernelDcacheChanges *table;
+    uint32_t place;
+} KernelChange;
+// The three above, about to be made; kernel_change_end once they are reported, or did not happen.
+void kernel_files_file_changing(const KernelStat *status, KernelChange *change);
+void kernel_files_entry_changing(KernelNodeId dir, const char *name, KernelChange *change);
+void kernel_files_node_changing(KernelNodeId dir, KernelChange *change);
+void kernel_change_end(KernelChange *change);
 
 // Joins `path` to `cwd` when it is relative and normalizes the result lexically: an absolute
 // path with no ".", "..", repeated or trailing slashes ("/" stays "/"). Sets *dir_required when

@@ -65,4 +65,8 @@ int air_llvm_stitch_graph_to_spirv(const AirLlvmLinkedFn *funcs, uint32_t func_c
                                    const AirLlvmStitchNode *nodes, uint32_t node_count,
                                    AirSpirvModule *out);
 
+// Extract Metal reflection metadata (VmiaGpuReflArg + VmiaGpuReflMember binary blob) for a function.
+int air_llvm_extract_func_reflection(const AirMtlb *lib, const char *name,
+                                     void *out_buf, size_t out_cap, size_t *out_len);
+
 #endif

@@ -417,12 +417,13 @@ int wasm_aot_jumps_install(WasmAotJumps *j, const uint64_t *pcs, uint32_t count,
 void wasm_aot_global_destroy(WasmAotGlobalCache *gc);
 void wasm_aot_global_preload(WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops);
 
-// The window, page translations and contiguous RW arena depend only on the address space.
+// The window, the runs of pages and the arena depend only on the address space; which run is the arena
+// is the thread's, and stays (arch/ir/wasm.h). The context is zero before the first time.
 // A jump table switch or resize does not invalidate them.
 void wasm_aot_ctx_prepare(IrWasmContext *ctx, const WasmSpace *space, uint32_t page_gen);
 
 // Shared slow-path access handler for vmia_aot_access: optional lazy snapshot paging,
-// 4 KiB direct-mapped page TLB caching, and 64 MiB high-address band caching. It never moves the
+// the run of pages the access lies in (ir_wasm_run), and 64 MiB high-address band caching. It never moves the
 // guest's memory: a write that needs a chunk made the process's own first is left to the interpreter
 // (0, as a fault), since the code that asks keeps addresses it read before in its locals and globals,
 // which only its end drops.
@@ -432,7 +433,7 @@ uint32_t wasm_aot_access_common(IrWasmContext *wasm, const WasmSpace *space, uin
 // made without leaving the module): the context's page addresses may be of memory that has moved. What
 // the code itself keeps across such a call is only of chunks it may write in place, which do not move.
 static inline void wasm_aot_ctx_forget_pages(IrWasmContext *ctx) {
-    memset(ctx->tlb, 0, sizeof ctx->tlb);
+    memset(ctx->run, 0, sizeof ctx->run);
     memset(ctx->extent, 0, sizeof ctx->extent);
 }
 

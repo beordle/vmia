@@ -498,6 +498,8 @@ static int dsc_publish_and_remap_template(KernelTask *task, const GuestMemory *m
     int wrote = 0;
     if (tmp_kp.mount && tmp_kp.mount->ops && tmp_kp.mount->ops->open && tmp_kp.mount->ops->rename) {
         KernelOpened opened = {0};
+        KernelChange leaving;
+        kernel_path_changing(&tmp_kp, &leaving);
         if (tmp_kp.mount->ops->open(tmp_kp.mount->fs, tmp_kp.node, tmp_kp.rest,
                                     KOPEN_RDWR | KOPEN_CREAT | KOPEN_TRUNC, 0644, NULL, &opened) == 0) {
             const GuestFdResource *res = kernel_opened_resource(&opened);
@@ -534,14 +536,14 @@ static int dsc_publish_and_remap_template(KernelTask *task, const GuestMemory *m
                 KernelPath dst_kp;
                 if (kernel_path_resolve(task->process->files, KERNEL_AT_FDCWD, final_path,
                                         KERNEL_PATH_ENTRY, &dst_kp) == 0) {
-                    if (dst_kp.mount == tmp_kp.mount &&
-                        tmp_kp.mount->ops->rename(tmp_kp.mount->fs, tmp_kp.node, tmp_kp.rest,
-                                                  dst_kp.node, dst_kp.rest, 0) == 0) {
-                        kernel_path_changed(&tmp_kp);
-                        kernel_path_changed(&dst_kp);
-                    } else {
-                        wrote = 0;
-                    }
+                    KernelChange arriving;
+                    kernel_path_changing(&dst_kp, &arriving);
+                    int error = dst_kp.mount != tmp_kp.mount
+                                    ? -LINUX_EXDEV
+                                    : tmp_kp.mount->ops->rename(tmp_kp.mount->fs, tmp_kp.node, tmp_kp.rest,
+                                                                dst_kp.node, dst_kp.rest, 0);
+                    kernel_path_change_end(&dst_kp, &arriving);
+                    if (error) wrote = 0;
                     kernel_path_release(&dst_kp);
                 } else {
                     wrote = 0;
@@ -549,9 +551,10 @@ static int dsc_publish_and_remap_template(KernelTask *task, const GuestMemory *m
             }
             if (!wrote && tmp_kp.mount->ops->unlink) {
                 (void)tmp_kp.mount->ops->unlink(tmp_kp.mount->fs, tmp_kp.node, tmp_kp.rest, 0);
-                kernel_path_changed(&tmp_kp);
             }
         }
+        // The temporary file came and went, one way or another.
+        kernel_path_change_end(&tmp_kp, &leaving);
     }
     kernel_path_release(&tmp_kp);
     if (!wrote) return 0;

@@ -19,9 +19,10 @@
 
 #define SHADOW_CACHE_MAGIC UINT64_C(0x3143545861696d76) // "vmiaXTC1"
 enum { SHADOW_CACHE_FORMAT = 3 }; // 3: page-aligned bank code runs for lazy file-backed mmap
-// A file is written again once the index has at least this many entries more than it held, and at
-// least a sixteenth more.
-enum { SHADOW_CACHE_GROWTH = 64 };
+// A file is written again (shadow_cache_outgrown) once the index has at least this many entries more
+// than it held, and at least a sixteenth more; or once the instance changed this many bytes of the
+// code it runs from the file, and at least a thirty-second of it.
+enum { SHADOW_CACHE_GROWTH = 64, SHADOW_CACHE_CHANGED = 1 << 20 };
 
 // The banks a process shares (share.h, ShadowSharedBanks) as the instance's first process made them:
 // where they are, how the engine lays them out, the views it writes their code and its cells'
@@ -76,21 +77,30 @@ typedef int (*ShadowCacheWrite)(void *context, const void *from, size_t size);
 // one for these banks and this build (the area is then empty again).
 long shadow_cache_load(const ShadowCacheBanks *banks, ShadowCacheRead read, void *context, uint64_t file_size);
 
-// What shadow_cache_save would do.
+// Whether the instance's shared translations are worth writing it all again for, beyond the file it
+// took, which had `loaded` entries (0: it took none). Either is enough:
+//
+// - It has enough more translations (SHADOW_CACHE_GROWTH). A program that runs as it ran before
+//   translates a few blocks each time (what depends on its input, its environment, the time), which
+//   are not.
+// - It changed enough of the file's (`changed` bytes, SHADOW_CACHE_CHANGED): an engine that links
+//   its code in place has a copy of its own of what it links (ShadowSharedBanks.own_code), and every
+//   instance that takes the file makes the same links and the same copies, for as long as it runs.
+//   Links are only ever added, so what the next instance changes of the new file is less, and the
+//   files settle.
+int shadow_cache_outgrown(const ShadowCacheBanks *banks, long loaded, uint64_t changed);
+
+// What shadow_cache_save did.
 typedef enum {
     SHADOW_CACHE_SAVED,
-    SHADOW_CACHE_UNCHANGED, // nothing to keep beyond the `loaded` entries the file had: no file written
     SHADOW_CACHE_TOO_LARGE, // more code than `limit` bytes or half the banks: no file written, and the old one should go
     SHADOW_CACHE_FAILED,    // the writer failed: what it wrote should go
 } ShadowCacheSaved;
 
 // Writes the instance's shared translations, under the area's lock, so that every link in the code
 // leads to a block the index has: when its banks' code is at most `limit` bytes and half of what the
-// banks can hold, and the index has
-// grown enough beyond the `loaded` entries the file had to be worth writing it all again
-// (SHADOW_CACHE_GROWTH): a program that runs as it ran before translates a few blocks each time (what
-// depends on its input, its environment, the time), which are not worth a write of the whole file.
-ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, long loaded, uint64_t limit, ShadowCacheWrite write,
+// banks can hold. Whether it is worth it is the caller's to ask first (shadow_cache_outgrown).
+ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, uint64_t limit, ShadowCacheWrite write,
                              void *context);
 
 #endif

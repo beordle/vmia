@@ -118,7 +118,7 @@ guest 地址空间 4 GiB（`WASM_SPACE_BYTES`），按 64 KiB 的块（一个 wa
   共享页边界的 8 字节写和 `memcpy`、两层 fork 加周围的 munmap 和 mprotect，与原生逐行相同；以前第 1 行就不同，第 2 个
   用例挂住。
 - **块搬了家，记着旧地址的都要重读。** 第一次写让进程换到自己的块，别处可能还拿着旧块的宿主地址：解释器的
-  TLB、AOT 上下文的页缓存和它留着的内存范围（[61-regions.md](61-regions.md) 10.7）、模块的全局量和局部变量。`GuestPaged.moves` 只在一处加（`own`），这些地方把它和
+  TLB、AOT 上下文的页缓存和它留着的内存范围（[61-regions.md](61-regions.md) 10.7）、模块的全局量和局部变量。`GuestPaged.moves` 在搬块（`own`）和映射改变（`guest_paged_changed`）时加，这些地方把它和
   映射的代际一起比（`wasm_space_moves`、`proc_ctx_gen`），变了就全丢掉。翻译出的代码自己碰到要先复制的写时，
   不在模块里换块，而是当成出错离开，由解释器写，再进来时一切重读：模块的局部变量里可能还有同一块的读地址，
   换了块没有办法告诉它。以前由几个写的地方各自加代际，内核替 guest 写内存（`wait4` 的状态、`read`）时漏了，
@@ -539,7 +539,8 @@ WKWebView）按页面碰过的内存结束页面（"此网页已刷新，因为�
 这一节写的是第 4.0 节之前的线性窗口：一块内存里每个进程一个 128 MiB 的窗口
 （`host/wasm/memory.h`）。在这个模型里，申请和复用是这样的：
 
-- **申请：不碰就不花钱。**新的页从 `memory.grow` 拿（`wasm_memory_fresh`），保证是零，不再 `calloc`（它会把整块
+- **申请：不碰就不花钱。**新的页由 `wasm_memory_fresh` 给：先用创建内存时多要的（`vmia.mjs`，128 MiB），再 `memory.grow`。WebKit 会把
+  共享内存每次长出来的部分写一遍零，于是全部占用；创建时就有的不会。两者都保证是零，不再 `calloc`（它会把整块
   写一遍零）。实例的共享状态（`KernelInstanceShared`）就是这样拿的："全零即为空"本来就是它的约定（`instance.h`）。
 - **复用：一个逻辑页池。**结束的进程的窗口不还给 malloc，而是进窗口池，下一个进程直接拿，连同每页"是不是零"的位图
   （`WasmSpace.zero`）。映射零页时只清零不是零的页；fork 只复制不是零的页（`MmHost.untouched`，判据就是内容全零：

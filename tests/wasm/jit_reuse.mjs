@@ -47,12 +47,9 @@ assert.equal(v1.hotBudget, cold.hotBudget);
 assert.equal(v1.hotBytes, 0);
 assert.equal((await run(cache)).repeatBytes, 0);
 // Neither compiled L1 entries nor L2 bytecode can cross a code generation change.
-for (const opts of [{jitAccessTemplate: true}, {jitEdgeRegisters: true},
-                    {jitAccessTemplate: true, jitEdgeRegisters: true}]) {
-  const changed = await run(cache, '/written', [], opts);
-  assert.equal(changed.reused, 0);
-  assert.equal(changed.rejected, cold.recorded);
-}
+const otherCode = await run(cache, '/written', [], {jitEdgeRegisters: true});
+assert.equal(otherCode.reused, 0);
+assert.equal(otherCode.rejected, cold.recorded);
 // Training emits private counter addresses. Only a consumed PC plan is cacheable.
 await assert.rejects(Vmia.load(worker, {jitCache: cache, jitTrainEdges: true}), TypeError);
 await assert.rejects(Vmia.load(worker, {jitHotEdges: [{from: '0x10', to: -1}]}), TypeError);

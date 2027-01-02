@@ -15,6 +15,7 @@
 //
 //   snapshot        the reply is the instance's snapshot; the instance goes on. " same-cpu"
 //                   after the word allows a snapshot that only resumes on a CPU like this one
+//                   (a snapshot kept for many restores: " mappable", ControlHost.take_mappable)
 //   snapshot-exit   the same, and the instance stays stopped after CONTROL_DONE: the client
 //                   publishes the file and sends CONTROL_COMMIT, the instance answers
 //                   CONTROL_COMMITTED and ends with status 0. A client that goes away before it
@@ -29,6 +30,16 @@
 //                   broker duplicates: host/win32/control.h). The reply is CONTROL_FAILED when no process started, else
 //                   CONTROL_EXITED once the process ended: four bytes, its wait status as Linux's
 //                   wait reports it (little-endian). A client that goes away leaves the process be.
+//   volumes         the reply is one CONTROL_DATA frame or more with a line of text for each volume that cloudfs keeps,
+//                   after one of column names: LIMIT USED PENDING STATE GUEST. The first three are bytes: what the
+//                   files may take on this machine, what they take, and what was written and is not uploaded yet.
+//                   STATE is ok, over (more is used than the limit says, and is being let go of), failing
+//                   (the store is away) or lost (another instance has the session); before the instance runs,
+//                   opening, or waiting (the same, and the store is away). GUEST, the path, is the rest
+//   volume-limit BYTES GUEST   sets the limit of the volume at GUEST, and answers as `volumes` does without waiting
+//                   for it to hold. Nothing that is not uploaded is lost to it
+//   wait            the reply comes when the instance ends, and says why (ControlEnd): one CONTROL_DATA frame, the
+//                   line `STATUS REASON [MESSAGE]`. Linux alone has it so far
 //   anything else   is the host's (ControlHost.other): devices, for one
 
 #include <stddef.h>
@@ -87,6 +98,10 @@ typedef struct {
     // refactor/30-persistent-translations.md), before the answer, so that an instance the client
     // starts next finds it. NULL when it keeps nothing.
     void (*keep)(void *host);
+    // `take`, for a snapshot whose restores map its file and share the memory they do not write
+    // (KernelSnapshotSave.mappable). NULL when the host has none.
+    int (*take_mappable)(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
+                         void *context, char *message, size_t capacity);
 } ControlHost;
 
 // In the instance: answers the one command of the client at `stream`.
@@ -105,8 +120,30 @@ void kernel_control_serve(const ControlStream *stream, const ControlHost *host);
 int kernel_control_read_command(const ControlStream *stream, char *line);
 int kernel_control_is_stop(const char *line);
 void kernel_control_serve_command(const ControlStream *stream, const char *line, const ControlHost *host);
+// Text or a part of a snapshot, in CONTROL_DATA frames. 0, or a negative Linux errno.
+int kernel_control_send_data(const ControlStream *stream, const void *data, size_t size);
 // The last frame of a reply: CONTROL_DONE when `error` is 0, else CONTROL_FAILED with `message`.
 void kernel_control_answer(const ControlStream *stream, int error, const char *message);
+
+// Why an instance ended, for who takes care of it: what to do about it is theirs. The words are of the protocol, and
+// stay what they are; `message` is for people.
+typedef enum {
+    CONTROL_ENDED_EXITED,      // "exited": its first process did
+    CONTROL_ENDED_KILLED,      // "killed": a signal ended that
+    CONTROL_ENDED_STOPPED,     // "stopped": somebody asked with `stop`
+    CONTROL_ENDED_NOT_STARTED, // "not-started": it cannot, as it was asked to
+    CONTROL_ENDED_TAKEN_OVER,  // "taken-over": another instance has a session of its
+    CONTROL_ENDED_UNSAVED,     // "unsaved": it ended, and some of what it wrote is on this machine alone
+} ControlEndReason;
+typedef struct {
+    ControlEndReason reason;
+    int status; // what a shell reports of the instance: its exit status, or 128 plus the signal
+    const char *message;
+} ControlEnd;
+
+int kernel_control_is_wait(const char *line);
+// The whole reply to `wait`. 0, or a negative Linux errno.
+int kernel_control_tell_end(const ControlStream *stream, const ControlEnd *end);
 
 // Where a client puts a snapshot.
 typedef struct {
