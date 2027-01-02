@@ -7052,6 +7052,351 @@ static void run_2d_app_wave12_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue
     }
 }
 
+static void run_2d_app_wave13_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
+    fprintf(stderr, "[real_diff] === Suite 5m: Real Apple 2D Frameworks Wave 13 (16 cases: app2d_215..230) ===\n");
+    const NSUInteger W = 128, H = 128;
+    id<MTLTexture> caRT = make_rgba8_tex(dev, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    id<MTLTexture> ciRT = make_rgba8_tex(dev, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    CIContext *ciCtx = [CIContext contextWithMTLDevice:dev];
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    id<MTLTexture> src64 = make_rgba8_tex(dev, 64, 64, MTLTextureUsageShaderRead);
+    fill_test_pattern(src64, 64, 64);
+    CIImage *ciIn = [[CIImage alloc] initWithMTLTexture:src64 options:@{kCIImageColorSpace: (__bridge id)srgb}];
+
+    // 215. CoreImage CIKaleidoscope
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIKaleidoscope"];
+        [f setValue:ciIn forKey:kCIInputImageKey];
+        [f setValue:@(6) forKey:@"inputCount"];
+        [f setValue:[CIVector vectorWithX:32 Y:32] forKey:kCIInputCenterKey];
+        [f setValue:@(0.4) forKey:kCIInputAngleKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f.outputImage imageByCroppingToRect:CGRectMake(0, 0, 64, 64)]
+         toMTLTexture:ciRT commandBuffer:cb bounds:CGRectMake(0, 0, 64, 64) colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_215_ci_kaleidoscope", ciRT, 64, 64);
+    }
+
+    // 216. CoreImage CITwirlDistortion + CIBumpDistortion
+    {
+        CIFilter *tw = [CIFilter filterWithName:@"CITwirlDistortion"];
+        [tw setValue:ciIn forKey:kCIInputImageKey];
+        [tw setValue:[CIVector vectorWithX:26 Y:32] forKey:kCIInputCenterKey];
+        [tw setValue:@(24.0) forKey:kCIInputRadiusKey];
+        [tw setValue:@(2.2) forKey:kCIInputAngleKey];
+        CIFilter *bp = [CIFilter filterWithName:@"CIBumpDistortion"];
+        [bp setValue:tw.outputImage forKey:kCIInputImageKey];
+        [bp setValue:[CIVector vectorWithX:42 Y:32] forKey:kCIInputCenterKey];
+        [bp setValue:@(22.0) forKey:kCIInputRadiusKey];
+        [bp setValue:@(0.65) forKey:kCIInputScaleKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[bp.outputImage imageByCroppingToRect:CGRectMake(0, 0, 64, 64)]
+         toMTLTexture:ciRT commandBuffer:cb bounds:CGRectMake(0, 0, 64, 64) colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_216_ci_twirl_and_bump", ciRT, 64, 64);
+    }
+
+    // 217. CoreImage CICMYKHalftone
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CICMYKHalftone"];
+        [f setValue:ciIn forKey:kCIInputImageKey];
+        [f setValue:[CIVector vectorWithX:32 Y:32] forKey:kCIInputCenterKey];
+        [f setValue:@(5.0) forKey:kCIInputWidthKey];
+        [f setValue:@(0.3) forKey:kCIInputAngleKey];
+        [f setValue:@(0.7) forKey:kCIInputSharpnessKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f.outputImage imageByCroppingToRect:CGRectMake(0, 0, 64, 64)]
+         toMTLTexture:ciRT commandBuffer:cb bounds:CGRectMake(0, 0, 64, 64) colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_217_ci_cmyk_halftone", ciRT, 64, 64);
+    }
+
+    // 218. CoreImage CICrystallize (Voronoi multi-pass)
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CICrystallize"];
+        [f setValue:ciIn forKey:kCIInputImageKey];
+        [f setValue:@(9.0) forKey:kCIInputRadiusKey];
+        [f setValue:[CIVector vectorWithX:32 Y:32] forKey:kCIInputCenterKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f.outputImage imageByCroppingToRect:CGRectMake(0, 0, 64, 64)]
+         toMTLTexture:ciRT commandBuffer:cb bounds:CGRectMake(0, 0, 64, 64) colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_218_ci_crystallize_voronoi", ciRT, 64, 64);
+    }
+
+    // 219. CoreImage CIPointillize
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIPointillize"];
+        [f setValue:ciIn forKey:kCIInputImageKey];
+        [f setValue:@(7.0) forKey:kCIInputRadiusKey];
+        [f setValue:[CIVector vectorWithX:32 Y:32] forKey:kCIInputCenterKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f.outputImage imageByCroppingToRect:CGRectMake(0, 0, 64, 64)]
+         toMTLTexture:ciRT commandBuffer:cb bounds:CGRectMake(0, 0, 64, 64) colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_219_ci_pointillize", ciRT, 64, 64);
+    }
+
+    // 220. CoreImage CIBlendWithAlphaMask (3-input compositing!)
+    {
+        CIImage *bg = [CIImage imageWithColor:[CIColor colorWithRed:0.12 green:0.25 blue:0.55 alpha:1.0]];
+        CIFilter *rg = [CIFilter filterWithName:@"CIRadialGradient"];
+        [rg setValue:[CIVector vectorWithX:32 Y:32] forKey:@"inputCenter"];
+        [rg setValue:@(8.0) forKey:@"inputRadius0"];
+        [rg setValue:@(28.0) forKey:@"inputRadius1"];
+        [rg setValue:[CIColor colorWithRed:1 green:1 blue:1 alpha:1] forKey:@"inputColor0"];
+        [rg setValue:[CIColor colorWithRed:0 green:0 blue:0 alpha:0] forKey:@"inputColor1"];
+        CIFilter *bm = [CIFilter filterWithName:@"CIBlendWithAlphaMask"];
+        [bm setValue:ciIn forKey:kCIInputImageKey];
+        [bm setValue:bg forKey:kCIInputBackgroundImageKey];
+        [bm setValue:rg.outputImage forKey:kCIInputMaskImageKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[bm.outputImage imageByCroppingToRect:CGRectMake(0, 0, 64, 64)]
+         toMTLTexture:ciRT commandBuffer:cb bounds:CGRectMake(0, 0, 64, 64) colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_220_ci_blend_with_alpha_mask", ciRT, 64, 64);
+    }
+
+    // 221. QuartzCore CATextLayer with NSAttributedString (multi-color rich text + Retina 2x)
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.backgroundColor = CGColorCreateGenericRGB(0.11, 0.13, 0.18, 1.0);
+        CATextLayer *tl = [CATextLayer layer];
+        tl.frame = CGRectMake(8, 28, 112, 72);
+        tl.contentsScale = 2.0;
+        tl.wrapped = YES;
+        NSMutableAttributedString *as = [[NSMutableAttributedString alloc] initWithString:@"VMIA 2D\nMetal OK"];
+        [as addAttributes:@{
+            NSFontAttributeName: [NSFont boldSystemFontOfSize:20],
+            NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.98 green:0.55 blue:0.2 alpha:1.0]
+        } range:NSMakeRange(0, 7)];
+        [as addAttributes:@{
+            NSFontAttributeName: [NSFont systemFontOfSize:17],
+            NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.3 green:0.88 blue:0.95 alpha:1.0]
+        } range:NSMakeRange(8, 8)];
+        tl.string = as;
+        [root addSublayer:tl];
+        CARenderer *ren = [CARenderer rendererWithMTLTexture:caRT options:@{kCARendererMetalCommandQueue: queue}];
+        ren.layer = root; ren.bounds = CGRectMake(0, 0, W, H);
+        [CATransaction flush];
+        [ren beginFrameAtTime:0 timeStamp:NULL]; [ren addUpdateRect:ren.bounds]; [ren render]; [ren endFrame];
+        id<MTLCommandBuffer> cb = [queue commandBuffer]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_221_ca_text_layer_attributed_rich", caRT, W, H);
+    }
+
+    // 222. QuartzCore CALayer contentsRect sprite-sheet crop + kCAGravityResizeAspectFill
+    {
+        uint8_t sheet[32*32*4];
+        for (int y = 0; y < 32; ++y)
+            for (int x = 0; x < 32; ++x) {
+                uint8_t *p = sheet + (y*32+x)*4;
+                int q = (x >= 16 ? 1 : 0) + (y >= 16 ? 2 : 0);
+                p[0] = (q == 0 || q == 3) ? 235 : 40;
+                p[1] = (q == 1 || q == 3) ? 215 : 55;
+                p[2] = (q == 2) ? 245 : 70;
+                p[3] = 255;
+            }
+        CGContextRef cg = CGBitmapContextCreate(sheet, 32, 32, 8, 32*4, srgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGImageRef img = CGBitmapContextCreateImage(cg);
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.backgroundColor = CGColorCreateGenericRGB(0.08, 0.1, 0.14, 1.0);
+        CALayer *sp = [CALayer layer];
+        sp.frame = CGRectMake(14, 24, 100, 80);
+        sp.contents = (__bridge id)img;
+        sp.contentsRect = CGRectMake(0.25, 0.25, 0.5, 0.5);
+        sp.contentsGravity = kCAGravityResizeAspectFill;
+        sp.masksToBounds = YES;
+        sp.cornerRadius = 14;
+        [root addSublayer:sp];
+        CARenderer *ren = [CARenderer rendererWithMTLTexture:caRT options:@{kCARendererMetalCommandQueue: queue}];
+        ren.layer = root; ren.bounds = CGRectMake(0, 0, W, H);
+        [CATransaction flush];
+        [ren beginFrameAtTime:0 timeStamp:NULL]; [ren addUpdateRect:ren.bounds]; [ren render]; [ren endFrame];
+        id<MTLCommandBuffer> cb = [queue commandBuffer]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_222_ca_contents_rect_aspect_fill", caRT, W, H);
+        CGImageRelease(img); CGContextRelease(cg);
+    }
+
+    // 223. QuartzCore allowsGroupOpacity = YES (forces offscreen group compositing!)
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.backgroundColor = CGColorCreateGenericRGB(0.15, 0.18, 0.24, 1.0);
+        CALayer *grp = [CALayer layer];
+        grp.frame = CGRectMake(10, 10, 108, 108);
+        grp.allowsGroupOpacity = YES;
+        grp.opacity = 0.55f;
+        CALayer *c1 = [CALayer layer];
+        c1.frame = CGRectMake(6, 6, 68, 68);
+        c1.cornerRadius = 12;
+        c1.backgroundColor = CGColorCreateGenericRGB(0.95, 0.28, 0.22, 1.0);
+        CALayer *c2 = [CALayer layer];
+        c2.frame = CGRectMake(34, 34, 68, 68);
+        c2.cornerRadius = 12;
+        c2.backgroundColor = CGColorCreateGenericRGB(0.22, 0.85, 0.48, 1.0);
+        [grp addSublayer:c1]; [grp addSublayer:c2];
+        [root addSublayer:grp];
+        CARenderer *ren = [CARenderer rendererWithMTLTexture:caRT options:@{kCARendererMetalCommandQueue: queue}];
+        ren.layer = root; ren.bounds = CGRectMake(0, 0, W, H);
+        [CATransaction flush];
+        [ren beginFrameAtTime:0 timeStamp:NULL]; [ren addUpdateRect:ren.bounds]; [ren render]; [ren endFrame];
+        id<MTLCommandBuffer> cb = [queue commandBuffer]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_223_ca_group_opacity_offscreen", caRT, W, H);
+    }
+
+    // 224. QuartzCore CAGradientLayer Radial + border + maskedCorners (selective corners!)
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.backgroundColor = CGColorCreateGenericRGB(0.08, 0.1, 0.15, 1.0);
+        CAGradientLayer *rg = [CAGradientLayer layer];
+        rg.frame = CGRectMake(14, 14, 100, 100);
+        rg.type = kCAGradientLayerRadial;
+        rg.startPoint = CGPointMake(0.4, 0.4);
+        rg.endPoint = CGPointMake(1.0, 1.0);
+        rg.colors = @[
+            (__bridge id)CGColorCreateGenericRGB(1.0, 0.92, 0.35, 1.0),
+            (__bridge id)CGColorCreateGenericRGB(0.95, 0.32, 0.25, 1.0),
+            (__bridge id)CGColorCreateGenericRGB(0.22, 0.15, 0.55, 1.0)
+        ];
+        rg.cornerRadius = 26;
+        rg.maskedCorners = kCALayerMinXMaxYCorner | kCALayerMaxXMinYCorner;
+        rg.borderWidth = 4;
+        rg.borderColor = CGColorCreateGenericRGB(0.9, 0.95, 1.0, 1.0);
+        [root addSublayer:rg];
+        CARenderer *ren = [CARenderer rendererWithMTLTexture:caRT options:@{kCARendererMetalCommandQueue: queue}];
+        ren.layer = root; ren.bounds = CGRectMake(0, 0, W, H);
+        [CATransaction flush];
+        [ren beginFrameAtTime:0 timeStamp:NULL]; [ren addUpdateRect:ren.bounds]; [ren render]; [ren endFrame];
+        id<MTLCommandBuffer> cb = [queue commandBuffer]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_224_ca_radial_gradient_masked_corners", caRT, W, H);
+    }
+
+    // 225. SpriteKit SKShader (runtime GLSL->Metal custom shader + SKUniform!)
+    {
+        SKScene *scene = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        scene.backgroundColor = [NSColor colorWithSRGBRed:0.08 green:0.1 blue:0.16 alpha:1.0];
+        SKShader *sh = [SKShader shaderWithSource:
+            @"void main() {\n"
+            @"  vec2 uv = v_tex_coord;\n"
+            @"  float wave = 0.5 + 0.5 * sin(uv.x * 12.0 + u_phase);\n"
+            @"  gl_FragColor = vec4(u_tint.r * wave, u_tint.g * uv.y, u_tint.b * (1.0 - uv.x), 1.0);\n"
+            @"}\n"
+            uniforms:@[
+                [SKUniform uniformWithName:@"u_phase" float:1.1f],
+                [SKUniform uniformWithName:@"u_tint" vectorFloat3:(vector_float3){0.95f, 0.85f, 0.9f}]
+            ]];
+        SKSpriteNode *sp = [SKSpriteNode spriteNodeWithColor:[NSColor whiteColor] size:CGSizeMake(96, 96)];
+        sp.position = CGPointMake(64, 64);
+        sp.shader = sh;
+        [scene addChild:sp];
+        SKRenderer *skr = [SKRenderer rendererWithDevice:dev];
+        skr.scene = scene; [skr updateAtTime:0.0];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = caRT; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [skr renderWithViewport:CGRectMake(0, 0, W, H) commandBuffer:cb renderPassDescriptor:rpd];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_225_sk_custom_shader_uniforms", caRT, W, H);
+    }
+
+    // 226. SpriteKit SKBlendMode (Add / Multiply / Screen / Subtract)
+    {
+        SKScene *scene = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        scene.backgroundColor = [NSColor colorWithSRGBRed:0.35 green:0.42 blue:0.55 alpha:1.0];
+        SKBlendMode modes[4] = {SKBlendModeAdd, SKBlendModeMultiply, SKBlendModeScreen, SKBlendModeSubtract};
+        CGPoint pts[4] = {{36, 92}, {92, 92}, {36, 36}, {92, 36}};
+        for (int i = 0; i < 4; ++i) {
+            SKSpriteNode *sp = [SKSpriteNode spriteNodeWithColor:[NSColor colorWithSRGBRed:0.75 green:0.45 blue:0.25 alpha:0.9] size:CGSizeMake(48, 48)];
+            sp.position = pts[i];
+            sp.blendMode = modes[i];
+            [scene addChild:sp];
+        }
+        SKRenderer *skr = [SKRenderer rendererWithDevice:dev];
+        skr.scene = scene; [skr updateAtTime:0.0];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = caRT; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [skr renderWithViewport:CGRectMake(0, 0, W, H) commandBuffer:cb renderPassDescriptor:rpd];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_226_sk_blend_modes_add_mul_screen_sub", caRT, W, H);
+    }
+
+    // 227. SpriteKit SKWarpGeometryGrid (2D mesh warp!)
+    {
+        SKScene *scene = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        scene.backgroundColor = [NSColor colorWithSRGBRed:0.08 green:0.1 blue:0.14 alpha:1.0];
+        uint8_t chk[32*32*4];
+        for (int y = 0; y < 32; ++y)
+            for (int x = 0; x < 32; ++x) {
+                uint8_t *p = chk + (y*32+x)*4;
+                int c = ((x / 8) + (y / 8)) & 1;
+                p[0] = c ? 240 : 40; p[1] = c ? 190 : 120; p[2] = c ? 50 : 230; p[3] = 255;
+            }
+        SKTexture *tex = [SKTexture textureWithData:[NSData dataWithBytes:chk length:sizeof(chk)] size:CGSizeMake(32, 32)];
+        SKSpriteNode *sp = [SKSpriteNode spriteNodeWithTexture:tex size:CGSizeMake(96, 96)];
+        sp.position = CGPointMake(64, 64);
+        vector_float2 srcPos[9] = {
+            {0,0}, {0.5f,0}, {1,0},
+            {0,0.5f}, {0.5f,0.5f}, {1,0.5f},
+            {0,1}, {0.5f,1}, {1,1}
+        };
+        vector_float2 dstPos[9] = {
+            {0.1f,0.05f}, {0.5f,0.18f}, {0.9f,0.05f},
+            {0.02f,0.5f}, {0.65f,0.58f}, {0.98f,0.5f},
+            {0.12f,0.95f}, {0.5f,0.82f}, {0.88f,0.95f}
+        };
+        sp.warpGeometry = [SKWarpGeometryGrid gridWithColumns:2 rows:2 sourcePositions:srcPos destPositions:dstPos];
+        [scene addChild:sp];
+        SKRenderer *skr = [SKRenderer rendererWithDevice:dev];
+        skr.scene = scene; [skr updateAtTime:0.0];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = caRT; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [skr renderWithViewport:CGRectMake(0, 0, W, H) commandBuffer:cb renderPassDescriptor:rpd];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_227_sk_warp_geometry_grid", caRT, W, H);
+    }
+
+    // 228. MPSImageLanczosScale (high-quality 2D image scaling)
+    {
+        MPSImageLanczosScale *sc = [[MPSImageLanczosScale alloc] initWithDevice:dev];
+        id<MTLTexture> dst = make_rgba8_tex(dev, 96, 96, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [sc encodeToCommandBuffer:cb sourceTexture:src64 destinationTexture:dst];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_228_mps_lanczos_scale", dst, 96, 96);
+    }
+
+    // 229. MPSImageSobel + MPSImageLaplacian
+    {
+        MPSImageSobel *sobel = [[MPSImageSobel alloc] initWithDevice:dev];
+        MPSImageLaplacian *lap = [[MPSImageLaplacian alloc] initWithDevice:dev];
+        id<MTLTexture> mid = make_rgba8_tex(dev, 64, 64, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [sobel encodeToCommandBuffer:cb sourceTexture:src64 destinationTexture:mid];
+        [lap encodeToCommandBuffer:cb sourceTexture:mid destinationTexture:ciRT];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_229_mps_sobel_laplacian", ciRT, 64, 64);
+    }
+
+    // 230. MPSImageAreaMin (erode) + MPSImageAreaMax (dilate)
+    {
+        MPSImageAreaMin *erode = [[MPSImageAreaMin alloc] initWithDevice:dev kernelWidth:5 kernelHeight:5];
+        MPSImageAreaMax *dilate = [[MPSImageAreaMax alloc] initWithDevice:dev kernelWidth:5 kernelHeight:5];
+        id<MTLTexture> mid = make_rgba8_tex(dev, 64, 64, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [erode encodeToCommandBuffer:cb sourceTexture:src64 destinationTexture:mid];
+        [dilate encodeToCommandBuffer:cb sourceTexture:mid destinationTexture:ciRT];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_230_mps_morph_open_erode_dilate", ciRT, 64, 64);
+    }
+
+    CGColorSpaceRelease(srgb);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2) {
@@ -7085,6 +7430,7 @@ int main(int argc, char **argv) {
         if (strcmp(which, "all") == 0 || strcmp(which, "2d10") == 0) run_2d_app_wave10_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "2d11") == 0) run_2d_app_wave11_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "2d12") == 0) run_2d_app_wave12_suite(dev, queue, out_dir);
+        if (strcmp(which, "all") == 0 || strcmp(which, "2d13") == 0) run_2d_app_wave13_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "sk") == 0)  run_spritekit_suite(dev, queue, out_dir);
 
         if (g_manifest) fclose(g_manifest);
