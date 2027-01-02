@@ -8,8 +8,8 @@
     "arch": "aarch64",
     "cpu": "Neoverse-N2",
     "kind": "hosted",
-    "commit": "d778f7546ad732b491d1fca982b5fc5e5ae32b1f",
-    "date": "2027-01-01T10:00:11Z"
+    "commit": "06165b1cec8dd8773b0ce5d227658829f9ec70ce",
+    "date": "2027-01-02T09:26:06Z"
    },
    "rounds": 10,
    "cases": {
@@ -18,9 +18,9 @@
      "noisy": 0,
      "failed": 0,
      "unit": "ms",
-     "median": 1.9213,
-     "mean": 1.9224,
-     "min": 1.9178,
+     "median": 1.9199,
+     "mean": 1.9214,
+     "min": 1.9169,
      "max": 1.9318
     },
     "cpu.fib": {
@@ -28,8 +28,8 @@
      "noisy": 0,
      "failed": 0,
      "unit": "ms",
-     "median": 3.1823,
-     "mean": 3.1721,
+     "median": 3.1852,
+     "mean": 3.1742,
      "min": 3.1111,
      "max": 3.2139
     },
@@ -38,18 +38,18 @@
      "noisy": 0,
      "failed": 0,
      "unit": "ms",
-     "median": 1.0168,
-     "mean": 1.0206,
+     "median": 1.0162,
+     "mean": 1.0149,
      "min": 0.9692,
-     "max": 1.0726
+     "max": 1.035
     },
     "cpu.jcc": {
      "n": 10,
      "noisy": 0,
      "failed": 0,
      "unit": "ms",
-     "median": 0.9909,
-     "mean": 0.9909,
+     "median": 0.9873,
+     "mean": 0.9902,
      "min": 0.9734,
      "max": 1.0056
     },
@@ -59,7 +59,7 @@
      "failed": 0,
      "unit": "ns/file",
      "median": 10.3519,
-     "mean": 10.1419,
+     "mean": 10.2002,
      "min": 9.6135,
      "max": 10.5145
     },
@@ -68,8 +68,8 @@
      "noisy": 0,
      "failed": 0,
      "unit": "ns/op",
-     "median": 1.027,
-     "mean": 1.0249,
+     "median": 1.0304,
+     "mean": 1.0263,
      "min": 1.0014,
      "max": 1.0532
     },
@@ -78,8 +78,8 @@
      "noisy": 0,
      "failed": 0,
      "unit": "ns/op",
-     "median": 2.2549,
-     "mean": 2.2617,
+     "median": 2.2579,
+     "mean": 2.2682,
      "min": 2.1297,
      "max": 2.372
     },
@@ -89,18 +89,18 @@
      "failed": 0,
      "unit": "ns/op",
      "median": 11.9261,
-     "mean": 12.2841,
+     "mean": 12.1278,
      "min": 11.391,
-     "max": 13.5108
+     "max": 13.3197
     },
     "proc.fork-exit-wait": {
      "n": 10,
      "noisy": 0,
      "failed": 0,
      "unit": "ns/op",
-     "median": 23.8669,
-     "mean": 24.1271,
-     "min": 22.4071,
+     "median": 23.6217,
+     "mean": 23.9461,
+     "min": 21.9868,
      "max": 25.7657
     },
     "start.static": {
@@ -108,9 +108,9 @@
      "noisy": 0,
      "failed": 0,
      "unit": "ms",
-     "median": 3.2162,
-     "mean": 3.2029,
-     "min": 2.7797,
+     "median": 3.2507,
+     "mean": 3.253,
+     "min": 2.859,
      "max": 3.5642
     },
     "sys.getpid": {
@@ -118,8 +118,8 @@
      "noisy": 0,
      "failed": 0,
      "unit": "ns/op",
-     "median": 0.8591,
-     "mean": 0.75,
+     "median": 0.7165,
+     "mean": 0.721,
      "min": 0.5619,
      "max": 0.8948
     },
@@ -128,8 +128,8 @@
      "noisy": 0,
      "failed": 0,
      "unit": "ns/op",
-     "median": 1.5478,
-     "mean": 1.4789,
+     "median": 1.4355,
+     "mean": 1.449,
      "min": 1.2983,
      "max": 1.6597
     }
@@ -407,130 +407,130 @@
     "arch": "x86_64",
     "cpu": "AMD EPYC 9V45 96-Core Processor",
     "kind": "hosted",
-    "commit": "770161549926350959e9d82e4908d8edc7a22a17",
-    "date": "2026-12-28T10:01:04Z"
+    "commit": "06165b1cec8dd8773b0ce5d227658829f9ec70ce",
+    "date": "2027-01-02T09:25:38Z"
    },
-   "rounds": 2,
+   "rounds": 3,
    "cases": {
     "cpu.dispatch": {
-     "n": 2,
+     "n": 3,
      "noisy": 0,
      "failed": 0,
      "unit": "ms",
-     "median": 1.3783,
-     "mean": 1.3783,
-     "min": 1.3618,
+     "median": 1.3618,
+     "mean": 1.3552,
+     "min": 1.3089,
      "max": 1.3949
     },
     "cpu.fib": {
-     "n": 2,
+     "n": 3,
      "noisy": 0,
      "failed": 0,
      "unit": "ms",
-     "median": 1.2672,
-     "mean": 1.2672,
+     "median": 1.2933,
+     "mean": 1.3325,
      "min": 1.2412,
-     "max": 1.2933
+     "max": 1.4632
     },
     "cpu.interp": {
-     "n": 2,
+     "n": 3,
      "noisy": 0,
      "failed": 0,
      "unit": "ms",
-     "median": 1.042,
-     "mean": 1.042,
+     "median": 1.0576,
+     "mean": 1.0472,
      "min": 1.0223,
      "max": 1.0617
     },
     "cpu.jcc": {
-     "n": 2,
+     "n": 3,
      "noisy": 1,
      "failed": 0,
      "unit": "ms",
-     "median": 1.1073,
-     "mean": 1.1073,
+     "median": 1.136,
+     "mean": 1.1317,
      "min": 1.0786,
-     "max": 1.136
+     "max": 1.1806
     },
     "io.small-files": {
-     "n": 2,
+     "n": 3,
      "noisy": 0,
      "failed": 0,
      "unit": "ns/file",
-     "median": 4.1029,
-     "mean": 4.1029,
+     "median": 3.7504,
+     "mean": 3.9854,
      "min": 3.7389,
      "max": 4.4669
     },
     "mem.page-fault": {
-     "n": 2,
+     "n": 3,
      "noisy": 0,
      "failed": 0,
      "unit": "ns/op",
-     "median": 1.0273,
-     "mean": 1.0273,
-     "min": 1.0229,
+     "median": 1.0229,
+     "mean": 1.0164,
+     "min": 0.9946,
      "max": 1.0318
     },
     "net.tcp-latency": {
-     "n": 2,
+     "n": 3,
      "noisy": 0,
      "failed": 0,
      "unit": "ns/op",
-     "median": 1.485,
-     "mean": 1.485,
+     "median": 1.4852,
+     "mean": 1.4851,
      "min": 1.4841,
      "max": 1.486
     },
     "proc.fork-exec": {
-     "n": 2,
+     "n": 3,
      "noisy": 0,
      "failed": 0,
      "unit": "ns/op",
-     "median": 18.1432,
-     "mean": 18.1432,
+     "median": 21.2218,
+     "mean": 19.2403,
      "min": 15.0645,
-     "max": 21.2218
+     "max": 21.4345
     },
     "proc.fork-exit-wait": {
-     "n": 2,
+     "n": 3,
      "noisy": 1,
      "failed": 0,
      "unit": "ns/op",
-     "median": 17.3803,
-     "mean": 17.3803,
-     "min": 17.2082,
+     "median": 17.2082,
+     "mean": 16.6646,
+     "min": 15.2331,
      "max": 17.5525
     },
     "start.static": {
-     "n": 2,
+     "n": 3,
      "noisy": 0,
      "failed": 0,
      "unit": "ms",
-     "median": 3.5134,
-     "mean": 3.5134,
-     "min": 3.1437,
+     "median": 3.1437,
+     "mean": 3.3808,
+     "min": 3.1155,
      "max": 3.8832
     },
     "sys.getpid": {
-     "n": 2,
+     "n": 3,
      "noisy": 1,
      "failed": 0,
      "unit": "ns/op",
-     "median": 0.1057,
-     "mean": 0.1057,
+     "median": 0.1067,
+     "mean": 0.1061,
      "min": 0.1046,
      "max": 0.1068
     },
     "sys.pipe-rw": {
-     "n": 2,
+     "n": 3,
      "noisy": 0,
      "failed": 0,
      "unit": "ns/op",
-     "median": 1.0297,
-     "mean": 1.0297,
+     "median": 1.0659,
+     "mean": 1.0512,
      "min": 0.9935,
-     "max": 1.0659
+     "max": 1.0943
     }
    }
   },
@@ -1072,8 +1072,8 @@
     "arch": "x86_64",
     "cpu": "AMD EPYC 9754 128-Core Processor",
     "kind": "self-hosted",
-    "commit": "d778f7546ad732b491d1fca982b5fc5e5ae32b1f",
-    "date": "2027-01-01T10:01:33Z"
+    "commit": "06165b1cec8dd8773b0ce5d227658829f9ec70ce",
+    "date": "2027-01-02T09:27:01Z"
    },
    "rounds": 10,
    "cases": {
@@ -1082,8 +1082,8 @@
      "noisy": 2,
      "failed": 0,
      "unit": "ms",
-     "median": 1.5315,
-     "mean": 1.535,
+     "median": 1.5318,
+     "mean": 1.5351,
      "min": 1.5145,
      "max": 1.5827
     },
@@ -1092,10 +1092,10 @@
      "noisy": 2,
      "failed": 0,
      "unit": "ms",
-     "median": 1.1203,
-     "mean": 1.1209,
+     "median": 1.1186,
+     "mean": 1.1189,
      "min": 1.1004,
-     "max": 1.1383
+     "max": 1.1344
     },
     "cpu.interp": {
      "n": 10,
@@ -1103,8 +1103,8 @@
      "failed": 0,
      "unit": "ms",
      "median": 1.0482,
-     "mean": 1.1109,
-     "min": 1.0461,
+     "mean": 1.1106,
+     "min": 1.0439,
      "max": 1.6684
     },
     "cpu.jcc": {
@@ -1112,9 +1112,9 @@
      "noisy": 2,
      "failed": 0,
      "unit": "ms",
-     "median": 1.05,
-     "mean": 1.0618,
-     "min": 1.0326,
+     "median": 1.0459,
+     "mean": 1.0568,
+     "min": 1.0166,
      "max": 1.1968
     },
     "io.small-files": {
@@ -1122,8 +1122,8 @@
      "noisy": 0,
      "failed": 0,
      "unit": "ns/file",
-     "median": 5.801,
-     "mean": 5.7582,
+     "median": 5.891,
+     "mean": 5.779,
      "min": 5.2094,
      "max": 6.1583
     },
@@ -1132,8 +1132,8 @@
      "noisy": 2,
      "failed": 0,
      "unit": "ns/op",
-     "median": 1.0114,
-     "mean": 1.0084,
+     "median": 1.0146,
+     "mean": 1.0096,
      "min": 0.9822,
      "max": 1.0272
     },
@@ -1142,8 +1142,8 @@
      "noisy": 0,
      "failed": 0,
      "unit": "ns/op",
-     "median": 2.1936,
-     "mean": 2.1984,
+     "median": 2.2039,
+     "mean": 2.2008,
      "min": 2.1292,
      "max": 2.274
     },
@@ -1152,8 +1152,8 @@
      "noisy": 3,
      "failed": 0,
      "unit": "ns/op",
-     "median": 29.2557,
-     "mean": 30.5261,
+     "median": 28.8072,
+     "mean": 30.3957,
      "min": 27.7597,
      "max": 36.9068
     },
@@ -1162,8 +1162,8 @@
      "noisy": 4,
      "failed": 0,
      "unit": "ns/op",
-     "median": 24.4649,
-     "mean": 24.4528,
+     "median": 23.0294,
+     "mean": 24.1509,
      "min": 21.3397,
      "max": 29.0105
     },
@@ -1173,16 +1173,16 @@
      "failed": 0,
      "unit": "ms",
      "median": 3.7777,
-     "mean": 3.7977,
+     "mean": 3.7732,
      "min": 3.1894,
-     "max": 4.5568
+     "max": 4.3283
     },
     "sys.getpid": {
      "n": 10,
      "noisy": 4,
      "failed": 0,
      "unit": "ns/op",
-     "median": 0.0768,
+     "median": 0.0769,
      "mean": 0.0771,
      "min": 0.0761,
      "max": 0.0789
@@ -1193,9 +1193,9 @@
      "failed": 0,
      "unit": "ns/op",
      "median": 1.0446,
-     "mean": 1.0486,
+     "mean": 1.0503,
      "min": 0.9534,
-     "max": 1.1211
+     "max": 1.1389
     }
    }
   },
@@ -1604,130 +1604,130 @@
     "arch": "x86_64",
     "cpu": "Intel(R) Xeon(R) 6975P-C",
     "kind": "hosted",
-    "commit": "770161549926350959e9d82e4908d8edc7a22a17",
-    "date": "2026-12-28T10:02:05Z"
+    "commit": "06165b1cec8dd8773b0ce5d227658829f9ec70ce",
+    "date": "2027-01-02T09:26:26Z"
    },
-   "rounds": 3,
+   "rounds": 4,
    "cases": {
     "cpu.dispatch": {
-     "n": 3,
+     "n": 4,
      "noisy": 0,
      "failed": 0,
      "unit": "ms",
-     "median": 6.0857,
-     "mean": 6.0702,
-     "min": 6.0007,
+     "median": 6.0432,
+     "mean": 5.925,
+     "min": 5.4897,
      "max": 6.1241
     },
     "cpu.fib": {
-     "n": 3,
+     "n": 4,
      "noisy": 0,
      "failed": 0,
      "unit": "ms",
-     "median": 16.2656,
-     "mean": 16.3443,
+     "median": 16.4696,
+     "mean": 16.5616,
      "min": 16.0938,
-     "max": 16.6736
+     "max": 17.2135
     },
     "cpu.interp": {
-     "n": 3,
+     "n": 4,
      "noisy": 0,
      "failed": 0,
      "unit": "ms",
-     "median": 10.895,
-     "mean": 10.8925,
+     "median": 10.8886,
+     "mean": 10.8899,
      "min": 10.8562,
      "max": 10.9262
     },
     "cpu.jcc": {
-     "n": 3,
+     "n": 4,
      "noisy": 0,
      "failed": 0,
      "unit": "ms",
-     "median": 5.5353,
-     "mean": 5.4575,
-     "min": 5.2722,
+     "median": 5.4037,
+     "mean": 4.9451,
+     "min": 3.4082,
      "max": 5.5649
     },
     "io.small-files": {
-     "n": 3,
+     "n": 4,
      "noisy": 0,
      "failed": 0,
      "unit": "ns/file",
-     "median": 385.732,
-     "mean": 390.686,
-     "min": 384.5784,
+     "median": 385.1552,
+     "mean": 380.0889,
+     "min": 348.2976,
      "max": 401.7475
     },
     "mem.page-fault": {
-     "n": 3,
-     "noisy": 3,
+     "n": 4,
+     "noisy": 4,
      "failed": 0,
      "unit": "ns/op",
-     "median": 4.8078,
-     "mean": 5.2251,
+     "median": 5.5413,
+     "mean": 6.5016,
      "min": 4.5925,
-     "max": 6.2749
+     "max": 10.331
     },
     "net.tcp-latency": {
-     "n": 3,
-     "noisy": 3,
+     "n": 4,
+     "noisy": 4,
      "failed": 0,
      "unit": "ns/op",
-     "median": 0.5198,
-     "mean": 1.7045,
+     "median": 0.7162,
+     "mean": 1.5065,
      "min": 0.2558,
      "max": 4.3378
     },
     "proc.fork-exec": {
-     "n": 3,
+     "n": 4,
      "noisy": 0,
      "failed": 0,
      "unit": "ns/op",
-     "median": 148.8086,
-     "mean": 161.7949,
-     "min": 139.2994,
+     "median": 144.054,
+     "mean": 127.9269,
+     "min": 26.323,
      "max": 197.2767
     },
     "proc.fork-exit-wait": {
-     "n": 3,
-     "noisy": 0,
+     "n": 4,
+     "noisy": 1,
      "failed": 0,
      "unit": "ns/op",
-     "median": 134.7039,
-     "mean": 148.3742,
-     "min": 129.5293,
+     "median": 132.1166,
+     "mean": 112.6593,
+     "min": 5.5144,
      "max": 180.8895
     },
     "start.static": {
-     "n": 3,
+     "n": 4,
      "noisy": 0,
      "failed": 0,
      "unit": "ms",
-     "median": 87.4432,
-     "mean": 84.0296,
+     "median": 88.1536,
+     "mean": 86.4508,
      "min": 75.7815,
-     "max": 88.864
+     "max": 93.7143
     },
     "sys.getpid": {
-     "n": 3,
-     "noisy": 3,
+     "n": 4,
+     "noisy": 4,
      "failed": 0,
      "unit": "ns/op",
-     "median": 17.1369,
-     "mean": 108.4003,
+     "median": 134.4078,
+     "mean": 144.2199,
      "min": 14.3117,
      "max": 293.7524
     },
     "sys.pipe-rw": {
-     "n": 3,
-     "noisy": 3,
+     "n": 4,
+     "noisy": 4,
      "failed": 0,
      "unit": "ns/op",
-     "median": 17.8017,
-     "mean": 20.1261,
+     "median": 21.8237,
+     "mean": 22.2366,
      "min": 16.7308,
-     "max": 25.8457
+     "max": 28.568
     }
    }
   },
@@ -2332,228 +2332,228 @@
     "arch": "aarch64",
     "cpu": "Neoverse-V3",
     "kind": "hosted",
-    "commit": "bfedfc966bee74fec8ce6bd0127dfac708b6353c",
-    "date": "2026-12-18T08:34:30Z"
+    "commit": "06165b1cec8dd8773b0ce5d227658829f9ec70ce",
+    "date": "2027-01-02T09:28:20Z"
    },
-   "rounds": 2,
+   "rounds": 3,
    "cases": {},
    "ways": {
     "five.dispatch": {
      "vmia-shadow": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 1.7716,
-      "mean": 1.7716,
-      "min": 1.7711,
+      "median": 1.7711,
+      "mean": 1.7676,
+      "min": 1.7596,
       "max": 1.7722
      },
      "vmia-wasm": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 7.324,
-      "mean": 7.324,
-      "min": 7.3106,
+      "median": 7.3106,
+      "mean": 7.1407,
+      "min": 6.7742,
       "max": 7.3374
      },
      "vmia-wasm32": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 2.2864,
-      "mean": 2.2864,
-      "min": 2.2851,
+      "median": 2.2851,
+      "mean": 2.2814,
+      "min": 2.2715,
       "max": 2.2876
      },
      "wasi-node": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 2.2229,
-      "mean": 2.2229,
-      "min": 2.2227,
+      "median": 2.2227,
+      "mean": 2.2214,
+      "min": 2.2183,
       "max": 2.2232
      }
     },
     "five.fib": {
      "vmia-shadow": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 4.1662,
-      "mean": 4.1662,
+      "median": 4.1693,
+      "mean": 4.1672,
       "min": 4.1603,
       "max": 4.172
      },
      "vmia-wasm": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 23.9516,
-      "mean": 23.9516,
+      "median": 24.0387,
+      "mean": 23.9807,
       "min": 23.7011,
       "max": 24.2022
      },
      "vmia-wasm32": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 2.1376,
-      "mean": 2.1376,
-      "min": 2.1338,
+      "median": 2.1338,
+      "mean": 2.1221,
+      "min": 2.0913,
       "max": 2.1413
      },
      "wasi-node": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 2.1506,
-      "mean": 2.1506,
-      "min": 2.1475,
+      "median": 2.1475,
+      "mean": 2.1305,
+      "min": 2.0903,
       "max": 2.1537
      }
     },
     "five.interp": {
      "vmia-shadow": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 1.0185,
-      "mean": 1.0185,
-      "min": 1.0184,
+      "median": 1.0184,
+      "mean": 1.0175,
+      "min": 1.0157,
       "max": 1.0186
      },
      "vmia-wasm": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 16.9795,
-      "mean": 16.9795,
-      "min": 16.9688,
+      "median": 16.9688,
+      "mean": 16.7636,
+      "min": 16.3318,
       "max": 16.9902
      },
      "vmia-wasm32": {
-      "n": 2,
-      "noisy": 2,
+      "n": 3,
+      "noisy": 3,
       "failed": 0,
-      "median": 2.1939,
-      "mean": 2.1939,
-      "min": 2.0852,
+      "median": 2.0852,
+      "mean": 2.0818,
+      "min": 1.8576,
       "max": 2.3026
      },
      "wasi-node": {
-      "n": 2,
-      "noisy": 1,
+      "n": 3,
+      "noisy": 2,
       "failed": 0,
-      "median": 1.6089,
-      "mean": 1.6089,
+      "median": 1.6141,
+      "mean": 1.6163,
       "min": 1.6037,
-      "max": 1.6141
+      "max": 1.6309
      }
     },
     "five.jcc": {
      "vmia-shadow": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 0.9681,
-      "mean": 0.9681,
+      "median": 0.9745,
+      "mean": 0.9708,
       "min": 0.9617,
-      "max": 0.9745
+      "max": 0.9762
      },
      "vmia-wasm": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 9.9088,
-      "mean": 9.9088,
-      "min": 9.8476,
+      "median": 9.8476,
+      "mean": 8.5805,
+      "min": 5.924,
       "max": 9.9699
      },
      "vmia-wasm32": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 2.0176,
-      "mean": 2.0176,
-      "min": 2.0079,
+      "median": 2.0079,
+      "mean": 1.9969,
+      "min": 1.9554,
       "max": 2.0273
      },
      "wasi-node": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 2.0435,
-      "mean": 2.0435,
-      "min": 2.0333,
+      "median": 2.0333,
+      "mean": 2.0363,
+      "min": 2.0218,
       "max": 2.0538
      }
     },
     "five.zstd": {
      "vmia-shadow": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 1.547,
-      "mean": 1.547,
-      "min": 1.5447,
+      "median": 1.5447,
+      "mean": 1.5006,
+      "min": 1.4078,
       "max": 1.5493
      },
      "vmia-wasm": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 20.8915,
-      "mean": 20.8915,
-      "min": 20.813,
+      "median": 20.813,
+      "mean": 19.1641,
+      "min": 15.7093,
       "max": 20.9699
      },
      "vmia-wasm32": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 2.1308,
-      "mean": 2.1308,
-      "min": 2.0909,
+      "median": 2.0909,
+      "mean": 2.1027,
+      "min": 2.0466,
       "max": 2.1707
      },
      "wasi-node": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 1.5876,
-      "mean": 1.5876,
+      "median": 1.5918,
+      "mean": 1.5931,
       "min": 1.5835,
-      "max": 1.5918
+      "max": 1.6041
      }
     },
     "five.zstd-fork": {
      "vmia-shadow": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 1.6741,
-      "mean": 1.6741,
-      "min": 1.6731,
+      "median": 1.6731,
+      "mean": 1.6562,
+      "min": 1.6202,
       "max": 1.6752
      },
      "vmia-wasm": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 20.9184,
-      "mean": 20.9184,
-      "min": 20.8031,
+      "median": 20.8031,
+      "mean": 19.1007,
+      "min": 15.4654,
       "max": 21.0338
      },
      "vmia-wasm32": {
-      "n": 2,
-      "noisy": 0,
+      "n": 3,
+      "noisy": 1,
       "failed": 0,
-      "median": 2.8145,
-      "mean": 2.8145,
-      "min": 2.6224,
+      "median": 2.6224,
+      "mean": 2.6142,
+      "min": 2.2134,
       "max": 3.0067
      }
     }
@@ -2561,230 +2561,230 @@
    "exit": {
     "five.dispatch": {
      "vmia-shadow": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 1.8191,
-      "mean": 1.8191,
-      "min": 1.8185,
+      "median": 1.8185,
+      "mean": 1.8158,
+      "min": 1.8093,
       "max": 1.8197
      },
      "vmia-wasm": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 8.2054,
-      "mean": 8.2054,
-      "min": 8.1872,
+      "median": 8.1872,
+      "mean": 8.0444,
+      "min": 7.7223,
       "max": 8.2235
      },
      "vmia-wasm32": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 2.9017,
-      "mean": 2.9017,
+      "median": 2.9238,
+      "mean": 2.9294,
       "min": 2.8796,
-      "max": 2.9238
+      "max": 2.9849
      },
      "wasi-node": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 2.3106,
-      "mean": 2.3106,
-      "min": 2.3104,
+      "median": 2.3104,
+      "mean": 2.3066,
+      "min": 2.2987,
       "max": 2.3108
      }
     },
     "five.fib": {
      "vmia-shadow": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 4.2062,
-      "mean": 4.2062,
+      "median": 4.2066,
+      "mean": 4.2108,
       "min": 4.2057,
-      "max": 4.2066
+      "max": 4.2199
      },
      "vmia-wasm": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 25.2162,
-      "mean": 25.2162,
+      "median": 25.4078,
+      "mean": 25.2801,
       "min": 24.9771,
       "max": 25.4553
      },
      "vmia-wasm32": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 3.2833,
-      "mean": 3.2833,
+      "median": 3.3184,
+      "mean": 3.3687,
       "min": 3.2481,
-      "max": 3.3184
+      "max": 3.5397
      },
      "wasi-node": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 2.3015,
-      "mean": 2.3015,
-      "min": 2.299,
+      "median": 2.299,
+      "mean": 2.2813,
+      "min": 2.241,
       "max": 2.3039
      }
     },
     "five.interp": {
      "vmia-shadow": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 1.0809,
-      "mean": 1.0809,
+      "median": 1.081,
+      "mean": 1.0829,
       "min": 1.0808,
-      "max": 1.081
+      "max": 1.087
      },
      "vmia-wasm": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 18.056,
-      "mean": 18.056,
-      "min": 18.0254,
+      "median": 18.0254,
+      "mean": 17.9033,
+      "min": 17.5981,
       "max": 18.0865
      },
      "vmia-wasm32": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 3.0337,
-      "mean": 3.0337,
-      "min": 3.0155,
+      "median": 3.0155,
+      "mean": 2.952,
+      "min": 2.7885,
       "max": 3.0519
      },
      "wasi-node": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 1.7465,
-      "mean": 1.7465,
+      "median": 1.75,
+      "mean": 1.7524,
       "min": 1.743,
-      "max": 1.75
+      "max": 1.7642
      }
     },
     "five.jcc": {
      "vmia-shadow": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 1.0228,
-      "mean": 1.0228,
+      "median": 1.0292,
+      "mean": 1.0271,
       "min": 1.0163,
-      "max": 1.0292
+      "max": 1.0357
      },
      "vmia-wasm": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 10.7795,
-      "mean": 10.7795,
-      "min": 10.6894,
+      "median": 10.6894,
+      "mean": 9.5093,
+      "min": 6.969,
       "max": 10.8697
      },
      "vmia-wasm32": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 2.662,
-      "mean": 2.662,
+      "median": 2.6862,
+      "mean": 2.6754,
       "min": 2.6377,
-      "max": 2.6862
+      "max": 2.7022
      },
      "wasi-node": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 2.1257,
-      "mean": 2.1257,
-      "min": 2.1157,
+      "median": 2.1157,
+      "mean": 2.1198,
+      "min": 2.1079,
       "max": 2.1358
      }
     },
     "five.zstd": {
      "vmia-shadow": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 1.637,
-      "mean": 1.637,
-      "min": 1.6328,
+      "median": 1.6328,
+      "mean": 1.5752,
+      "min": 1.4517,
       "max": 1.6412
      },
      "vmia-wasm": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 25.5232,
-      "mean": 25.5232,
-      "min": 25.3789,
+      "median": 25.3789,
+      "mean": 23.3191,
+      "min": 18.9109,
       "max": 25.6676
      },
      "vmia-wasm32": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 3.4735,
-      "mean": 3.4735,
-      "min": 3.3513,
+      "median": 3.3513,
+      "mean": 3.2875,
+      "min": 2.9156,
       "max": 3.5957
      },
      "wasi-node": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 1.8153,
-      "mean": 1.8153,
-      "min": 1.8104,
+      "median": 1.8104,
+      "mean": 1.7888,
+      "min": 1.7356,
       "max": 1.8203
      }
     },
     "five.zstd-fork": {
      "vmia-shadow": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 1.7331,
-      "mean": 1.7331,
-      "min": 1.7312,
+      "median": 1.7312,
+      "mean": 1.7056,
+      "min": 1.6507,
       "max": 1.7349
      },
      "vmia-wasm": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 25.5509,
-      "mean": 25.5509,
-      "min": 25.5092,
+      "median": 25.5092,
+      "mean": 23.222,
+      "min": 18.5643,
       "max": 25.5926
      },
      "vmia-wasm32": {
-      "n": 2,
+      "n": 3,
       "noisy": 0,
       "failed": 0,
-      "median": 4.2475,
-      "mean": 4.2475,
-      "min": 3.8321,
+      "median": 3.8321,
+      "mean": 3.8335,
+      "min": 3.0054,
       "max": 4.6629
      }
     }
    },
    "native_ms": {
-    "five.fib": 109.12,
-    "five.dispatch": 216.25,
-    "five.interp": 178.26,
-    "five.jcc": 208.93,
-    "five.zstd": 125.54,
+    "five.fib": 108.99,
+    "five.dispatch": 216.41,
+    "five.interp": 178.17,
+    "five.jcc": 209.89,
+    "five.zstd": 125.69,
     "five.zstd-fork": 130.34
    }
   },
@@ -4180,228 +4180,228 @@
     "arch": "x86_64",
     "cpu": "Intel(R) Xeon(R) 6975P-C",
     "kind": "hosted",
-    "commit": "32b593f8eaa40053bf4b5e16bd22a6933ea85084",
-    "date": "2026-12-30T09:42:02Z"
+    "commit": "06165b1cec8dd8773b0ce5d227658829f9ec70ce",
+    "date": "2027-01-02T09:28:49Z"
    },
-   "rounds": 4,
+   "rounds": 5,
    "cases": {},
    "ways": {
     "five.dispatch": {
      "vmia-shadow": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.7121,
-      "mean": 1.709,
+      "median": 1.7139,
+      "mean": 1.7101,
       "min": 1.6975,
       "max": 1.7144
      },
      "vmia-wasm": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 5.6111,
-      "mean": 5.5901,
-      "min": 5.5019,
+      "median": 5.5989,
+      "mean": 5.4781,
+      "min": 5.03,
       "max": 5.6365
      },
      "vmia-wasm32": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.6603,
-      "mean": 1.6466,
+      "median": 1.6601,
+      "mean": 1.6488,
       "min": 1.6047,
       "max": 1.6611
      },
      "wasi-node": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.624,
-      "mean": 1.6248,
+      "median": 1.6266,
+      "mean": 1.6252,
       "min": 1.6187,
       "max": 1.6326
      }
     },
     "five.fib": {
      "vmia-shadow": {
-      "n": 4,
+      "n": 5,
       "noisy": 1,
       "failed": 0,
-      "median": 1.366,
-      "mean": 1.3601,
+      "median": 1.3686,
+      "mean": 1.3624,
       "min": 1.3393,
-      "max": 1.3693
+      "max": 1.3715
      },
      "vmia-wasm": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 15.3884,
-      "mean": 15.4757,
+      "median": 15.4878,
+      "mean": 15.5545,
       "min": 15.0977,
       "max": 16.0282
      },
      "vmia-wasm32": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.9548,
-      "mean": 1.955,
+      "median": 1.954,
+      "mean": 1.9548,
       "min": 1.9491,
       "max": 1.9612
      },
      "wasi-node": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.9968,
-      "mean": 1.9965,
-      "min": 1.9936,
+      "median": 1.9967,
+      "mean": 1.9952,
+      "min": 1.99,
       "max": 1.9988
      }
     },
     "five.interp": {
      "vmia-shadow": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.41,
-      "mean": 1.3707,
+      "median": 1.4103,
+      "mean": 1.3818,
       "min": 1.2324,
       "max": 1.4307
      },
      "vmia-wasm": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 10.3083,
-      "mean": 10.3163,
-      "min": 10.2846,
+      "median": 10.2914,
+      "mean": 10.2945,
+      "min": 10.2073,
       "max": 10.3641
      },
      "vmia-wasm32": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
       "median": 0.5744,
-      "mean": 0.5744,
-      "min": 0.5736,
+      "mean": 0.5741,
+      "min": 0.5727,
       "max": 0.5754
      },
      "wasi-node": {
-      "n": 4,
+      "n": 5,
       "noisy": 2,
       "failed": 0,
-      "median": 0.5857,
-      "mean": 0.5856,
+      "median": 0.586,
+      "mean": 0.5862,
       "min": 0.5833,
-      "max": 0.5877
+      "max": 0.5882
      }
     },
     "five.jcc": {
      "vmia-shadow": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 0.7621,
-      "mean": 0.7879,
+      "median": 0.761,
+      "mean": 0.7824,
       "min": 0.7495,
       "max": 0.8778
      },
      "vmia-wasm": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 3.8066,
-      "mean": 3.5067,
+      "median": 3.7989,
+      "mean": 3.2724,
       "min": 2.3331,
       "max": 4.0803
      },
      "vmia-wasm32": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.8938,
-      "mean": 1.9162,
+      "median": 1.8928,
+      "mean": 1.9115,
       "min": 1.8822,
       "max": 1.9949
      },
      "wasi-node": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.7183,
-      "mean": 1.7126,
+      "median": 1.723,
+      "mean": 1.7146,
       "min": 1.6854,
       "max": 1.7282
      }
     },
     "five.zstd": {
      "vmia-shadow": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.0632,
-      "mean": 1.0619,
-      "min": 1.0547,
+      "median": 1.0607,
+      "mean": 1.0601,
+      "min": 1.0531,
       "max": 1.0664
      },
      "vmia-wasm": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 20.1475,
-      "mean": 20.2349,
-      "min": 20.1068,
+      "median": 20.1332,
+      "mean": 18.894,
+      "min": 13.5301,
       "max": 20.5379
      },
      "vmia-wasm32": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 2.2442,
-      "mean": 2.245,
-      "min": 2.2353,
+      "median": 2.2401,
+      "mean": 2.2171,
+      "min": 2.1058,
       "max": 2.2561
      },
      "wasi-node": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.6817,
-      "mean": 1.6817,
-      "min": 1.6743,
+      "median": 1.6805,
+      "mean": 1.6624,
+      "min": 1.5855,
       "max": 1.6889
      }
     },
     "five.zstd-fork": {
      "vmia-shadow": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.1106,
-      "mean": 1.1142,
-      "min": 1.0997,
+      "median": 1.1048,
+      "mean": 1.1048,
+      "min": 1.0673,
       "max": 1.1358
      },
      "vmia-wasm": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 20.2338,
-      "mean": 20.2545,
-      "min": 20.0723,
+      "median": 20.1206,
+      "mean": 18.8426,
+      "min": 13.1949,
       "max": 20.4781
      },
      "vmia-wasm32": {
-      "n": 4,
+      "n": 5,
       "noisy": 1,
       "failed": 0,
-      "median": 2.8213,
-      "mean": 2.8761,
-      "min": 2.7287,
+      "median": 2.7498,
+      "mean": 2.7649,
+      "min": 2.32,
       "max": 3.1332
      }
     }
@@ -4409,231 +4409,231 @@
    "exit": {
     "five.dispatch": {
      "vmia-shadow": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.7362,
-      "mean": 1.7362,
+      "median": 1.7367,
+      "mean": 1.7363,
       "min": 1.7306,
       "max": 1.7417
      },
      "vmia-wasm": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 6.3732,
-      "mean": 6.3603,
-      "min": 6.2788,
+      "median": 6.335,
+      "mean": 6.2552,
+      "min": 5.8348,
       "max": 6.4159
      },
      "vmia-wasm32": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 2.2868,
-      "mean": 2.2657,
+      "median": 2.2851,
+      "mean": 2.2691,
       "min": 2.1927,
       "max": 2.2964
      },
      "wasi-node": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.722,
-      "mean": 1.7208,
+      "median": 1.7211,
+      "mean": 1.7193,
       "min": 1.7079,
       "max": 1.7312
      }
     },
     "five.fib": {
      "vmia-shadow": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.4369,
-      "mean": 1.4418,
+      "median": 1.4323,
+      "mean": 1.4399,
       "min": 1.4241,
       "max": 1.4693
      },
      "vmia-wasm": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 16.8211,
-      "mean": 16.9045,
+      "median": 16.9359,
+      "mean": 17.0067,
       "min": 16.4555,
       "max": 17.5204
      },
      "vmia-wasm32": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 3.2728,
-      "mean": 3.2659,
+      "median": 3.2757,
+      "mean": 3.2771,
       "min": 3.2146,
-      "max": 3.3032
+      "max": 3.3218
      },
      "wasi-node": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 2.195,
-      "mean": 2.1909,
+      "median": 2.1941,
+      "mean": 2.1889,
       "min": 2.1772,
       "max": 2.1963
      }
     },
     "five.interp": {
      "vmia-shadow": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.4449,
-      "mean": 1.4056,
+      "median": 1.447,
+      "mean": 1.4174,
       "min": 1.2767,
-      "max": 1.4558
+      "max": 1.4646
      },
      "vmia-wasm": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 11.1591,
-      "mean": 11.1578,
+      "median": 11.131,
+      "mean": 11.1427,
       "min": 11.074,
       "max": 11.2389
      },
      "vmia-wasm32": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.2497,
-      "mean": 1.2399,
+      "median": 1.2533,
+      "mean": 1.2425,
       "min": 1.2026,
       "max": 1.2574
      },
      "wasi-node": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 0.7436,
-      "mean": 0.741,
+      "median": 0.7315,
+      "mean": 0.7371,
       "min": 0.7206,
       "max": 0.7562
      }
     },
     "five.jcc": {
      "vmia-shadow": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 0.8041,
-      "mean": 0.8321,
+      "median": 0.8001,
+      "mean": 0.8253,
       "min": 0.7876,
       "max": 0.9327
      },
      "vmia-wasm": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 4.7033,
-      "mean": 4.4032,
-      "min": 3.2751,
+      "median": 4.6954,
+      "mean": 4.1728,
+      "min": 3.2512,
       "max": 4.931
      },
      "vmia-wasm32": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
       "median": 2.5614,
-      "mean": 2.5637,
+      "mean": 2.5632,
       "min": 2.533,
       "max": 2.5989
      },
      "wasi-node": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
       "median": 1.8432,
-      "mean": 1.8536,
+      "mean": 1.8515,
       "min": 1.8279,
       "max": 1.9001
      }
     },
     "five.zstd": {
      "vmia-shadow": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.146,
-      "mean": 1.1471,
-      "min": 1.1154,
+      "median": 1.1246,
+      "mean": 1.1361,
+      "min": 1.0919,
       "max": 1.181
      },
      "vmia-wasm": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 24.7569,
-      "mean": 24.9738,
-      "min": 24.5585,
+      "median": 24.7037,
+      "mean": 23.2657,
+      "min": 16.4335,
       "max": 25.8228
      },
      "vmia-wasm32": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 4.0143,
-      "mean": 4.0292,
-      "min": 3.9709,
+      "median": 3.9974,
+      "mean": 3.8477,
+      "min": 3.122,
       "max": 4.1173
      },
      "wasi-node": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.9696,
-      "mean": 1.9591,
-      "min": 1.9234,
+      "median": 1.9658,
+      "mean": 1.9153,
+      "min": 1.74,
       "max": 1.9738
      }
     },
     "five.zstd-fork": {
      "vmia-shadow": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 1.1896,
-      "mean": 1.1883,
-      "min": 1.1623,
+      "median": 1.1741,
+      "mean": 1.1701,
+      "min": 1.0975,
       "max": 1.2117
      },
      "vmia-wasm": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 24.8712,
-      "mean": 24.9019,
-      "min": 24.6257,
+      "median": 24.6603,
+      "mean": 23.1012,
+      "min": 15.8985,
       "max": 25.2394
      },
      "vmia-wasm32": {
-      "n": 4,
+      "n": 5,
       "noisy": 0,
       "failed": 0,
-      "median": 4.5241,
-      "mean": 4.6442,
-      "min": 4.3949,
+      "median": 4.481,
+      "mean": 4.3594,
+      "min": 3.2202,
       "max": 5.1336
      }
     }
    },
    "native_ms": {
-    "five.fib": 121.43,
-    "five.dispatch": 273.31,
-    "five.interp": 276.41,
-    "five.jcc": 265.59,
-    "five.zstd": 118.94,
-    "five.zstd-fork": 123.63
+    "five.fib": 121.29,
+    "five.dispatch": 272.93,
+    "five.interp": 276.12,
+    "five.jcc": 265.31,
+    "five.zstd": 118.99,
+    "five.zstd-fork": 123.91
    }
   },
   "five-ways-x86_64-intel-xeon-platinum-8573c-hosted": {
