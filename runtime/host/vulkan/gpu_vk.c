@@ -7989,11 +7989,14 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 c->cmd_begin_rp && c->default_rp) {
                 if (cur_comp_ran && cmd_has_patches && cb && !in_rp && c->end_cmd && c->queue_submit && c->queue_wait_idle) {
                     (void)c->end_cmd(cb);
+                    vk_desc_batch_flush(c);
+                    vk_async_drain(c);
                     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
                     (void)c->queue_submit(c->queue, 1, &si, 0);
                     (void)c->queue_wait_idle(c->queue);
-                    if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
+                    if (!cb_reused && c->free_cmd_bufs) c->free_cmd_bufs(c->device, sub_pool, 1, &cb);
                     cb = NULL;
+                    cb_reused = 0;
                     cur_comp_ran = 0;
                     for (uint32_t s = 0; s < VMIA_VK_SET_COUNT; ++s) desc_dirty[s] = 1;
                     pc_dirty = 1;
@@ -9714,6 +9717,31 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         p += hdr.size;
                         continue;
                     }
+                    if (rp_draw_count > 0 && cur_pso && cur_pso->fs_uses_input_att &&
+                        !(c->is_apple_gpu && cur_rt && cur_rt->sample_count > 1u) && c->cmd_barrier) {
+                        VkMemoryBarrier mb = {
+                            .sType = 46u,
+                            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                            .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+                        };
+                        c->cmd_barrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                       VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL);
+                    }
+                    if (c->cmd_bind_vbs && cur_pso) {
+                        if (cur_pso->vb_needs_remap) {
+                            for (uint32_t k = 0u; k < cur_pso->vb_count; ++k) {
+                                uint32_t ms = cur_pso->vb_metal_slot[k];
+                                VkBuffer vh = (ms < 32u && cur_vb_h[ms]) ? cur_vb_h[ms] : c->dummy_buf;
+                                VkDeviceSize vo = (ms < 32u && cur_vb_h[ms]) ? cur_vb_offs[ms] : 0u;
+                                c->cmd_bind_vbs(cb, k, 1u, &vh, &vo);
+                            }
+                            vb_remapped_dirty = 1;
+                        } else if (vb_remapped_dirty) {
+                            c->cmd_bind_vbs(cb, 0u, VMIA_VK_MAX_VB_SLOTS, cur_vb_h, cur_vb_offs);
+                            vb_remapped_dirty = 0;
+                        }
+                    }
                     uint32_t vp_passes = (cur_pso && cur_pso->vs_has_vp_idx && (cur_vp_count > 1u || cur_scissor_count > 1u))
                                              ? (cur_vp_count > cur_scissor_count ? cur_vp_count : cur_scissor_count)
                                              : 1u;
@@ -9882,6 +9910,31 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     if (!cur_gfx) {
                         p += hdr.size;
                         continue;
+                    }
+                    if (rp_draw_count > 0 && cur_pso && cur_pso->fs_uses_input_att &&
+                        !(c->is_apple_gpu && cur_rt && cur_rt->sample_count > 1u) && c->cmd_barrier) {
+                        VkMemoryBarrier mb = {
+                            .sType = 46u,
+                            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                            .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+                        };
+                        c->cmd_barrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                       VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL);
+                    }
+                    if (c->cmd_bind_vbs && cur_pso) {
+                        if (cur_pso->vb_needs_remap) {
+                            for (uint32_t k = 0u; k < cur_pso->vb_count; ++k) {
+                                uint32_t ms = cur_pso->vb_metal_slot[k];
+                                VkBuffer vh = (ms < 32u && cur_vb_h[ms]) ? cur_vb_h[ms] : c->dummy_buf;
+                                VkDeviceSize vo = (ms < 32u && cur_vb_h[ms]) ? cur_vb_offs[ms] : 0u;
+                                c->cmd_bind_vbs(cb, k, 1u, &vh, &vo);
+                            }
+                            vb_remapped_dirty = 1;
+                        } else if (vb_remapped_dirty) {
+                            c->cmd_bind_vbs(cb, 0u, VMIA_VK_MAX_VB_SLOTS, cur_vb_h, cur_vb_offs);
+                            vb_remapped_dirty = 0;
+                        }
                     }
                     c->cmd_bind_ib(cb, ib->buf, dii.index_offset, dii.index_type ? 1u : 0u);
                     uint32_t vp_passes = (cur_pso && cur_pso->vs_has_vp_idx && (cur_vp_count > 1u || cur_scissor_count > 1u))
@@ -10246,7 +10299,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     for (uint32_t ci = 0u; ci < 4u; ++ci) {
                         saved_cimgs[ci] = stage_imgs[VMIA_VK_SET_COMPUTE][12u + ci];
                         saved_csimgs[ci] = stage_simgs[VMIA_VK_SET_COMPUTE][4u + ci];
-                        if (ci < cur_natt && cur_rts[ci] && cur_rts[ci]->view) {
+                        if (ci < cur_natt && cur_rts[ci] && cur_rts[ci]->view && cur_rts[ci]->sample_count <= 1u) {
                             stage_imgs[VMIA_VK_SET_COMPUTE][12u + ci] =
                                 (VkDescriptorImageInfo){0, cur_rts[ci]->view, VK_IMAGE_LAYOUT_GENERAL};
                             if (cur_rts[ci]->has_storage_usage) {
@@ -10805,17 +10858,22 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             }
                             vk_transition_image(c, cb, st, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                             if (dt->host_pixels && !dt->skip_readback && vk_ensure_readback_buf(c, dt) && c->cmd_copy_img_to_buf) {
-                                vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                                VkBufferImageCopy bic = {
-                                    .imageSubresource = {dt->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                    .imageExtent = {dt->width, dt->height, 1},
-                                };
-                                c->cmd_copy_img_to_buf(cb, dt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                                       dt->readback_buf, 1, &bic);
-                                int dup = 0;
-                                for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
-                                    if (readback_rts[ri] == dt) dup = 1;
-                                if (!dup && readback_rt_n < 64u) readback_rts[readback_rt_n++] = dt;
+                                uint32_t dt_lv = dt->is_view ? dt->base_level : 0u;
+                                uint32_t dt_sl = dt->is_view ? dt->base_slice : 0u;
+                                uint64_t rb_need = (uint64_t)dt->width * (uint64_t)dt->height * (uint64_t)(dt->bpp ? dt->bpp : 4u);
+                                if (!dt->readback_alloc_size || rb_need <= dt->readback_alloc_size) {
+                                    vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                                    VkBufferImageCopy bic = {
+                                        .imageSubresource = {dt->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, dt_lv, dt_sl, 1},
+                                        .imageExtent = {dt->width, dt->height, 1},
+                                    };
+                                    c->cmd_copy_img_to_buf(cb, dt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                           dt->readback_buf, 1, &bic);
+                                    int dup = 0;
+                                    for (uint32_t ri = 0; ri < readback_rt_n; ++ri)
+                                        if (readback_rts[ri] == dt) dup = 1;
+                                    if (!dup && readback_rt_n < 64u) readback_rts[readback_rt_n++] = dt;
+                                }
                             }
                             vk_transition_image(c, cb, dt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                             dt->rt_initialized = 1;
@@ -10827,11 +10885,29 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VmiaGpuCmdHandle mh;
                 memcpy(&mh, p, sizeof(mh));
                 VkGpuTexture *mt = (VkGpuTexture *)kernel_gpu_lookup(gctx, mh.handle, VMIA_GPU_OBJ_TEXTURE);
-                if (mt && mt->img && !mt->is_depth && mt->block_w <= 1u && mt->mip_levels > 1u) {
+                if (mt && mt->img && !mt->is_depth && mt->sample_count <= 1u && mt->block_w <= 1u && mt->mip_levels > 1u) {
                     if (!cb) cb = vk_begin_submit_cb(c, sub_pool, &cb_reused);
                     if (cb) {
                         uint32_t lays = mt->array_layers ? mt->array_layers : 1u;
-                        vk_transition_image(c, cb, mt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                        uint32_t base_lv = mt->is_view ? mt->base_level : 0u;
+                        uint32_t base_sl = mt->is_view ? mt->base_slice : 0u;
+                        if (mt->is_view) {
+                            vk_transition_image(c, cb, mt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                            VkImageMemoryBarrier to_dst = {
+                                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                                .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                .srcQueueFamilyIndex = ~0u, .dstQueueFamilyIndex = ~0u,
+                                .image = mt->img,
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, base_lv, mt->mip_levels, base_sl, lays},
+                            };
+                            c->cmd_barrier(cb, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_dst);
+                        } else {
+                            vk_transition_image(c, cb, mt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                        }
                         for (uint32_t li = 1u; li < mt->mip_levels; ++li) {
                             VkImageMemoryBarrier to_src = {
                                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -10841,7 +10917,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                 .srcQueueFamilyIndex = ~0u, .dstQueueFamilyIndex = ~0u,
                                 .image = mt->img,
-                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, li - 1u, 1u, 0u, lays},
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, base_lv + li - 1u, 1u, base_sl, lays},
                             };
                             c->cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                            0, 0, NULL, 0, NULL, 1, &to_src);
@@ -10852,9 +10928,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             int32_t dh = (int32_t)((mt->height >> li) ? (mt->height >> li) : 1u);
                             int32_t dd = (int32_t)((mt->depth >> li) ? (mt->depth >> li) : 1u);
                             VkImageBlit bl = {
-                                .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, li - 1u, 0u, lays},
+                                .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, base_lv + li - 1u, base_sl, lays},
                                 .srcOffsets = {{0, 0, 0}, {sw, sh, sd}},
-                                .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, li, 0u, lays},
+                                .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, base_lv + li, base_sl, lays},
                                 .dstOffsets = {{0, 0, 0}, {dw, dh, dd}},
                             };
                             c->cmd_blit_img(cb, mt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -10867,7 +10943,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                 .srcQueueFamilyIndex = ~0u, .dstQueueFamilyIndex = ~0u,
                                 .image = mt->img,
-                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, li - 1u, 1u, 0u, lays},
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, base_lv + li - 1u, 1u, base_sl, lays},
                             };
                             c->cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -10881,7 +10957,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                             .srcQueueFamilyIndex = ~0u, .dstQueueFamilyIndex = ~0u,
                             .image = mt->img,
-                            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mt->mip_levels - 1u, 1u, 0u, lays},
+                            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, base_lv + mt->mip_levels - 1u, 1u, base_sl, lays},
                         };
                         c->cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
