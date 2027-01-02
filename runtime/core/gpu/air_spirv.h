@@ -179,6 +179,7 @@ typedef enum {
     AIR_BIND_PATCH_ID = 38,
     AIR_BIND_BARYCENTRIC_COORD = 39,
     AIR_BIND_PATCH_CP_INPUT = 39,
+    AIR_BIND_PRIMITIVE_ID = 40,
 } AirBindingKind;
 
 typedef struct {
