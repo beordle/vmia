@@ -9198,7 +9198,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         }
                         vb_remapped_dirty = 1;
                     } else if (vb_remapped_dirty) {
-                        c->cmd_bind_vbs(cb, 0u, VMIA_VK_MAX_BUFFERS, cur_vb_h, cur_vb_offs);
+                        c->cmd_bind_vbs(cb, 0u, VMIA_VK_MAX_VB_SLOTS, cur_vb_h, cur_vb_offs);
                         vb_remapped_dirty = 0;
                     }
                 }
@@ -9285,7 +9285,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             c->cmd_draw(cb, out_vc, inst_cnt, 0u, dr.base_instance);
                             pc.v_base_vertex = saved_bv;
                             pc_dirty = 1;
-                            for (uint32_t bi = 0u; bi < VMIA_VK_MAX_BUFFERS; ++bi) {
+                            for (uint32_t bi = 0u; bi < VMIA_VK_MAX_VB_SLOTS; ++bi) {
                                 if ((exp_mask & (1u << bi)) && cur_vb_h[bi]) {
                                     c->cmd_bind_vbs(cb, bi, 1u, &cur_vb_h[bi], &cur_vb_offs[bi]);
                                 }
@@ -9458,7 +9458,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             }
                             vb_remapped_dirty = 1;
                         } else if (vb_remapped_dirty) {
-                            c->cmd_bind_vbs(cb, 0u, VMIA_VK_MAX_BUFFERS, cur_vb_h, cur_vb_offs);
+                            c->cmd_bind_vbs(cb, 0u, VMIA_VK_MAX_VB_SLOTS, cur_vb_h, cur_vb_offs);
                             vb_remapped_dirty = 0;
                         }
                     }
@@ -9599,7 +9599,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 c->cmd_draw(cb, out_vc, inst_cnt, 0u, di.base_instance);
                                 pc.v_base_vertex = saved_bv;
                                 pc_dirty = 1;
-                                for (uint32_t bi = 0u; bi < VMIA_VK_MAX_BUFFERS; ++bi) {
+                                for (uint32_t bi = 0u; bi < VMIA_VK_MAX_VB_SLOTS; ++bi) {
                                     if ((exp_mask & (1u << bi)) && cur_vb_h[bi]) {
                                         c->cmd_bind_vbs(cb, bi, 1u, &cur_vb_h[bi], &cur_vb_offs[bi]);
                                     }
@@ -9774,7 +9774,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                     c->cmd_draw(cb, out_vc, inst_cnt, 0u, binst);
                                     pc.v_base_vertex = saved_bv;
                                     pc_dirty = 1;
-                                    for (uint32_t bi = 0u; bi < VMIA_VK_MAX_BUFFERS; ++bi) {
+                                    for (uint32_t bi = 0u; bi < VMIA_VK_MAX_VB_SLOTS; ++bi) {
                                         if ((exp_mask & (1u << bi)) && cur_vb_h[bi])
                                             c->cmd_bind_vbs(cb, bi, 1u, &cur_vb_h[bi], &cur_vb_offs[bi]);
                                     }
@@ -9978,7 +9978,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                     c->cmd_draw(cb, out_vc, inst_cnt, 0u, binst);
                                     pc.v_base_vertex = saved_bv;
                                     pc_dirty = 1;
-                                    for (uint32_t bi = 0u; bi < VMIA_VK_MAX_BUFFERS; ++bi) {
+                                    for (uint32_t bi = 0u; bi < VMIA_VK_MAX_VB_SLOTS; ++bi) {
                                         if ((exp_mask & (1u << bi)) && cur_vb_h[bi])
                                             c->cmd_bind_vbs(cb, bi, 1u, &cur_vb_h[bi], &cur_vb_offs[bi]);
                                     }
