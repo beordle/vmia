@@ -2763,6 +2763,13 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         } else if (stage == AIR_FUNC_VERTEX && b->kind == AIR_BIND_VERTEX_OUTPUT && b->location_index < 16u) {
             if (!id_var_vout_slots[b->location_index]) id_var_vout_slots[b->location_index] = next_id++;
             if (b->is_flat) vout_flat_mask |= (1u << b->location_index);
+            if (b->name[0] && out->varying_count < 16u) {
+                AirSpirvVarying *v = &out->varyings[out->varying_count++];
+                memset(v, 0, sizeof(*v));
+                v->loc = b->location_index;
+                v->var_id = id_var_vout_slots[b->location_index];
+                snprintf(v->name, sizeof(v->name), "%s", b->name);
+            }
             uint32_t fi = (b->arg_index < 16u) ? b->arg_index : ret_field_cnt;
             if (fi < 16u) {
                 ret_field_loc[fi] = (int)b->location_index;
@@ -2772,9 +2779,33 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             if (!id_var_fin_slots[b->location_index]) id_var_fin_slots[b->location_index] = next_id++;
             if (b->is_flat) fin_flat_mask |= (1u << b->location_index);
             if (b->is_noperspective) fin_nopersp_mask |= (1u << b->location_index);
+            if (b->name[0] && out->varying_count < 16u) {
+                AirSpirvVarying *v = &out->varyings[out->varying_count++];
+                memset(v, 0, sizeof(*v));
+                v->loc = b->location_index;
+                v->var_id = id_var_fin_slots[b->location_index];
+                snprintf(v->name, sizeof(v->name), "%s", b->name);
+            }
         } else if (b->kind == AIR_BIND_STORAGE_IMAGE_2D && b->location_index < 8u) {
             if (!id_var_stimg_slots[b->location_index]) id_var_stimg_slots[b->location_index] = next_id++;
             has_stimg = 1;
+        }
+    }
+    if (stage == AIR_FUNC_FRAGMENT) {
+        /* Record any default pre-allocated fragment input variables (loc 0/1) not already in varyings
+         * so link-time varying relocation avoids Location collisions with them. */
+        for (uint32_t s = 0u; s < 2u && out->varying_count < 16u; ++s) {
+            if (!id_var_fin_slots[s]) continue;
+            int seen = 0;
+            for (uint8_t vi = 0u; vi < out->varying_count; ++vi) {
+                if (out->varyings[vi].var_id == id_var_fin_slots[s]) { seen = 1; break; }
+            }
+            if (!seen) {
+                AirSpirvVarying *v = &out->varyings[out->varying_count++];
+                memset(v, 0, sizeof(*v));
+                v->loc = s;
+                v->var_id = id_var_fin_slots[s];
+            }
         }
     }
     uint8_t tile_imgblk_read_mask = 0u, tile_imgblk_write_mask = 0u;
@@ -2983,54 +3014,6 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             if (tile_imgblk_read_mask & (1u << ci)) tex_slot_mask |= (1u << (12u + ci));
         }
     }
-    if (has_tex) {
-        if (smp_slot_mask == 0u) smp_slot_mask = 1u << smp_binding;
-        /* Always allocate slot 7 for Metal constexpr inline samplers, and allocate
-         * distinct slots in 7..4 for each unique @__air_sampler_state bitmask so
-         * address::repeat / clamp_to_zero / clamp_to_edge / filter::nearest / coord::pixel
-         * each get their exact Vulkan VkSampler! */
-        smp_slot_mask |= (1u << 7u);
-    }
-    uint8_t inline_smp_slots[32];
-    memset(inline_smp_slots, 7, sizeof(inline_smp_slots));
-    if (has_tex && mod->inline_sampler_count > 0) {
-        uint32_t explicit_smp_mask = smp_slot_mask & ~(1u << 7u);
-        uint32_t used_inline_mask = 0u;
-        uint32_t slot_bits[8] = {0};
-        for (uint32_t is = 0; is < mod->inline_sampler_count && is < 32u; ++is) {
-            uint32_t b16 = (uint32_t)(mod->inline_sampler_bits[is] & 0xffffu);
-            uint32_t border = (uint32_t)((mod->inline_sampler_bits[is] >> 56) & 3u);
-            uint32_t air_cmp = (uint32_t)((mod->inline_sampler_bits[is] >> 16) & 0xfu);
-            uint32_t cmp_bits = 0u;
-            if (air_cmp >= 1u && air_cmp <= 7u) {
-                static const uint8_t air_to_vk_cmp[8] = {0u, 1u, 3u, 4u, 6u, 2u, 5u, 7u};
-                cmp_bits = (1u << 16) | ((uint32_t)air_to_vk_cmp[air_cmp] << 17);
-            }
-            if (!b16 && mod->inline_sampler_bits[is] == 0) {
-                /* Unknown/unpopulated bits (e.g. pure-C bitcode path): default linear + clamp_to_edge + mip_linear */
-                b16 = 0x4a49u;
-            }
-            uint32_t state = b16 | cmp_bits | (border << 20);
-            int found = -1;
-            for (int sl = 7; sl >= 4; --sl) {
-                if ((used_inline_mask & (1u << sl)) && slot_bits[sl] == state) { found = sl; break; }
-            }
-            if (found < 0) {
-                for (int sl = 7; sl >= 4; --sl) {
-                    if (!(used_inline_mask & (1u << sl)) && !(explicit_smp_mask & (1u << sl))) {
-                        found = sl;
-                        used_inline_mask |= (1u << sl);
-                        slot_bits[sl] = state;
-                        smp_slot_mask |= (1u << sl);
-                        out->inline_sampler_states[sl - 4] = state;
-                        out->inline_sampler_mask |= (uint8_t)(1u << (sl - 4));
-                        break;
-                    }
-                }
-            }
-            inline_smp_slots[is] = (uint8_t)(found >= 0 ? found : 7);
-        }
-    }
     uint32_t tex_uint_mask = 0u;
     uint32_t tex_sint_mask = 0u;
     uint32_t tex_cube_mask = 0u;
@@ -3183,6 +3166,57 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     }
                 }
             }
+        }
+    }
+    /* Allocate default & constexpr inline sampler slots AFTER argbuf_fields and
+     * storage-image read_texture scanning, so shaders whose textures come solely
+     * from an Argument Buffer still declare sampler variables and inline sampler states. */
+    if (has_tex) {
+        if (smp_slot_mask == 0u) smp_slot_mask = 1u << smp_binding;
+        /* Always allocate slot 7 for Metal constexpr inline samplers, and allocate
+         * distinct slots in 7..4 for each unique @__air_sampler_state bitmask so
+         * address::repeat / clamp_to_zero / clamp_to_edge / filter::nearest / coord::pixel
+         * each get their exact Vulkan VkSampler! */
+        smp_slot_mask |= (1u << 7u);
+    }
+    uint8_t inline_smp_slots[32];
+    memset(inline_smp_slots, 7, sizeof(inline_smp_slots));
+    if (has_tex && mod->inline_sampler_count > 0) {
+        uint32_t explicit_smp_mask = smp_slot_mask & ~(1u << 7u);
+        uint32_t used_inline_mask = 0u;
+        uint32_t slot_bits[8] = {0};
+        for (uint32_t is = 0; is < mod->inline_sampler_count && is < 32u; ++is) {
+            uint32_t b16 = (uint32_t)(mod->inline_sampler_bits[is] & 0xffffu);
+            uint32_t border = (uint32_t)((mod->inline_sampler_bits[is] >> 56) & 3u);
+            uint32_t air_cmp = (uint32_t)((mod->inline_sampler_bits[is] >> 16) & 0xfu);
+            uint32_t cmp_bits = 0u;
+            if (air_cmp >= 1u && air_cmp <= 7u) {
+                static const uint8_t air_to_vk_cmp[8] = {0u, 1u, 3u, 4u, 6u, 2u, 5u, 7u};
+                cmp_bits = (1u << 16) | ((uint32_t)air_to_vk_cmp[air_cmp] << 17);
+            }
+            if (!b16 && mod->inline_sampler_bits[is] == 0) {
+                /* Unknown/unpopulated bits (e.g. pure-C bitcode path): default linear + clamp_to_edge + mip_linear */
+                b16 = 0x4a49u;
+            }
+            uint32_t state = b16 | cmp_bits | (border << 20);
+            int found = -1;
+            for (int sl = 7; sl >= 4; --sl) {
+                if ((used_inline_mask & (1u << sl)) && slot_bits[sl] == state) { found = sl; break; }
+            }
+            if (found < 0) {
+                for (int sl = 7; sl >= 4; --sl) {
+                    if (!(used_inline_mask & (1u << sl)) && !(explicit_smp_mask & (1u << sl))) {
+                        found = sl;
+                        used_inline_mask |= (1u << sl);
+                        slot_bits[sl] = state;
+                        smp_slot_mask |= (1u << sl);
+                        out->inline_sampler_states[sl - 4] = state;
+                        out->inline_sampler_mask |= (uint8_t)(1u << (sl - 4));
+                        break;
+                    }
+                }
+            }
+            inline_smp_slots[is] = (uint8_t)(found >= 0 ? found : 7);
         }
     }
     if (has_tex) {

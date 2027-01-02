@@ -373,6 +373,12 @@ typedef struct {
 } AirSpirvArgBufEntry;
 
 typedef struct {
+    uint32_t loc;            // SPIR-V Location assigned by air_vk_assign_varying_locations
+    uint32_t var_id;         // SPIR-V OpVariable ID decorated with Location
+    char name[32];           // Metal air.arg_name (empty for default unused slots)
+} AirSpirvVarying;
+
+typedef struct {
     uint32_t *words;
     size_t word_count;
     AirFuncType stage;
@@ -382,6 +388,8 @@ typedef struct {
     AirSpirvArgBufEntry argbuf_entries[32];
     uint32_t argbuf_entry_count;
     uint32_t argbuf_encoded_len[16];
+    AirSpirvVarying varyings[16];
+    uint8_t varying_count;
     uint32_t translated_insts;
     uint32_t lowered_intrinsics;
     uint32_t fallback_intrinsics;

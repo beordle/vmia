@@ -515,9 +515,11 @@ static void vmia_mtl_format_block_info(MTLPixelFormat fmt, NSUInteger *outBw, NS
     switch ((NSUInteger)fmt) {
     case 1: case 10: case 11: case 12: case 13: case 14: bb = 1; break;
     case 20: case 22: case 23: case 24: case 25:
-    case 30: case 31: case 32: case 33: case 34: bb = 2; break;
+    case 30: case 31: case 32: case 33: case 34:
+    case 40: case 41: case 42: case 43: case 240: case 241: bb = 2; break;
     case 103: case 104: case 105:
-    case 110: case 112: case 113: case 114: case 115: bb = 8; break;
+    case 110: case 112: case 113: case 114: case 115:
+    case 550: case 552: case 553: bb = 8; break;
     case 123: case 124: case 125: bb = 16; break;
     /* BC / EAC / ETC2 (4x4 blocks) */
     case 130: case 131: case 140: case 141:
@@ -635,11 +637,15 @@ static void vmia_mtl_format_block_info(MTLPixelFormat fmt, NSUInteger *outBw, NS
 #endif
 - (id<MTLTexture>)createViewWithFormat:(MTLPixelFormat)pixelFormat type:(MTLTextureType)textureType levels:(NSRange)levelRange slices:(NSRange)sliceRange swizzle:(const MTLTextureSwizzleChannels *)swizzle {
     if (!_device || !_device->_connect || !_handle) return (id<MTLTexture>)self;
+    NSUInteger vw = (_desc.width >> levelRange.location) ? (_desc.width >> levelRange.location) : 1;
+    NSUInteger vh = (_desc.height >> levelRange.location) ? (_desc.height >> levelRange.location) : 1;
+    NSUInteger vdp = (_desc.depth >> levelRange.location) ? (_desc.depth >> levelRange.location) : 1;
     VmiaGpuTextureDesc td = {
         .texture_type = (uint32_t)textureType,
         .pixel_format = (uint32_t)pixelFormat,
-        .width = (uint32_t)_desc.width,
-        .height = (uint32_t)_desc.height,
+        .width = (uint32_t)vw,
+        .height = (uint32_t)vh,
+        .depth = (uint32_t)vdp,
         .parent_texture = _handle,
         .base_level = (uint32_t)levelRange.location,
         .level_count = (uint32_t)levelRange.length,
@@ -663,6 +669,9 @@ static void vmia_mtl_format_block_info(MTLPixelFormat fmt, NSUInteger *outBw, NS
     MTLTextureDescriptor *vd = [_desc copy];
     vd.pixelFormat = pixelFormat;
     vd.textureType = textureType;
+    vd.width = vw;
+    vd.height = vh;
+    vd.depth = vdp;
     if (levelRange.length) vd.mipmapLevelCount = levelRange.length;
     if (sliceRange.length) vd.arrayLength = sliceRange.length;
     if (swizzle) vd.swizzle = *swizzle;
