@@ -6615,6 +6615,156 @@ static void run_2d_app_wave10_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue
     }
 }
 
+static void run_2d_app_wave11_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
+    fprintf(stderr, "[real_diff] === Suite 5k: 2D Texture Views & Sub-rect Wave 11 (4 cases: app2d_201..204) ===\n");
+    const NSUInteger W = 64, H = 64;
+    id<MTLTexture> rt = make_rgba8_tex(dev, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+
+    NSString *msl =
+        @"#include <metal_stdlib>\n"
+        @"using namespace metal;\n"
+        @"struct VOut { float4 pos [[position]]; float2 uv; };\n"
+        @"vertex VOut v11_quad(uint vid [[vertex_id]]) {\n"
+        @"    const float2 pts[6] = {{-1,-1},{1,-1},{-1,1},{-1,1},{1,-1},{1,1}};\n"
+        @"    const float2 uvs[6] = {{0,1},{1,1},{0,0},{0,0},{1,1},{1,0}};\n"
+        @"    VOut o; o.pos = float4(pts[vid], 0, 1); o.uv = uvs[vid]; return o;\n"
+        @"}\n"
+        @"fragment float4 f11_grad(VOut in [[stage_in]]) {\n"
+        @"    return float4(in.uv.x, in.uv.y, 1.0 - 0.5 * (in.uv.x + in.uv.y), 1.0);\n"
+        @"}\n"
+        @"fragment float4 f11_sample(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n"
+        @"    constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);\n"
+        @"    return tex.sample(s, in.uv);\n"
+        @"}\n"
+        @"fragment float4 f11_sample_arr2(VOut in [[stage_in]], texture2d_array<float> arr [[texture(0)]]) {\n"
+        @"    constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);\n"
+        @"    return arr.sample(s, in.uv, 2);\n"
+        @"}\n";
+
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+    if (!lib) { fprintf(stderr, "[real_diff] 2d11 compile failed: %s\n", err.localizedDescription.UTF8String); return; }
+    id<MTLFunction> vQuad = [lib newFunctionWithName:@"v11_quad"];
+
+    MTLRenderPipelineDescriptor *pdG = [MTLRenderPipelineDescriptor new];
+    pdG.vertexFunction = vQuad; pdG.fragmentFunction = [lib newFunctionWithName:@"f11_grad"];
+    pdG.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> psoG = [dev newRenderPipelineStateWithDescriptor:pdG error:&err];
+
+    MTLRenderPipelineDescriptor *pdS = [MTLRenderPipelineDescriptor new];
+    pdS.vertexFunction = vQuad; pdS.fragmentFunction = [lib newFunctionWithName:@"f11_sample"];
+    pdS.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> psoS = [dev newRenderPipelineStateWithDescriptor:pdS error:&err];
+
+    // 201. Render directly into a mip-1 texture view (32x32 view of 64x64 mipmapped texture!)
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:YES];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> mipT = [dev newTextureWithDescriptor:td];
+        id<MTLTexture> mip1View = [mipT newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureType2D
+                                                               levels:NSMakeRange(1, 1) slices:NSMakeRange(0, 1)];
+        fprintf(stderr, "[real_diff] 201 mip1View size=%lux%lu\n", (unsigned long)mip1View.width, (unsigned long)mip1View.height);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd1 = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd1.colorAttachments[0].texture = mip1View;
+        rpd1.colorAttachments[0].loadAction = MTLLoadActionClear; rpd1.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e1 = [cb renderCommandEncoderWithDescriptor:rpd1];
+        [e1 setRenderPipelineState:psoG];
+        [e1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [e1 endEncoding];
+
+        MTLRenderPassDescriptor *rpd2 = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd2.colorAttachments[0].texture = rt; rpd2.colorAttachments[0].loadAction = MTLLoadActionClear; rpd2.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e2 = [cb renderCommandEncoderWithDescriptor:rpd2];
+        [e2 setRenderPipelineState:psoS]; [e2 setFragmentTexture:mip1View atIndex:0];
+        [e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [e2 endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_201_render_to_mip1_view", rt, W, H);
+    }
+
+    // 202. Upload via replaceRegion: on slice-2 2D view of a 2DArray, then sample parent array slice 2 + readback via view
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
+        td.textureType = MTLTextureType2DArray; td.arrayLength = 3;
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> arrT = [dev newTextureWithDescriptor:td];
+        id<MTLTexture> sl2View = [arrT newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureType2D
+                                                              levels:NSMakeRange(0, 1) slices:NSMakeRange(2, 1)];
+        uint8_t px[32*32*4];
+        for (int y = 0; y < 32; ++y)
+            for (int x = 0; x < 32; ++x) {
+                uint8_t *p = px + (y*32+x)*4;
+                p[0] = (uint8_t)(x * 8); p[1] = (uint8_t)(255 - y * 8); p[2] = 210; p[3] = 255;
+            }
+        [sl2View replaceRegion:MTLRegionMake2D(0, 0, 32, 32) mipmapLevel:0 withBytes:px bytesPerRow:32*4];
+
+        MTLRenderPipelineDescriptor *pdA = [MTLRenderPipelineDescriptor new];
+        pdA.vertexFunction = vQuad; pdA.fragmentFunction = [lib newFunctionWithName:@"f11_sample_arr2"];
+        pdA.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> psoA = [dev newRenderPipelineStateWithDescriptor:pdA error:&err];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:psoA]; [enc setFragmentTexture:arrT atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_202_slice2_view_upload", rt, W, H);
+    }
+
+    // 203. B5G6R5Unorm sub-rect replaceRegion + getBytes readback
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatB5G6R5Unorm width:16 height:16 mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+        uint16_t bg[16*16];
+        for (int i = 0; i < 16*16; ++i) bg[i] = (uint16_t)((4 << 11) | (12 << 5) | 28);
+        [t replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:bg bytesPerRow:32];
+        uint16_t sub[8*8];
+        for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 8; ++x)
+                sub[y*8+x] = (uint16_t)(((x * 4 + 3) << 11) | ((y * 8 + 4) << 5) | 4);
+        [t replaceRegion:MTLRegionMake2D(4, 4, 8, 8) mipmapLevel:0 withBytes:sub bytesPerRow:16];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:psoS]; [enc setFragmentTexture:t atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_203_b5g6r5_subrect_replace", rt, W, H);
+    }
+
+    // 204. Glyph atlas: 4 separate non-zero-origin sub-rect replaceRegion calls
+    {
+        id<MTLTexture> atlas = make_rgba8_tex(dev, 32, 32, MTLTextureUsageShaderRead);
+        uint8_t zero[32*32*4]; memset(zero, 20, sizeof(zero));
+        [atlas replaceRegion:MTLRegionMake2D(0, 0, 32, 32) mipmapLevel:0 withBytes:zero bytesPerRow:32*4];
+        uint8_t tile[12*12*4];
+        int ox[4] = {2, 18, 2, 18}, oy[4] = {2, 2, 18, 18};
+        uint8_t tc[4][3] = {{240, 50, 40}, {40, 230, 80}, {50, 120, 245}, {245, 210, 40}};
+        for (int k = 0; k < 4; ++k) {
+            for (int y = 0; y < 12; ++y)
+                for (int x = 0; x < 12; ++x) {
+                    uint8_t *p = tile + (y*12+x)*4;
+                    p[0] = (uint8_t)((tc[k][0] * (x + 4)) / 15);
+                    p[1] = (uint8_t)((tc[k][1] * (y + 4)) / 15);
+                    p[2] = tc[k][2]; p[3] = 255;
+                }
+            [atlas replaceRegion:MTLRegionMake2D(ox[k], oy[k], 12, 12) mipmapLevel:0 withBytes:tile bytesPerRow:12*4];
+        }
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:psoS]; [enc setFragmentTexture:atlas atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_204_subrect_glyph_atlas_replace", rt, W, H);
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2) {
@@ -6646,6 +6796,7 @@ int main(int argc, char **argv) {
         if (strcmp(which, "all") == 0 || strcmp(which, "2d8") == 0) run_2d_app_wave8_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "2d9") == 0) run_2d_app_wave9_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "2d10") == 0) run_2d_app_wave10_suite(dev, queue, out_dir);
+        if (strcmp(which, "all") == 0 || strcmp(which, "2d11") == 0) run_2d_app_wave11_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "sk") == 0)  run_spritekit_suite(dev, queue, out_dir);
 
         if (g_manifest) fclose(g_manifest);
