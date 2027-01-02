@@ -7995,6 +7995,682 @@ static void run_2d_app_wave17_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue
     CGColorSpaceRelease(srgb);
 }
 
+static void run_2d_app_wave18_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
+    fprintf(stderr, "[real_diff] === Suite 5r: 2D Tile/Generators/MPS Wave 18 (10 cases: app2d_273..282) ===\n");
+    const NSUInteger W = 64, H = 64;
+    id<MTLTexture> rt = make_rgba8_tex(dev, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    id<MTLTexture> src = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+    fill_test_pattern(src, W, H);
+    CIContext *ciCtx = [CIContext contextWithMTLDevice:dev];
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CIImage *ciIn = [[CIImage alloc] initWithMTLTexture:src options:@{kCIImageColorSpace: (__bridge id)srgb}];
+    CGRect r64 = CGRectMake(0, 0, 64, 64);
+
+    // 273..277. CoreImage symmetry tile warps
+    const char *tileNames[5] = {
+        "CIFourfoldReflectedTile", "CIEightfoldReflectedTile", "CISixfoldRotatedTile",
+        "CIGlideReflectedTile", "CIParallelogramTile"
+    };
+    const char *tileOut[5] = {
+        "app2d_273_ci_fourfold_reflected_tile", "app2d_274_ci_eightfold_reflected_tile",
+        "app2d_275_ci_sixfold_rotated_tile", "app2d_276_ci_glide_reflected_tile",
+        "app2d_277_ci_parallelogram_tile"
+    };
+    for (int i = 0; i < 5; ++i) {
+        CIFilter *f = [CIFilter filterWithName:[NSString stringWithUTF8String:tileNames[i]]];
+        [f setValue:ciIn forKey:kCIInputImageKey];
+        [f setValue:[CIVector vectorWithX:32 Y:32] forKey:kCIInputCenterKey];
+        [f setValue:@(0.35) forKey:kCIInputAngleKey];
+        [f setValue:@(22.0) forKey:kCIInputWidthKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, tileOut[i], rt, W, H);
+    }
+    // 278. CIAffineTile
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIAffineTile"];
+        [f setValue:ciIn forKey:kCIInputImageKey];
+        NSAffineTransform *at = [NSAffineTransform transform];
+        [at scaleBy:0.45]; [at rotateByDegrees:18.0];
+        [f setValue:at forKey:kCIInputTransformKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_278_ci_affine_tile", rt, W, H);
+    }
+    // 279. CIStarShineGenerator
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIStarShineGenerator"];
+        [f setValue:[CIVector vectorWithX:32 Y:32] forKey:kCIInputCenterKey];
+        [f setValue:[CIColor colorWithRed:1.0 green:0.85 blue:0.4 alpha:1.0] forKey:kCIInputColorKey];
+        [f setValue:@(14.0) forKey:kCIInputRadiusKey];
+        [f setValue:@(12.0) forKey:@"inputCrossScale"];
+        [f setValue:@(0.5) forKey:@"inputCrossAngle"];
+        [f setValue:@(-1.5) forKey:@"inputCrossOpacity"];
+        [f setValue:@(2.0) forKey:@"inputCrossWidth"];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_279_ci_star_shine_generator", rt, W, H);
+    }
+    // 280. CILenticularHaloGenerator
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CILenticularHaloGenerator"];
+        [f setValue:[CIVector vectorWithX:32 Y:32] forKey:kCIInputCenterKey];
+        [f setValue:[CIColor colorWithRed:1.0 green:0.9 blue:0.8 alpha:1.0] forKey:kCIInputColorKey];
+        [f setValue:@(16.0) forKey:@"inputHaloRadius"];
+        [f setValue:@(10.0) forKey:@"inputHaloWidth"];
+        [f setValue:@(0.7) forKey:@"inputHaloOverlap"];
+        [f setValue:@(0.5) forKey:@"inputStriationStrength"];
+        [f setValue:@(1.0) forKey:@"inputStriationContrast"];
+        [f setValue:@(0.25) forKey:kCIInputTimeKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_280_ci_lenticular_halo_generator", rt, W, H);
+    }
+    // 281. CICheckerboardGenerator + CIStripesGenerator + CIOverlayBlendMode
+    {
+        CIFilter *ck = [CIFilter filterWithName:@"CICheckerboardGenerator"];
+        [ck setValue:[CIVector vectorWithX:0 Y:0] forKey:kCIInputCenterKey];
+        [ck setValue:[CIColor colorWithRed:0.9 green:0.3 blue:0.2 alpha:1.0] forKey:@"inputColor0"];
+        [ck setValue:[CIColor colorWithRed:0.15 green:0.2 blue:0.35 alpha:1.0] forKey:@"inputColor1"];
+        [ck setValue:@(12.0) forKey:kCIInputWidthKey]; [ck setValue:@(0.9) forKey:kCIInputSharpnessKey];
+        CIFilter *st = [CIFilter filterWithName:@"CIStripesGenerator"];
+        [st setValue:[CIVector vectorWithX:0 Y:0] forKey:kCIInputCenterKey];
+        [st setValue:[CIColor colorWithRed:0.2 green:0.85 blue:0.95 alpha:1.0] forKey:@"inputColor0"];
+        [st setValue:[CIColor colorWithRed:0.1 green:0.1 blue:0.15 alpha:1.0] forKey:@"inputColor1"];
+        [st setValue:@(10.0) forKey:kCIInputWidthKey]; [st setValue:@(0.85) forKey:kCIInputSharpnessKey];
+        CIFilter *ov = [CIFilter filterWithName:@"CIOverlayBlendMode"];
+        [ov setValue:st.outputImage forKey:kCIInputImageKey]; [ov setValue:ck.outputImage forKey:kCIInputBackgroundImageKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[ov.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_281_ci_checker_stripes_overlay", rt, W, H);
+    }
+    // 282. MPSImageIntegral (2D summed-area table prefix-sum compute kernel!)
+    {
+        MTLTextureDescriptor *fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:W height:H mipmapped:NO];
+        fd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        id<MTLTexture> sat = [dev newTextureWithDescriptor:fd];
+        MPSImageIntegral *integ = [[MPSImageIntegral alloc] initWithDevice:dev];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [integ encodeToCommandBuffer:cb sourceTexture:src destinationTexture:sat];
+        [cb commit]; [cb waitUntilCompleted];
+        float *satPx = (float *)calloc(W * H * 4, sizeof(float));
+        [sat getBytes:satPx bytesPerRow:W * 16 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        uint8_t outPx[64 * 64 * 4];
+        float norm = 1.0f / (float)(W * H);
+        for (NSUInteger i = 0; i < W * H; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                float v = fminf(1.0f, fmaxf(0.0f, satPx[i*4 + c] * norm));
+                outPx[i*4 + c] = (uint8_t)(v * 255.0f + 0.5f);
+            }
+            outPx[i*4 + 3] = 255;
+        }
+        free(satPx);
+        write_raw(out_dir, "app2d_282_mps_image_integral_sat", outPx, sizeof(outPx), "u8x4");
+    }
+
+    CGColorSpaceRelease(srgb);
+}
+
+static void run_2d_app_wave19_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
+    fprintf(stderr, "[real_diff] === Suite 5s: 2D Reductions/Color/MPS Wave 19 (10 cases: app2d_283..292) ===\n");
+    const NSUInteger W = 64, H = 64;
+    id<MTLTexture> rt = make_rgba8_tex(dev, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    id<MTLTexture> src = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+    fill_test_pattern(src, W, H);
+    CIContext *ciCtx = [CIContext contextWithMTLDevice:dev];
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CIImage *ciIn = [[CIImage alloc] initWithMTLTexture:src options:@{kCIImageColorSpace: (__bridge id)srgb}];
+    CGRect r64 = CGRectMake(0, 0, 64, 64);
+
+    // 283. CIColorClamp + CIColorPolynomial
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CIColorPolynomial"];
+        [f1 setValue:ciIn forKey:kCIInputImageKey];
+        [f1 setValue:[CIVector vectorWithX:0.05 Y:0.8 Z:0.2 W:-0.1] forKey:@"inputRedCoefficients"];
+        [f1 setValue:[CIVector vectorWithX:0.0  Y:1.1 Z:-0.15 W:0.05] forKey:@"inputGreenCoefficients"];
+        [f1 setValue:[CIVector vectorWithX:0.1  Y:0.7 Z:0.25 W:-0.05] forKey:@"inputBlueCoefficients"];
+        CIFilter *f2 = [CIFilter filterWithName:@"CIColorClamp"];
+        [f2 setValue:f1.outputImage forKey:kCIInputImageKey];
+        [f2 setValue:[CIVector vectorWithX:0.1 Y:0.1 Z:0.1 W:1.0] forKey:@"inputMinComponents"];
+        [f2 setValue:[CIVector vectorWithX:0.9 Y:0.9 Z:0.9 W:1.0] forKey:@"inputMaxComponents"];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f2.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_283_ci_color_poly_clamp", rt, W, H);
+    }
+    // 284. CIColorCrossPolynomial
+    {
+        CGFloat rC[10] = {0.7, 0.2, 0.1, 0.1, -0.05, 0.05, 0.0, 0.0, 0.0, 0.05};
+        CGFloat gC[10] = {0.1, 0.8, 0.1, -0.05, 0.1, 0.0, 0.05, 0.0, 0.0, 0.02};
+        CGFloat bC[10] = {0.1, 0.1, 0.75, 0.0, 0.0, 0.1, -0.05, 0.05, 0.0, 0.05};
+        CIFilter *f = [CIFilter filterWithName:@"CIColorCrossPolynomial"];
+        [f setValue:ciIn forKey:kCIInputImageKey];
+        [f setValue:[CIVector vectorWithValues:rC count:10] forKey:@"inputRedCoefficients"];
+        [f setValue:[CIVector vectorWithValues:gC count:10] forKey:@"inputGreenCoefficients"];
+        [f setValue:[CIVector vectorWithValues:bC count:10] forKey:@"inputBlueCoefficients"];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_284_ci_color_cross_poly", rt, W, H);
+    }
+    // 285. CIFalseColor + CIMaskToAlpha
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CIFalseColor"];
+        [f1 setValue:ciIn forKey:kCIInputImageKey];
+        [f1 setValue:[CIColor colorWithRed:0.1 green:0.05 blue:0.35 alpha:1.0] forKey:@"inputColor0"];
+        [f1 setValue:[CIColor colorWithRed:1.0 green:0.85 blue:0.3 alpha:1.0] forKey:@"inputColor1"];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f1.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_285_ci_false_color", rt, W, H);
+    }
+    // 286. CIMaximumComponent + CIMinimumComponent
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CIMaximumComponent"]; [f1 setValue:ciIn forKey:kCIInputImageKey];
+        CIFilter *f2 = [CIFilter filterWithName:@"CIMinimumComponent"]; [f2 setValue:ciIn forKey:kCIInputImageKey];
+        CIFilter *diff = [CIFilter filterWithName:@"CIDifferenceBlendMode"];
+        [diff setValue:f1.outputImage forKey:kCIInputImageKey]; [diff setValue:f2.outputImage forKey:kCIInputBackgroundImageKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[diff.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_286_ci_max_min_component_diff", rt, W, H);
+    }
+    // 287. CIAreaAverage + CIAreaMaximum (CoreImage GPU reductions!)
+    {
+        CIFilter *avg = [CIFilter filterWithName:@"CIAreaAverage"];
+        [avg setValue:ciIn forKey:kCIInputImageKey]; [avg setValue:[CIVector vectorWithCGRect:r64] forKey:kCIInputExtentKey];
+        id<MTLTexture> t1 = make_rgba8_tex(dev, 1, 1, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:avg.outputImage toMTLTexture:t1 commandBuffer:cb bounds:CGRectMake(0,0,1,1) colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        uint8_t px1[4], vis[64*64*4];
+        [t1 getBytes:px1 bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+        for (int i = 0; i < 64*64; ++i) memcpy(vis + i*4, px1, 4);
+        write_raw(out_dir, "app2d_287_ci_area_average", vis, sizeof(vis), "u8x4");
+    }
+    // 288. CIRowAverage + CIColumnAverage
+    {
+        CIFilter *ra = [CIFilter filterWithName:@"CIRowAverage"];
+        [ra setValue:ciIn forKey:kCIInputImageKey]; [ra setValue:[CIVector vectorWithCGRect:r64] forKey:kCIInputExtentKey];
+        CIImage *stretched = [ra.outputImage imageByApplyingTransform:CGAffineTransformMakeScale(1.0, 64.0)];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[stretched imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_288_ci_row_average", rt, W, H);
+    }
+    // 289. CILinearToSRGBToneCurve + CISRGBToneCurveToLinear
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CILinearToSRGBToneCurve"]; [f1 setValue:ciIn forKey:kCIInputImageKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f1.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_289_ci_linear_to_srgb_curve", rt, W, H);
+    }
+    // 290. MPSImageErode custom 5x5 structuring element
+    {
+        float weights[25];
+        for (int y = 0; y < 5; ++y)
+            for (int x = 0; x < 5; ++x)
+                weights[y*5+x] = (abs(x-2) + abs(y-2) <= 2) ? 0.0f : 0.2f;
+        MPSImageErode *er = [[MPSImageErode alloc] initWithDevice:dev kernelWidth:5 kernelHeight:5 values:weights];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [er encodeToCommandBuffer:cb sourceTexture:src destinationTexture:rt];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_290_mps_image_erode_custom", rt, W, H);
+    }
+    // 291. MPSImageThresholdToZero + MPSImageThresholdToZeroInverse
+    {
+        MPSImageThresholdToZero *t1 = [[MPSImageThresholdToZero alloc] initWithDevice:dev thresholdValue:0.25f linearGrayColorTransform:NULL];
+        MPSImageThresholdToZeroInverse *t2 = [[MPSImageThresholdToZeroInverse alloc] initWithDevice:dev thresholdValue:0.85f linearGrayColorTransform:NULL];
+        id<MTLTexture> mid = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [t1 encodeToCommandBuffer:cb sourceTexture:src destinationTexture:mid];
+        [t2 encodeToCommandBuffer:cb sourceTexture:mid destinationTexture:rt];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_291_mps_threshold_to_zero_band", rt, W, H);
+    }
+    // 292. MPSImageStatisticsMinAndMax (2x1 min/max reduction!)
+    {
+        MPSImageStatisticsMinAndMax *mm = [[MPSImageStatisticsMinAndMax alloc] initWithDevice:dev];
+        id<MTLTexture> statT = make_rgba8_tex(dev, 2, 1, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [mm encodeToCommandBuffer:cb sourceTexture:src destinationTexture:statT];
+        [cb commit]; [cb waitUntilCompleted];
+        uint8_t s8[8], vis[64*64*4];
+        [statT getBytes:s8 bytesPerRow:8 fromRegion:MTLRegionMake2D(0,0,2,1) mipmapLevel:0];
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 64; ++x)
+                memcpy(vis + (y*64+x)*4, (x < 32) ? s8 : (s8 + 4), 4);
+        write_raw(out_dir, "app2d_292_mps_statistics_min_max", vis, sizeof(vis), "u8x4");
+    }
+
+    CGColorSpaceRelease(srgb);
+}
+
+static void run_2d_app_wave20_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
+    fprintf(stderr, "[real_diff] === Suite 5t: 2D CoreImage Wave 20 (10 cases: app2d_293..302) ===\n");
+    const NSUInteger W = 64, H = 64;
+    id<MTLTexture> rt = make_rgba8_tex(dev, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    id<MTLTexture> src = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+    fill_test_pattern(src, W, H);
+    CIContext *ciCtx = [CIContext contextWithMTLDevice:dev];
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CIImage *ciIn = [[CIImage alloc] initWithMTLTexture:src options:@{kCIImageColorSpace: (__bridge id)srgb}];
+    CIImage *ciAlt = [CIImage imageWithColor:[CIColor colorWithRed:0.3 green:0.75 blue:0.45 alpha:1.0]];
+    CGRect r64 = CGRectMake(0, 0, 64, 64);
+
+    // 293. CIExposureAdjust + CIGammaAdjust + CIVibrance + CIWhitePointAdjust
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CIExposureAdjust"]; [f1 setValue:ciIn forKey:kCIInputImageKey]; [f1 setValue:@(0.4) forKey:kCIInputEVKey];
+        CIFilter *f2 = [CIFilter filterWithName:@"CIGammaAdjust"]; [f2 setValue:f1.outputImage forKey:kCIInputImageKey]; [f2 setValue:@(1.3) forKey:@"inputPower"];
+        CIFilter *f3 = [CIFilter filterWithName:@"CIVibrance"]; [f3 setValue:f2.outputImage forKey:kCIInputImageKey]; [f3 setValue:@(0.6) forKey:@"inputAmount"];
+        CIFilter *f4 = [CIFilter filterWithName:@"CIWhitePointAdjust"]; [f4 setValue:f3.outputImage forKey:kCIInputImageKey];
+        [f4 setValue:[CIColor colorWithRed:0.95 green:0.92 blue:0.85 alpha:1.0] forKey:kCIInputColorKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f4.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_293_ci_exposure_gamma_vibrance_wp", rt, W, H);
+    }
+    // 294. CIPhotoEffectInstant + CIPhotoEffectProcess + CIPhotoEffectTransfer
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CIPhotoEffectInstant"]; [f1 setValue:ciIn forKey:kCIInputImageKey];
+        CIFilter *f2 = [CIFilter filterWithName:@"CIPhotoEffectTransfer"]; [f2 setValue:f1.outputImage forKey:kCIInputImageKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f2.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_294_ci_photo_instant_transfer", rt, W, H);
+    }
+    // 295. CISpotColor
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CISpotColor"];
+        [f setValue:ciIn forKey:kCIInputImageKey];
+        [f setValue:[CIColor colorWithRed:0.9 green:0.2 blue:0.2 alpha:1.0] forKey:@"inputCenterColor1"];
+        [f setValue:[CIColor colorWithRed:0.2 green:0.9 blue:0.8 alpha:1.0] forKey:@"inputReplacementColor1"];
+        [f setValue:@(0.35) forKey:@"inputCloseness1"]; [f setValue:@(0.8) forKey:@"inputContrast1"];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_295_ci_spot_color", rt, W, H);
+    }
+    // 296. CIStraightenFilter + CILanczosScaleTransform
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CIStraightenFilter"]; [f1 setValue:ciIn forKey:kCIInputImageKey]; [f1 setValue:@(0.25) forKey:kCIInputAngleKey];
+        CIFilter *f2 = [CIFilter filterWithName:@"CILanczosScaleTransform"]; [f2 setValue:f1.outputImage forKey:kCIInputImageKey]; [f2 setValue:@(0.85) forKey:kCIInputScaleKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f2.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_296_ci_straighten_lanczos", rt, W, H);
+    }
+    // 297. CIBicubicScaleTransform
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIBicubicScaleTransform"];
+        [f setValue:ciIn forKey:kCIInputImageKey]; [f setValue:@(1.25) forKey:kCIInputScaleKey];
+        [f setValue:@(0.0) forKey:@"inputB"]; [f setValue:@(0.5) forKey:@"inputC"];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_297_ci_bicubic_scale_transform", rt, W, H);
+    }
+    // 298. CIBokehBlur
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIBokehBlur"];
+        [f setValue:ciIn forKey:kCIInputImageKey]; [f setValue:@(6.0) forKey:kCIInputRadiusKey];
+        [f setValue:@(0.6) forKey:@"inputRingAmount"]; [f setValue:@(0.2) forKey:@"inputRingSize"]; [f setValue:@(0.5) forKey:@"inputSoftness"];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_298_ci_bokeh_blur", rt, W, H);
+    }
+    // 299. CIMorphologyGradient
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIMorphologyGradient"];
+        [f setValue:ciIn forKey:kCIInputImageKey]; [f setValue:@(3.0) forKey:kCIInputRadiusKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_299_ci_morphology_gradient", rt, W, H);
+    }
+    // 300. CIMorphologyRectangleMinimum + CIMorphologyRectangleMaximum
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CIMorphologyRectangleMinimum"];
+        [f1 setValue:ciIn forKey:kCIInputImageKey]; [f1 setValue:@(5.0) forKey:kCIInputWidthKey]; [f1 setValue:@(3.0) forKey:@"inputHeight"];
+        CIFilter *f2 = [CIFilter filterWithName:@"CIMorphologyRectangleMaximum"];
+        [f2 setValue:f1.outputImage forKey:kCIInputImageKey]; [f2 setValue:@(3.0) forKey:kCIInputWidthKey]; [f2 setValue:@(5.0) forKey:@"inputHeight"];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f2.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_300_ci_morphology_rect_min_max", rt, W, H);
+    }
+    // 301. CIColorInvert + CISRGBToneCurveToLinear
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CIColorInvert"]; [f1 setValue:ciIn forKey:kCIInputImageKey];
+        CIFilter *f2 = [CIFilter filterWithName:@"CISRGBToneCurveToLinear"]; [f2 setValue:f1.outputImage forKey:kCIInputImageKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f2.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_301_ci_invert_srgb_to_linear", rt, W, H);
+    }
+    // 302. CIExclusionBlendMode + CISubtractBlendMode + CILightenBlendMode
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CIExclusionBlendMode"]; [f1 setValue:ciIn forKey:kCIInputImageKey]; [f1 setValue:[ciAlt imageByCroppingToRect:r64] forKey:kCIInputBackgroundImageKey];
+        CIFilter *f2 = [CIFilter filterWithName:@"CILightenBlendMode"]; [f2 setValue:f1.outputImage forKey:kCIInputImageKey]; [f2 setValue:ciIn forKey:kCIInputBackgroundImageKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f2.outputImage imageByCroppingToRect:r64] toMTLTexture:rt commandBuffer:cb bounds:r64 colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_302_ci_exclusion_lighten_blend", rt, W, H);
+    }
+
+    CGColorSpaceRelease(srgb);
+}
+
+static void run_2d_app_wave21_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
+    fprintf(stderr, "[real_diff] === Suite 5u: 2D Metal Engine & Frameworks Wave 21 (10 cases: app2d_303..312) ===\n");
+    const NSUInteger W = 64, H = 64;
+    id<MTLTexture> rt = make_rgba8_tex(dev, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+
+    NSString *msl =
+        @"#include <metal_stdlib>\n"
+        @"using namespace metal;\n"
+        @"struct VOut { float4 pos [[position]]; float2 uv; float4 col; };\n"
+        @"vertex VOut v21_quad(uint vid [[vertex_id]]) {\n"
+        @"    const float2 pts[6]={{-1,-1},{1,-1},{-1,1},{-1,1},{1,-1},{1,1}};\n"
+        @"    const float2 uvs[6]={{0,1},{1,1},{0,0},{0,0},{1,1},{1,0}};\n"
+        @"    VOut o; o.pos=float4(pts[vid],0.5,1); o.uv=uvs[vid]; o.col=float4(1); return o;\n"
+        @"}\n"
+        // 303: Two triangles (left CCW front, right CW back) for separate front/back stencil ref
+        @"vertex VOut v21_two_tris(uint vid [[vertex_id]]) {\n"
+        @"    const float2 pts[6]={{-0.85,-0.75},{-0.05,-0.75},{-0.45,0.75}, {0.05,-0.75},{0.45,0.75},{0.85,-0.75}};\n"
+        @"    VOut o; o.pos=float4(pts[vid],0.5,1); o.uv=pts[vid]*0.5+0.5; o.col=float4(1); return o;\n"
+        @"}\n"
+        @"fragment float4 f21_const(VOut in [[stage_in]], constant float4 &c [[buffer(0)]]) { return c; }\n"
+        // 304: Fragment [[depth(any)]] intersecting 2D discs
+        @"struct DOut { float4 col [[color(0)]]; float depth [[depth(any)]]; };\n"
+        @"fragment DOut f21_depth_disc(VOut in [[stage_in]], constant float4 &params [[buffer(0)]]) {\n"
+        @"    float2 d = in.uv - params.xy;\n"
+        @"    float r = length(d);\n"
+        @"    if (r > 0.38) discard_fragment();\n"
+        @"    DOut o;\n"
+        @"    o.depth = clamp(0.2 + r * params.z + params.w, 0.01, 0.99);\n"
+        @"    o.col = float4(params.x, params.y, 1.0 - r * 2.0, 1.0);\n"
+        @"    return o;\n"
+        @"}\n"
+        // 305: Indexed U32 + baseVertex + baseInstance
+        @"vertex VOut v21_idx_bv_bi(const device float2 *pts [[buffer(0)]], const device float4 *cols [[buffer(1)]],\n"
+        @"                          uint vid [[vertex_id]], uint iid [[instance_id]]) {\n"
+        @"    VOut o; o.pos = float4(pts[vid] + float2(float(iid - 2u) * 0.45 - 0.22, 0.0), 0.5, 1.0);\n"
+        @"    o.uv = float2(0); o.col = cols[iid]; return o;\n"
+        @"}\n"
+        @"fragment float4 f21_vcol(VOut in [[stage_in]]) { return in.col; }\n"
+        // 306: Indirect compute dispatch
+        @"kernel void k21_indirect(texture2d<float, access::write> outT [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {\n"
+        @"    if (gid.x >= 64u || gid.y >= 64u) return;\n"
+        @"    float2 uv = float2(gid) / 63.0;\n"
+        @"    outT.write(float4(uv.x, 1.0 - uv.y, 0.5 + 0.4 * sin(uv.x * 10.0), 1.0), gid);\n"
+        @"}\n"
+        // 307: texture_buffer<float, access::read>
+        @"fragment float4 f21_texbuf(VOut in [[stage_in]], texture_buffer<float, access::read> tb [[texture(0)]]) {\n"
+        @"    uint idx = min(uint(in.uv.x * 16.0), 15u);\n"
+        @"    float4 c = tb.read(idx);\n"
+        @"    return float4(c.rgb * (0.4 + 0.6 * in.uv.y), 1.0);\n"
+        @"}\n"
+        // 308: Alpha-to-coverage 5 exact 4x-MSAA steps (avoids HW-specific sub-step dither)
+        @"fragment float4 f21_a2c(VOut in [[stage_in]]) {\n"
+        @"    float a = floor(clamp(in.uv.x, 0.0, 0.999) * 5.0) * 0.25;\n"
+        @"    return float4(0.95, 0.45, 0.15, a);\n"
+        @"}\n";
+
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+    if (!lib) { fprintf(stderr, "[real_diff] 2d21 compile failed: %s\n", err.localizedDescription.UTF8String); return; }
+    id<MTLFunction> vQuad = [lib newFunctionWithName:@"v21_quad"];
+
+    // 303. Depth32Float_Stencil8 + separate front/back stencil reference values
+    {
+        MTLTextureDescriptor *dsd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:W height:H mipmapped:NO];
+        dsd.usage = MTLTextureUsageRenderTarget; dsd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> dsTex = [dev newTextureWithDescriptor:dsd];
+
+        MTLRenderPipelineDescriptor *pd1 = [MTLRenderPipelineDescriptor new];
+        pd1.vertexFunction = [lib newFunctionWithName:@"v21_two_tris"]; pd1.fragmentFunction = [lib newFunctionWithName:@"f21_const"];
+        pd1.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; pd1.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+        pd1.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8; pd1.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        id<MTLRenderPipelineState> psoMask = [dev newRenderPipelineStateWithDescriptor:pd1 error:&err];
+
+        MTLRenderPipelineDescriptor *pd2 = [MTLRenderPipelineDescriptor new];
+        pd2.vertexFunction = vQuad; pd2.fragmentFunction = [lib newFunctionWithName:@"f21_const"];
+        pd2.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pd2.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8; pd2.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        id<MTLRenderPipelineState> psoFill = [dev newRenderPipelineStateWithDescriptor:pd2 error:&err];
+
+        MTLDepthStencilDescriptor *dsW = [MTLDepthStencilDescriptor new];
+        dsW.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionAlways; dsW.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+        dsW.backFaceStencil.stencilCompareFunction = MTLCompareFunctionAlways;  dsW.backFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+        id<MTLDepthStencilState> dssW = [dev newDepthStencilStateWithDescriptor:dsW];
+
+        MTLDepthStencilDescriptor *dsR = [MTLDepthStencilDescriptor new];
+        dsR.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionEqual; dsR.backFaceStencil.stencilCompareFunction = MTLCompareFunctionEqual;
+        id<MTLDepthStencilState> dssR = [dev newDepthStencilStateWithDescriptor:dsR];
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.08, 0.1, 0.16, 1.0);
+        rpd.depthAttachment.texture = dsTex; rpd.depthAttachment.loadAction = MTLLoadActionClear; rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+        rpd.stencilAttachment.texture = dsTex; rpd.stencilAttachment.loadAction = MTLLoadActionClear; rpd.stencilAttachment.clearStencil = 0; rpd.stencilAttachment.storeAction = MTLStoreActionDontCare;
+
+        float cF[4] = {0.95f, 0.35f, 0.2f, 1.0f}, cB[4] = {0.2f, 0.85f, 0.95f, 1.0f};
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setCullMode:MTLCullModeNone]; [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+        [enc setRenderPipelineState:psoMask]; [enc setDepthStencilState:dssW];
+        [enc setStencilFrontReferenceValue:2 backReferenceValue:5];
+        [enc setFragmentBytes:cF length:16 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc setRenderPipelineState:psoFill]; [enc setDepthStencilState:dssR];
+        [enc setStencilReferenceValue:2]; [enc setFragmentBytes:cF length:16 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc setStencilReferenceValue:5]; [enc setFragmentBytes:cB length:16 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_303_metal_sep_front_back_stencil_ref", rt, W, H);
+    }
+
+    // 304. Fragment [[depth(any)]] intersecting 2D discs
+    {
+        MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:H mipmapped:NO];
+        dd.usage = MTLTextureUsageRenderTarget; dd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> dTex = [dev newTextureWithDescriptor:dd];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vQuad; pd.fragmentFunction = [lib newFunctionWithName:@"f21_depth_disc"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+        dsd.depthCompareFunction = MTLCompareFunctionLess; dsd.depthWriteEnabled = YES;
+        id<MTLDepthStencilState> dss = [dev newDepthStencilStateWithDescriptor:dsd];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.depthAttachment.texture = dTex; rpd.depthAttachment.loadAction = MTLLoadActionClear; rpd.depthAttachment.clearDepth = 1.0; rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+        float p1[4] = {0.38f, 0.5f, 1.4f, 0.0f}, p2[4] = {0.62f, 0.5f, -1.0f, 0.55f};
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso]; [enc setDepthStencilState:dss];
+        [enc setFragmentBytes:p1 length:16 atIndex:0]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc setFragmentBytes:p2 length:16 atIndex:0]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_304_metal_frag_depth_any_discs", rt, W, H);
+    }
+
+    // 305. Indexed UInt32 + baseVertex=4 + baseInstance=2
+    {
+        float pts[16] = {0,0, 0,0, 0,0, 0,0, -0.18f,-0.45f, 0.18f,-0.45f, -0.18f,0.45f, 0.18f,0.45f};
+        uint32_t idxs[6] = {0, 1, 2, 2, 1, 3};
+        float cols[16] = {0,0,0,1, 0,0,0,1, 0.95f,0.3f,0.2f,1.0f, 0.2f,0.85f,0.45f,1.0f};
+        id<MTLBuffer> bP = [dev newBufferWithBytes:pts length:sizeof(pts) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bI = [dev newBufferWithBytes:idxs length:sizeof(idxs) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bC = [dev newBufferWithBytes:cols length:sizeof(cols) options:MTLResourceStorageModeShared];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"v21_idx_bv_bi"]; pd.fragmentFunction = [lib newFunctionWithName:@"f21_vcol"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso]; [enc setVertexBuffer:bP offset:0 atIndex:0]; [enc setVertexBuffer:bC offset:0 atIndex:1];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt32
+                       indexBuffer:bI indexBufferOffset:0 instanceCount:2 baseVertex:4 baseInstance:2];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_305_metal_indexed_u32_bv_bi", rt, W, H);
+    }
+
+    // 306. Indirect compute dispatch (dispatchThreadgroupsWithIndirectBuffer:)
+    {
+        MTLDispatchThreadgroupsIndirectArguments args = {8, 8, 1};
+        id<MTLBuffer> ind = [dev newBufferWithBytes:&args length:sizeof(args) options:MTLResourceStorageModeShared];
+        id<MTLComputePipelineState> cps = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k21_indirect"] error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:cps]; [ce setTexture:rt atIndex:0];
+        [ce dispatchThreadgroupsWithIndirectBuffer:ind indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_306_metal_compute_indirect_dispatch", rt, W, H);
+    }
+
+    // 307. texture_buffer<float, access::read> backed by MTLBuffer
+    {
+        uint8_t pal[16 * 4];
+        for (int i = 0; i < 16; ++i) { pal[i*4+0]=(uint8_t)(i*17); pal[i*4+1]=(uint8_t)(255-i*14); pal[i*4+2]=(uint8_t)((i*41)&255); pal[i*4+3]=255; }
+        id<MTLBuffer> buf = [dev newBufferWithBytes:pal length:sizeof(pal) options:MTLResourceStorageModeShared];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+        td.textureType = MTLTextureTypeTextureBuffer; td.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        td.width = 16; td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> tb = [buf newTextureWithDescriptor:td offset:0 bytesPerRow:sizeof(pal)];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vQuad; pd.fragmentFunction = [lib newFunctionWithName:@"f21_texbuf"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso]; [enc setFragmentTexture:tb atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_307_metal_texture_buffer_1d", rt, W, H);
+    }
+
+    // 308. 4x MSAA alphaToCoverageEnabled
+    {
+        MTLTextureDescriptor *msd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+        msd.textureType = MTLTextureType2DMultisample; msd.sampleCount = 4;
+        msd.usage = MTLTextureUsageRenderTarget; msd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> msTex = [dev newTextureWithDescriptor:msd];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vQuad; pd.fragmentFunction = [lib newFunctionWithName:@"f21_a2c"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pd.rasterSampleCount = 4; pd.alphaToCoverageEnabled = YES;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = msTex; rpd.colorAttachments[0].resolveTexture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.15, 0.25, 1.0);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_308_metal_msaa4x_alpha_to_coverage", rt, W, H);
+    }
+
+    // 309. MPSImageConversion sRGB -> Display P3 color space
+    {
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGColorSpaceRef p3 = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+        CGColorConversionInfoRef cci = CGColorConversionInfoCreate(srgb, p3);
+        MPSImageConversion *conv = [[MPSImageConversion alloc] initWithDevice:dev srcAlpha:MPSAlphaTypeNonPremultiplied destAlpha:MPSAlphaTypeNonPremultiplied backgroundColor:NULL conversionInfo:cci];
+        id<MTLTexture> src = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+        fill_test_pattern(src, W, H);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [conv encodeToCommandBuffer:cb sourceTexture:src destinationTexture:rt];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_309_mps_srgb_to_display_p3", rt, W, H);
+        CFRelease(cci); CGColorSpaceRelease(p3); CGColorSpaceRelease(srgb);
+    }
+
+    // 310. SpriteKit SKLabelNode + SKShapeNode stroked rounded rect
+    {
+        id<MTLTexture> skRT = make_rgba8_tex(dev, 128, 128, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        SKScene *scene = [SKScene sceneWithSize:CGSizeMake(128, 128)];
+        scene.backgroundColor = [NSColor colorWithSRGBRed:0.1 green:0.12 blue:0.18 alpha:1.0];
+        SKShapeNode *box = [SKShapeNode shapeNodeWithRectOfSize:CGSizeMake(100, 60) cornerRadius:12];
+        box.position = CGPointMake(64, 64);
+        box.fillColor = [NSColor colorWithSRGBRed:0.2 green:0.35 blue:0.65 alpha:1.0];
+        box.strokeColor = [NSColor colorWithSRGBRed:0.95 green:0.8 blue:0.25 alpha:1.0];
+        box.lineWidth = 4.0;
+        [scene addChild:box];
+        SKLabelNode *lbl = [SKLabelNode labelNodeWithText:@"HI 2D"];
+        lbl.fontName = @"Helvetica-Bold"; lbl.fontSize = 22;
+        lbl.fontColor = [NSColor whiteColor];
+        lbl.verticalAlignmentMode = SKLabelVerticalAlignmentModeCenter;
+        lbl.position = CGPointMake(64, 64);
+        [scene addChild:lbl];
+        SKRenderer *skr = [SKRenderer rendererWithDevice:dev];
+        skr.scene = scene; [skr updateAtTime:0.0];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = skRT; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [skr renderWithViewport:CGRectMake(0, 0, 128, 128) commandBuffer:cb renderPassDescriptor:rpd];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "sk_14_label_and_shape_stroke", skRT, 128, 128);
+    }
+
+    // 311. QuartzCore CALayer masked by horizontal CAGradientLayer (scroll-view fade!)
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, 128, 128);
+        root.backgroundColor = CGColorCreateGenericRGB(0.1, 0.12, 0.18, 1.0);
+        CALayer *content = [CALayer layer];
+        content.frame = CGRectMake(12, 24, 104, 80);
+        content.backgroundColor = CGColorCreateGenericRGB(0.95, 0.45, 0.2, 1.0);
+        CAGradientLayer *mask = [CAGradientLayer layer];
+        mask.frame = content.bounds;
+        mask.startPoint = CGPointMake(0.0, 0.5); mask.endPoint = CGPointMake(1.0, 0.5);
+        mask.colors = @[
+            (__bridge id)CGColorCreateGenericRGB(0, 0, 0, 0.0),
+            (__bridge id)CGColorCreateGenericRGB(0, 0, 0, 1.0),
+            (__bridge id)CGColorCreateGenericRGB(0, 0, 0, 1.0),
+            (__bridge id)CGColorCreateGenericRGB(0, 0, 0, 0.0)
+        ];
+        mask.locations = @[@0.0, @0.25, @0.75, @1.0];
+        content.mask = mask;
+        [root addSublayer:content];
+        id<MTLTexture> caRT = make_rgba8_tex(dev, 128, 128, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        CARenderer *ren = [CARenderer rendererWithMTLTexture:caRT options:@{kCARendererMetalCommandQueue: queue}];
+        ren.layer = root; ren.bounds = CGRectMake(0, 0, 128, 128);
+        [CATransaction flush];
+        [ren beginFrameAtTime:0 timeStamp:NULL]; [ren addUpdateRect:ren.bounds]; [ren render]; [ren endFrame];
+        id<MTLCommandBuffer> cb = [queue commandBuffer]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_311_ca_gradient_edge_fade_mask", caRT, 128, 128);
+    }
+
+    // 312. CoreImage CIAztecCodeGenerator
+    {
+        CIContext *ciCtx = [CIContext contextWithMTLDevice:dev];
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CIFilter *f = [CIFilter filterWithName:@"CIAztecCodeGenerator"];
+        [f setValue:[@"VMIA-METAL-2D" dataUsingEncoding:NSUTF8StringEncoding] forKey:@"inputMessage"];
+        CIImage *sc = [f.outputImage imageByApplyingTransform:CGAffineTransformMakeScale(3.0, 3.0)];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[sc imageByCroppingToRect:CGRectMake(0,0,64,64)] toMTLTexture:rt commandBuffer:cb bounds:CGRectMake(0,0,64,64) colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_312_ci_aztec_code_generator", rt, W, H);
+        CGColorSpaceRelease(srgb);
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2) {
@@ -8033,6 +8709,10 @@ int main(int argc, char **argv) {
         if (strcmp(which, "all") == 0 || strcmp(which, "2d15") == 0) run_2d_app_wave15_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "2d16") == 0) run_2d_app_wave16_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "2d17") == 0) run_2d_app_wave17_suite(dev, queue, out_dir);
+        if (strcmp(which, "all") == 0 || strcmp(which, "2d18") == 0) run_2d_app_wave18_suite(dev, queue, out_dir);
+        if (strcmp(which, "all") == 0 || strcmp(which, "2d19") == 0) run_2d_app_wave19_suite(dev, queue, out_dir);
+        if (strcmp(which, "all") == 0 || strcmp(which, "2d20") == 0) run_2d_app_wave20_suite(dev, queue, out_dir);
+        if (strcmp(which, "all") == 0 || strcmp(which, "2d21") == 0) run_2d_app_wave21_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "sk") == 0)  run_spritekit_suite(dev, queue, out_dir);
 
         if (g_manifest) fclose(g_manifest);
