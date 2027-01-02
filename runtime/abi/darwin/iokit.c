@@ -187,13 +187,13 @@ static int parse_plane_dict(const uint8_t **bytes, size_t *size, DarwinBinaryTab
 
 uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t page, DarwinSurfaceLayout *out) {
     enum { WIDTH, HEIGHT, ELEMENT, ELEM_WIDTH, ELEM_HEIGHT, ROW, ALLOCATION, FORMAT, NAME, CASTING, PLANES,
-           WINDOW_ID, SCALE, SCREEN_X, SCREEN_Y, POPUP_PARENT, POPUP_X, POPUP_Y, KEYS };
+           ADDRESS, WINDOW_ID, SCALE, SCREEN_X, SCREEN_Y, POPUP_PARENT, POPUP_X, POPUP_Y, KEYS };
     static const char *const keys[KEYS] = {
         [WIDTH] = "IOSurfaceWidth", [HEIGHT] = "IOSurfaceHeight", [ELEMENT] = "IOSurfaceBytesPerElement",
         [ELEM_WIDTH] = "IOSurfaceElementWidth", [ELEM_HEIGHT] = "IOSurfaceElementHeight",
         [ROW] = "IOSurfaceBytesPerRow", [ALLOCATION] = "IOSurfaceAllocSize", [FORMAT] = "IOSurfacePixelFormat",
         [NAME] = "IOSurfaceName", [CASTING] = "IOSurfacePixelSizeCastingAllowed",
-        [PLANES] = "IOSurfacePlaneInfo",
+        [PLANES] = "IOSurfacePlaneInfo", [ADDRESS] = "IOSurfaceAddress",
         [WINDOW_ID] = "VMIAWindowID", [SCALE] = "VMIAScale", [SCREEN_X] = "VMIAScreenX", [SCREEN_Y] = "VMIAScreenY",
         [POPUP_PARENT] = "VMIAPopupParent", [POPUP_X] = "VMIAPopupX", [POPUP_Y] = "VMIAPopupY",
     };
@@ -321,6 +321,7 @@ uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t
         .width = (uint32_t)values[WIDTH], .height = (uint32_t)values[HEIGHT],
         .bytes_per_element = (uint32_t)values[ELEMENT], .bytes_per_row = (uint32_t)row,
         .pixel_format = (uint32_t)values[FORMAT], .size = (allocation + page - 1) & ~(page - 1),
+        .address = values[ADDRESS], .alloc_size = allocation,
         .pixel_size_casting_allowed = (uint8_t)values[CASTING],
         .window_id = (uint32_t)values[WINDOW_ID],
         .scale = (uint32_t)values[SCALE],
