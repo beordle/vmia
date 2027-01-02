@@ -11,6 +11,8 @@
 #import <QuartzCore/QuartzCore.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <SceneKit/SceneKit.h>
+#import <SpriteKit/SpriteKit.h>
+#import <AppKit/AppKit.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2061,10 +2063,906 @@ static void run_2d_app_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const
     CGImageRelease(grayImg);
 }
 
+// Helper: convert IEEE-754 binary16 (uint16_t) to float
+static float f16_to_f32_rd(uint16_t h) {
+    uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t bits;
+    if (e == 0u) {
+        if (m == 0u) bits = s;
+        else {
+            float v = (float)m * (1.0f / 16777216.0f);
+            return s ? -v : v;
+        }
+    } else if (e == 31u) {
+        bits = s | 0x7F800000u | (m << 13);
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float out;
+    memcpy(&out, &bits, 4);
+    return out;
+}
+
+static uint16_t f32_to_f16_rd(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, 4);
+    uint32_t s = (bits >> 16) & 0x8000u;
+    int32_t e = (int32_t)((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t m = (bits >> 13) & 0x3FFu;
+    if (e <= 0) return (uint16_t)s;
+    if (e >= 31) return (uint16_t)(s | 0x7C00u);
+    return (uint16_t)(s | ((uint32_t)e << 10) | m);
+}
+
+static void run_2d_app_wave2_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
+    fprintf(stderr, "[real_diff] === Suite 5b: 2D App Wave 2 (36 cases: app2d_41..76) ===\n");
+    const NSUInteger W = 64, H = 64;
+    id<MTLTexture> rt = make_rgba8_tex(dev, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    CARenderer *car = [CARenderer rendererWithMTLTexture:rt options:@{kCARendererMetalCommandQueue: queue}];
+    car.bounds = CGRectMake(0, 0, W, H);
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+
+    // Build a 256x256 high-frequency checkerboard CGImage for trilinear mipmap testing
+    CGImageRef hiResImg = NULL;
+    {
+        const int TW = 256, TH = 256;
+        uint8_t *px = (uint8_t *)calloc(1, (size_t)(TW * TH * 4));
+        for (int y = 0; y < TH; ++y) {
+            for (int x = 0; x < TW; ++x) {
+                uint8_t *p = px + (y * TW + x) * 4;
+                int chk = ((x / 4) ^ (y / 4)) & 1;
+                p[0] = chk ? 240 : 30;
+                p[1] = (uint8_t)((x + y) / 2);
+                p[2] = chk ? 60 : 220;
+                p[3] = 255;
+            }
+        }
+        CGContextRef cg = CGBitmapContextCreate(px, TW, TH, 8, TW * 4, srgb, kCGImageAlphaPremultipliedLast);
+        hiResImg = CGBitmapContextCreateImage(cg);
+        CGContextRelease(cg);
+        free(px);
+    }
+
+    // Build a 16-bit half-float RGBA16F CGImage
+    CGImageRef hdrImg = NULL;
+    {
+        CGColorSpaceRef extSrgb = CGColorSpaceCreateWithName(kCGColorSpaceExtendedSRGB);
+        uint16_t *px = (uint16_t *)calloc(1, (size_t)(W * H * 4 * sizeof(uint16_t)));
+        for (NSUInteger y = 0; y < H; ++y) {
+            for (NSUInteger x = 0; x < W; ++x) {
+                uint16_t *p = px + (y * W + x) * 4;
+                float r = (float)x / 63.0f;
+                float g = (float)y / 63.0f;
+                float b = 1.0f - 0.5f * (r + g);
+                p[0] = f32_to_f16_rd(r);
+                p[1] = f32_to_f16_rd(g);
+                p[2] = f32_to_f16_rd(b);
+                p[3] = f32_to_f16_rd(1.0f);
+            }
+        }
+        CGBitmapInfo bi = (CGBitmapInfo)(kCGBitmapFloatComponents | kCGBitmapByteOrder16Host | kCGImageAlphaPremultipliedLast);
+        CGContextRef cg = CGBitmapContextCreate(px, W, H, 16, W * 8, extSrgb, bi);
+        hdrImg = CGBitmapContextCreateImage(cg);
+        CGContextRelease(cg);
+        CGColorSpaceRelease(extSrgb);
+        free(px);
+    }
+
+    // --- QuartzCore Wave 2 (app2d_41 .. app2d_50) ---
+
+    // 41. CAGradientLayer conic (angular atan2 gradient)
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        CAGradientLayer *g = [CAGradientLayer layer];
+        g.frame = CGRectMake(0, 0, W, H);
+        g.type = kCAGradientLayerConic;
+        g.startPoint = CGPointMake(0.5, 0.5);
+        g.endPoint = CGPointMake(1.0, 0.5);
+        g.colors = @[
+            (__bridge id)[NSColor colorWithSRGBRed:0.95 green:0.2 blue:0.2 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.95 green:0.85 blue:0.1 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.1 green:0.8 blue:0.35 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.15 green:0.45 blue:0.95 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.95 green:0.2 blue:0.2 alpha:1.0].CGColor,
+        ];
+        [root addSublayer:g];
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_41_ca_gradient_conic");
+    }
+
+    // 42. CAGradientLayer radial off-center + 5 color stops
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        CAGradientLayer *g = [CAGradientLayer layer];
+        g.frame = CGRectMake(0, 0, W, H);
+        g.type = kCAGradientLayerRadial;
+        g.startPoint = CGPointMake(0.3, 0.35);
+        g.endPoint = CGPointMake(0.95, 0.9);
+        g.locations = @[@0.0, @0.22, @0.5, @0.78, @1.0];
+        g.colors = @[
+            (__bridge id)[NSColor colorWithSRGBRed:1.0 green:1.0 blue:0.9 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.95 green:0.55 blue:0.15 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.75 green:0.15 blue:0.45 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.2 green:0.15 blue:0.65 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.05 green:0.05 blue:0.15 alpha:1.0].CGColor,
+        ];
+        [root addSublayer:g];
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_42_ca_gradient_radial_offcenter");
+    }
+
+    // 43. CALayer continuous squircle cornerCurve + maskedCorners
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.backgroundColor = [NSColor colorWithSRGBRed:0.12 green:0.14 blue:0.18 alpha:1.0].CGColor;
+        CALayer *card = [CALayer layer];
+        card.frame = CGRectMake(6, 6, 52, 52);
+        card.backgroundColor = [NSColor colorWithSRGBRed:0.22 green:0.62 blue:0.95 alpha:1.0].CGColor;
+        card.cornerRadius = 18.0;
+        card.cornerCurve = kCACornerCurveContinuous;
+        card.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMaxYCorner;
+        card.borderWidth = 2.5;
+        card.borderColor = [NSColor colorWithSRGBRed:0.95 green:0.85 blue:0.3 alpha:1.0].CGColor;
+        card.masksToBounds = YES;
+        CALayer *inner = [CALayer layer];
+        inner.frame = CGRectMake(0, 26, 52, 26);
+        inner.backgroundColor = [NSColor colorWithSRGBRed:0.85 green:0.28 blue:0.42 alpha:1.0].CGColor;
+        [card addSublayer:inner];
+        [root addSublayer:card];
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_43_ca_corner_curve_continuous");
+    }
+
+    // 44. CALayer compositingFilter: Darken, Lighten, Exclusion, PinLight
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        CAGradientLayer *bg = [CAGradientLayer layer];
+        bg.frame = CGRectMake(0, 0, W, H);
+        bg.colors = @[
+            (__bridge id)[NSColor colorWithSRGBRed:0.15 green:0.35 blue:0.85 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.95 green:0.65 blue:0.2 alpha:1.0].CGColor,
+        ];
+        [root addSublayer:bg];
+        NSArray *modes = @[@"CIDarkenBlendMode", @"CILightenBlendMode", @"CIExclusionBlendMode", @"CIPinLightBlendMode"];
+        for (int i = 0; i < 4; ++i) {
+            CALayer *q = [CALayer layer];
+            q.frame = CGRectMake((i & 1) * 32 + 2, (i >> 1) * 32 + 2, 28, 28);
+            q.backgroundColor = [NSColor colorWithSRGBRed:0.85 green:0.25 blue:0.55 alpha:0.9].CGColor;
+            q.compositingFilter = [CIFilter filterWithName:modes[i]];
+            [root addSublayer:q];
+        }
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_44_ca_compositing_darken_lighten_excl");
+    }
+
+    // 45. CALayer compositingFilter: CIDifferenceBlendMode + CIColorBlendMode + CISaturationBlendMode + CILuminosityBlendMode on image
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.contents = (__bridge id)hiResImg;
+        NSArray *modes = @[@"CIDifferenceBlendMode", @"CIColorBlendMode", @"CISaturationBlendMode", @"CILuminosityBlendMode"];
+        for (int i = 0; i < 4; ++i) {
+            CALayer *q = [CALayer layer];
+            q.frame = CGRectMake((i & 1) * 32, (i >> 1) * 32, 32, 32);
+            q.backgroundColor = [NSColor colorWithSRGBRed:0.9 green:0.45 blue:0.15 alpha:1.0].CGColor;
+            q.compositingFilter = [CIFilter filterWithName:modes[i]];
+            [root addSublayer:q];
+        }
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_45_ca_compositing_on_image");
+    }
+
+    // 46. Trilinear mipmap downscale (256x256 -> 64x64 with kCAFilterTrilinear)
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        CALayer *imgL = [CALayer layer];
+        imgL.frame = CGRectMake(4, 4, 56, 56);
+        imgL.contents = (__bridge id)hiResImg;
+        imgL.minificationFilter = kCAFilterTrilinear;
+        [root addSublayer:imgL];
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_46_ca_trilinear_mipmap_downscale");
+    }
+
+    // 47. Transparent interior + thick border + cornerRadius + drop shadow
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.backgroundColor = [NSColor colorWithSRGBRed:0.92 green:0.93 blue:0.96 alpha:1.0].CGColor;
+        CALayer *ring = [CALayer layer];
+        ring.frame = CGRectMake(12, 12, 40, 40);
+        ring.backgroundColor = [NSColor clearColor].CGColor;
+        ring.borderWidth = 5.0;
+        ring.borderColor = [NSColor colorWithSRGBRed:0.18 green:0.48 blue:0.88 alpha:1.0].CGColor;
+        ring.cornerRadius = 12.0;
+        ring.shadowColor = [NSColor blackColor].CGColor;
+        ring.shadowOpacity = 0.75f;
+        ring.shadowRadius = 4.0;
+        ring.shadowOffset = CGSizeMake(2, -3);
+        [root addSublayer:ring];
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_47_ca_border_shadow_transparent");
+    }
+
+    // 48. CAGradientLayer used as CALayer.mask (alpha feather fade-out)
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.backgroundColor = [NSColor colorWithSRGBRed:0.1 green:0.12 blue:0.16 alpha:1.0].CGColor;
+        CALayer *content = [CALayer layer];
+        content.frame = CGRectMake(4, 4, 56, 56);
+        content.contents = (__bridge id)hiResImg;
+        CAGradientLayer *maskG = [CAGradientLayer layer];
+        maskG.frame = CGRectMake(0, 0, 56, 56);
+        maskG.startPoint = CGPointMake(0.0, 0.0);
+        maskG.endPoint = CGPointMake(1.0, 1.0);
+        maskG.colors = @[
+            (__bridge id)[NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.6].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.0].CGColor,
+        ];
+        content.mask = maskG;
+        [root addSublayer:content];
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_48_ca_gradient_alpha_mask");
+    }
+
+    // 49. 3D card flip: sublayerTransform m34 + doubleSided = NO + zPosition sorting
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.backgroundColor = [NSColor colorWithSRGBRed:0.15 green:0.16 blue:0.2 alpha:1.0].CGColor;
+        CATransform3D persp = CATransform3DIdentity;
+        persp.m34 = -1.0 / 160.0;
+        root.sublayerTransform = persp;
+
+        CALayer *front = [CALayer layer];
+        front.frame = CGRectMake(10, 12, 44, 40);
+        front.backgroundColor = [NSColor colorWithSRGBRed:0.9 green:0.35 blue:0.25 alpha:1.0].CGColor;
+        front.cornerRadius = 6.0;
+        front.doubleSided = NO;
+        front.zPosition = 20.0;
+        front.transform = CATransform3DMakeRotation(0.55, 0.0, 1.0, 0.0);
+
+        CALayer *backHidden = [CALayer layer];
+        backHidden.frame = CGRectMake(14, 14, 36, 36);
+        backHidden.backgroundColor = [NSColor colorWithSRGBRed:0.1 green:0.95 blue:0.2 alpha:1.0].CGColor;
+        backHidden.doubleSided = NO;
+        backHidden.zPosition = 30.0;
+        backHidden.transform = CATransform3DMakeRotation((CGFloat)M_PI, 0.0, 1.0, 0.0); // back-facing -> culled!
+
+        CALayer *mid = [CALayer layer];
+        mid.frame = CGRectMake(18, 18, 36, 34);
+        mid.backgroundColor = [NSColor colorWithSRGBRed:0.25 green:0.55 blue:0.95 alpha:1.0].CGColor;
+        mid.cornerRadius = 5.0;
+        mid.zPosition = -20.0;
+        mid.transform = CATransform3DMakeRotation(-0.35, 1.0, 0.0, 0.0);
+
+        [root addSublayer:front];
+        [root addSublayer:backHidden];
+        [root addSublayer:mid];
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_49_ca_3d_card_flip_double_sided");
+    }
+
+    // 50. 16-bit half-float HDR CGImage on CALayer.contents
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.contents = (__bridge id)hdrImg;
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_50_ca_16bit_float_hdr_cgimage");
+    }
+
+    // --- CoreImage Wave 2 (app2d_51 .. app2d_68) ---
+    CIContext *ciCtx = [CIContext contextWithMTLDevice:dev options:@{kCIContextWorkingColorSpace: (__bridge id)srgb}];
+    uint8_t *srcPx = (uint8_t *)malloc((size_t)(W * H * 4));
+    for (NSUInteger y = 0; y < H; ++y) {
+        for (NSUInteger x = 0; x < W; ++x) {
+            uint8_t *p = srcPx + (y * W + x) * 4;
+            int dx = (int)x - 32, dy = (int)y - 32;
+            int inCirc = (dx * dx + dy * dy < 17 * 17);
+            int inBox = (x >= 8 && x < 24 && y >= 8 && y < 24);
+            p[0] = (uint8_t)(inCirc ? 235 : (inBox ? 40 : (x * 4)));
+            p[1] = (uint8_t)(inCirc ? 105 : (inBox ? 220 : (y * 4)));
+            p[2] = (uint8_t)(inCirc ? 55  : (inBox ? 245 : (255 - (x + y) * 2)));
+            p[3] = 255;
+        }
+    }
+    NSData *srcData = [NSData dataWithBytesNoCopy:srcPx length:(size_t)(W * H * 4) freeWhenDone:YES];
+    CIImage *srcA = [CIImage imageWithBitmapData:srcData bytesPerRow:(size_t)(W * 4) size:CGSizeMake(W, H) format:kCIFormatRGBA8 colorSpace:srgb];
+    CIImage *srcClamped = [srcA imageByClampingToExtent];
+    CGRect full = CGRectMake(0, 0, W, H);
+
+    void (^renderCI)(CIImage *, const char *) = ^(CIImage *img, const char *name) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[img imageByCroppingToRect:full] toMTLTexture:rt commandBuffer:cb bounds:full colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, name, rt, W, H);
+    };
+
+    // 51. CIBokehBlur
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIBokehBlur" withInputParameters:@{
+            kCIInputImageKey: srcClamped, kCIInputRadiusKey: @5.0, @"inputRingAmount": @0.4, @"inputRingSize": @0.2, @"inputSoftness": @1.0}];
+        renderCI(f.outputImage, "app2d_51_ci_bokeh_blur");
+    }
+    // 52. CIMorphologyGradient
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIMorphologyGradient" withInputParameters:@{
+            kCIInputImageKey: srcClamped, kCIInputRadiusKey: @2.5}];
+        renderCI(f.outputImage, "app2d_52_ci_morphology_gradient");
+    }
+    // 53. CIKaleidoscope
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIKaleidoscope" withInputParameters:@{
+            kCIInputImageKey: srcClamped, @"inputCount": @6, kCIInputCenterKey: [CIVector vectorWithX:32 Y:32], kCIInputAngleKey: @0.3}];
+        renderCI(f.outputImage, "app2d_53_ci_kaleidoscope");
+    }
+    // 54. CIVortexDistortion
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIVortexDistortion" withInputParameters:@{
+            kCIInputImageKey: srcClamped, kCIInputCenterKey: [CIVector vectorWithX:32 Y:32], kCIInputRadiusKey: @28.0, kCIInputAngleKey: @4.5}];
+        renderCI(f.outputImage, "app2d_54_ci_vortex_distortion");
+    }
+    // 55. CIHoleDistortion
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIHoleDistortion" withInputParameters:@{
+            kCIInputImageKey: srcClamped, kCIInputCenterKey: [CIVector vectorWithX:32 Y:32], kCIInputRadiusKey: @14.0}];
+        renderCI(f.outputImage, "app2d_55_ci_hole_distortion");
+    }
+    // 56. CISunbeamsGenerator
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CISunbeamsGenerator" withInputParameters:@{
+            kCIInputCenterKey: [CIVector vectorWithX:32 Y:32],
+            kCIInputColorKey: [CIColor colorWithRed:1.0 green:0.75 blue:0.25 alpha:1.0],
+            @"inputSunRadius": @10.0, @"inputMaxStriationRadius": @2.2, @"inputStriationStrength": @0.6, @"inputStriationContrast": @1.4, @"inputTime": @0.2}];
+        renderCI(f.outputImage, "app2d_56_ci_sunbeams_generator");
+    }
+    // 57. CICheckerboardGenerator + CIStripesGenerator + CIExclusionBlendMode
+    {
+        CIFilter *chk = [CIFilter filterWithName:@"CICheckerboardGenerator" withInputParameters:@{
+            kCIInputCenterKey: [CIVector vectorWithX:0 Y:0],
+            @"inputColor0": [CIColor colorWithRed:0.9 green:0.25 blue:0.2],
+            @"inputColor1": [CIColor colorWithRed:0.15 green:0.2 blue:0.55],
+            kCIInputWidthKey: @8.0, kCIInputSharpnessKey: @0.9}];
+        CIFilter *str = [CIFilter filterWithName:@"CIStripesGenerator" withInputParameters:@{
+            kCIInputCenterKey: [CIVector vectorWithX:0 Y:0],
+            @"inputColor0": [CIColor colorWithRed:0.1 green:0.85 blue:0.45],
+            @"inputColor1": [CIColor colorWithRed:0.95 green:0.9 blue:0.2],
+            kCIInputWidthKey: @10.0, kCIInputSharpnessKey: @0.85}];
+        CIFilter *ex = [CIFilter filterWithName:@"CIExclusionBlendMode" withInputParameters:@{
+            kCIInputImageKey: str.outputImage, kCIInputBackgroundImageKey: chk.outputImage}];
+        renderCI(ex.outputImage, "app2d_57_ci_checker_stripes_blend");
+    }
+    // 58. CIAreaAverage + CIAreaMaximum + CIAreaMinimum (multi-pass GPU reductions!)
+    {
+        CIVector *ext = [CIVector vectorWithCGRect:full];
+        CIImage *avg = [[CIFilter filterWithName:@"CIAreaAverage" withInputParameters:@{kCIInputImageKey: srcA, kCIInputExtentKey: ext}].outputImage imageByClampingToExtent];
+        CIImage *mx  = [[CIFilter filterWithName:@"CIAreaMaximum" withInputParameters:@{kCIInputImageKey: srcA, kCIInputExtentKey: ext}].outputImage imageByClampingToExtent];
+        CIImage *mn  = [[CIFilter filterWithName:@"CIAreaMinimum" withInputParameters:@{kCIInputImageKey: srcA, kCIInputExtentKey: ext}].outputImage imageByClampingToExtent];
+        CIImage *comp = [[avg imageByCroppingToRect:CGRectMake(0, 0, 32, 64)]
+            imageByCompositingOverImage:[[mx imageByCroppingToRect:CGRectMake(32, 0, 32, 32)]
+                imageByCompositingOverImage:[mn imageByCroppingToRect:CGRectMake(32, 32, 32, 32)]]];
+        renderCI(comp, "app2d_58_ci_area_avg_min_max");
+    }
+    // 59. CIAreaHistogram + CIHistogramDisplayFilter (GPU histogram!)
+    {
+        CIVector *ext = [CIVector vectorWithCGRect:full];
+        CIFilter *hist = [CIFilter filterWithName:@"CIAreaHistogram" withInputParameters:@{
+            kCIInputImageKey: srcA, kCIInputExtentKey: ext, @"inputCount": @64, @"inputScale": @8.0}];
+        CIFilter *disp = [CIFilter filterWithName:@"CIHistogramDisplayFilter" withInputParameters:@{
+            kCIInputImageKey: hist.outputImage, @"inputHeight": @64.0, @"inputHighLimit": @1.0, @"inputLowLimit": @0.0}];
+        renderCI(disp.outputImage, "app2d_59_ci_area_histogram_display");
+    }
+    // 60. CIDisplacementDistortion (2-texture dependent fetch!)
+    {
+        CIFilter *grad = [CIFilter filterWithName:@"CIRadialGradient" withInputParameters:@{
+            kCIInputCenterKey: [CIVector vectorWithX:32 Y:32], @"inputRadius0": @4.0, @"inputRadius1": @30.0,
+            @"inputColor0": [CIColor colorWithRed:1.0 green:0.0 blue:0.5], @"inputColor1": [CIColor colorWithRed:0.0 green:1.0 blue:0.5]}];
+        CIFilter *f = [CIFilter filterWithName:@"CIDisplacementDistortion" withInputParameters:@{
+            kCIInputImageKey: srcClamped, @"inputDisplacementImage": grad.outputImage, kCIInputScaleKey: @14.0}];
+        renderCI(f.outputImage, "app2d_60_ci_displacement_distortion");
+    }
+    // 61. CIBlendWithAlphaMask (3-texture simultaneous sample!)
+    {
+        CIFilter *maskF = [CIFilter filterWithName:@"CIRadialGradient" withInputParameters:@{
+            kCIInputCenterKey: [CIVector vectorWithX:32 Y:32], @"inputRadius0": @10.0, @"inputRadius1": @28.0,
+            @"inputColor0": [CIColor colorWithRed:1 green:1 blue:1 alpha:1], @"inputColor1": [CIColor colorWithRed:0 green:0 blue:0 alpha:0]}];
+        CIFilter *bgF = [CIFilter filterWithName:@"CICheckerboardGenerator" withInputParameters:@{
+            kCIInputWidthKey: @8.0, @"inputColor0": [CIColor colorWithRed:0.1 green:0.7 blue:0.8], @"inputColor1": [CIColor colorWithRed:0.2 green:0.15 blue:0.35]}];
+        CIFilter *f = [CIFilter filterWithName:@"CIBlendWithAlphaMask" withInputParameters:@{
+            kCIInputImageKey: srcA, kCIInputBackgroundImageKey: bgF.outputImage, kCIInputMaskImageKey: maskF.outputImage}];
+        renderCI(f.outputImage, "app2d_61_ci_blend_with_alpha_mask");
+    }
+    // 62. CIColorCurves (1D LUT curve interpolation!)
+    {
+        // 5-entry RGB tone curve (15 floats)
+        float curve[15] = {
+            0.0f, 0.05f, 0.1f,
+            0.2f, 0.35f, 0.3f,
+            0.55f, 0.5f, 0.6f,
+            0.85f, 0.75f, 0.8f,
+            1.0f, 0.95f, 1.0f,
+        };
+        NSData *cd = [NSData dataWithBytes:curve length:sizeof(curve)];
+        CIFilter *f = [CIFilter filterWithName:@"CIColorCurves" withInputParameters:@{
+            kCIInputImageKey: srcA,
+            @"inputCurvesDomain": [CIVector vectorWithX:0.0 Y:1.0],
+            @"inputCurvesData": cd,
+            @"inputColorSpace": (__bridge id)srgb}];
+        renderCI(f.outputImage, "app2d_62_ci_color_curves");
+    }
+    // 63. CIColorCrossPolynomial + CIFalseColor
+    {
+        CIFilter *cp = [CIFilter filterWithName:@"CIColorCrossPolynomial" withInputParameters:@{
+            kCIInputImageKey: srcA,
+            @"inputRedCoefficients":   [CIVector vectorWithValues:(const CGFloat[]){0.8, 0.2, 0.0, 0.1, -0.1, 0.0, 0.0, 0.0, 0.0, 0.05} count:10],
+            @"inputGreenCoefficients": [CIVector vectorWithValues:(const CGFloat[]){0.0, 0.9, 0.15, 0.0, 0.1, -0.05, 0.0, 0.0, 0.0, 0.0} count:10],
+            @"inputBlueCoefficients":  [CIVector vectorWithValues:(const CGFloat[]){0.1, 0.0, 0.85, 0.0, 0.0, 0.15, 0.0, 0.0, 0.0, 0.02} count:10]}];
+        CIFilter *fc = [CIFilter filterWithName:@"CIFalseColor" withInputParameters:@{
+            kCIInputImageKey: cp.outputImage,
+            @"inputColor0": [CIColor colorWithRed:0.08 green:0.12 blue:0.35],
+            @"inputColor1": [CIColor colorWithRed:0.98 green:0.88 blue:0.42]}];
+        renderCI(fc.outputImage, "app2d_63_ci_cross_polynomial");
+    }
+    // 64. CIGaborGradients
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIGaborGradients" withInputParameters:@{kCIInputImageKey: srcClamped}];
+        renderCI(f.outputImage, "app2d_64_ci_gabor_gradients");
+    }
+    // 65. CISRGBToneCurveToLinear -> CIToneCurve -> CILinearToSRGBToneCurve
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CISRGBToneCurveToLinear" withInputParameters:@{kCIInputImageKey: srcA}];
+        CIFilter *f2 = [CIFilter filterWithName:@"CIToneCurve" withInputParameters:@{
+            kCIInputImageKey: f1.outputImage,
+            @"inputPoint0": [CIVector vectorWithX:0.0 Y:0.05],
+            @"inputPoint1": [CIVector vectorWithX:0.25 Y:0.18],
+            @"inputPoint2": [CIVector vectorWithX:0.5 Y:0.58],
+            @"inputPoint3": [CIVector vectorWithX:0.75 Y:0.85],
+            @"inputPoint4": [CIVector vectorWithX:1.0 Y:0.98]}];
+        CIFilter *f3 = [CIFilter filterWithName:@"CILinearToSRGBToneCurve" withInputParameters:@{kCIInputImageKey: f2.outputImage}];
+        renderCI(f3.outputImage, "app2d_65_ci_tone_curve_srgb_linear");
+    }
+    // 66. CoreImage rendered to MTLPixelFormatRGBA16Float offscreen RT
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> rt16 = [dev newTextureWithDescriptor:td];
+        CIFilter *f = [CIFilter filterWithName:@"CIGaussianBlur" withInputParameters:@{kCIInputImageKey: srcClamped, kCIInputRadiusKey: @2.0}];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[f.outputImage imageByCroppingToRect:full] toMTLTexture:rt16 commandBuffer:cb bounds:full colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        uint16_t *raw16 = (uint16_t *)calloc(1, W * H * 4 * sizeof(uint16_t));
+        [rt16 getBytes:raw16 bytesPerRow:W * 8 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        uint8_t *out8 = (uint8_t *)calloc(1, W * H * 4);
+        for (NSUInteger i = 0; i < W * H * 4; ++i) {
+            float v = f16_to_f32_rd(raw16[i]);
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            out8[i] = (uint8_t)(v * 255.0f + 0.5f);
+        }
+        write_raw(out_dir, "app2d_66_ci_rgba16f_rt", out8, W * H * 4, "u8x4");
+        free(raw16); free(out8);
+    }
+    // 67. CARenderer rendered to MTLPixelFormatBGRA8Unorm_sRGB (exact macOS CAMetalLayer swapchain format!)
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> rtSrgb = [dev newTextureWithDescriptor:td];
+        CARenderer *carSrgb = [CARenderer rendererWithMTLTexture:rtSrgb options:@{kCARendererMetalCommandQueue: queue}];
+        carSrgb.bounds = CGRectMake(0, 0, W, H);
+        CALayer *rootS = [CALayer layer];
+        rootS.frame = CGRectMake(0, 0, W, H);
+        CAGradientLayer *gS = [CAGradientLayer layer];
+        gS.frame = CGRectMake(0, 0, W, H);
+        gS.colors = @[
+            (__bridge id)[NSColor colorWithSRGBRed:0.85 green:0.25 blue:0.15 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.15 green:0.55 blue:0.85 alpha:1.0].CGColor,
+        ];
+        [rootS addSublayer:gS];
+        CALayer *badge = [CALayer layer];
+        badge.frame = CGRectMake(14, 14, 36, 36);
+        badge.backgroundColor = [NSColor colorWithSRGBRed:0.95 green:0.85 blue:0.25 alpha:0.75].CGColor;
+        badge.cornerRadius = 10.0;
+        [rootS addSublayer:badge];
+        render_ca_case(carSrgb, queue, rtSrgb, rootS, out_dir, "app2d_67_ca_bgra8_srgb_rt");
+    }
+    // 68. CIRowAverage + CIColumnAverage (1D directional GPU reductions!)
+    {
+        CIVector *ext = [CIVector vectorWithCGRect:full];
+        CIImage *rowAvg = [[CIFilter filterWithName:@"CIRowAverage" withInputParameters:@{kCIInputImageKey: srcA, kCIInputExtentKey: ext}].outputImage imageByClampingToExtent];
+        CIImage *colAvg = [[CIFilter filterWithName:@"CIColumnAverage" withInputParameters:@{kCIInputImageKey: srcA, kCIInputExtentKey: ext}].outputImage imageByClampingToExtent];
+        CIImage *comp = [[rowAvg imageByCroppingToRect:CGRectMake(0, 0, 32, 64)]
+            imageByCompositingOverImage:[colAvg imageByCroppingToRect:CGRectMake(32, 0, 32, 64)]];
+        renderCI(comp, "app2d_68_ci_row_col_average");
+    }
+    // 69. CARenderer on Display P3 wide-gamut BGRA8Unorm render target (MacBook Pro / iMac P3 swapchain!)
+    {
+        CGColorSpaceRef p3cs = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> rtP3 = [dev newTextureWithDescriptor:td];
+        CARenderer *carP3 = [CARenderer rendererWithMTLTexture:rtP3 options:@{
+            kCARendererMetalCommandQueue: queue,
+            kCARendererColorSpace: (__bridge id)p3cs}];
+        carP3.bounds = CGRectMake(0, 0, W, H);
+        CALayer *rootH = [CALayer layer];
+        rootH.frame = CGRectMake(0, 0, W, H);
+        rootH.contents = (__bridge id)hdrImg;
+        CALayer *pill = [CALayer layer];
+        pill.frame = CGRectMake(12, 16, 40, 32);
+        pill.backgroundColor = [NSColor colorWithDisplayP3Red:1.0 green:0.25 blue:0.1 alpha:0.85].CGColor;
+        pill.cornerRadius = 10.0;
+        [rootH addSublayer:pill];
+        render_ca_case(carP3, queue, rtP3, rootH, out_dir, "app2d_69_ca_display_p3_rt");
+        CGColorSpaceRelease(p3cs);
+    }
+    // 70. CATransformLayer true 3D hierarchy (non-flattening 3D UI container!)
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.backgroundColor = [NSColor colorWithSRGBRed:0.1 green:0.12 blue:0.18 alpha:1.0].CGColor;
+        CATransformLayer *tl = [CATransformLayer layer];
+        tl.frame = CGRectMake(0, 0, W, H);
+        CATransform3D t = CATransform3DIdentity;
+        t.m34 = -1.0 / 180.0;
+        t = CATransform3DRotate(t, 0.45, 0.0, 1.0, 0.0);
+        t = CATransform3DRotate(t, 0.25, 1.0, 0.0, 0.0);
+        tl.transform = t;
+        CALayer *faceA = [CALayer layer];
+        faceA.frame = CGRectMake(14, 14, 36, 36);
+        faceA.backgroundColor = [NSColor colorWithSRGBRed:0.9 green:0.3 blue:0.25 alpha:1.0].CGColor;
+        faceA.cornerRadius = 6.0;
+        faceA.transform = CATransform3DMakeTranslation(0, 0, 12);
+        CALayer *faceB = [CALayer layer];
+        faceB.frame = CGRectMake(14, 14, 36, 36);
+        faceB.backgroundColor = [NSColor colorWithSRGBRed:0.2 green:0.75 blue:0.95 alpha:1.0].CGColor;
+        faceB.cornerRadius = 6.0;
+        faceB.transform = CATransform3DMakeTranslation(0, 0, -12);
+        [tl addSublayer:faceB];
+        [tl addSublayer:faceA];
+        [root addSublayer:tl];
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_70_ca_transform_layer_3d");
+    }
+    // 71. CIColorCubeWithColorSpace (Display P3 3D LUT)
+    {
+        const int dim = 8;
+        float *cubeData = (float *)malloc((size_t)(dim * dim * dim * 4) * sizeof(float));
+        for (int b = 0; b < dim; ++b)
+            for (int g = 0; g < dim; ++g)
+                for (int r = 0; r < dim; ++r) {
+                    int idx = ((b * dim + g) * dim + r) * 4;
+                    float rf = (float)r / 7.0f, gf = (float)g / 7.0f, bf = (float)b / 7.0f;
+                    cubeData[idx + 0] = fminf(1.0f, rf * 0.9f + bf * 0.2f);
+                    cubeData[idx + 1] = fminf(1.0f, gf * 0.85f + rf * 0.15f);
+                    cubeData[idx + 2] = fminf(1.0f, bf * 0.8f + gf * 0.25f);
+                    cubeData[idx + 3] = 1.0f;
+                }
+        NSData *cd = [NSData dataWithBytesNoCopy:cubeData length:(size_t)(dim * dim * dim * 4) * sizeof(float) freeWhenDone:YES];
+        CGColorSpaceRef p3 = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+        CIFilter *f = [CIFilter filterWithName:@"CIColorCubeWithColorSpace" withInputParameters:@{
+            kCIInputImageKey: srcA, @"inputCubeDimension": @(dim), @"inputCubeData": cd, @"inputColorSpace": (__bridge id)p3}];
+        renderCI(f.outputImage, "app2d_71_ci_color_cube_p3_cs");
+        CGColorSpaceRelease(p3);
+    }
+    // 72. CILinearBurnBlendMode + CILinearDodgeBlendMode + CIVividLightBlendMode
+    {
+        CIFilter *bg = [CIFilter filterWithName:@"CICheckerboardGenerator" withInputParameters:@{
+            kCIInputWidthKey: @8.0, @"inputColor0": [CIColor colorWithRed:0.75 green:0.4 blue:0.2], @"inputColor1": [CIColor colorWithRed:0.25 green:0.65 blue:0.85]}];
+        CIFilter *f1 = [CIFilter filterWithName:@"CILinearBurnBlendMode" withInputParameters:@{kCIInputImageKey: srcA, kCIInputBackgroundImageKey: bg.outputImage}];
+        CIFilter *f2 = [CIFilter filterWithName:@"CILinearDodgeBlendMode" withInputParameters:@{kCIInputImageKey: bg.outputImage, kCIInputBackgroundImageKey: f1.outputImage}];
+        CIFilter *f3 = [CIFilter filterWithName:@"CIVividLightBlendMode" withInputParameters:@{kCIInputImageKey: srcA, kCIInputBackgroundImageKey: f2.outputImage}];
+        renderCI(f3.outputImage, "app2d_72_ci_linear_vivid_blends");
+    }
+    // 73. CIDroste (recursive complex-log conformal warp!)
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIDroste" withInputParameters:@{
+            kCIInputImageKey: srcClamped,
+            @"inputInsetPoint0": [CIVector vectorWithX:16 Y:16],
+            @"inputInsetPoint1": [CIVector vectorWithX:48 Y:48],
+            @"inputStrands": @1.0, @"inputPeriodicity": @1.0, @"inputRotation": @0.2, @"inputZoom": @1.0}];
+        renderCI(f.outputImage, "app2d_73_ci_droste_warp");
+    }
+    // 74. CIEdgeWork (on non-linear curved pattern so DoG != 0.0)
+    {
+        CIFilter *chk = [CIFilter filterWithName:@"CICheckerboardGenerator" withInputParameters:@{
+            kCIInputWidthKey: @12.0, @"inputColor0": [CIColor colorWithRed:0.9 green:0.85 blue:0.8], @"inputColor1": [CIColor colorWithRed:0.15 green:0.2 blue:0.25]}];
+        CIFilter *f = [CIFilter filterWithName:@"CIEdgeWork" withInputParameters:@{
+            kCIInputImageKey: [chk.outputImage imageByCroppingToRect:full], kCIInputRadiusKey: @2.0}];
+        renderCI(f.outputImage, "app2d_74_ci_edge_work");
+    }
+    // 75. CIMedianFilter + CINoiseReduction (9-element sorting network!)
+    {
+        CIFilter *m = [CIFilter filterWithName:@"CIMedianFilter" withInputParameters:@{kCIInputImageKey: srcClamped}];
+        CIFilter *n = [CIFilter filterWithName:@"CINoiseReduction" withInputParameters:@{
+            kCIInputImageKey: m.outputImage, @"inputNoiseLevel": @0.04, kCIInputSharpnessKey: @0.6}];
+        renderCI(n.outputImage, "app2d_75_ci_median_noise_reduction");
+    }
+    // 76. CIShadedMaterial (2D height-field normal + spherical env reflection!)
+    {
+        CIFilter *env = [CIFilter filterWithName:@"CIRadialGradient" withInputParameters:@{
+            kCIInputCenterKey: [CIVector vectorWithX:20 Y:44], @"inputRadius0": @4.0, @"inputRadius1": @36.0,
+            @"inputColor0": [CIColor colorWithRed:1.0 green:0.95 blue:0.8], @"inputColor1": [CIColor colorWithRed:0.15 green:0.25 blue:0.65]}];
+        CIFilter *f = [CIFilter filterWithName:@"CIShadedMaterial" withInputParameters:@{
+            kCIInputImageKey: srcClamped, @"inputShadingImage": [env.outputImage imageByCroppingToRect:full], kCIInputScaleKey: @12.0}];
+        renderCI(f.outputImage, "app2d_76_ci_shaded_material");
+    }
+
+    CGColorSpaceRelease(srgb);
+    CGImageRelease(hiResImg);
+    CGImageRelease(hdrImg);
+}
+
+static void render_sk_case(SKRenderer *skr, id<MTLCommandQueue> queue, id<MTLTexture> rt,
+                           id<MTLTexture> depthStencil, SKScene *scene,
+                           const char *out_dir, const char *name) {
+    skr.scene = scene;
+    [skr updateAtTime:1.0];
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = rt;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.08, 0.10, 0.14, 1.0);
+    rpd.depthAttachment.texture = depthStencil;
+    rpd.depthAttachment.loadAction = MTLLoadActionClear;
+    rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+    rpd.depthAttachment.clearDepth = 1.0;
+    rpd.stencilAttachment.texture = depthStencil;
+    rpd.stencilAttachment.loadAction = MTLLoadActionClear;
+    rpd.stencilAttachment.storeAction = MTLStoreActionDontCare;
+    rpd.stencilAttachment.clearStencil = 0;
+
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    [skr renderWithViewport:CGRectMake(0, 0, rt.width, rt.height) commandBuffer:cb renderPassDescriptor:rpd];
+    [cb commit];
+    [cb waitUntilCompleted];
+    dump_tex_rgba8(out_dir, name, rt, rt.width, rt.height);
+}
+
+static void run_spritekit_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
+    fprintf(stderr, "[real_diff] === Suite 6: SpriteKit (SKRenderer, 12 cases) ===\n");
+    const NSUInteger W = 64, H = 64;
+    id<MTLTexture> rt = make_rgba8_tex(dev, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    MTLTextureDescriptor *dsd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                   width:W height:H mipmapped:NO];
+    dsd.usage = MTLTextureUsageRenderTarget;
+    dsd.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> ds = [dev newTextureWithDescriptor:dsd];
+
+    SKRenderer *skr = [SKRenderer rendererWithDevice:dev];
+
+    // Procedural RGBA8 SKTexture (32x32 circle + gradient)
+    uint8_t *tpx = (uint8_t *)calloc(1, 32 * 32 * 4);
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            uint8_t *p = tpx + (y * 32 + x) * 4;
+            int dx = x - 16, dy = y - 16;
+            float r = sqrtf((float)(dx * dx + dy * dy));
+            p[0] = (uint8_t)(x * 8);
+            p[1] = (uint8_t)(y * 8);
+            p[2] = (uint8_t)(r < 12.0f ? 240 : 90);
+            p[3] = (uint8_t)(r < 14.5f ? 255 : 0);
+        }
+    }
+    SKTexture *discTex = [SKTexture textureWithData:[NSData dataWithBytes:tpx length:32 * 32 * 4] size:CGSizeMake(32, 32)];
+    free(tpx);
+
+    // 1. SKSpriteNode with texture, colorBlendFactor, alpha, rotation
+    {
+        SKScene *sc = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        sc.backgroundColor = [NSColor colorWithSRGBRed:0.12 green:0.15 blue:0.22 alpha:1.0];
+        SKSpriteNode *s1 = [SKSpriteNode spriteNodeWithTexture:discTex size:CGSizeMake(36, 36)];
+        s1.position = CGPointMake(26, 30);
+        s1.zRotation = 0.45;
+        [sc addChild:s1];
+        SKSpriteNode *s2 = [SKSpriteNode spriteNodeWithTexture:discTex size:CGSizeMake(30, 30)];
+        s2.position = CGPointMake(42, 36);
+        s2.color = [NSColor colorWithSRGBRed:1.0 green:0.25 blue:0.2 alpha:1.0];
+        s2.colorBlendFactor = 0.65;
+        s2.alpha = 0.8;
+        [sc addChild:s2];
+        render_sk_case(skr, queue, rt, ds, sc, out_dir, "sk_01_sprite_alpha_blend");
+    }
+
+    // 2. SKShapeNode with stroke, fill, glowWidth
+    {
+        SKScene *sc = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        sc.backgroundColor = [NSColor colorWithSRGBRed:0.08 green:0.08 blue:0.14 alpha:1.0];
+        SKShapeNode *sh = [SKShapeNode shapeNodeWithCircleOfRadius:18.0];
+        sh.position = CGPointMake(32, 32);
+        sh.fillColor = [NSColor colorWithSRGBRed:0.2 green:0.55 blue:0.95 alpha:0.9];
+        sh.strokeColor = [NSColor colorWithSRGBRed:1.0 green:0.85 blue:0.25 alpha:1.0];
+        sh.lineWidth = 3.0;
+        sh.glowWidth = 4.0;
+        [sc addChild:sh];
+        render_sk_case(skr, queue, rt, ds, sc, out_dir, "sk_02_shape_circle_glow");
+    }
+
+    // 3. SKCropNode (2D Metal Stencil mask!)
+    {
+        SKScene *sc = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        sc.backgroundColor = [NSColor colorWithSRGBRed:0.14 green:0.14 blue:0.18 alpha:1.0];
+        SKCropNode *crop = [SKCropNode node];
+        crop.position = CGPointMake(32, 32);
+        SKSpriteNode *mask = [SKSpriteNode spriteNodeWithTexture:discTex size:CGSizeMake(44, 44)];
+        crop.maskNode = mask;
+        SKSpriteNode *child1 = [SKSpriteNode spriteNodeWithColor:[NSColor colorWithSRGBRed:0.95 green:0.35 blue:0.2 alpha:1.0] size:CGSizeMake(60, 26)];
+        child1.position = CGPointMake(0, 12);
+        SKSpriteNode *child2 = [SKSpriteNode spriteNodeWithColor:[NSColor colorWithSRGBRed:0.2 green:0.85 blue:0.45 alpha:1.0] size:CGSizeMake(60, 26)];
+        child2.position = CGPointMake(0, -12);
+        [crop addChild:child1];
+        [crop addChild:child2];
+        [sc addChild:crop];
+        render_sk_case(skr, queue, rt, ds, sc, out_dir, "sk_03_crop_node_stencil");
+    }
+
+    // 4. SKEffectNode with CIFilter (CoreImage inside SpriteKit!)
+    {
+        SKScene *sc = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        sc.backgroundColor = [NSColor colorWithSRGBRed:0.1 green:0.12 blue:0.16 alpha:1.0];
+        SKEffectNode *eff = [SKEffectNode node];
+        eff.shouldEnableEffects = YES;
+        eff.filter = [CIFilter filterWithName:@"CIGaussianBlur" withInputParameters:@{kCIInputRadiusKey: @2.5}];
+        SKSpriteNode *box = [SKSpriteNode spriteNodeWithColor:[NSColor colorWithSRGBRed:0.95 green:0.55 blue:0.15 alpha:1.0] size:CGSizeMake(30, 30)];
+        box.position = CGPointMake(32, 32);
+        box.zRotation = 0.35;
+        [eff addChild:box];
+        [sc addChild:eff];
+        render_sk_case(skr, queue, rt, ds, sc, out_dir, "sk_04_effect_node_cifilter");
+    }
+
+    // 5. SpriteKit blend modes: Add, Multiply, Subtract, Screen
+    {
+        SKScene *sc = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        sc.backgroundColor = [NSColor colorWithSRGBRed:0.35 green:0.4 blue:0.55 alpha:1.0];
+        SKBlendMode bms[4] = {SKBlendModeAdd, SKBlendModeMultiply, SKBlendModeSubtract, SKBlendModeScreen};
+        for (int i = 0; i < 4; ++i) {
+            SKSpriteNode *n = [SKSpriteNode spriteNodeWithColor:[NSColor colorWithSRGBRed:0.85 green:0.35 blue:0.25 alpha:0.9] size:CGSizeMake(24, 24)];
+            n.position = CGPointMake((i & 1) * 32 + 16, (i >> 1) * 32 + 16);
+            n.blendMode = bms[i];
+            [sc addChild:n];
+        }
+        render_sk_case(skr, queue, rt, ds, sc, out_dir, "sk_05_blend_modes_add_mul_sub_scr");
+    }
+
+    // 6. SKLightNode + normal-mapped SKSpriteNode (2D dynamic lighting!)
+    {
+        SKScene *sc = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        sc.backgroundColor = [NSColor colorWithSRGBRed:0.05 green:0.05 blue:0.08 alpha:1.0];
+        SKTexture *normTex = [discTex textureByGeneratingNormalMapWithSmoothness:0.3 contrast:1.5];
+        SKSpriteNode *lit = [SKSpriteNode spriteNodeWithTexture:discTex normalMap:normTex];
+        lit.size = CGSizeMake(48, 48);
+        lit.position = CGPointMake(32, 32);
+        lit.lightingBitMask = 1;
+        [sc addChild:lit];
+        SKLightNode *light = [SKLightNode node];
+        light.position = CGPointMake(18, 46);
+        light.categoryBitMask = 1;
+        light.lightColor = [NSColor colorWithSRGBRed:1.0 green:0.88 blue:0.7 alpha:1.0];
+        light.ambientColor = [NSColor colorWithSRGBRed:0.15 green:0.18 blue:0.28 alpha:1.0];
+        light.falloff = 0.8;
+        [sc addChild:light];
+        render_sk_case(skr, queue, rt, ds, sc, out_dir, "sk_06_light_node_normal_map");
+    }
+
+    // 7. SKLabelNode (CoreText glyph atlas!)
+    {
+        SKScene *sc = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        sc.backgroundColor = [NSColor colorWithSRGBRed:0.12 green:0.14 blue:0.2 alpha:1.0];
+        SKLabelNode *lbl = [SKLabelNode labelNodeWithFontNamed:@"Helvetica-Bold"];
+        lbl.text = @"2D!";
+        lbl.fontSize = 26.0;
+        lbl.fontColor = [NSColor colorWithSRGBRed:0.95 green:0.88 blue:0.3 alpha:1.0];
+        lbl.position = CGPointMake(32, 22);
+        [sc addChild:lbl];
+        render_sk_case(skr, queue, rt, ds, sc, out_dir, "sk_07_label_node_text");
+    }
+
+    // 8. SKWarpGeometryGrid (2D mesh deformation!)
+    {
+        SKScene *sc = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        sc.backgroundColor = [NSColor colorWithSRGBRed:0.1 green:0.12 blue:0.16 alpha:1.0];
+        SKSpriteNode *sp = [SKSpriteNode spriteNodeWithTexture:discTex size:CGSizeMake(48, 48)];
+        sp.position = CGPointMake(32, 32);
+        vector_float2 srcPos[9] = {
+            {0.0f, 0.0f}, {0.5f, 0.0f}, {1.0f, 0.0f},
+            {0.0f, 0.5f}, {0.5f, 0.5f}, {1.0f, 0.5f},
+            {0.0f, 1.0f}, {0.5f, 1.0f}, {1.0f, 1.0f},
+        };
+        vector_float2 dstPos[9] = {
+            {0.05f, 0.0f}, {0.5f, 0.15f}, {0.95f, 0.0f},
+            {0.15f, 0.5f}, {0.65f, 0.55f}, {0.85f, 0.5f},
+            {0.0f, 1.0f},  {0.5f, 0.85f}, {1.0f, 1.0f},
+        };
+        sp.warpGeometry = [SKWarpGeometryGrid gridWithColumns:2 rows:2 sourcePositions:srcPos destPositions:dstPos];
+        [sc addChild:sp];
+        render_sk_case(skr, queue, rt, ds, sc, out_dir, "sk_08_warp_geometry_grid");
+    }
+
+    // 9. Custom SKShader (GLSL -> Apple MSL -> AIR -> SPIR-V with SKUniforms!)
+    {
+        SKScene *sc = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        sc.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.12 alpha:1.0];
+        SKSpriteNode *sp = [SKSpriteNode spriteNodeWithTexture:discTex size:CGSizeMake(52, 52)];
+        sp.position = CGPointMake(32, 32);
+        NSString *glsl =
+            @"void main() {\n"
+            @"  vec4 c = texture2D(u_texture, v_tex_coord);\n"
+            @"  float wave = 0.5 + 0.5 * sin(v_tex_coord.x * u_freq + v_tex_coord.y * 6.0);\n"
+            @"  vec3 tint = mix(vec3(0.2, 0.7, 1.0), vec3(1.0, 0.4, 0.2), wave);\n"
+            @"  gl_FragColor = vec4(c.rgb * tint, c.a);\n"
+            @"}\n";
+        SKShader *sh = [SKShader shaderWithSource:glsl uniforms:@[[SKUniform uniformWithName:@"u_freq" float:12.0f]]];
+        sp.shader = sh;
+        [sc addChild:sp];
+        render_sk_case(skr, queue, rt, ds, sc, out_dir, "sk_09_custom_skshader_glsl");
+    }
+
+    // 10. SKLightNode + shadowCastBitMask (2D real-time cast shadows!)
+    {
+        SKScene *sc = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        sc.backgroundColor = [NSColor colorWithSRGBRed:0.1 green:0.1 blue:0.14 alpha:1.0];
+        SKSpriteNode *bg = [SKSpriteNode spriteNodeWithColor:[NSColor colorWithSRGBRed:0.65 green:0.68 blue:0.75 alpha:1.0] size:CGSizeMake(W, H)];
+        bg.position = CGPointMake(32, 32);
+        bg.lightingBitMask = 1;
+        bg.shadowedBitMask = 1;
+        [sc addChild:bg];
+        SKSpriteNode *occluder = [SKSpriteNode spriteNodeWithColor:[NSColor colorWithSRGBRed:0.85 green:0.25 blue:0.2 alpha:1.0] size:CGSizeMake(14, 14)];
+        occluder.position = CGPointMake(32, 32);
+        occluder.shadowCastBitMask = 1;
+        [sc addChild:occluder];
+        SKLightNode *light = [SKLightNode node];
+        light.position = CGPointMake(14, 50);
+        light.categoryBitMask = 1;
+        light.lightColor = [NSColor colorWithSRGBRed:1.0 green:0.95 blue:0.8 alpha:1.0];
+        light.ambientColor = [NSColor colorWithSRGBRed:0.2 green:0.22 blue:0.28 alpha:1.0];
+        light.shadowColor = [NSColor colorWithSRGBRed:0.05 green:0.05 blue:0.12 alpha:0.8];
+        light.falloff = 0.5;
+        [sc addChild:light];
+        render_sk_case(skr, queue, rt, ds, sc, out_dir, "sk_10_light_cast_shadow");
+    }
+
+    // 11. SKTileMapNode (batched 2D tile grid!)
+    {
+        SKScene *sc = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        sc.backgroundColor = [NSColor colorWithSRGBRed:0.1 green:0.12 blue:0.16 alpha:1.0];
+        SKTileDefinition *td1 = [SKTileDefinition tileDefinitionWithTexture:discTex size:CGSizeMake(16, 16)];
+        SKTileGroup *tg = [SKTileGroup tileGroupWithTileDefinition:td1];
+        SKTileSet *ts = [SKTileSet tileSetWithTileGroups:@[tg]];
+        SKTileMapNode *tm = [SKTileMapNode tileMapNodeWithTileSet:ts columns:4 rows:4 tileSize:CGSizeMake(16, 16)];
+        tm.position = CGPointMake(32, 32);
+        for (NSInteger r = 0; r < 4; ++r)
+            for (NSInteger c = 0; c < 4; ++c)
+                if (((r + c) & 1) == 0) [tm setTileGroup:tg forColumn:c row:r];
+        [sc addChild:tm];
+        render_sk_case(skr, queue, rt, ds, sc, out_dir, "sk_11_tile_map_node");
+    }
+
+    // 12. SKCameraNode (zoomed + rotated 2D camera viewport!)
+    {
+        SKScene *sc = [SKScene sceneWithSize:CGSizeMake(W, H)];
+        sc.backgroundColor = [NSColor colorWithSRGBRed:0.12 green:0.14 blue:0.2 alpha:1.0];
+        SKCameraNode *cam = [SKCameraNode node];
+        cam.position = CGPointMake(36, 28);
+        cam.xScale = 0.8; cam.yScale = 0.8;
+        cam.zRotation = 0.3;
+        sc.camera = cam;
+        [sc addChild:cam];
+        SKSpriteNode *sp = [SKSpriteNode spriteNodeWithTexture:discTex size:CGSizeMake(36, 36)];
+        sp.position = CGPointMake(32, 32);
+        [sc addChild:sp];
+        SKSpriteNode *bar = [SKSpriteNode spriteNodeWithColor:[NSColor colorWithSRGBRed:0.95 green:0.4 blue:0.2 alpha:1.0] size:CGSizeMake(48, 8)];
+        bar.position = CGPointMake(32, 18);
+        [sc addChild:bar];
+        render_sk_case(skr, queue, rt, ds, sc, out_dir, "sk_12_camera_zoom_rotate");
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2) {
-            fprintf(stderr, "Usage: %s <out_dir> [ci|mps|scn|ca|2d|all]\n", argv[0]);
+            fprintf(stderr, "Usage: %s <out_dir> [ci|mps|scn|ca|2d|2d2|sk|all]\n", argv[0]);
             return 2;
         }
         const char *out_dir = argv[1];
@@ -2083,6 +2981,8 @@ int main(int argc, char **argv) {
         if (strcmp(which, "all") == 0 || strcmp(which, "scn") == 0) run_scenekit_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "ca") == 0)  run_coreanimation_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "2d") == 0)  run_2d_app_suite(dev, queue, out_dir);
+        if (strcmp(which, "all") == 0 || strcmp(which, "2d2") == 0) run_2d_app_wave2_suite(dev, queue, out_dir);
+        if (strcmp(which, "all") == 0 || strcmp(which, "sk") == 0)  run_spritekit_suite(dev, queue, out_dir);
 
         if (g_manifest) fclose(g_manifest);
         fprintf(stderr, "[real_diff] DONE -> %s\n", out_dir);

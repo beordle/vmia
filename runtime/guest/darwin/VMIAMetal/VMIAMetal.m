@@ -494,7 +494,14 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 - (NSUInteger)mipmapLevelCount { return _desc.mipmapLevelCount; }
 - (NSUInteger)sampleCount { return _desc.sampleCount; }
 - (NSUInteger)arrayLength { return _desc.arrayLength; }
-- (MTLTextureUsage)usage { return _desc.usage; }
+- (MTLTextureUsage)usage {
+    if (_desc.usage != MTLTextureUsageUnknown) return _desc.usage;
+    // Per Metal spec, MTLTextureUsageUnknown (0) grants all usages supported by the format.
+    // Frameworks like SpriteKit/Jet create render targets with usage=0 and pass them to
+    // [CIImage imageWithMTLTexture:], which requires (tex.usage & MTLTextureUsageShaderRead).
+    return MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+           MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+}
 - (MTLStorageMode)storageMode { return _desc.storageMode; }
 - (IOSurfaceRef)iosurface { return _surface; }
 - (NSUInteger)iosurfacePlane { return _plane; }
