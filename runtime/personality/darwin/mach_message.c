@@ -80,6 +80,16 @@ void darwin_mach_pop(DarwinAbiState *state, const DarwinHost *darwin, DarwinPort
         state->mach_bitmap_dirty = 1;
     }
     darwin_mach_release_objects(state, &packet->objects);
+    if (packet->ext_objects) {
+        if (state->channels && state->channels->objects) {
+            for (uint32_t i = 0; i < packet->ext_obj_count; ++i)
+                kernel_object_receipt_drop(state->channels->objects, packet->ext_objects[i]);
+            kernel_instance_reap_backings(state->memory_instance);
+        }
+        free(packet->ext_objects);
+        packet->ext_objects = NULL;
+        packet->ext_obj_count = 0;
+    }
     if (packet->forwarded) {
         if (darwin->service_discard) darwin->service_discard(packet->forwarded);
         free(packet->forwarded);
@@ -110,12 +120,16 @@ static void darwin_mach_discard_packet(DarwinAbiState *state, const DarwinHost *
 
 void darwin_mach_clear(DarwinAbiState *state, const DarwinHost *darwin, DarwinPort *port) {
     if (port->receiver && darwin->service_receiver_close) darwin->service_receiver_close(port->receiver);
-    while (port->messages) darwin_mach_discard_packet(state, darwin, port);
+    int need_reap = 0;
+    while (port->messages) {
+        if (port->messages->objects.count || port->messages->ext_obj_count) need_reap = 1;
+        darwin_mach_discard_packet(state, darwin, port);
+    }
     if (port->channel_owner && state->channels && port->channel_owner == state->channels->table->self) {
-        darwin_mach_drain_channel_send_once(state, port->channel);
+        if (darwin_mach_drain_channel_send_once(state, port->channel)) need_reap = 1;
         kernel_channel_release(state->channels, port->channel, port->channel_owner);
     }
-    kernel_instance_reap_backings(state->memory_instance);
+    if (need_reap) kernel_instance_reap_backings(state->memory_instance);
     if (port->members) {
         for (size_t word = 0; word < DARWIN_PORT_WORDS; ++word)
             for (uint64_t members = port->members[word]; members; members &= members - 1)
@@ -140,7 +154,7 @@ void darwin_mach_clear(DarwinAbiState *state, const DarwinHost *darwin, DarwinPo
         wait->result = DARWIN_MACH_SEND_INVALID_DEST;
         kernel_blocker_signal(wait->blocker, 0);
     }
-    kernel_darwin_workqueue_mach_removed(state, port->name);
+    if (state->workqueue.event_high_water) kernel_darwin_workqueue_mach_removed(state, port->name);
     int had_kevent = 0;
     if (state->kevent_virtual_count) {
         uint16_t cur = state->kevent_ident_head[kevent_ident_bucket(port->name)];
@@ -619,7 +633,10 @@ int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
     DarwinAbiState *state = kernel_darwin_state(task->process);
     DarwinPort *port = darwin_port(state, name);
     if (!port || (port->kind != DARWIN_PORT_RECEIVE && port->kind != DARWIN_PORT_SET)) return MACH_RECEIVE_INVALID_NAME;
-    if (port->sets) return MACH_RECEIVE_IN_SET;
+    // Modern XNU allows receiving directly from a member port even while it belongs to a
+    // port set (MACH_RCV_IN_SET is no longer returned). QuartzCore's CA::Render::Server
+    // relies on this after MACH_RCV_TOO_LARGE | MACH_RCV_LARGE_IDENTITY hands back the
+    // member port name and it immediately retries mach_msg directly on that member port.
     uint32_t size = 0;
     int64_t deadline = -1;
     if (options & MACH_RECEIVE_TIMEOUT) deadline = kernel_clock_monotonic_ns() + (int64_t)timeout * 1000000;
@@ -637,9 +654,9 @@ int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
     DarwinMachWait wait = {.next = port->receivers, .blocker = recv_blocker};
     port->receivers = &wait;
     Instance *instance = task->process->instance;
-    // Only the first waiter on a single exported receive right can take
-    // over the relay's poll. Other threads and port sets keep using it.
-    int try_direct = !wait.next && port->kind == DARWIN_PORT_RECEIVE && state->channels &&
+    // Only the first waiter on a single exported receive right (not in a port set) can
+    // take over the relay's poll. Other threads and port sets keep using it.
+    int try_direct = !wait.next && port->kind == DARWIN_PORT_RECEIVE && !port->sets && state->channels &&
                      port->channel_owner == task->process->pid && instance && instance->wake &&
                      instance->wake->pid == task->process->pid;
     int result;

@@ -5,6 +5,7 @@
 // invalidation, traps) and x86_64_system.c (the system instructions).
 
 #include "x86_64.h"
+#include "code_bloom.h"
 #include "code_space.h"
 #include "slab.h"
 #include "translation.h"
@@ -292,6 +293,7 @@ struct X86ShadowSpace {
     // The write watches on code that may change (engine/shadow/watch.h): which pages are read-only
     // while code translated from them lives, what a write to one drops, and shared code by object.
     ShadowWatch watch;
+    ShadowCodeBloom code_bloom;
     ShadowWatchOps watch_ops; // the engine's, with write_through when the host can write guest memory
     // What translate hands out for a block it does not keep (X86Block.transient).
     X86Block transient;

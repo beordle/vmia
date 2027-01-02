@@ -365,6 +365,8 @@ static int kernel_gpu_dispatch_inner(KernelGpuContext *ctx, uint32_t op,
         if (obj->kind != VMIA_GPU_OBJ_NONE) {
             if (obj->backend_obj && ctx->backend && ctx->backend->object_destroy && ctx->backend_ctx)
                 ctx->backend->object_destroy(ctx->backend_ctx, obj->kind, obj->backend_obj);
+            else if (!obj->backend_obj)
+                kernel_gpu_flush(ctx);
             gpu_obj_clear(obj);
         }
         return 0;

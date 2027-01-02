@@ -365,8 +365,7 @@ CFArrayRef SFBConnectionCopyDisplays(void *connection, CFErrorRef *outError) {
 }
 
 __attribute__((visibility("default")))
-void *SFBConnectionCopyDisplay(void *connection, uint64_t displayID, CFErrorRef *outError) {
-    if (outError) *outError = NULL;
+void *SFBConnectionCopyDisplay(void *connection, uint64_t displayID) {
     VMIASFBConnection *conn = (__bridge VMIASFBConnection *)connection;
     if (!conn || !conn.mainDisplay || (displayID != 0 && displayID != conn.mainDisplay.displayID)) return NULL;
     return (void *)CFBridgingRetain(conn.mainDisplay);
@@ -399,22 +398,20 @@ void SFBConnectionSetDisplayUpdatedHandler(void *connection, dispatch_queue_t qu
 }
 
 __attribute__((visibility("default")))
-void *SFBConnectionCreateDisplay(void *connection, CFDictionaryRef props, CFErrorRef *outError) {
+void *SFBConnectionCreateDisplay(void *connection, CFDictionaryRef props) {
     (void)props;
-    return SFBConnectionCopyDisplay(connection, 1, outError);
+    return SFBConnectionCopyDisplay(connection, 1);
 }
 
 __attribute__((visibility("default")))
-bool SFBConnectionRemoveDisplay(void *connection, uint64_t displayID, CFErrorRef *outError) {
+bool SFBConnectionRemoveDisplay(void *connection, uint64_t displayID) {
     (void)connection; (void)displayID;
-    if (outError) *outError = NULL;
     return true;
 }
 
 __attribute__((visibility("default")))
-bool SFBConnectionUpdateDisplay(void *connection, uint64_t displayID, CFDictionaryRef props, CFErrorRef *outError) {
+bool SFBConnectionUpdateDisplay(void *connection, uint64_t displayID, CFDictionaryRef props) {
     (void)connection; (void)displayID; (void)props;
-    if (outError) *outError = NULL;
     return true;
 }
 

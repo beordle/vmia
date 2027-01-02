@@ -82,8 +82,8 @@ static int retire_if_unheld(KernelObjectTable *table, KernelObjectRecord *record
         atomic_store(&table->retired_descriptions, (uint32_t)(record - table->records) + 1);
     } else if (record->kind == KERNEL_OBJECT_BACKED_SURFACE || record->kind == KERNEL_OBJECT_BACKED_MEMORY ||
                record->kind == KERNEL_OBJECT_BACKED_SEMAPHORE) {
-        record->next_free = table->retired_backings;
-        table->retired_backings = (uint32_t)(record - table->records) + 1;
+        record->next_free = atomic_load(&table->retired_backings);
+        atomic_store(&table->retired_backings, (uint32_t)(record - table->records) + 1);
     } else {
         free_record(table, record);
     }
@@ -411,13 +411,14 @@ KernelObjectId kernel_object_take_retired_description(KernelObjects *view, uint3
 int64_t kernel_object_take_retired_backing(KernelObjects *view) {
     if (!view) return 0;
     KernelObjectTable *table = view->table;
+    if (!atomic_load(&table->retired_backings)) return 0;
     lock(view);
-    uint32_t head = table->retired_backings;
+    uint32_t head = atomic_load(&table->retired_backings);
     int64_t backing = 0;
     if (head) {
         KernelObjectRecord *record = &table->records[head - 1];
         backing = (int64_t)record->key[0];
-        table->retired_backings = record->next_free;
+        atomic_store(&table->retired_backings, record->next_free);
         free_record(table, record);
     }
     unlock(view);

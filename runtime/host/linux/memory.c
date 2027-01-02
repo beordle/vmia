@@ -284,6 +284,15 @@ int64_t linux_memory_map(LinuxAddressSpace *space, const uint64_t args[6], const
     return result;
 }
 
+int64_t linux_memory_map_aligned(LinuxAddressSpace *space, const uint64_t args[6], const MmSource *source,
+                                 uint64_t alignment) {
+    change_begin(space);
+    MmSpace memory = view(space);
+    int64_t result = mm_map_aligned(&memory, args, source, alignment);
+    change_end(space);
+    return result;
+}
+
 int linux_memory_unmap(LinuxAddressSpace *space, uint64_t start, uint64_t size) {
     change_begin(space);
     MmSpace memory = view(space);

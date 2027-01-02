@@ -198,7 +198,9 @@ static void retire_event_record_locked(KernelSharedEvents *events, uint32_t slot
 }
 
 void kernel_shared_epoll_reap(Instance *instance) {
-    if (!instance || !instance->events) return;
+    if (!instance || !instance->events ||
+        !__atomic_load_n(&instance->events->record_pool.active, __ATOMIC_ACQUIRE))
+        return;
     events_lock(instance);
     KernelSharedEvents *events = instance->events;
     KERNEL_SLOT_POOL_FOR_EACH(events, record_pool, slot) {
@@ -230,6 +232,7 @@ void kernel_shared_epoll_reap(Instance *instance) {
 void kernel_shared_epoll_host_closed(Instance *instance, KernelObjectId target) {
     if (!instance || !instance->events || kernel_object_live(instance->objects, target)) return;
     KernelSharedEvents *events = instance->events;
+    if (!__atomic_load_n(&events->host_ready[target.index].watchers, __ATOMIC_ACQUIRE)) return;
     events_lock(instance);
     int watched = events->host_ready[target.index].generation == target.generation &&
                   events->host_ready[target.index].watchers;

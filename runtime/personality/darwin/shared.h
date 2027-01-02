@@ -160,6 +160,7 @@ typedef struct {
     KernelDarwinHostPorts host_ports;
     KernelDarwinDevices devices;
     KernelDarwinFileports fileports;
+    _Atomic uint32_t next_surface_id;
     uint32_t signer_next;
     KernelDarwinSignerSlot signers[KERNEL_DARWIN_SIGNERS];
     // Last, and by far the largest: committed page by page as Darwin processes come.

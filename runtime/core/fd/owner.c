@@ -118,7 +118,7 @@ int kernel_owner_needed(const KernelOwner *owner, int full_mode) {
 
 // ---- The owner cache (owner.h) --------------------------------------------------------------------
 
-enum { OWNER_SETS = 16384, OWNER_WAYS = 4 }; // sets: a power of two (65,536 slots, lazily allocated)
+enum { OWNER_SETS = 16384, OWNER_WAYS = 4, OWNER_STRIPES = 16 }; // sets: a power of two (65,536 slots, lazily allocated)
 
 typedef struct {
     uint64_t dev, ino;
@@ -129,42 +129,67 @@ typedef struct {
     KernelOwner owner;
 } OwnerSlot;
 
-static struct {
+typedef struct {
     atomic_flag lock;
-    OwnerSlot *slots; // OWNER_SETS * OWNER_WAYS, allocated when the first answer is kept
-    KernelOwnerCacheStats stats;
-} owners = {.lock = ATOMIC_FLAG_INIT};
+} __attribute__((aligned(64))) OwnerStripe;
 
-static void owners_lock(void) {
-    while (atomic_flag_test_and_set_explicit(&owners.lock, memory_order_acquire)) {
+static struct {
+    atomic_flag alloc_lock;
+    OwnerStripe stripes[OWNER_STRIPES];
+    _Atomic(OwnerSlot *) slots; // OWNER_SETS * OWNER_WAYS, allocated when the first answer is kept
+    _Atomic uint64_t hits, reads, racy;
+} owners = {.alloc_lock = ATOMIC_FLAG_INIT};
+
+static void owner_spin(atomic_flag *flag) {
+    while (atomic_flag_test_and_set_explicit(flag, memory_order_acquire)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __asm__ volatile("pause");
+#elif defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
     }
 }
 
-static void owners_unlock(void) { atomic_flag_clear_explicit(&owners.lock, memory_order_release); }
-
-static OwnerSlot *owner_set(uint64_t dev, uint64_t ino) {
+static size_t owner_set_index(uint64_t dev, uint64_t ino) {
     uint64_t hash = (ino ^ (dev * 0x9e3779b97f4a7c15u)) * 0xff51afd7ed558ccdu;
-    return &owners.slots[((hash >> 32) & (OWNER_SETS - 1)) * OWNER_WAYS];
+    return (size_t)((hash >> 32) & (OWNER_SETS - 1));
 }
 
-// Under the lock: the slot of the file, or NULL.
-static OwnerSlot *owner_find(uint64_t dev, uint64_t ino) {
-    if (!owners.slots) return NULL;
-    OwnerSlot *set = owner_set(dev, ino);
+static void owner_stripe_lock(size_t set_idx) { owner_spin(&owners.stripes[set_idx & (OWNER_STRIPES - 1)].lock); }
+static void owner_stripe_unlock(size_t set_idx) {
+    atomic_flag_clear_explicit(&owners.stripes[set_idx & (OWNER_STRIPES - 1)].lock, memory_order_release);
+}
+
+static OwnerSlot *owner_slots_ensure(void) {
+    OwnerSlot *slots = atomic_load_explicit(&owners.slots, memory_order_acquire);
+    if (slots) return slots;
+    owner_spin(&owners.alloc_lock);
+    slots = atomic_load_explicit(&owners.slots, memory_order_relaxed);
+    if (!slots) {
+        slots = calloc(OWNER_SETS * OWNER_WAYS, sizeof(OwnerSlot));
+        if (slots) atomic_store_explicit(&owners.slots, slots, memory_order_release);
+    }
+    atomic_flag_clear_explicit(&owners.alloc_lock, memory_order_release);
+    return slots;
+}
+
+// Under the stripe lock: the slot of the file, or NULL.
+static OwnerSlot *owner_find_in(OwnerSlot *slots, size_t set_idx, uint64_t dev, uint64_t ino) {
+    if (!slots) return NULL;
+    OwnerSlot *set = &slots[set_idx * OWNER_WAYS];
     for (int way = 0; way < OWNER_WAYS; ++way)
         if (set[way].valid && set[way].dev == dev && set[way].ino == ino) return &set[way];
     return NULL;
 }
 
-// Under the lock: allocate or pick a victim slot for (dev, ino).
-static OwnerSlot *owner_slot_acquire(uint64_t dev, uint64_t ino) {
-    if (!owners.slots) owners.slots = calloc(OWNER_SETS * OWNER_WAYS, sizeof(OwnerSlot));
-    if (!owners.slots) return NULL;
-    OwnerSlot *slot = owner_find(dev, ino);
+// Under the stripe lock: allocate or pick a victim slot for (dev, ino).
+static OwnerSlot *owner_slot_acquire(OwnerSlot *slots, size_t set_idx, uint64_t dev, uint64_t ino) {
+    if (!slots) return NULL;
+    OwnerSlot *slot = owner_find_in(slots, set_idx, dev, ino);
     if (slot) return slot;
     // An empty way, else one not used since the set's bits were last cleared (one bit of
     // recency per way, cleared when every way has it).
-    OwnerSlot *set = owner_set(dev, ino);
+    OwnerSlot *set = &slots[set_idx * OWNER_WAYS];
     for (int way = 0; way < OWNER_WAYS && !slot; ++way)
         if (!set[way].valid) slot = &set[way];
     for (int way = 0; way < OWNER_WAYS && !slot; ++way)
@@ -178,21 +203,25 @@ static OwnerSlot *owner_slot_acquire(uint64_t dev, uint64_t ino) {
 
 void kernel_owner_resolve(KernelStat *status, int change_time_reliable, KernelOwnerReader read, void *context) {
     KernelOwner owner;
+    size_t set_idx = owner_set_index(status->dev, status->ino);
     if (change_time_reliable) {
-        owners_lock();
-        OwnerSlot *slot = owner_find(status->dev, status->ino);
-        int hit = slot && slot->clean && slot->has_owner && slot->ctime_sec == status->ctime.sec &&
-                  slot->ctime_nsec == (uint32_t)status->ctime.nsec;
-        int has = hit && slot->has_record;
-        if (hit) {
-            owner = slot->owner;
-            slot->recent = 1;
-            ++owners.stats.hits;
-        }
-        owners_unlock();
-        if (hit) {
-            if (has) kernel_owner_apply(status, &owner);
-            return;
+        OwnerSlot *slots = atomic_load_explicit(&owners.slots, memory_order_acquire);
+        if (slots) {
+            owner_stripe_lock(set_idx);
+            OwnerSlot *slot = owner_find_in(slots, set_idx, status->dev, status->ino);
+            int hit = slot && slot->clean && slot->has_owner && slot->ctime_sec == status->ctime.sec &&
+                      slot->ctime_nsec == (uint32_t)status->ctime.nsec;
+            int has = hit && slot->has_record;
+            if (hit) {
+                owner = slot->owner;
+                slot->recent = 1;
+            }
+            owner_stripe_unlock(set_idx);
+            if (hit) {
+                atomic_fetch_add_explicit(&owners.hits, 1, memory_order_relaxed);
+                if (has) kernel_owner_apply(status, &owner);
+                return;
+            }
         }
     }
     // Taken before the read: a write after it leaves a change time of at least this, less one
@@ -203,10 +232,12 @@ void kernel_owner_resolve(KernelStat *status, int change_time_reliable, KernelOw
     if (found < 0 || !change_time_reliable) return;
     int64_t changed = status->ctime.sec * 1000000000 + status->ctime.nsec;
     int clean = started - changed >= KERNEL_OWNER_RACY_NS;
-    owners_lock();
-    ++owners.stats.reads;
-    if (!clean) ++owners.stats.racy;
-    OwnerSlot *slot = owner_slot_acquire(status->dev, status->ino);
+    atomic_fetch_add_explicit(&owners.reads, 1, memory_order_relaxed);
+    if (!clean) atomic_fetch_add_explicit(&owners.racy, 1, memory_order_relaxed);
+    OwnerSlot *slots = owner_slots_ensure();
+    if (!slots) return;
+    owner_stripe_lock(set_idx);
+    OwnerSlot *slot = owner_slot_acquire(slots, set_idx, status->dev, status->ino);
     if (slot) {
         int same = slot->valid && slot->dev == status->dev && slot->ino == status->ino &&
                    slot->ctime_sec == status->ctime.sec && slot->ctime_nsec == (uint32_t)status->ctime.nsec;
@@ -218,22 +249,28 @@ void kernel_owner_resolve(KernelStat *status, int change_time_reliable, KernelOw
                             .recent = 1, .dir_flags = df};
         if (found > 0) slot->owner = owner;
     }
-    owners_unlock();
+    owner_stripe_unlock(set_idx);
 }
 
 int kernel_dir_flags_resolve(const KernelStat *status, KernelDirFlagsReader read, void *context, uint32_t *out) {
     *out = 0;
-    owners_lock();
-    OwnerSlot *slot = owner_find(status->dev, status->ino);
-    int hit = slot && slot->clean && slot->has_dir_flags && slot->ctime_sec == status->ctime.sec &&
-              slot->ctime_nsec == (uint32_t)status->ctime.nsec;
-    if (hit) {
-        *out = slot->dir_flags;
-        slot->recent = 1;
-        ++owners.stats.hits;
+    size_t set_idx = owner_set_index(status->dev, status->ino);
+    OwnerSlot *slots = atomic_load_explicit(&owners.slots, memory_order_acquire);
+    if (slots) {
+        owner_stripe_lock(set_idx);
+        OwnerSlot *slot = owner_find_in(slots, set_idx, status->dev, status->ino);
+        int hit = slot && slot->clean && slot->has_dir_flags && slot->ctime_sec == status->ctime.sec &&
+                  slot->ctime_nsec == (uint32_t)status->ctime.nsec;
+        if (hit) {
+            *out = slot->dir_flags;
+            slot->recent = 1;
+        }
+        owner_stripe_unlock(set_idx);
+        if (hit) {
+            atomic_fetch_add_explicit(&owners.hits, 1, memory_order_relaxed);
+            return 0;
+        }
     }
-    owners_unlock();
-    if (hit) return 0;
 
     int64_t started = host_clock_realtime_ns();
     uint32_t flags = 0;
@@ -242,8 +279,10 @@ int kernel_dir_flags_resolve(const KernelStat *status, KernelDirFlagsReader read
     *out = flags;
     int64_t changed = status->ctime.sec * 1000000000 + status->ctime.nsec;
     int clean = started - changed >= KERNEL_OWNER_RACY_NS;
-    owners_lock();
-    OwnerSlot *dst = owner_slot_acquire(status->dev, status->ino);
+    slots = owner_slots_ensure();
+    if (!slots) return 0;
+    owner_stripe_lock(set_idx);
+    OwnerSlot *dst = owner_slot_acquire(slots, set_idx, status->dev, status->ino);
     if (dst) {
         int same = dst->valid && dst->dev == status->dev && dst->ino == status->ino &&
                    dst->ctime_sec == status->ctime.sec && dst->ctime_nsec == (uint32_t)status->ctime.nsec;
@@ -259,27 +298,36 @@ int kernel_dir_flags_resolve(const KernelStat *status, KernelDirFlagsReader read
             dst->recent = 1;
         }
     }
-    owners_unlock();
+    owner_stripe_unlock(set_idx);
     return 0;
 }
 
 void kernel_owner_forget(uint64_t dev, uint64_t ino) {
-    owners_lock();
-    OwnerSlot *slot = owner_find(dev, ino);
+    OwnerSlot *slots = atomic_load_explicit(&owners.slots, memory_order_acquire);
+    if (!slots) return;
+    size_t set_idx = owner_set_index(dev, ino);
+    owner_stripe_lock(set_idx);
+    OwnerSlot *slot = owner_find_in(slots, set_idx, dev, ino);
     if (slot) slot->valid = 0;
-    owners_unlock();
+    owner_stripe_unlock(set_idx);
 }
 
 void kernel_owner_forget_all(void) {
-    owners_lock();
-    if (owners.slots) memset(owners.slots, 0, OWNER_SETS * OWNER_WAYS * sizeof(OwnerSlot));
-    owners_unlock();
+    OwnerSlot *slots = atomic_load_explicit(&owners.slots, memory_order_acquire);
+    if (!slots) return;
+    for (size_t i = 0; i < OWNER_STRIPES; ++i) owner_spin(&owners.stripes[i].lock);
+    memset(slots, 0, OWNER_SETS * OWNER_WAYS * sizeof(OwnerSlot));
+    for (size_t i = OWNER_STRIPES; i--;) atomic_flag_clear_explicit(&owners.stripes[i].lock, memory_order_release);
 }
 
-void kernel_owner_forked(void) { atomic_flag_clear_explicit(&owners.lock, memory_order_release); }
+void kernel_owner_forked(void) {
+    atomic_flag_clear_explicit(&owners.alloc_lock, memory_order_release);
+    for (size_t i = 0; i < OWNER_STRIPES; ++i)
+        atomic_flag_clear_explicit(&owners.stripes[i].lock, memory_order_release);
+}
 
 void kernel_owner_cache_stats(KernelOwnerCacheStats *out) {
-    owners_lock();
-    *out = owners.stats;
-    owners_unlock();
+    out->hits = atomic_load_explicit(&owners.hits, memory_order_relaxed);
+    out->reads = atomic_load_explicit(&owners.reads, memory_order_relaxed);
+    out->racy = atomic_load_explicit(&owners.racy, memory_order_relaxed);
 }

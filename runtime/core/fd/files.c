@@ -609,7 +609,8 @@ static int is_dir(const KernelStat *status) { return (status->mode & 0170000) ==
 // What entry `name` of the directory the walk is in (by node: sub is "") is, from the directory
 // entry cache or else by lookup. With `child`, a directory's node comes too (*child, which the
 // caller takes).
-static int lookup_entry(Resolve *at, const char *name, KernelStat *out, ResolveLevel *child) {
+static int lookup_entry(Resolve *at, const char *name, KernelStat *out, ResolveLevel *child, int *fresh) {
+    if (fresh) *fresh = 0;
     const KernelMount *mount = at->mount;
     int cached = identify(at);
     KernelDentry *entry = cached ? kernel_dcache_find(mount, at->policy, at->here.id, at->here.node, name) : NULL;
@@ -636,7 +637,7 @@ static int lookup_entry(Resolve *at, const char *name, KernelStat *out, ResolveL
                 // Not what the cache says any more: forget it, and ask again.
                 kernel_dcache_put(entry);
                 kernel_dcache_changed(NULL, mount, at->here.id, name);
-                return error == -LINUX_ESTALE ? lookup_entry(at, name, out, child) : error;
+                return error == -LINUX_ESTALE ? lookup_entry(at, name, out, child, fresh) : error;
             }
             if (kernel_dcache_set_node(entry, node)) {
                 // Another walk gave it one, which serves this walk too; or the entry left the cache
@@ -658,6 +659,7 @@ static int lookup_entry(Resolve *at, const char *name, KernelStat *out, ResolveL
     KernelFsNode node = {0};
     uint64_t changes = cached ? kernel_dcache_changes(at->here.id, name) : 0;
     int error = mount->ops->lookup(mount->fs, at->here.node, name, out, child ? &node : NULL);
+    if (fresh) *fresh = 1;
     int has_node = child && !error && is_dir(out);
     entry = cached ? kernel_dcache_add(mount, at->policy, at->here.id, name, changes, error, out, node, has_node)
                    : NULL;
@@ -685,7 +687,7 @@ static int descend_path(Resolve *at, const char *path) {
         KernelStat status;
         ResolveLevel child;
         int error = extend(at, name, length);
-        if (!error) error = lookup_entry(at, name, &status, &child);
+        if (!error) error = lookup_entry(at, name, &status, &child, NULL);
         if (!error && !is_dir(&status)) error = -LINUX_ENOTDIR; // no child then
         if (error) {
             retract(at);
@@ -1074,6 +1076,26 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
         }
         int follow = !last || (flags & KERNEL_PATH_FOLLOW) || (slash && !(flags & KERNEL_PATH_ENTRY));
         if (at->lexical || !follow) {
+            // For lstat/access on TRUST/IMMUTABLE mounts, check the dcache on the final
+            // component: a fresh miss (or a cached negative hit on IMMUTABLE) avoids a
+            // second host stat, and a fresh lookup (or an immutable entry) already holds
+            // the authoritative stat. Never short-circuit a cached negative entry on a
+            // writable TRUST mount: the last component is always the host's to answer.
+            if (leaf && last && !at->lexical && walks_nodes(at) && !at->sub[0] &&
+                at->policy >= KERNEL_FS_CACHE_TRUST) {
+                KernelStat status;
+                int fresh = 0;
+                error = lookup_entry(at, name, &status, NULL, &fresh);
+                if (error == -LINUX_ENOENT && (fresh || at->policy == KERNEL_FS_CACHE_IMMUTABLE) &&
+                    !fallback_may_hold(at->mount, at->absolute) &&
+                    !leads_to_mount(at->files, at->absolute)) {
+                    at->tree_miss = 1;
+                    return 0;
+                }
+                if (!error && (fresh || at->policy == KERNEL_FS_CACHE_IMMUTABLE) &&
+                    (!(flags & KERNEL_PATH_ACCESS) || (status.mode & 0170000) != 0120000))
+                    *leaf = status;
+            }
             if ((error = push(at, name))) return error;
             continue;
         }
@@ -1082,12 +1104,17 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
         int by_node = walks_nodes(at) && !at->sub[0];
         // For stat, a fresh probe for a final symlink also answers the
         // caller's question for regular files and directories. Never hand
-        // out a cached stat here: revalidation may not check access time.
+        // out a cached stat on a writable mount: revalidation may not check access time,
+        // and writes do not invalidate dcache size/mtime. A fresh host lookup (cache miss)
+        // or an immutable mount's cached entry is authoritative and avoids a second stat.
         int probe = leaf && last && by_node && at->policy <= KERNEL_FS_CACHE_REVALIDATE;
-        error = by_node && !probe ? lookup_entry(at, name, &status, last ? NULL : &child)
+        int fresh = 0;
+        error = by_node && !probe ? lookup_entry(at, name, &status, last ? NULL : &child, &fresh)
                                   : ask_stat(at, name, 1, &status);
         uint32_t type = error ? 0 : status.mode & 0170000;
-        if (probe && (type == KERNEL_S_IFDIR || type == KERNEL_S_IFREG)) *leaf = status;
+        if (leaf && last && by_node && (probe || fresh || at->policy == KERNEL_FS_CACHE_IMMUTABLE) &&
+            (type == KERNEL_S_IFDIR || type == KERNEL_S_IFREG))
+            *leaf = status;
         if (by_node && !error && !last && type == 0040000) {
             // Search permission in the directory the walk goes on in.
             if ((error = search_permission(at, name, &status))) {
@@ -1117,6 +1144,14 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
             // Only a lower layer or a deeper mount can still make sense of the rest.
             if (!fallback_may_hold(at->mount, at->absolute) && !leads_to_mount(at->files, at->absolute)) return error;
             at->lexical = 1;
+        } else if (error == -LINUX_ENOENT && last && by_node &&
+                   (fresh || at->policy == KERNEL_FS_CACHE_IMMUTABLE) &&
+                   (leaf || (flags & (KERNEL_PATH_WHOLE | KERNEL_PATH_ACCESS))) &&
+                   !fallback_may_hold(at->mount, at->absolute) && !leads_to_mount(at->files, at->absolute)) {
+            // Authoritative negative lookup (fresh miss or immutable mount) on a non-creating
+            // stat/open/access: skip the redundant host fs_stat/fs_open call.
+            at->tree_miss = 1;
+            return 0;
         } else if (!error && !last && type != 0040000) {
             return -LINUX_ENOTDIR;
         } else if (!error && !last && (error = search_permission(at, name, &status))) {

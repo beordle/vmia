@@ -178,6 +178,23 @@ int main(void) {
     CHECK_EQ(load_file(&lying, &file), -1);
     CHECK_EQ(((ShadowShareArea *)lying.area)->region_count, 0);
 
+    // Hit-rate-aware bank watermark:
+    // - Low-hit warm cache (ASLR): code > capacity/2 is dropped (SHADOW_CACHE_TOO_LARGE).
+    // - High-hit warm cache: code <= 3/4 capacity saves; code > 3/4 capacity preserves the
+    //   existing warm cache (SHADOW_CACHE_UNCHANGED) instead of deleting it.
+    ShadowCacheBanks warm = old;
+    ShadowShareArea *warm_area = warm.area;
+    warm.layout.code_end = SHADOW_SHARED_HEADER_BYTES + 6144; // capacity=6144, half=3072, 3/4=4608, code=4096
+    warm_area->loaded_entries = 1;
+    warm_area->adopted_loaded = 0; // low-hit (ASLR)
+    Buffer warm_out = {0};
+    CHECK_EQ(shadow_cache_save(&warm, 1, UINT64_MAX, buffer_write, &warm_out), SHADOW_CACHE_TOO_LARGE);
+    warm_area->adopted_loaded = 1; // high-hit (>= loaded/16 + 1)
+    CHECK_EQ(shadow_cache_save(&warm, 1, UINT64_MAX, buffer_write, &warm_out), SHADOW_CACHE_SAVED);
+    warm.layout.code_end = SHADOW_SHARED_HEADER_BYTES + 5000; // 3/4=3750 < code=4096: keep existing warm cache
+    CHECK_EQ(shadow_cache_save(&warm, 1, UINT64_MAX, buffer_write, &warm_out), SHADOW_CACHE_UNCHANGED);
+    free(warm_out.bytes);
+
     free_banks(&old);
     free_banks(&fresh);
     free_banks(&other_build);

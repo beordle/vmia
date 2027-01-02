@@ -158,6 +158,7 @@ static void write_env_dict(FILE *f, const char *runtime_root, const char *cache_
                            const char *ios_ver, const char *ios_build,
                            unsigned width, unsigned height,
                            const char *sfb_path, const char *hid_path,
+                           const char *caps_path,
                            int emulate_iosurface) {
     char buf[PATH_MAX + 128];
     write_kv(f, "DYLD_ROOT_PATH", runtime_root);
@@ -174,6 +175,7 @@ static void write_env_dict(FILE *f, const char *runtime_root, const char *cache_
     write_kv(f, "SIMULATOR_ARCHS", "arm64");
     snprintf(buf, sizeof(buf), "%lld", (long long)time(NULL));
     write_kv(f, "SIMULATOR_BOOT_TIME", buf);
+    if (caps_path && caps_path[0]) write_kv(f, "SIMULATOR_CAPABILITIES", caps_path);
     write_kv(f, "SIMULATOR_DEVICE_NAME", "iPhone 16 Pro");
     if (sfb_path && sfb_path[0]) write_kv(f, "SIMULATOR_FRAMEBUFFER_FRAMEWORK", sfb_path);
     if (hid_path && hid_path[0]) write_kv(f, "SIMULATOR_HID_SYSTEM_MANAGER", hid_path);
@@ -231,12 +233,86 @@ static int write_surface_remote_daemon_plist(const char *plist_path) {
     return fclose(f) == 0 ? 0 : -1;
 }
 
+static int write_capabilities_plist(const char *caps_path, unsigned width, unsigned height) {
+    FILE *f = fopen(caps_path, "wb");
+    if (!f) return -1;
+    fprintf(f,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+            "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\">\n"
+            "<dict>\n"
+            "\t<key>capabilities</key>\n"
+            "\t<dict>\n"
+            "\t\t<key>ASTC</key><true/>\n"
+            "\t\t<key>ArtworkTraits</key>\n"
+            "\t\t<dict>\n"
+            "\t\t\t<key>ArtworkDeviceIdiom</key><string>phone</string>\n"
+            "\t\t\t<key>ArtworkDeviceProductDescription</key><string>iPhone 16</string>\n"
+            "\t\t\t<key>ArtworkDeviceScaleFactor</key><integer>3</integer>\n"
+            "\t\t\t<key>ArtworkDeviceSubType</key><integer>%u</integer>\n"
+            "\t\t\t<key>ArtworkDisplayGamut</key><string>P3</string>\n"
+            "\t\t\t<key>ArtworkDynamicDisplayMode</key><string>0</string>\n"
+            "\t\t\t<key>CompatibleDeviceFallback</key><string>iPhone16,1</string>\n"
+            "\t\t\t<key>DevicePerformanceMemoryClass</key><integer>8</integer>\n"
+            "\t\t\t<key>GraphicsFeatureSetClass</key><string>APPLE9</string>\n"
+            "\t\t\t<key>GraphicsFeatureSetFallbacks</key><string>APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0</string>\n"
+            "\t\t</dict>\n"
+            "\t\t<key>DeviceCornerRadius</key><integer>55</integer>\n"
+            "\t\t<key>DeviceSupportsDynamicIsland</key><true/>\n"
+            "\t\t<key>GPSCapability</key><true/>\n"
+            "\t\t<key>HasThinBezel</key><true/>\n"
+            "\t\t<key>HomeButtonType</key><integer>2</integer>\n"
+            "\t\t<key>IsLargeFormatPhone</key><true/>\n"
+            "\t\t<key>MainScreenClass</key><integer>18</integer>\n"
+            "\t\t<key>ScreenDimensionsCapability</key>\n"
+            "\t\t<dict>\n"
+            "\t\t\t<key>main-screen-class</key><integer>30</integer>\n"
+            "\t\t\t<key>main-screen-height</key><integer>%u</integer>\n"
+            "\t\t\t<key>main-screen-orientation</key><integer>0</integer>\n"
+            "\t\t\t<key>main-screen-pitch</key><integer>460</integer>\n"
+            "\t\t\t<key>main-screen-scale</key><integer>3</integer>\n"
+            "\t\t\t<key>main-screen-width</key><integer>%u</integer>\n"
+            "\t\t</dict>\n"
+            "\t\t<key>arm64</key><true/>\n"
+            "\t\t<key>cellular-data</key><true/>\n"
+            "\t\t<key>contains-cellular-radio</key><true/>\n"
+            "\t\t<key>device-name</key><string>iPhone Simulator</string>\n"
+            "\t\t<key>displayGamut</key><string>P3</string>\n"
+            "\t\t<key>gas-gauge-battery</key><true/>\n"
+            "\t\t<key>graphicsFeatureSetClass</key><string>APPLE9</string>\n"
+            "\t\t<key>graphicsFeatureSetFallbacks</key><string>APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0</string>\n"
+            "\t\t<key>hardware-keyboard</key><true/>\n"
+            "\t\t<key>hidpi</key><true/>\n"
+            "\t\t<key>homescreen-wallpaper</key><true/>\n"
+            "\t\t<key>idiom</key><string>phone</string>\n"
+            "\t\t<key>ipad</key><false/>\n"
+            "\t\t<key>location-services</key><true/>\n"
+            "\t\t<key>marketing-name</key><string>iPhone 16</string>\n"
+            "\t\t<key>memoryClass</key><integer>8</integer>\n"
+            "\t\t<key>metal</key><true/>\n"
+            "\t\t<key>modelIdentifier</key><string>iPhone17,1</string>\n"
+            "\t\t<key>multitasking</key><true/>\n"
+            "\t\t<key>opengles-1</key><true/>\n"
+            "\t\t<key>opengles-2</key><true/>\n"
+            "\t\t<key>pearl-id</key><true/>\n"
+            "\t\t<key>subtype</key><integer>%u</integer>\n"
+            "\t\t<key>touch-id</key><false/>\n"
+            "\t\t<key>wifi</key><true/>\n"
+            "\t</dict>\n"
+            "</dict>\n"
+            "</plist>\n",
+            height, height, width, height);
+    return fclose(f) == 0 ? 0 : -1;
+}
+
 static int write_bootstrap_plist(const char *plist_path,
                                  const char *runtime_root, const char *cache_dir,
                                  const char *data_dir, const char *udid,
                                  const char *ios_ver, const char *ios_build,
                                  unsigned width, unsigned height,
                                  const char *sfb_path, const char *hid_path,
+                                 const char *caps_path,
                                  int has_surface_remote, int metal) {
     FILE *f = fopen(plist_path, "wb");
     if (!f) return -1;
@@ -256,13 +332,13 @@ static int write_bootstrap_plist(const char *plist_path,
     write_kv(f, "CFFIXED_USER_HOME", user_home);
     if (metal) write_kv(f, "CI_ENABLE_METAL_DAG", "0");
     write_env_dict(f, runtime_root, cache_dir, data_dir, udid, ios_ver, ios_build,
-                   width, height, sfb_path, hid_path, emulate_iosurface);
+                   width, height, sfb_path, hid_path, caps_path, emulate_iosurface);
     fputs("\t\t</dict>\n\t\t<key>ChildDefaults</key>\n\t\t<dict>\n", f);
     write_kv(f, "HOME", user_home);
     write_kv(f, "CFFIXED_USER_HOME", user_home);
     if (metal) write_kv(f, "CI_ENABLE_METAL_DAG", "0");
     write_env_dict(f, runtime_root, cache_dir, data_dir, udid, ios_ver, ios_build,
-                   width, height, sfb_path, hid_path, emulate_iosurface);
+                   width, height, sfb_path, hid_path, caps_path, emulate_iosurface);
     fputs("\t\t</dict>\n\t\t<key>Paths</key>\n\t\t<array>\n", f);
     if (has_surface_remote) fputs("\t\t\t<string>" IOS_JOBS "</string>\n", f);
     fputs("\t\t\t<string>", f);
@@ -270,7 +346,7 @@ static int write_bootstrap_plist(const char *plist_path,
     fputs("/System/Library/LaunchDaemons</string>\n\t\t</array>\n"
           "\t\t<key>Self</key>\n\t\t<dict>\n", f);
     write_env_dict(f, runtime_root, cache_dir, data_dir, udid, ios_ver, ios_build,
-                   width, height, sfb_path, hid_path, emulate_iosurface);
+                   width, height, sfb_path, hid_path, caps_path, emulate_iosurface);
     fputs("\t\t</dict>\n\t</dict>\n"
           "\t<key>LogServiceLifecycle</key>\n\t<true/>\n"
           "\t<key>LogToConsole</key>\n\t<true/>\n"
@@ -484,11 +560,18 @@ int role_boot_ios(int argc, char **argv) {
         snprintf(companion_mount, sizeof(companion_mount), "%s:%s" IOS_COMPANIONS ":ro", self_dir, guest_root);
     }
 
+    char caps_path[PATH_MAX];
+    if (snprintf(caps_path, sizeof(caps_path), "%s/var/run/capabilities.plist", data_dir) >= (int)sizeof(caps_path) ||
+        write_capabilities_plist(caps_path, width, height)) {
+        fprintf(stderr, "vmia: boot-ios: failed to write %s\n", caps_path);
+        return 125;
+    }
+
     char plist_path[PATH_MAX];
     if (snprintf(plist_path, sizeof(plist_path), "%s/var/run/launchd_bootstrap.plist", data_dir) >= (int)sizeof(plist_path) ||
         write_bootstrap_plist(plist_path, guest_root, cache_dir, data_dir, udid,
                               ios_ver, ios_build, width, height, sfb_path, hid_path,
-                              has_surface_remote, metal)) {
+                              caps_path, has_surface_remote, metal)) {
         fprintf(stderr, "vmia: boot-ios: failed to write %s\n", plist_path);
         return 125;
     }

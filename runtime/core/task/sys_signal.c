@@ -1168,6 +1168,22 @@ static void resume_delivery(KernelTask *task, GuestContext *regs) {
 
 void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address) {
     LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signal, .ssi_code = code, .ssi_addr = address};
+    if (linux_trace_mask() & TRACE_CAT_SIG) {
+        uint64_t pc = (task->regs && task->process->abi && task->process->abi->program_counter)
+                          ? task->process->abi->program_counter(task->regs)
+                          : 0;
+        uint64_t sp = (task->regs && task->process->abi && task->process->abi->stack_pointer)
+                          ? task->process->abi->stack_pointer(task->regs)
+                          : 0;
+        uint64_t a[6] = {0};
+        if (task->regs && task->process->abi && task->process->abi->syscall_arguments)
+            task->process->abi->syscall_arguments(task->regs, a);
+        fprintf(stderr, "[trace:sig %d] fault sig=%d code=%d addr=%#llx pc=%#llx sp=%#llx a=(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) comm=%s\n",
+                task->tid, signal, code, (unsigned long long)address, (unsigned long long)pc,
+                (unsigned long long)sp, (unsigned long long)a[0], (unsigned long long)a[1],
+                (unsigned long long)a[2], (unsigned long long)a[3], (unsigned long long)a[4],
+                (unsigned long long)a[5], task->comm);
+    }
     // A page fault, to perf.
     if (signal == SIGSEGV_ || signal == SIGBUS_) kernel_perf_fault(kernel_process_perf(task->process), task);
     force_signal(task, &info);

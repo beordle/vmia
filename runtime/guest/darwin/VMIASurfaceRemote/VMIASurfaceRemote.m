@@ -99,16 +99,17 @@ _Static_assert(sizeof(VMIASurfaceState) == 0x48, "VMIASurfaceState must be 72 by
 
 // Matches IOSurfaceClient + 0x78 + plane * 0x48 (72 bytes).
 typedef struct __attribute__((packed)) {
-    uint16_t flags;             // +0x00
-    int16_t loaded_marker;      // +0x02 (must not be -1 when loaded)
-    uint32_t width;             // +0x04 (_IOSurfaceClientGetWidthOfPlane)
-    uint32_t height;            // +0x08 (_IOSurfaceClientGetHeightOfPlane)
-    uint32_t bytes_per_row;     // +0x0c
-    uint32_t offset;            // +0x10
-    uint32_t bytes_per_element; // +0x14
-    uint32_t element_width;     // +0x18
-    uint32_t element_height;    // +0x1c
-    uint32_t reserved[10];      // +0x20..0x47
+    uint16_t flags;             // +0x00 (+0x78)
+    int16_t loaded_marker;      // +0x02 (+0x7a, must not be -1 when loaded)
+    uint32_t width;             // +0x04 (+0x7c, _IOSurfaceClientGetWidthOfPlane)
+    uint32_t height;            // +0x08 (+0x80, _IOSurfaceClientGetHeightOfPlane)
+    uint32_t offset;            // +0x0c (+0x84, _IOSurfaceClientGetBaseAddressOfPlane)
+    uint32_t bytes_per_row;     // +0x10 (+0x88, _IOSurfaceClientGetBytesPerRowOfPlane)
+    uint32_t reserved0[5];      // +0x14..+0x27 (+0x8c..+0x9f)
+    uint16_t bytes_per_element; // +0x28 (+0xa0, _IOSurfaceClientGetBytesPerElementOfPlane)
+    uint8_t element_width;      // +0x2a (+0xa2, _IOSurfaceClientGetElementWidthOfPlane)
+    uint8_t element_height;     // +0x2b (+0xa3, _IOSurfaceClientGetElementHeightOfPlane)
+    uint32_t reserved1[7];      // +0x2c..+0x47 (+0xa4..+0xbf)
 } VMIAPlaneState;
 _Static_assert(sizeof(VMIAPlaneState) == 0x48, "VMIAPlaneState must be 72 bytes");
 
@@ -266,11 +267,11 @@ static VMIASurfaceRecord *create_surface_locked(NSDictionary *props) {
             ps->loaded_marker = 0;
             ps->width = pw;
             ps->height = ph;
-            ps->bytes_per_row = pbpr;
             ps->offset = poff;
-            ps->bytes_per_element = pbpe;
-            ps->element_width = pew;
-            ps->element_height = peh;
+            ps->bytes_per_row = pbpr;
+            ps->bytes_per_element = (uint16_t)pbpe;
+            ps->element_width = (uint8_t)pew;
+            ps->element_height = (uint8_t)peh;
             uint32_t end = poff + psize;
             if (end > computed_size) computed_size = end;
             cur_off = align_up_u32(end, 64);

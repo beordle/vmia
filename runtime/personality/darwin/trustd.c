@@ -1,9 +1,11 @@
 #include "personality/darwin/trustd.h"
 
 #include "abi/darwin/trust.h"
+#include "core/event/waiter.h"
 #include "core/fd/files.h"
 #include "core/fd/sys_file.h"
 #include "core/fs/fs.h"
+#include "core/host_sync.h"
 #include "core/linux_errno.h"
 #include "personality/darwin/xpc.h"
 #include "core/task/task.h"
@@ -23,6 +25,7 @@ enum {
 static const int64_t CF_EPOCH_UNIX_OFFSET = 978307200LL;
 
 struct DarwinTrustdState {
+    KernelMutex lock;
     DarwinTrustStore *store;
     int roots_loaded;
 };
@@ -48,22 +51,27 @@ DarwinTrustdState *darwin_trustd_create(void) {
         free(state);
         return NULL;
     }
+    kernel_mutex_init_fair(&state->lock);
     return state;
 }
 
 void darwin_trustd_destroy(DarwinTrustdState *state) {
     if (!state) return;
+    kernel_mutex_destroy(&state->lock);
     darwin_trust_store_destroy(state->store);
     free(state);
 }
 
 int darwin_trustd_add_roots_pem(DarwinTrustdState *state, const unsigned char *pem, size_t pem_len) {
     if (!state || !state->store) return -1;
+    kernel_mutex_lock(&state->lock);
+    int rc = -1;
     if (darwin_trust_store_add_pem(state->store, pem, pem_len) == 0) {
         state->roots_loaded = 1;
-        return 0;
+        rc = 0;
     }
-    return -1;
+    kernel_mutex_unlock(&state->lock);
+    return rc;
 }
 
 static void trustd_load_certs_table(DarwinTrustStore *store, KernelFiles *files) {
@@ -380,8 +388,12 @@ size_t darwin_trustd_handle_xpc(DarwinTrustdState *state, KernelTask *task,
     TrustEvalRequest req;
     if (!parse_trust_request(xpc_in, xpc_len, &req)) return 0;
 
-    if (req.operation == TRUSTD_OP_EVALUATE)
-        return handle_trust_evaluate(state, task, &req, out_buf, out_cap);
+    if (req.operation == TRUSTD_OP_EVALUATE) {
+        kernel_mutex_lock(&state->lock);
+        size_t res = handle_trust_evaluate(state, task, &req, out_buf, out_cap);
+        kernel_mutex_unlock(&state->lock);
+        return res;
+    }
 
     if (req.operation == TRUSTD_OP_TRUST_SETTINGS_COPY_DATA)
         return handle_trust_settings_copy_data(out_buf, out_cap);

@@ -5,6 +5,7 @@
 #include "personality/darwin/mach.h"
 #include "abi/darwin/bootstrap.h"
 #include "abi/darwin/iokit.h"
+#include "abi/darwin/signal.h"
 #include "personality/darwin/windowserver.h"
 #include "personality/darwin/xpc.h"
 #include "core/linux_errno.h"
@@ -18,7 +19,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static void darwin_mach_stats_note(KernelTask *task, const uint64_t args[8], int ret) {
+static void darwin_mach_stats_note(KernelTask *task, const uint64_t args[8], int ret, int known_kind) {
     int64_t period = linux_syscall_stats_period();
     if (!period) return;
     enum { MSTATS_SLOTS = 24 };
@@ -49,10 +50,15 @@ static void darwin_mach_stats_note(KernelTask *task, const uint64_t args[8], int
     uint32_t dest = (options & MACH_SEND) ? (uint32_t)args[3] : (uint32_t)(args[5] >> 32);
     uint32_t id = (uint32_t)(args[4] >> 32);
     uint8_t opt = (uint8_t)(options & 3u);
-    DarwinAbiState *st = task && task->process ? kernel_darwin_state(task->process) : NULL;
-    const DarwinPort *p = st ? darwin_port(st, dest) : NULL;
-    uint8_t kind = p ? (uint8_t)p->kind : 0xffu;
-    uint32_t ch = p ? p->channel : 0u;
+    uint8_t kind = 0xffu;
+    uint32_t ch = 0u;
+    if (known_kind >= 0) {
+        kind = (uint8_t)known_kind;
+    } else {
+        DarwinAbiState *st = task && task->process ? kernel_darwin_state(task->process) : NULL;
+        const DarwinPort *p = st ? darwin_port(st, dest) : NULL;
+        if (p) { kind = (uint8_t)p->kind; ch = p->channel; }
+    }
     int16_t r16 = (ret > 32767) ? 32767 : (ret < -32768 ? -32768 : (int16_t)ret);
     unsigned slot = s.used;
     for (unsigned i = 0; i < s.used; ++i) {
@@ -105,9 +111,69 @@ static void darwin_mach_stats_note(KernelTask *task, const uint64_t args[8], int
 
 static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]);
 
+static int darwin_is_mach_vm_rpc_id(uint32_t id) {
+    switch (id) {
+    case 4801: case 4802: case 4803: case 4807: case 4808: case 4809: case 4810: case 4812:
+    case 4815: case 4816: case 4818: case 4820: case 4822: case 4823: case 4826: case 4828:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int darwin_mach_rpc_try_fast(KernelTask *task, const uint64_t args[8], int *out_ret) {
+    if (args[1] & UINT64_C(0x100000000)) return 0; // vector mach_msg2
+    const uint32_t options = (uint32_t)args[1];
+    const uint32_t destination = (uint32_t)args[3];
+    DarwinAbiState *state = kernel_darwin_state(task->process);
+    if (!state) return 0;
+    const DarwinAbiThread *dthread = kernel_darwin_thread(task);
+    if (dthread && dthread->mach_send_done) return 0;
+    // Fast path 1: simple one-way non-complex COPY_SEND to a cached DARWIN_SERVICE_FLAG_SINK port.
+    if ((options & 3u) == MACH_SEND) {
+        const uint32_t bits = (uint32_t)args[2] | ((uint32_t)args[5] ? 0x80000000u : 0u);
+        if (!(bits & 0x80000000u) && (bits & 255u) == MACH_COPY_SEND &&
+            __atomic_load_n(&state->sink_port_cache[(destination >> 2) & 31u], __ATOMIC_ACQUIRE) == destination) {
+            *out_ret = DARWIN_KERN_SUCCESS;
+            if (linux_syscall_stats_period()) darwin_mach_stats_note(task, args, *out_ret, DARWIN_PORT_SERVICE);
+            return 1;
+        }
+        return 0;
+    }
+    // Fast path 2: synchronous task_info(DARWIN_TASK_SELF, TASK_AUDIT_TOKEN / TASK_DYLD_INFO).
+    if ((options & 3u) == (MACH_SEND | MACH_RECEIVE) && destination == DARWIN_TASK_SELF) {
+        const uint32_t id = (uint32_t)(args[4] >> 32);
+        const uint32_t local = (uint32_t)(args[3] >> 32), receive = (uint32_t)(args[5] >> 32);
+        const uint32_t sent = (uint32_t)(args[2] >> 32), capacity = (uint32_t)args[6];
+        if (id == 3405 && local && local == receive && sent == sizeof(DarwinHostInfoRequest) &&
+            __atomic_load_n(&state->receive_port_cache[(local >> 2) & 31u], __ATOMIC_ACQUIRE) == local) {
+            unsigned held = task->locks_held;
+            kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+            int ret = darwin_task_info(task, NULL, args[0], local, sent, capacity);
+            kernel_lock_narrow(task, held);
+            if (ret == DARWIN_KERN_SUCCESS) {
+                *out_ret = ret;
+                if (linux_syscall_stats_period()) darwin_mach_stats_note(task, args, ret, 0xff);
+                return 1;
+            }
+        }
+        // Fast path 3: synchronous mach_vm_* MIG RPCs to DARWIN_TASK_SELF (never touch abi_lock state).
+        const uint32_t bits = (uint32_t)args[2] | ((uint32_t)args[5] ? 0x80000000u : 0u);
+        if (darwin_is_mach_vm_rpc_id(id) && local && local == receive &&
+            !(bits & 0x80000000u) && (bits & 255u) == MACH_COPY_SEND &&
+            __atomic_load_n(&state->receive_port_cache[(local >> 2) & 31u], __ATOMIC_ACQUIRE) == local) {
+            int ret = darwin_mach_vm_rpc(task, args[0], args[0], local, id, sent, capacity);
+            *out_ret = ret;
+            if (linux_syscall_stats_period()) darwin_mach_stats_note(task, args, ret, 0xff);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]) {
     int ret = darwin_mach_rpc_impl(task, darwin, args);
-    if (linux_syscall_stats_period()) darwin_mach_stats_note(task, args, ret);
+    if (linux_syscall_stats_period()) darwin_mach_stats_note(task, args, ret, -1);
     return ret;
 }
 
@@ -210,6 +276,41 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
                 if (darwin_bootstrap_request(req_buf, sent, destination, &svc_name, &svc_user) &&
                     svc_name && svc_name[0] && strlen(svc_name) < sizeof(neg_svc)) {
                     memcpy(neg_svc, svc_name, strlen(svc_name) + 1);
+                    // Route built-in network configuration & DNS-SD services in-kernel when no
+                    // guest daemon is registered (e.g. iOS Simulator on Linux/Android where
+                    // Apple's configd_sim requires a macOS host bridge).
+                    if ((!strcmp(neg_svc, "com.apple.SystemConfiguration.configd") ||
+                         !strcmp(neg_svc, "com.apple.SystemConfiguration.configd_sim") ||
+                         !strcmp(neg_svc, "com.apple.SystemConfiguration.NetworkInformation") ||
+                         !strcmp(neg_svc, "com.apple.SystemConfiguration.NetworkInformation_sim") ||
+                         !strcmp(neg_svc, "com.apple.dnssd.service")) &&
+                        (!state->channels || !kernel_channel_lookup(state->channels, neg_svc))) {
+                        uint32_t bname = !strcmp(neg_svc, "com.apple.dnssd.service")
+                            ? darwin_dnssd_port(state)
+                            : (!strcmp(neg_svc, "com.apple.SystemConfiguration.NetworkInformation") ||
+                               !strcmp(neg_svc, "com.apple.SystemConfiguration.NetworkInformation_sim"))
+                                ? darwin_nwi_port(state)
+                                : darwin_configd_port(state);
+                        DarwinPort *rp = darwin_port(state, local);
+                        if (bname && rp) {
+                            unsigned char rbuf[DARWIN_BOOTSTRAP_MESSAGE_MAX];
+                            size_t rlen = darwin_bootstrap_lookup_reply(rbuf, local, rp->sequence,
+                                                                        (uint32_t)kernel_getpid(task), 0,
+                                                                        bname, 0);
+                            size_t xpc_off = !(bits & 0x80000000u) ? sizeof(DarwinMachHeader) : 40u;
+                            if (sent >= xpc_off + 4 && rlen >= 44) {
+                                uint32_t req_magic = 0;
+                                memcpy(&req_magic, req_buf + xpc_off, 4);
+                                if (req_magic == 0x7870633fu) memcpy(rbuf + 40, &req_magic, 4);
+                            }
+                            if (capacity >= rlen && !guest_copy_out(memory, receive_address, rbuf, rlen)) {
+                                ++rp->sequence;
+                                return 0;
+                            }
+                            DarwinPort *bp = darwin_port(state, bname);
+                            if (bp) darwin_port_clear(state, bp);
+                        }
+                    }
                     // Serve com.apple.diagnosticd / com.apple.sleepd.sleepserver via an in-kernel
                     // null-sink port when no real daemon is registered, so libsystem_trace and
                     // Sleep.framework (HKSPSleepStore) keep one quiet connection instead of
@@ -242,7 +343,7 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
                             size_t rlen = darwin_bootstrap_lookup_reply(rbuf, local, rp->sequence,
                                                                         (uint32_t)kernel_getpid(task), 0,
                                                                         sink->name, 0);
-                            size_t xpc_off = (id == DARWIN_BOOTSTRAP_XPC_LOOKUP) ? sizeof(DarwinMachHeader) : 40u;
+                            size_t xpc_off = !(bits & 0x80000000u) ? sizeof(DarwinMachHeader) : 40u;
                             if (sent >= xpc_off + 4 && rlen >= 44) {
                                 uint32_t req_magic = 0;
                                 memcpy(&req_magic, req_buf + xpc_off, 4);
@@ -371,8 +472,12 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
                     }
                 }
             }
-            if ((bits & 255) == MACH_MOVE_SEND && server->send_refs) --server->send_refs;
+            if ((bits & 255) == MACH_MOVE_SEND && server->send_refs) {
+                if (!--server->send_refs) darwin_port_cache_evict(state, destination);
+            }
             if ((bits & 255) == MACH_MOVE_SEND_ONCE && server->send_once_refs) --server->send_once_refs;
+            if (server->send_refs)
+                __atomic_store_n(&state->sink_port_cache[(destination >> 2) & 31u], destination, __ATOMIC_RELEASE);
             return DARWIN_KERN_SUCCESS;
         }
         if (local && (!reply || reply->kind != DARWIN_PORT_RECEIVE)) return MACH_SEND_INVALID_RIGHT;
@@ -419,6 +524,11 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
          ((options & 3) == 3 && reply && reply->kind == DARWIN_PORT_RECEIVE && local == receive)))
         return darwin_pasteboard_rpc(task, darwin, server, send_address, receive_address, sent,
                                      capacity, bits, options, id, local, (uint32_t)args[7]);
+    if (server && server->kind == DARWIN_PORT_NWI && server->send_refs &&
+        ((options & 3) == MACH_SEND ||
+         ((options & 3) == 3 && reply && reply->kind == DARWIN_PORT_RECEIVE && local == receive)))
+        return darwin_nwi_rpc(task, darwin, server, send_address, receive_address, sent,
+                              capacity, bits, options, id, local, (uint32_t)args[7]);
     if (server && server->kind == DARWIN_PORT_TRUSTD && server->send_refs &&
         ((options & 3) == MACH_SEND ||
          ((options & 3) == 3 && reply && reply->kind == DARWIN_PORT_RECEIVE && local == receive)))
@@ -618,6 +728,102 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
         kernel_lock_narrow(task, held);
         return status;
     }
+    if ((id == 3601 || id == 3603) &&
+        (destination == DARWIN_THREAD_SELF ||
+         (server && server->kind == DARWIN_PORT_THREAD && server->send_refs))) {
+        // act_get_state (3601) / thread_get_state (3603): ARM_THREAD_STATE64 (flavor 6, 68 words).
+        enum { DARWIN_ARM_THREAD_STATE64 = 6, DARWIN_ARM_THREAD_STATE64_COUNT = 68, DARWIN_MIG_ARRAY_TOO_LARGE = -307 };
+        typedef struct {
+            DarwinMachHeader header;
+            uint8_t ndr[8];
+            uint32_t flavor;
+            uint32_t count;
+        } ThreadGetStateReq;
+        typedef struct {
+            DarwinMachHeader header;
+            uint8_t ndr[8];
+            int32_t result;
+            uint32_t count;
+            uint32_t state[DARWIN_ARM_THREAD_STATE64_COUNT];
+            uint32_t trailer_type, trailer_size;
+        } ThreadGetStateReply;
+        _Static_assert(sizeof(ThreadGetStateReq) == 40, "thread_get_state MIG request");
+        _Static_assert(offsetof(ThreadGetStateReply, trailer_type) == 40 + DARWIN_ARM_THREAD_STATE64_COUNT * 4,
+                       "thread_get_state MIG reply");
+        if (sent < sizeof(ThreadGetStateReq) || capacity < sizeof(DarwinMachStatusReply))
+            return DARWIN_KERN_INVALID_ARGUMENT;
+        ThreadGetStateReq req;
+        unsigned held = task->locks_held;
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+        int bad_in = guest_copy_in(memory, send_address, &req, sizeof(req));
+        kernel_lock_narrow(task, held);
+        if (bad_in) return DARWIN_KERN_INVALID_ADDRESS;
+        int32_t err_rc = 0;
+        if (req.flavor != DARWIN_ARM_THREAD_STATE64) err_rc = DARWIN_KERN_INVALID_ARGUMENT;
+        else if (req.count < DARWIN_ARM_THREAD_STATE64_COUNT || capacity < sizeof(ThreadGetStateReply))
+            err_rc = DARWIN_MIG_ARRAY_TOO_LARGE;
+        ThreadGetStateReply reply = {0};
+        if (!err_rc) {
+            int found = 0;
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+            KernelTask *target = NULL;
+            if (destination == DARWIN_THREAD_SELF) {
+                target = task;
+            } else {
+                for (KernelTask *t = task->process->tasks; t; t = t->next_task) {
+                    if (t->exiting) continue;
+                    uint32_t tport = kernel_darwin_thread(t)->self_port ? kernel_darwin_thread(t)->self_port
+                                                                        : DARWIN_THREAD_SELF;
+                    if (tport == destination) { target = t; break; }
+                }
+            }
+            if (target) {
+                found = 1;
+                if (target == task && task->regs) {
+                    darwin_arm64_thread_state_from_regs(task->regs, reply.state);
+                } else {
+                    const DarwinAbiThread *dt = kernel_darwin_thread(target);
+                    struct {
+                        uint64_t x[29], fp, lr, sp, pc;
+                        uint32_t cpsr, flags;
+                    } ts = {
+                        .fp = __atomic_load_n(&dt->last_fp, __ATOMIC_RELAXED),
+                        .lr = __atomic_load_n(&dt->last_lr, __ATOMIC_RELAXED),
+                        .sp = __atomic_load_n(&dt->last_sp, __ATOMIC_RELAXED),
+                        .pc = __atomic_load_n(&dt->last_pc, __ATOMIC_RELAXED),
+                    };
+                    memcpy(reply.state, &ts, sizeof(ts));
+                }
+            }
+            kernel_lock_narrow(task, held);
+            if (!found) err_rc = DARWIN_KERN_INVALID_ARGUMENT;
+        }
+        if (err_rc) {
+            DarwinMachStatusReply err_reply = {
+                .header = {.bits = 18u << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
+                           .local_port = local, .id = id + 100},
+                .ndr = {[4] = 1},
+                .result = err_rc,
+                .trailer_size = 8,
+            };
+            kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+            int bad_out = guest_copy_out(memory, receive_address, &err_reply, sizeof(err_reply));
+            kernel_lock_narrow(task, held);
+            return bad_out ? DARWIN_KERN_INVALID_ADDRESS : 0;
+        }
+        reply.header = (DarwinMachHeader){
+            .bits = 18u << 8, .size = offsetof(ThreadGetStateReply, trailer_type),
+            .local_port = local, .id = id + 100,
+        };
+        reply.ndr[4] = 1;
+        reply.result = DARWIN_KERN_SUCCESS;
+        reply.count = DARWIN_ARM_THREAD_STATE64_COUNT;
+        reply.trailer_size = 8;
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+        int bad_out = guest_copy_out(memory, receive_address, &reply, sizeof(reply));
+        kernel_lock_narrow(task, held);
+        return bad_out ? DARWIN_KERN_INVALID_ADDRESS : 0;
+    }
     if ((id == 3605 || id == 3606) &&
         (destination == DARWIN_THREAD_SELF ||
          (server && server->kind == DARWIN_PORT_THREAD && server->send_refs))) {
@@ -746,8 +952,11 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
         return darwin_register_ports(task, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3404)
         return darwin_lookup_registered_ports(memory, state, args[0], local, sent, capacity);
-    if (destination == DARWIN_TASK_SELF && id == 3405)
+    if (destination == DARWIN_TASK_SELF && id == 3405) {
+        if (reply && reply->kind == DARWIN_PORT_RECEIVE)
+            __atomic_store_n(&state->receive_port_cache[(local >> 2) & 31u], local, __ATOMIC_RELEASE);
         return darwin_task_info(task, NULL, args[0], local, sent, capacity);
+    }
     if (destination == DARWIN_TASK_SELF && id == 3409)
         return darwin_task_special_port(task, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3410)
@@ -764,15 +973,24 @@ static int darwin_mach_rpc_impl(KernelTask *task, const DarwinHost *darwin, cons
         return darwin_task_identity_token_rpc(task, NULL, args[0], local, id, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 4811)
         return darwin_memory_entry_rpc(task, darwin, send_address, receive_address, local, sent, capacity);
-    if (destination == DARWIN_TASK_SELF && id == 4813)
-        return darwin_remap_rpc(task, darwin, args[0], local, sent, capacity);
+    if (destination == DARWIN_TASK_SELF && id == 4813) {
+        int relock = kernel_darwin_thread(task)->abi_lock_held && state->abi_lock_ready;
+        if (relock) kernel_darwin_abi_unlock(task->process);
+        int remap_ret = darwin_remap_rpc(task, darwin, args[0], local, sent, capacity);
+        if (relock) kernel_darwin_abi_lock(task->process);
+        return remap_ret;
+    }
     if (destination == DARWIN_TASK_SELF && id == 4817)
         return darwin_make_entry_rpc(task, darwin, send_address, receive_address, local, sent, capacity);
-    if (destination == DARWIN_TASK_SELF && (id == 4801 || id == 4802 || id == 4803 || id == 4807 ||
-                                            id == 4808 || id == 4809 || id == 4810 || id == 4812 ||
-                                            id == 4815 || id == 4816 || id == 4818 || id == 4820 ||
-                                            id == 4822 || id == 4823 || id == 4826 || id == 4828))
-        return darwin_mach_vm_rpc(task, send_address, receive_address, local, id, sent, capacity);
+    if (destination == DARWIN_TASK_SELF && darwin_is_mach_vm_rpc_id(id)) {
+        if (reply && reply->kind == DARWIN_PORT_RECEIVE)
+            __atomic_store_n(&state->receive_port_cache[(local >> 2) & 31u], local, __ATOMIC_RELEASE);
+        int relock = kernel_darwin_thread(task)->abi_lock_held && state->abi_lock_ready;
+        if (relock) kernel_darwin_abi_unlock(task->process);
+        int vm_ret = darwin_mach_vm_rpc(task, send_address, receive_address, local, id, sent, capacity);
+        if (relock) kernel_darwin_abi_lock(task->process);
+        return vm_ret;
+    }
     if (destination == DARWIN_TASK_SELF && (id == 8000 || id == 8001))
         return darwin_restartable_rpc(task, darwin, args[0], local, id, sent, capacity);
     if (destination == DARWIN_HOST_SELF && state->host_refs) {

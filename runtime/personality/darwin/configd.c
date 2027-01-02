@@ -1,6 +1,7 @@
 #include "personality/darwin/configd.h"
 
 #include "abi/darwin/wire.h"
+#include "personality/darwin/xpc.h"
 
 #include <string.h>
 
@@ -11,7 +12,7 @@ static const char PLIST_IPV4[] =
     "<plist version=\"1.0\"><dict>"
     "<key>PrimaryInterface</key><string>en0</string>"
     "<key>PrimaryService</key><string>vmia-default</string>"
-    "<key>Router</key><string>127.0.0.1</string>"
+    "<key>Router</key><string>10.0.2.2</string>"
     "</dict></plist>\n";
 
 static const char PLIST_DNS[] =
@@ -19,7 +20,7 @@ static const char PLIST_DNS[] =
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
     "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\"><dict>"
-    "<key>ServerAddresses</key><array><string>127.0.0.1</string></array>"
+    "<key>ServerAddresses</key><array><string>8.8.8.8</string><string>1.1.1.1</string></array>"
     "</dict></plist>\n";
 
 static const char PLIST_PROXIES[] =
@@ -37,8 +38,17 @@ static const char PLIST_EN0_IPV4[] =
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
     "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\"><dict>"
-    "<key>Addresses</key><array><string>127.0.0.1</string></array>"
-    "<key>SubnetMasks</key><array><string>255.0.0.0</string></array>"
+    "<key>Addresses</key><array><string>10.0.2.15</string></array>"
+    "<key>Router</key><string>10.0.2.2</string>"
+    "<key>SubnetMasks</key><array><string>255.255.255.0</string></array>"
+    "</dict></plist>\n";
+
+static const char PLIST_EN0_LINK[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    "<plist version=\"1.0\"><dict>"
+    "<key>Active</key><true/>"
     "</dict></plist>\n";
 
 static const char PLIST_SYSTEM[] =
@@ -77,16 +87,21 @@ const char *darwin_configd_lookup_key(const char *key, size_t key_len, size_t *o
     if (key_equals(key, key_len, "State:/Network/Global/IPv4")) {
         val = PLIST_IPV4;
         len = sizeof(PLIST_IPV4) - 1;
-    } else if (key_equals(key, key_len, "State:/Network/Global/DNS")) {
+    } else if (key_equals(key, key_len, "State:/Network/Global/DNS") ||
+               key_equals(key, key_len, "State:/Network/Service/vmia-default/DNS")) {
         val = PLIST_DNS;
         len = sizeof(PLIST_DNS) - 1;
     } else if (key_equals(key, key_len, "State:/Network/Global/Proxies") ||
                key_equals(key, key_len, "Setup:/Network/Global/Proxies")) {
         val = PLIST_PROXIES;
         len = sizeof(PLIST_PROXIES) - 1;
-    } else if (key_equals(key, key_len, "State:/Network/Interface/en0/IPv4")) {
+    } else if (key_equals(key, key_len, "State:/Network/Interface/en0/IPv4") ||
+               key_equals(key, key_len, "State:/Network/Service/vmia-default/IPv4")) {
         val = PLIST_EN0_IPV4;
         len = sizeof(PLIST_EN0_IPV4) - 1;
+    } else if (key_equals(key, key_len, "State:/Network/Interface/en0/Link")) {
+        val = PLIST_EN0_LINK;
+        len = sizeof(PLIST_EN0_LINK) - 1;
     } else if (key_equals(key, key_len, "Setup:/System")) {
         val = PLIST_SYSTEM;
         len = sizeof(PLIST_SYSTEM) - 1;
@@ -202,4 +217,48 @@ size_t darwin_configd_ool_reply(void *out, uint32_t local_port, int32_t req_id,
     }
     put_trailer(buf + msg_size);
     return msg_size + 8;
+}
+
+size_t darwin_nwi_handle_xpc(const void *xpc_in, size_t xpc_in_len, void *out_buf, size_t out_cap) {
+    (void)xpc_in;
+    (void)xpc_in_len;
+    if (!out_buf || out_cap < 384) return 0;
+    // Build a 268-byte nwi_state (NWI_STATE_VERSION = 0x20170601, max_ifstate_count = 1):
+    // 40-byte header + 1*112-byte IPv4 nwi_ifstate + 1*112-byte IPv6 nwi_ifstate + 1*4-byte index.
+    // Verified against libsystem_info nwi_state_get_{first_ifstate,reachability_flags,generation}.
+    unsigned char nwi[268];
+    memset(nwi, 0, sizeof(nwi));
+    uint32_t version = 0x20170601u;
+    uint32_t max_if = 1u, v4_cnt = 1u, v6_cnt = 0u;
+    uint32_t reach_dns = 2u, state_flags = 0u, reach_v4 = 2u, reach_v6 = 0u;
+    uint64_t gen = 1u;
+    memcpy(nwi + 0x00, &version, 4);
+    memcpy(nwi + 0x04, &max_if, 4);
+    memcpy(nwi + 0x08, &v4_cnt, 4);
+    memcpy(nwi + 0x0c, &v6_cnt, 4);
+    memcpy(nwi + 0x10, &reach_dns, 4);
+    memcpy(nwi + 0x14, &state_flags, 4);
+    memcpy(nwi + 0x18, &reach_v4, 4);
+    memcpy(nwi + 0x1c, &reach_v6, 4);
+    memcpy(nwi + 0x20, &gen, 8);
+    // IPv4 nwi_ifstate[0] at offset 0x28 (112 bytes)
+    unsigned char *ifs = nwi + 0x28;
+    memcpy(ifs + 0x00, "en0", 3);
+    uint64_t if_flags = 0x00001014u;
+    uint32_t rank = 0x0100000bu;
+    uint32_t af = 2u; // AF_INET
+    static const unsigned char ip[4] = {10, 0, 2, 15};
+    memcpy(ifs + 0x10, &if_flags, 8);
+    memcpy(ifs + 0x1c, &rank, 4);
+    memcpy(ifs + 0x20, &af, 4);
+    memcpy(ifs + 0x24, ip, 4);
+    memcpy(ifs + 0x34, &gen, 8);
+    memcpy(ifs + 0x3c, &reach_v4, 4);
+
+    DarwinXpcWriter w = {.buf = out_buf, .cap = out_cap, .pos = 0, .overflow = 0};
+    darwin_xpc_write_header(&w);
+    size_t root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 1u);
+    darwin_xpc_write_kv_data(&w, "configuration", nwi, sizeof(nwi));
+    darwin_xpc_end_container(&w, root, 1u);
+    return w.overflow ? 0 : w.pos;
 }

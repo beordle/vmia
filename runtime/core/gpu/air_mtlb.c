@@ -777,7 +777,7 @@ static void bc_parse_argbuf_struct_info(BcParser *p, AirBcModule *m, const AirBi
 
 static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_output, int is_fragment) {
     AirBcModule *m = p->mod;
-    if (!node || node->kind != MD_NODE || m->binding_count >= 64) return;
+    if (!node || node->kind != MD_NODE || m->binding_count >= 128) return;
     AirBindingDesc b;
     memset(&b, 0, sizeof(b));
     b.arg_index = UINT32_MAX;
@@ -1515,7 +1515,7 @@ static int bc_parse_block(BcParser *p, uint32_t block_id, uint32_t abbrev_w, int
                         if (fty < p->mod->type_count && p->mod->types[fty].kind == AIR_TY_FUNC) {
                             argc = p->mod->types[fty].count;
                             p->mod->ret_type_idx = p->mod->types[fty].elem_type;
-                            for (uint32_t ai = 0; ai < argc && ai < 32; ++ai) {
+                            for (uint32_t ai = 0; ai < argc && ai < 128; ++ai) {
                                 p->mod->param_types[ai] = p->mod->types[fty].subtypes[ai];
                             }
                         }

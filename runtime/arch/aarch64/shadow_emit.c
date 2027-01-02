@@ -144,6 +144,7 @@ int aarch64_build_bank_header(void *header_buf, size_t header_bytes) {
         {aarch64_shadow_bank_direct, FN_BANK_DIRECT},
         {aarch64_shadow_bank_hit, FN_BANK_HIT},
         {aarch64_shadow_bank_miss, FN_BANK_MISS},
+        {aarch64_shadow_bank_fast_ret, FN_BANK_FAST_RET},
     };
     if (dispatch_bytes > header_bytes - FN_BANK_INDIRECT || dispatch_bytes < sizeof(miss_targets)) return -1;
     for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
@@ -230,6 +231,7 @@ typedef struct {
     unsigned slot;
     unsigned temp;
     unsigned access;
+    uint8_t no_spill;
 } VregMap;
 
 typedef struct {
@@ -238,11 +240,14 @@ typedef struct {
     uint32_t used_mask;
 } VregWrap;
 
-static int prepare_vreg_wrap(const RegPlan *plan, VregWrap *wrap) {
+static int prepare_vreg_wrap_with(const RegPlan *plan, VregWrap *wrap, uint32_t free_scratch_mask) {
+    enum { VREG_MASK = (1u << 18) | (1u << 26) | (1u << 27) | (1u << 28) };
     wrap->count = 0;
     wrap->used_mask = 0;
     for (unsigned i = 0; i < plan->count; ++i)
         wrap->used_mask |= 1u << plan->fields[i].reg;
+    if (!(wrap->used_mask & VREG_MASK)) return 0;
+    uint32_t scratch_used = 0;
     for (unsigned i = 0; i < plan->count; ++i) {
         int slot = vreg_slot(plan->fields[i].reg);
         if (slot < 0) continue;
@@ -255,21 +260,40 @@ static int prepare_vreg_wrap(const RegPlan *plan, VregWrap *wrap) {
         }
         if (j == wrap->count) {
             unsigned temp = 0;
-            for (unsigned cand = 9; cand <= 15; ++cand) {
-                if (!(wrap->used_mask & (1u << cand))) {
+            uint8_t no_spill = 0;
+            // Prefer dedicated host scratch registers (x26, and x27 when unwindowed) to avoid
+            // spilling and restoring guest x9..x15 to [x28, #FN_SCRATCH0..].
+            for (unsigned k = 0; k < 2; ++k) {
+                unsigned cand = 26u + k;
+                if ((free_scratch_mask & (1u << cand)) && !(scratch_used & (1u << cand))) {
                     temp = cand;
-                    wrap->used_mask |= 1u << cand;
+                    scratch_used |= 1u << cand;
+                    no_spill = 1;
                     break;
+                }
+            }
+            if (!temp) {
+                for (unsigned cand = 9; cand <= 15; ++cand) {
+                    if (!(wrap->used_mask & (1u << cand))) {
+                        temp = cand;
+                        wrap->used_mask |= 1u << cand;
+                        break;
+                    }
                 }
             }
             if (!temp) return -1;
             wrap->maps[wrap->count++] = (VregMap){
                 .vreg = plan->fields[i].reg, .slot = (unsigned)slot,
                 .temp = temp, .access = plan->fields[i].access,
+                .no_spill = no_spill,
             };
         }
     }
     return (int)wrap->count;
+}
+
+static int prepare_vreg_wrap(const RegPlan *plan, VregWrap *wrap) {
+    return prepare_vreg_wrap_with(plan, wrap, 0);
 }
 
 static uint32_t rewrite_vregs(uint32_t insn, const RegPlan *plan, const VregWrap *wrap) {
@@ -286,7 +310,8 @@ static uint32_t rewrite_vregs(uint32_t insn, const RegPlan *plan, const VregWrap
 
 static void emit_vreg_prologue(EmitCtx *c, const VregWrap *wrap) {
     for (unsigned i = 0; i < wrap->count; ++i) {
-        emit(c, str_x28(wrap->maps[i].temp, FN_SCRATCH0 + i * 8));
+        if (!wrap->maps[i].no_spill)
+            emit(c, str_x28(wrap->maps[i].temp, FN_SCRATCH0 + i * 8));
         if (wrap->maps[i].access & RU_READ)
             emit(c, ldr_x28(wrap->maps[i].temp, wrap->maps[i].slot * 8));
     }
@@ -296,13 +321,15 @@ static void emit_vreg_epilogue(EmitCtx *c, const VregWrap *wrap) {
     for (unsigned i = 0; i < wrap->count; ++i) {
         if (wrap->maps[i].access & RU_WRITE)
             emit(c, str_x28(wrap->maps[i].temp, wrap->maps[i].slot * 8));
-        emit(c, ldr_x28(wrap->maps[i].temp, FN_SCRATCH0 + i * 8));
+        if (!wrap->maps[i].no_spill)
+            emit(c, ldr_x28(wrap->maps[i].temp, FN_SCRATCH0 + i * 8));
     }
 }
 
 static void emit_wrapped_plain(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
     VregWrap wrap;
-    int n = prepare_vreg_wrap(plan, &wrap);
+    uint32_t free_scratch = (1u << 26) | ((!c->window && !c->fixed_window_bits) ? (1u << 27) : 0u);
+    int n = prepare_vreg_wrap_with(plan, &wrap, free_scratch);
     if (n <= 0) {
         emit(c, insn);
         return;
@@ -384,7 +411,8 @@ static void emit_mem_redirect(EmitCtx *c, uint32_t insn, unsigned rn, int writeb
 
 static void emit_wrapped_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, unsigned orig_rn, int writeback) {
     VregWrap wrap;
-    int n = prepare_vreg_wrap(plan, &wrap);
+    uint32_t free_scratch = (!c->window && !c->fixed_window_bits) ? ((1u << 26) | (1u << 27)) : 0u;
+    int n = prepare_vreg_wrap_with(plan, &wrap, free_scratch);
     if (n <= 0) {
         emit_mem_redirect(c, insn, orig_rn, writeback);
         return;
@@ -626,6 +654,17 @@ static void emit_lookup_miss(EmitCtx *c, uint32_t insn) {
 // The target is in x26, and in `target` too. `found`: the count of a hit in line, the one of the
 // rare case next to it.
 static void emit_lookup(EmitCtx *c, TargetSrc target, uint32_t final, AArch64CountKind found) {
+#if !AARCH64_SHADOW_COUNTERS
+    // For RET misses (cold path after the 256-deep return stack), route to the bank header's
+    // shared FN_BANK_FAST_RET to save ~100 bytes per RET stub without causing BTB aliasing on
+    // hot polymorphic BR/BLR sites (which keep their own inline `br x26`).
+    if (final == FN_RET_X26) {
+        (void)target;
+        (void)found;
+        emit_branch_to_bank(c, FN_BANK_FAST_RET);
+        return;
+    }
+#endif
     const unsigned s0 = FN_SCRATCH0 / 8;
     emit(c, 0xa9000000u | s0 << 15 | 17u << 10 | 28u << 5 | 16u);           // stp x16, x17, [x28, #S0]
     emit(c, ldr_x28(16, FN_TABLE_BASE));
@@ -638,11 +677,13 @@ static void emit_lookup(EmitCtx *c, TargetSrc target, uint32_t final, AArch64Cou
     emit(c, 0x92000000u | logical_imm64(FN_CODE_SHIFT, 66 - FN_CODE_SHIFT) | 17u << 5 | 17u);
     emit_lookup_miss(c, 0xb5000000u | 17u);                                  // cbnz x17
     emit(c, 0xf9400000u | (FN_PAGE_LOOKUP_GEN / 8) << 10 | 16u << 5 | 17u);  // ldr x17, [x16, #LOOKUP_GEN]
-    emit(c, ldr_x28(26, FN_SEEN_GEN));
-    emit(c, 0xcb000000u | 17u << 16 | 26u << 5 | 26u);                       // sub x26, x26, x17
+    int keep_x26 = (!c->window && !c->fixed_window_bits);
+    unsigned gen_reg = keep_x26 ? 27u : 26u;
+    emit(c, ldr_x28(gen_reg, FN_SEEN_GEN));
+    emit(c, 0xcb000000u | 17u << 16 | gen_reg << 5 | gen_reg);               // sub gen_reg, gen_reg, x17
     size_t rare = c->len;
     emit(c, FN_NOP);
-    emit_target(c, target, 1);
+    if (!keep_x26) emit_target(c, target, 1);
     emit(c, ubfx64(17, 26, 2 + FN_OFFSET_GROUP_SHIFT, FN_CODE_SHIFT - 2 - FN_OFFSET_GROUP_SHIFT));
     emit(c, 0x78607800u | 17u << 16 | 16u << 5 | 17u);                       // ldrh w17, [x16, x17, lsl #1]
     emit(c, ubfx64(26, 26, 2, FN_CODE_SHIFT - 2));
@@ -654,10 +695,10 @@ static void emit_lookup(EmitCtx *c, TargetSrc target, uint32_t final, AArch64Cou
     emit_count(c, 17, found);
     emit(c, 0xa9400000u | s0 << 15 | 17u << 10 | 28u << 5 | 16u);           // ldp x16, x17, [x28, #S0]
     emit(c, final);
-    // tbnz x26, #63, here
-    patch(c, rare, 0xb7f80000u | (((uint32_t)(c->len - rare) & 0x3fffu) << 5) | 26u);
+    // tbnz gen_reg, #63, here
+    patch(c, rare, 0xb7f80000u | (((uint32_t)(c->len - rare) & 0x3fffu) << 5) | gen_reg);
     emit_count(c, 17, (AArch64CountKind)(found + 1)); // FN_BANK_HIT reads x16 and x26, not x17
-    emit_target(c, target, 1);
+    if (!keep_x26) emit_target(c, target, 1);
     emit_branch_to_bank(c, FN_BANK_HIT);
 }
 
@@ -728,6 +769,30 @@ static void emit_ret_push(EmitCtx *c, uint64_t guest_return) {
 }
 
 static void emit_ret_pop(EmitCtx *c, unsigned reg) {
+    if (!c->window && !c->fixed_window_bits) {
+        // Unwindowed hosts do not use x27 as fixed_bias: hold the return-stack entry pointer in
+        // x27 so host_ret loads in parallel with the match check, avoiding the redundant reload
+        // and add/and/add sequence on every RET.
+        _Static_assert(FN_RET_STACK + 1 <= 4095, "FN_RET_STACK + 1 must fit in ADD imm12");
+        emit(c, ldr_x28(27, FN_RET_TOP));
+        emit(c, 0x8b000000u | 27u << 16 | 28u << 5 | 27u);                       // add  x27, x28, x27
+        emit(c, 0xf9400000u | (FN_RET_STACK / 8) << 10 | 27u << 5 | 26u);        // ldr  x26, [x27, #STACK]
+        emit(c, 0xca000000u | reg << 16 | 26u << 5 | 26u);                       // eor  x26, x26, xN
+        emit(c, 0xaa000000u | reg << 16 | 63u << 10 | 26u << 5 | 26u);           // orr  x26, x26, xN, lsl #63
+        size_t check = c->len;
+        emit(c, FN_NOP);
+        emit_count(c, 26, AARCH64_COUNT_RET_STACK);
+        emit(c, 0xf9400000u | ((FN_RET_STACK + 8) / 8) << 10 | 27u << 5 | 26u);  // ldr  x26, [x27, #STACK + 8]
+        emit(c, 0xcb000000u | 28u << 16 | 27u << 5 | 27u);                       // sub  x27, x27, x28
+        emit(c, 0xd1000000u | 16u << 10 | 27u << 5 | 27u);                       // sub  x27, x27, #16
+        emit(c, 0x92000000u | logical_imm64(4, __builtin_ctz(FN_RET_SLOTS)) | 27u << 5 | 27u); // and x27, x27, #MASK
+        emit(c, str_x28(27, FN_RET_TOP));
+        emit(c, FN_RET_X26);
+        patch(c, check, 0xb5000000u | ((uint32_t)(c->len - check) & 0x7ffffu) << 5 | 26u); // cbnz x26, miss
+        emit(c, 0x91000000u | (FN_RET_STACK + 1) << 10 | 27u << 5 | 27u);        // add  x27, x27, #STACK + 1
+        emit(c, 0xf81ff000u | 27u << 5 | 27u);                                   // stur x27, [x27, #-1]
+        return;
+    }
     emit(c, ldr_x28(26, FN_RET_TOP));
     emit(c, 0x8b000000u | 26u << 16 | 28u << 5 | 26u);                 // add x26, x28, x26
     emit(c, x26_from_x26(0xf9400000u, FN_RET_STACK));                 // ldr x26, [x26, #STACK]
@@ -2166,6 +2231,17 @@ void aarch64_page_take_offsets(AArch64ShadowPage *page, AArch64OffsetMap offsets
     page->offsets = offsets;
 }
 
+void aarch64_page_borrow_offsets(AArch64ShadowPage *page, AArch64OffsetMap offsets, uint64_t generation) {
+    page->generation = generation;
+    page->lookup_gen = FN_LOOKUP_GEN_NEVER;
+    if (offsets.compact) {
+        page->compact = *offsets.compact;
+        offsets.compact = &page->compact;
+        page->lookup_gen = generation;
+    }
+    page->offsets = offsets;
+}
+
 void aarch64_page_free_offsets(AArch64ShadowPage *page) {
     free(page->offsets.words16);
     free(page->offsets.words32);
@@ -2210,26 +2286,25 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         return -1;
     size_t cap = FN_MAX_TRANSLATION_WORDS;
     if (req->max_code_bytes && req->max_code_bytes / 4 < cap) cap = req->max_code_bytes / 4;
-    uint32_t *buf = malloc(FN_MAX_TRANSLATION_WORDS * sizeof(uint32_t));
-    IntraFixup *intra = malloc(FN_CODE_WORDS * sizeof(IntraFixup));
-    CrossStub *cross = malloc(FN_MAX_STUBS * sizeof(CrossStub));
-    LowMemStub *low_mem = malloc(FN_CODE_WORDS * sizeof(LowMemStub));
-    // Each guest instruction has at most a low memory stub and a stub of its own (emit_site_stubs).
-    AArch64LowStubPC *stub_pcs_tmp = malloc(2 * FN_CODE_WORDS * sizeof(AArch64LowStubPC));
-    SiteStub *sites = malloc(FN_CODE_WORDS * sizeof(SiteStub));
-    uint32_t *misses = malloc(2 * FN_CODE_WORDS * sizeof(uint32_t));
-    if (!buf || !intra || !cross || !low_mem || !stub_pcs_tmp || !sites || !misses) {
-        free(buf); free(intra); free(cross); free(low_mem); free(stub_pcs_tmp); free(sites); free(misses);
-        return -1;
-    }
+    uint32_t *buf = malloc(cap * sizeof(uint32_t));
+    if (!buf) return -1;
+    // Temporary per-page translation buffers (~29 KiB) on the stack: zero heap churn per page.
+    struct {
+        IntraFixup intra[FN_CODE_WORDS];
+        CrossStub cross[FN_MAX_STUBS];
+        LowMemStub low_mem[FN_CODE_WORDS];
+        AArch64LowStubPC stub_pcs_tmp[2 * FN_CODE_WORDS];
+        SiteStub sites[FN_CODE_WORDS];
+        uint32_t misses[2 * FN_CODE_WORDS];
+    } scratch;
 
     EmitCtx ctx = {
         .out = buf, .len = 0, .cap = cap,
-        .sites = sites, .misses = misses,
-        .intra = intra, .intra_count = 0,
-        .cross = cross, .cross_count = 0,
-        .low_mem = low_mem, .low_mem_count = 0,
-        .stub_pcs = stub_pcs_tmp, .stub_pc_count = 0,
+        .sites = scratch.sites, .misses = scratch.misses,
+        .intra = scratch.intra, .intra_count = 0,
+        .cross = scratch.cross, .cross_count = 0,
+        .low_mem = scratch.low_mem, .low_mem_count = 0,
+        .stub_pcs = scratch.stub_pcs_tmp, .stub_pc_count = 0,
         .guest_page = req->guest_page, .bank_base = req->bank_base,
         .shadow_base = req->shadow_base,
         .fixed_window_bits = req->redirect_low_window ? (req->fixed_window_bits ? req->fixed_window_bits : 32) : 0,
@@ -2262,24 +2337,18 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
             exits[i] = (AArch64DirectExit){.branch_offset = ctx.cross[i].hot_branch_idx * 4,
                                            .target_pc = ctx.cross[i].target_guest_pc};
     }
-    free(intra);
-    free(cross);
-    free(low_mem);
-    free(sites);
-    free(misses);
     if (ctx.overflow) {
-        free(buf); free(stub_pcs_tmp); free(exits);
+        free(buf); free(exits);
         return ctx.full && cap < FN_MAX_TRANSLATION_WORDS ? 1 : -1;
     }
 
     AArch64OffsetMap offsets = save_word_offsets(ctx.word_offsets);
     AArch64LowStubPC *stub_pcs = ctx.stub_pc_count ? malloc(ctx.stub_pc_count * sizeof(AArch64LowStubPC)) : NULL;
     if ((!offsets.compact && !offsets.words16 && !offsets.words32) || (ctx.stub_pc_count && !stub_pcs)) {
-        aarch64_offset_map_free(offsets); free(stub_pcs); free(buf); free(stub_pcs_tmp); free(exits);
+        aarch64_offset_map_free(offsets); free(stub_pcs); free(buf); free(exits);
         return -1;
     }
-    if (ctx.stub_pc_count) memcpy(stub_pcs, stub_pcs_tmp, ctx.stub_pc_count * sizeof(AArch64LowStubPC));
-    free(stub_pcs_tmp);
+    if (ctx.stub_pc_count) memcpy(stub_pcs, scratch.stub_pcs_tmp, ctx.stub_pc_count * sizeof(AArch64LowStubPC));
 
     *out = (AArch64TranslateResult){
         .code = buf, .code_bytes = ctx.len * 4, .main_code_bytes = main_code_bytes,

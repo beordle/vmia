@@ -33,14 +33,15 @@ int darwin_bootstrap_request(const void *message, size_t size, uint32_t bootstra
     // libxpc resolves named connections and checks in Mach service listeners without a domain right.
     int xpc_lookup = header.id == DARWIN_BOOTSTRAP_XPC_LOOKUP;
     int xpc_check_in = header.id == DARWIN_BOOTSTRAP_XPC_CHECK_IN;
-    int xpc_simple = xpc_lookup || xpc_check_in;
+    int simple_bootstrap_lookup = (header.id == DARWIN_BOOTSTRAP_LOOKUP) && !(header.bits & 0x80000000u);
+    int xpc_simple = xpc_lookup || xpc_check_in || simple_bootstrap_lookup;
     size_t prefix = xpc_simple ? sizeof(header) : COMPLEX_PREFIX;
     if (xpc_simple) {
         if (header.bits & 0x80000000u) return 0;
     } else if ((header.id != DARWIN_BOOTSTRAP_LOOKUP && header.id != DARWIN_BOOTSTRAP_CHECK_IN) ||
                size < COMPLEX_PREFIX + XPC_PREFIX || !(header.bits & 0x80000000u) ||
                read_u32(data + 24) != 1 || read_u32(data + 28) != bootstrap ||
-               data[38] != 19 || data[39] != 0) return 0;
+               (data[38] != 19 && data[38] != 17) || data[39] != 0) return 0;
     const unsigned char *xpc = data + prefix;
     size_t xpc_size = size - prefix;
     uint32_t magic = read_u32(xpc);
@@ -84,13 +85,13 @@ int darwin_bootstrap_request(const void *message, size_t size, uint32_t bootstra
             } else if (xpc_lookup && !strcmp(key, "lookup-handle")) {
                 if (have_lookup || value) return 0;
                 have_lookup = 1;
-            } else if (!xpc_simple && !strcmp(key, "targetpid")) {
+            } else if (!xpc_lookup && !xpc_check_in && !strcmp(key, "targetpid")) {
                 if (value) return 0;
-            } else if (strcmp(key, "flags")) {
+            } else if (strcmp(key, "flags") && strcmp(key, "subsystem") && strcmp(key, "routine")) {
                 return 0;
             }
             pos += 8;
-        } else if (!xpc_simple && type == XPC_UUID && xpc_size - pos >= 16 && !strcmp(key, "instance")) {
+        } else if (!xpc_lookup && !xpc_check_in && type == XPC_UUID && xpc_size - pos >= 16 && !strcmp(key, "instance")) {
             if (read_u64(xpc + pos) || read_u64(xpc + pos + 8)) return 0;
             pos += 16;
         } else {
@@ -98,7 +99,9 @@ int darwin_bootstrap_request(const void *message, size_t size, uint32_t bootstra
         }
     }
     if (pos != xpc_size || !have_name || !have_type) return 0;
-    if (xpc_lookup) {
+    if (simple_bootstrap_lookup) {
+        if (domain != 1u && domain != 2u && domain != 5u && domain != 7u) return 0;
+    } else if (xpc_lookup) {
         if (!have_handle || !have_lookup) return 0;
         // System domain (type=1, handle=0), per-user domain (type=2, handle=uid),
         // process XPC domain (type=5, handle=pid) for bundle XPCServices,

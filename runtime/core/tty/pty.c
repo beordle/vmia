@@ -138,7 +138,9 @@ static void after_reap(struct Instance *instance, uint64_t touched, uint64_t han
 }
 
 void kernel_pty_reap(struct Instance *instance) {
-    if (!instance || !instance->ptys) return;
+    if (!instance || !instance->ptys ||
+        !__atomic_load_n(&instance->ptys->end_pool.active, __ATOMIC_ACQUIRE))
+        return;
     uint64_t hangups;
     lock(instance);
     uint64_t touched = reap_locked(instance, &hangups);

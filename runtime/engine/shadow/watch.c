@@ -66,7 +66,9 @@ static ShadowWatchPage *find_page(const ShadowWatch *w, uint64_t page) {
 }
 
 static void update_busy(ShadowWatch *w) {
-    int busy = w->page_count || w->shared_count || w->anonymous_shared_count || w->anonymous_armed;
+    int shared_busy = w->shared_count || w->anonymous_shared_count || w->anonymous_armed;
+    int busy = w->page_count || shared_busy;
+    __atomic_store_n(&w->shared_busy, shared_busy, __ATOMIC_RELEASE);
     __atomic_store_n(&w->busy, busy, __ATOMIC_RELEASE);
 }
 

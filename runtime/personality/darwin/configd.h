@@ -44,4 +44,8 @@ size_t darwin_configd_simple_reply(void *out, uint32_t local_port, int32_t req_i
 size_t darwin_configd_ool_reply(void *out, uint32_t local_port, int32_t req_id,
                                 int with_instance, uint64_t ool_addr, uint32_t ool_size, int32_t sc_status);
 
+// Handle one @XPC v5 request to com.apple.SystemConfiguration.NetworkInformation[_sim]
+// (request_op = 0x20001 -> { "configuration": <nwi_state bytes> }).
+size_t darwin_nwi_handle_xpc(const void *xpc_in, size_t xpc_in_len, void *out_buf, size_t out_cap);
+
 #endif

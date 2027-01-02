@@ -12,9 +12,11 @@ import android.graphics.Rect;
 import android.hardware.HardwareBuffer;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
@@ -332,6 +334,36 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 }
             } catch (Exception ignored) {}
         }
+        // Ensure on-demand medialibraryd is registered in vmia-ui-daemons so Settings -> General -> About
+        // can initialize/validate MediaLibrary.sqlitedb via com.apple.medialibraryd.xpc instead of aborting.
+        File uiDaemonsDir = new File(rootfs, "vmia-ui-daemons");
+        if (uiDaemonsDir.isDirectory()) {
+            File mlDst = new File(uiDaemonsDir, "com.apple.medialibraryd.plist");
+            File mlSrc = new File(rootfs, "System/Library/LaunchDaemons/com.apple.medialibraryd.plist");
+            if (!mlDst.exists() && mlSrc.exists()) {
+                copyFileQuiet(mlSrc, mlDst);
+            }
+        }
+        // When BackBoard.axbundle is omitted (--slim rootfs), backboardd never checks in its
+        // Accessibility MachServices, leaving launchd_sim holding zombie ports that stall
+        // SpringBoard/Preferences for 20 x 1,000ms timeouts. Strip those unserved keys cleanly.
+        File bbPlist = new File(rootfs, "vmia-ui-daemons/com.apple.backboardd.plist");
+        File bbAxBundle = new File(rootfs, "System/Library/AccessibilityBundles/BackBoard.axbundle/BackBoard");
+        if (bbPlist.exists() && !bbAxBundle.exists()) {
+            try {
+                byte[] raw = java.nio.file.Files.readAllBytes(bbPlist.toPath());
+                String xml = new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+                if (xml.startsWith("<?xml") && xml.contains("com.apple.accessibility.AXBackBoardServer")) {
+                    String cleaned = xml
+                        .replaceAll("(?s)\\s*<key>com\\.apple\\.accessibility\\.AXBackBoardServer</key>\\s*<true\\s*/>", "")
+                        .replaceAll("(?s)\\s*<key>com\\.apple\\.accessibility\\.gax\\.backboard</key>\\s*<true\\s*/>", "")
+                        .replaceAll("(?s)\\s*<key>com\\.apple\\.iphone\\.axserver-systemwide</key>\\s*<true\\s*/>", "");
+                    if (!cleaned.equals(xml)) {
+                        java.nio.file.Files.write(bbPlist.toPath(), cleaned.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
         File snapFile = new File(baseDir, "ios_home.snap");
         boolean useRestore = snapFile.exists() && snapFile.length() > 0;
         File displayRgba = new File(vmiaHome, "display.rgba");
@@ -360,16 +392,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         cmd.add("ios");
         cmd.add("--unsafe");
         cmd.add("--root");
-        cmd.add(rootfs.getAbsolutePath());
+        cmd.add(rootfs.getAbsolutePath() + ":cache=trust");
         if (cacheDir.exists()) {
             cmd.add("-v");
-            cmd.add(cacheDir.getAbsolutePath() + ":/ios-cache:ro");
+            cmd.add(cacheDir.getAbsolutePath() + ":/ios-cache:immutable");
         }
         if (mtlDir.exists()) {
             cmd.add("-v");
-            cmd.add(mtlDir.getAbsolutePath() + ":/System/Library/PrivateFrameworks/MTLSimDriver.framework:ro");
+            cmd.add(mtlDir.getAbsolutePath() + ":/System/Library/PrivateFrameworks/MTLSimDriver.framework:immutable");
         }
         if (!useRestore) {
+            ensureSimulatorCapabilities(rootfs);
             String[] envs = new String[] {
                 "DYLD_ROOT_PATH=/",
                 "DYLD_SHARED_CACHE_DIR=/ios-cache/",
@@ -379,6 +412,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 "SIMULATOR_SHARED_RESOURCES_DIRECTORY=/var/mobile",
                 "IPHONE_SHARED_RESOURCES_DIRECTORY=/var/mobile",
                 "SIMULATOR_LOG_ROOT=/var/mobile/Library/Logs",
+                "SIMULATOR_CAPABILITIES=/VMIA/capabilities.plist",
                 "SIMULATOR_MODEL_IDENTIFIER=iPhone17,1",
                 "SIMULATOR_UDID=00000000-0000-4000-8000-000000000001",
                 "XPC_SIMULATOR_LAUNCHD_NAME=com.apple.CoreSimulator.SimDevice.00000000-0000-4000-8000-000000000001",
@@ -386,6 +420,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 "CFFIXED_USER_HOME=/var/mobile",
                 "OS_ACTIVITY_MODE=disable",
                 "OS_ACTIVITY_DT_MODE=0",
+                "GIGACAGE_ENABLED=0",
             };
             for (String e : envs) {
                 cmd.add("-e");
@@ -399,6 +434,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         cmd.add("darwin-air=c");
         cmd.add("--debug");
         cmd.add("darwin-gpu-trace=0");
+        cmd.add("--debug");
+        cmd.add("darwin-jetsam-budget=" + resolveJetsamBudget());
         File debugArgsFile = new File(baseDir, "debug_args.txt");
         if (debugArgsFile.exists()) {
             try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(debugArgsFile))) {
@@ -406,8 +443,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 while ((line = br.readLine()) != null) {
                     line = line.trim();
                     if (!line.isEmpty() && !line.startsWith("#")) {
-                        cmd.add("--debug");
-                        cmd.add(line);
+                        if (line.startsWith("-")) {
+                            cmd.add(line);
+                        } else {
+                            cmd.add("--debug");
+                            cmd.add(line);
+                        }
                     }
                 }
             } catch (Exception ignored) {}
@@ -430,9 +471,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
 
         try {
-            vmiaProcess = pb.start();
+            // Bind fresh AHB display socket and remove stale control socket BEFORE spawning libvmia.so
+            // so the guest never races into an orphaned ahb.sock from a prior force-stopped run.
+            new File(runDir, "ios").delete();
+            File ahbSock = new File(runDir, "ahb.sock");
+            ahbSock.delete();
             running = true;
-            startAhbServer(new File(runDir, "ahb.sock"));
+            startAhbServer(ahbSock);
+            vmiaProcess = pb.start();
             frameCount = 0;
             lastFrameMtime = 0;
             lastFrameSize = 0;
@@ -446,6 +492,38 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
             renderThread = new Thread(this::renderLoop, "vmia-render");
             renderThread.start();
+
+            if (useRestore) {
+                final Process restoreProc = vmiaProcess;
+                final File ctrlSock = new File(runDir, "ios");
+                new Thread(() -> {
+                    try {
+                        // Wait for control socket to appear, then let SpringBoard/backboardd finish
+                        // Vulkan resource materialization before nudging the idle Home Screen.
+                        long deadline = System.currentTimeMillis() + 10000L;
+                        while (running && vmiaProcess == restoreProc && !ctrlSock.exists() &&
+                               System.currentTimeMillis() < deadline) {
+                            Thread.sleep(100);
+                        }
+                        Thread.sleep(4500);
+                        // Gentle right-peek and snap-back in the lower area above the dock so
+                        // SpringBoard + backboardd render the full Home Screen Page 1 automatically.
+                        // Retry up to 4 times until at least 4 frames are presented (skipping any
+                        // single-frame transitional placeholder).
+                        for (int attempt = 0; attempt < 4; attempt++) {
+                            if (!running || vmiaProcess != restoreProc || frameCount >= 4) return;
+                            int[] xs = new int[] {12000, 15000, 18500, 21000, 17500, 14000, 12000};
+                            for (int x : xs) {
+                                enqueuePointer(x, 24000, 1);
+                                Thread.sleep(30);
+                            }
+                            enqueuePointer(12000, 24000, 0);
+                            Thread.sleep(1500);
+                        }
+                    } catch (InterruptedException ignored) {
+                    }
+                }, "vmia-restore-wake").start();
+            }
         } catch (Exception ex) {
             appendLog("Start failed: " + ex);
             setStatus("Start failed: " + ex.getMessage());
@@ -515,7 +593,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     bos.write(b);
                     written += b.length;
                     long now = System.currentTimeMillis();
-                    if (now - lastFlushMs >= 1000L) {
+                    if (written < 65536L || now - lastFlushMs >= 1000L) {
                         bos.flush();
                         lastFlushMs = now;
                     }
@@ -593,14 +671,27 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     if (w > 0 && h > 0) srcCrop.set(0, 0, w, h);
                 }
                 ahbActive = true;
+                long lastHudMs = 0L;
+                long fpsWinMs = System.currentTimeMillis();
+                long fpsWinFrames = frameCount;
+                int curFps = 0;
                 while (running && ahbClientFd == cfd) {
                     int slot = nativeAhbWaitSlot(cfd);
                     if (slot < 0) break;
                     ahbLastSlot = slot;
                     frameCount++;
                     drawHardwareFrame(slot);
-                    long sec = (System.currentTimeMillis() - bootStartMs) / 1000L;
-                    setStatus("iOS GPU · " + sec + "s · " + frameCount + "f");
+                    long nowMs = System.currentTimeMillis();
+                    if (nowMs - fpsWinMs >= 1000L) {
+                        curFps = (int) Math.round((frameCount - fpsWinFrames) * 1000.0 / (nowMs - fpsWinMs));
+                        fpsWinMs = nowMs;
+                        fpsWinFrames = frameCount;
+                    }
+                    if (nowMs - lastHudMs >= 200L) {
+                        lastHudMs = nowMs;
+                        long sec = (nowMs - bootStartMs) / 1000L;
+                        setStatus("iOS GPU · " + sec + "s · " + curFps + "fps · " + frameCount + "f");
+                    }
                 }
                 nativeAhbClose(cfd);
                 if (ahbClientFd == cfd) ahbClientFd = -1;
@@ -620,7 +711,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         try {
             canvas = holder.lockHardwareCanvas();
             if (canvas == null) return;
-            canvas.drawColor(Color.BLACK);
             int cw = canvas.getWidth();
             int ch = canvas.getHeight();
             int sw = bmp.getWidth();
@@ -630,6 +720,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             int dh = Math.round(sh * scale);
             int dx = (cw - dw) / 2;
             int dy = (ch - dh) / 2;
+            if (dx > 0 || dy > 0) canvas.drawColor(Color.BLACK);
             dstRect.set(dx, dy, dx + dw, dy + dh);
             canvas.drawBitmap(bmp, null, dstRect, drawPaint);
         } finally {
@@ -864,12 +955,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (!running) return;
         new Thread(() -> {
             try {
-                // Global iOS hardware-keyboard Cmd+H (Left GUI 0xE3 + H 0x0B in report[2..3])
-                // returns to Home Screen from any app via SpringBoard.
-                pointerQueue.offer("keyboard 0000000000e30000");
-                Thread.sleep(40);
-                pointerQueue.offer("keyboard 000000000be30000");
-                Thread.sleep(70);
+                // Hardware iOS Home/Menu button: Consumer page (0x0C in report[1]) + Menu/Home (0x40 in report[2]).
+                // Hold 120ms so VMIASimHID's poll timer reliably sees the press before release.
+                pointerQueue.offer("keyboard 0000000000400c00");
+                Thread.sleep(120);
                 pointerQueue.offer("keyboard 0000000000000000");
             } catch (InterruptedException ignored) {
             }
@@ -877,10 +966,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private boolean handleTouch(MotionEvent ev) {
-        if (!running || dstRect.width() <= 0 || dstRect.height() <= 0) return true;
+        if (!running) return true;
+        int left = dstRect.left, top = dstRect.top, width = dstRect.width(), height = dstRect.height();
+        if (width <= 1 || height <= 1) {
+            int cw = surfaceView.getWidth();
+            int ch = surfaceView.getHeight();
+            if (cw <= 0 || ch <= 0) return true;
+            float scale = Math.min((float) cw / 1179f, (float) ch / 2556f);
+            width = Math.round(1179f * scale);
+            height = Math.round(2556f * scale);
+            left = (cw - width) / 2;
+            top = (ch - height) / 2;
+        }
         int action = ev.getActionMasked();
-        float fx = (ev.getX() - dstRect.left) / (float) dstRect.width();
-        float fy = (ev.getY() - dstRect.top) / (float) dstRect.height();
+        float fx = (ev.getX() - left) / (float) width;
+        float fy = (ev.getY() - top) / (float) height;
         if (action == MotionEvent.ACTION_DOWN) {
             if (fx < 0f || fx > 1f || fy < 0f || fy > 1f) {
                 touchDown = false;
@@ -896,7 +996,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         } else if (action == MotionEvent.ACTION_MOVE) {
             if (!touchDown) return true;
             long now = System.currentTimeMillis();
-            if (now - lastMoveSendMs < 20L) return true;
+            if (now - lastMoveSendMs < 8L) return true;
             fx = Math.max(0f, Math.min(1f, fx));
             fy = Math.max(0f, Math.min(1f, fy));
             int rx = Math.round(fx * 32767f);
@@ -933,6 +1033,119 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
+    }
+
+    private int resolveJetsamBudget() {
+        // Android 11 and below do not enforce PhantomProcessKiller.
+        if (Build.VERSION.SDK_INT < 31) return 0;
+        try {
+            // Developer Options -> "Disable child process restrictions"
+            String monitor = Settings.Global.getString(
+                    getContentResolver(), "settings_enable_monitor_phantom_procs");
+            if ("0".equals(monitor) || "false".equalsIgnoreCase(monitor)) return 0;
+            String maxStr = Settings.Global.getString(
+                    getContentResolver(), "max_phantom_processes");
+            if (maxStr != null && !maxStr.isEmpty()) {
+                int parsed = Integer.parseInt(maxStr.trim());
+                if (parsed > 0) return parsed;
+            }
+        } catch (Exception ignored) {}
+        return 32;
+    }
+
+    private static void ensureSimulatorCapabilities(File rootfs) {
+        try {
+            File vmiaDir = new File(rootfs, "VMIA");
+            if (!vmiaDir.exists()) vmiaDir.mkdirs();
+            File caps = new File(vmiaDir, "capabilities.plist");
+            if (!caps.exists()) {
+                String xml =
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+                    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" +
+                    "<plist version=\"1.0\">\n" +
+                    "<dict>\n" +
+                    "\t<key>capabilities</key>\n" +
+                    "\t<dict>\n" +
+                    "\t\t<key>ASTC</key><true/>\n" +
+                    "\t\t<key>ArtworkTraits</key>\n" +
+                    "\t\t<dict>\n" +
+                    "\t\t\t<key>ArtworkDeviceIdiom</key><string>phone</string>\n" +
+                    "\t\t\t<key>ArtworkDeviceProductDescription</key><string>iPhone 16</string>\n" +
+                    "\t\t\t<key>ArtworkDeviceScaleFactor</key><integer>3</integer>\n" +
+                    "\t\t\t<key>ArtworkDeviceSubType</key><integer>2556</integer>\n" +
+                    "\t\t\t<key>ArtworkDisplayGamut</key><string>P3</string>\n" +
+                    "\t\t\t<key>ArtworkDynamicDisplayMode</key><string>0</string>\n" +
+                    "\t\t\t<key>CompatibleDeviceFallback</key><string>iPhone16,1</string>\n" +
+                    "\t\t\t<key>DevicePerformanceMemoryClass</key><integer>8</integer>\n" +
+                    "\t\t\t<key>GraphicsFeatureSetClass</key><string>APPLE9</string>\n" +
+                    "\t\t\t<key>GraphicsFeatureSetFallbacks</key><string>APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0</string>\n" +
+                    "\t\t</dict>\n" +
+                    "\t\t<key>DeviceCornerRadius</key><integer>55</integer>\n" +
+                    "\t\t<key>DeviceSupportsDynamicIsland</key><true/>\n" +
+                    "\t\t<key>GPSCapability</key><true/>\n" +
+                    "\t\t<key>HasThinBezel</key><true/>\n" +
+                    "\t\t<key>HomeButtonType</key><integer>2</integer>\n" +
+                    "\t\t<key>IsLargeFormatPhone</key><true/>\n" +
+                    "\t\t<key>MainScreenClass</key><integer>18</integer>\n" +
+                    "\t\t<key>ScreenDimensionsCapability</key>\n" +
+                    "\t\t<dict>\n" +
+                    "\t\t\t<key>main-screen-class</key><integer>30</integer>\n" +
+                    "\t\t\t<key>main-screen-height</key><integer>2556</integer>\n" +
+                    "\t\t\t<key>main-screen-orientation</key><integer>0</integer>\n" +
+                    "\t\t\t<key>main-screen-pitch</key><integer>460</integer>\n" +
+                    "\t\t\t<key>main-screen-scale</key><integer>3</integer>\n" +
+                    "\t\t\t<key>main-screen-width</key><integer>1179</integer>\n" +
+                    "\t\t</dict>\n" +
+                    "\t\t<key>arm64</key><true/>\n" +
+                    "\t\t<key>cellular-data</key><true/>\n" +
+                    "\t\t<key>contains-cellular-radio</key><true/>\n" +
+                    "\t\t<key>device-name</key><string>iPhone Simulator</string>\n" +
+                    "\t\t<key>displayGamut</key><string>P3</string>\n" +
+                    "\t\t<key>gas-gauge-battery</key><true/>\n" +
+                    "\t\t<key>graphicsFeatureSetClass</key><string>APPLE9</string>\n" +
+                    "\t\t<key>graphicsFeatureSetFallbacks</key><string>APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0</string>\n" +
+                    "\t\t<key>hardware-keyboard</key><true/>\n" +
+                    "\t\t<key>hidpi</key><true/>\n" +
+                    "\t\t<key>homescreen-wallpaper</key><true/>\n" +
+                    "\t\t<key>idiom</key><string>phone</string>\n" +
+                    "\t\t<key>ipad</key><false/>\n" +
+                    "\t\t<key>location-services</key><true/>\n" +
+                    "\t\t<key>marketing-name</key><string>iPhone 16</string>\n" +
+                    "\t\t<key>memoryClass</key><integer>8</integer>\n" +
+                    "\t\t<key>metal</key><true/>\n" +
+                    "\t\t<key>modelIdentifier</key><string>iPhone17,1</string>\n" +
+                    "\t\t<key>multitasking</key><true/>\n" +
+                    "\t\t<key>opengles-1</key><true/>\n" +
+                    "\t\t<key>opengles-2</key><true/>\n" +
+                    "\t\t<key>pearl-id</key><true/>\n" +
+                    "\t\t<key>subtype</key><integer>2556</integer>\n" +
+                    "\t\t<key>touch-id</key><false/>\n" +
+                    "\t\t<key>wifi</key><true/>\n" +
+                    "\t</dict>\n" +
+                    "</dict>\n" +
+                    "</plist>\n";
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(caps)) {
+                    fos.write(xml.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+            }
+            File bootstrap = new File(rootfs, "bootstrap-ui.plist");
+            if (bootstrap.exists()) {
+                byte[] data = new byte[(int) bootstrap.length()];
+                try (java.io.FileInputStream fis = new java.io.FileInputStream(bootstrap)) {
+                    int off = 0, r;
+                    while (off < data.length && (r = fis.read(data, off, data.length - off)) > 0) off += r;
+                }
+                String content = new String(data, java.nio.charset.StandardCharsets.UTF_8);
+                if (!content.contains("SIMULATOR_CAPABILITIES") && content.contains("<key>SIMULATOR_DEVICE_NAME</key>")) {
+                    String updated = content.replace(
+                        "<key>SIMULATOR_DEVICE_NAME</key>",
+                        "<key>SIMULATOR_CAPABILITIES</key>\n\t\t\t<string>/VMIA/capabilities.plist</string>\n\t\t\t<key>SIMULATOR_DEVICE_NAME</key>");
+                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(bootstrap)) {
+                        fos.write(updated.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
     }
 
     @Override

@@ -20,6 +20,16 @@ _Static_assert(sizeof(LinuxUserDesc) == 16, "Linux struct user_desc layout");
 _Static_assert(sizeof(LinuxTimespec) == 16, "Linux timespec layout");
 
 // Linux AArch64 (asm-generic/stat.h): 128 bytes
+// Android Bionic <sys/stat.h> defines st_*time_nsec as macros when included by host files.
+#ifdef st_atime_nsec
+#undef st_atime_nsec
+#endif
+#ifdef st_mtime_nsec
+#undef st_mtime_nsec
+#endif
+#ifdef st_ctime_nsec
+#undef st_ctime_nsec
+#endif
 typedef struct {
     uint64_t st_dev;
     uint64_t st_ino;

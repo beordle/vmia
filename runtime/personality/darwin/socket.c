@@ -3,6 +3,7 @@
 
 #include "personality/darwin/internal.h"
 #include "personality/darwin/mdns.h"
+#include "personality/darwin/necp.h"
 #include "core/linux_errno.h"
 #include "core/fd/sys_file.h"
 #include "core/mm/mm.h"
@@ -99,10 +100,7 @@ int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64_t args
             return kernel_darwin_linux_syscall(task, &call).value;
         }
         if ((int)args[0] == 17 /* PF_ROUTE */) {
-            call.args[0] = 16; // LINUX_AF_NETLINK
-            call.args[1] = 3;  // SOCK_RAW
-            call.args[2] = 0;  // LINUX_NETLINK_ROUTE
-            return kernel_darwin_linux_syscall(task, &call).value;
+            return darwin_pf_route_open(task->process->files, 0, (uint32_t)task->process->pid);
         }
         call.args[0] = (uint64_t)(int64_t)darwin_sock_domain((int)args[0]);
         return kernel_darwin_linux_syscall(task, &call).value;

@@ -390,6 +390,28 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
         if (wq->events[idx].event.filter == -8) { // EVFILT_MACHPORT: resync pending with restored queue
             const DarwinPort *port = kernel_darwin_receive_port(st, (uint32_t)wq->events[idx].event.ident);
             wq->events[idx].pending = (port && port->message_count) ? 1u : 0u;
+        } else if (wq->events[idx].event.filter == DARWIN_EVFILT_PROC && wq->events[idx].process_watch) {
+            // Re-register EVFILT_PROC watches in the restored KernelPidTable; saved slot indices
+            // would otherwise alias newly allocated watches for post-restore processes and steal
+            // their NOTE_EXEC/NOTE_EXIT notifications.
+            enum {
+                DARWIN_NOTE_EXIT = 0x80000000u,
+                DARWIN_NOTE_FORK = 0x40000000u,
+                DARWIN_NOTE_EXEC = 0x20000000u,
+                DARWIN_NOTE_EXITSTATUS = 0x04000000u,
+            };
+            uint32_t notes = wq->events[idx].event.fflags;
+            uint32_t interest = (notes & DARWIN_NOTE_FORK ? KERNEL_PROC_FORK : 0) |
+                                (notes & DARWIN_NOTE_EXEC ? KERNEL_PROC_EXEC : 0) |
+                                (notes & (DARWIN_NOTE_EXIT | DARWIN_NOTE_EXITSTATUS) ? KERNEL_PROC_EXIT : 0);
+            KernelProcessTable *ptable = kernel_process_table(process);
+            int watch = (ptable && wq->events[idx].event.ident > 0 && wq->events[idx].event.ident <= INT32_MAX)
+                            ? kernel_ptable_watch(ptable, process->pid, (int32_t)wq->events[idx].event.ident,
+                                                  interest, NULL, 0)
+                            : -LINUX_ESRCH;
+            wq->events[idx].process_watch = watch > 0 ? (unsigned)watch : 0u;
+            wq->events[idx].pending = 0;
+            wq->events[idx].lifecycle = (KernelProcessLifecycle){0};
         }
     }
     kernel_darwin_workqueue_rebuild_index(wq);
@@ -464,6 +486,7 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
         }
     }
     st->mach_poll_dirty = 1;
+    st->cached_pid_version_pid = 0;
     return in->error;
 }
 
@@ -754,6 +777,8 @@ static int restore_ro_file_region(KernelSnapshotRestore *restore, SnapshotReader
     if (source.host_file < 0) error = (int)source.host_file;
     if (!error) error = space->host->map(space, region.start.value, region.size,
                                          mm_host_access(region.permissions), 0, &source, file_offset);
+    if (!error && restore->mapped_code && (region.permissions & (GUEST_EXEC | GUEST_WRITE)) == GUEST_EXEC)
+        restore->mapped_code(file, region.start.value, region.size, file_offset, region.permissions);
     guest_file_release(description);
     if (!error) error = mm_record_map(memory, region.start.value, region.size, region.permissions);
     if (error) return FAIL(restore, error, "cannot map %s back at 0x%llx", path, (unsigned long long)region.start.value);
@@ -923,11 +948,15 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, SnapshotReade
         if (in->error || !size ||
             (kind != KERNEL_OBJECT_BACKED_MEMORY && kind != KERNEL_OBJECT_BACKED_SURFACE))
             return FAIL(restore, -LINUX_EINVAL, "damaged Darwin shared backing record");
+        uint64_t alloc_size = (kind == KERNEL_OBJECT_BACKED_MEMORY)
+                                  ? (size & ((UINT64_C(1) << 48) - UINT64_C(2)))
+                                  : size;
+        if (!alloc_size) return FAIL(restore, -LINUX_EINVAL, "damaged Darwin shared backing size");
         int64_t handle = -1;
-        if (host_memory_create(size, &handle))
+        if (host_memory_create(alloc_size, &handle))
             return FAIL(restore, -LINUX_ENOMEM, "cannot allocate Darwin shared backing");
-        unsigned char *view = host_memory_map(handle, size);
-        int error = view ? host_memory_grow(handle, view, 0, size) : -LINUX_ENOMEM;
+        unsigned char *view = host_memory_map(handle, alloc_size);
+        int error = view ? host_memory_grow(handle, view, 0, alloc_size) : -LINUX_ENOMEM;
         while (!error) {
             uint64_t offset = snapshot_get_u64(in);
             uint32_t raw_len = snapshot_get_u32(in);
@@ -935,7 +964,7 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, SnapshotReade
             if (!raw_len) break;
             uint32_t stored_len = snapshot_get_u32(in);
             uint8_t codec = snapshot_get_u8(in);
-            if (in->error || offset > size || raw_len > size - offset || !stored_len) {
+            if (in->error || offset > alloc_size || raw_len > alloc_size - offset || !stored_len) {
                 error = -LINUX_EINVAL;
                 break;
             }
@@ -957,7 +986,7 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, SnapshotReade
                 error = -LINUX_ENOTSUP;
             }
         }
-        if (view) host_memory_unmap(view, size);
+        if (view) host_memory_unmap(view, alloc_size);
         KernelObjectKey source_obj = {0};
         KernelObjectId new_id = {0};
         if (!error) error = kernel_instance_register_backing(inst, kind, handle, size, &source_obj, &new_id);

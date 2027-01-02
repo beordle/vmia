@@ -62,7 +62,9 @@ static int darwin_semaphore_shared_signal(Instance *instance, DarwinPort *port) 
 }
 
 static int darwin_semaphore_wait(const DarwinHost *darwin, DarwinAbiState *state, DarwinPort *port, int64_t deadline) {
+shared_retry:
     if (kernel_object_valid(port->object) && state && state->memory_instance) {
+        int64_t poll_ns = 1000000; // 1ms initial cross-process poll, backing off to 10ms
         for (;;) {
             int32_t taken = 0;
             if (!darwin_semaphore_shared_try_take(state->memory_instance, port, &taken)) break;
@@ -70,7 +72,8 @@ static int darwin_semaphore_wait(const DarwinHost *darwin, DarwinAbiState *state
             if (!darwin->unlock_before_wait || !darwin->lock_after_wait) return DARWIN_KERN_NOT_SUPPORTED;
             int64_t now = kernel_clock_monotonic_ns();
             if (deadline >= 0 && now >= deadline) return DARWIN_KERN_OPERATION_TIMED_OUT;
-            int64_t slice = now + 15000000; // 15ms cross-process wake poll (same-process wakes immediately)
+            int64_t slice = now + poll_ns;
+            if (poll_ns < 10000000) poll_ns = poll_ns * 2 > 10000000 ? 10000000 : poll_ns * 2;
             if (deadline >= 0 && deadline < slice) slice = deadline;
             DarwinSemaphoreWait wait = {.result = -1};
             kernel_blocker_init(&wait.blocker);
@@ -80,10 +83,10 @@ static int darwin_semaphore_wait(const DarwinHost *darwin, DarwinAbiState *state
             kernel_darwin_wait_unlock(kernel_current, darwin);
             int status = kernel_blocker_wait_interruptible(&wait.blocker, slice);
             kernel_darwin_wait_lock(kernel_current, darwin);
-            if (wait.result < 0) {
+            if (wait.result == -1) {
                 DarwinSemaphoreWait **entry = &port->waiters;
-                while (*entry != &wait) entry = &(*entry)->next;
-                *entry = wait.next;
+                while (*entry && *entry != &wait) entry = &(*entry)->next;
+                if (*entry) *entry = wait.next;
                 kernel_blocker_destroy(&wait.blocker);
                 if (status != -LINUX_ETIMEDOUT) {
                     return (kernel_current && atomic_load_explicit(&kernel_current->process->freezing, memory_order_acquire))
@@ -110,16 +113,17 @@ static int darwin_semaphore_wait(const DarwinHost *darwin, DarwinAbiState *state
     kernel_darwin_wait_unlock(kernel_current, darwin);
     int status = kernel_blocker_wait_interruptible(&wait.blocker, deadline);
     kernel_darwin_wait_lock(kernel_current, darwin);
-    if (wait.result < 0) {
+    if (wait.result == -1) {
         DarwinSemaphoreWait **entry = &port->waiters;
-        while (*entry != &wait) entry = &(*entry)->next;
-        *entry = wait.next;
+        while (*entry && *entry != &wait) entry = &(*entry)->next;
+        if (*entry) *entry = wait.next;
         wait.result = status == -LINUX_ETIMEDOUT ? DARWIN_KERN_OPERATION_TIMED_OUT
                     : (kernel_current && atomic_load_explicit(&kernel_current->process->freezing, memory_order_acquire))
                           ? -LINUX_ERESTARTNOINTR
                           : DARWIN_KERN_ABORTED;
     }
     kernel_blocker_destroy(&wait.blocker);
+    if (wait.result == -2) goto shared_retry; // promoted to shared while sleeping
     return wait.result;
 }
 
@@ -180,8 +184,44 @@ int darwin_semwait_signal(const DarwinHost *darwin, DarwinAbiState *state, const
     }
 }
 
+// Lazily promote a process-local semaphore to a cross-process shared-memory backing
+// only when its send right is actually exported over a Mach channel. Keeping the
+// mapped view cached avoids a follow-up broker fetch_handle + mmap on first use.
+int darwin_semaphore_promote_shared(KernelTask *task, DarwinAbiState *state, DarwinPort *port) {
+    if (!port || port->kind != DARWIN_PORT_SEMAPHORE) return MACH_SEND_INVALID_RIGHT;
+    if (kernel_object_valid(port->object)) return DARWIN_KERN_SUCCESS;
+    Instance *instance = task ? task->process->instance : NULL;
+    if (!instance || !instance->objects || !instance->hold_handle || !instance->fetch_handle)
+        return DARWIN_KERN_NO_SPACE;
+    const GuestMemory *memory = task->process->memory;
+    size_t page_size = memory ? (size_t)memory->page_size : 16384u;
+    int64_t handle = -1;
+    if (host_memory_create(page_size, &handle)) return DARWIN_KERN_NO_SPACE;
+    _Atomic int32_t *view = host_memory_map(handle, page_size);
+    int err = view ? host_memory_grow(handle, view, 0, page_size) : -LINUX_ENOMEM;
+    if (!err) atomic_store_explicit(view, (int32_t)port->count, memory_order_release);
+    KernelObjectKey key;
+    KernelObjectId obj_id = {0};
+    if (!err) err = kernel_instance_register_backing(instance, KERNEL_OBJECT_BACKED_SEMAPHORE,
+                                                     handle, page_size, &key, &obj_id);
+    host_memory_close(handle);
+    if (!err && !kernel_object_backing_reference(instance->objects, obj_id)) {
+        kernel_object_put(instance->objects, obj_id);
+        port->object = obj_id;
+        port->semaphore_view = (void *)view;
+        port->semaphore_size = page_size;
+        state->memory_instance = instance;
+        while (port->waiters) darwin_semaphore_finish(port, -2);
+        return DARWIN_KERN_SUCCESS;
+    }
+    if (view) host_memory_unmap((void *)view, page_size);
+    if (kernel_object_valid(obj_id)) kernel_object_put(instance->objects, obj_id);
+    return DARWIN_KERN_NO_SPACE;
+}
+
 int darwin_semaphore_create(KernelTask *task, const GuestMemory *memory, DarwinAbiState *state, uint64_t address,
                             uint32_t local, uint32_t sent, uint32_t capacity) {
+    (void)task;
     if (sent != sizeof(DarwinSemaphoreRequest) || capacity < sizeof(DarwinMachPortReply))
         return DARWIN_KERN_INVALID_ARGUMENT;
     DarwinSemaphoreRequest request;
@@ -200,29 +240,6 @@ int darwin_semaphore_create(KernelTask *task, const GuestMemory *memory, DarwinA
     darwin_port_set_kind(state, port, DARWIN_PORT_SEMAPHORE);
     port->send_refs = 1;
     port->count = request.value;
-    Instance *instance = task ? task->process->instance : NULL;
-    if (instance && instance->objects && instance->hold_handle && instance->fetch_handle) {
-        size_t page_size = memory ? (size_t)memory->page_size : 16384u;
-        int64_t handle = -1;
-        if (!host_memory_create(page_size, &handle)) {
-            _Atomic int32_t *view = host_memory_map(handle, page_size);
-            int err = view ? host_memory_grow(handle, view, 0, page_size) : -LINUX_ENOMEM;
-            if (!err) atomic_store_explicit(view, request.value, memory_order_release);
-            if (view) host_memory_unmap(view, page_size);
-            KernelObjectKey key;
-            KernelObjectId obj_id = {0};
-            if (!err) err = kernel_instance_register_backing(instance, KERNEL_OBJECT_BACKED_SEMAPHORE,
-                                                                    handle, page_size, &key, &obj_id);
-            host_memory_close(handle);
-            if (!err && !kernel_object_backing_reference(instance->objects, obj_id)) {
-                kernel_object_put(instance->objects, obj_id);
-                port->object = obj_id;
-                state->memory_instance = instance;
-            } else if (kernel_object_valid(obj_id)) {
-                kernel_object_put(instance->objects, obj_id);
-            }
-        }
-    }
     return DARWIN_KERN_SUCCESS;
 }
 

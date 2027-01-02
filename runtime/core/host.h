@@ -152,6 +152,8 @@ typedef struct HostAsync {
 // the call's class held (core/syscall_table.h). A member left out makes its calls ENOSYS.
 typedef struct HostMem {
     int64_t (*map)(struct KernelTask *task, const uint64_t args[6]);
+    // Optional: anonymous mmap with explicit power-of-two virtual alignment (avoids slack + 2 munmaps).
+    int64_t (*map_aligned)(struct KernelTask *task, const uint64_t args[6], uint64_t alignment);
     int64_t (*unmap)(struct KernelTask *task, uint64_t address, uint64_t size);
     // For a debugger's store into code too (core/task/remote.c): then `task` may be a stand-in of
     // the process that has nothing but `process`, and the worker reads nothing else of it.
@@ -202,6 +204,9 @@ typedef struct HostTask {
     // -LINUX_ETIMEDOUT, -LINUX_EINTR, or the word's error. Lets go of what the call holds.
     int64_t (*futex_wait_until)(struct KernelTask *task, uint64_t address, uint32_t expected,
                                 const KernelTimespec *deadline);
+    // Optional fast path: wakes up to `count` private futex waiters on `address`. Returns woken
+    // count (>= 0) or a negative Linux errno.
+    int64_t (*futex_wake_private)(struct KernelTask *task, uint64_t address, int count);
     // set_tid_address(2)'s word, which the worker clears and wakes as the thread ends; core/
     // answers the tid.
     int64_t (*set_tid_address)(struct KernelTask *task, uint64_t address);

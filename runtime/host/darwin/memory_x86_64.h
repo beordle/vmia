@@ -48,6 +48,7 @@ int darwin_x86_mmap_noreplace_collision(const DarwinX86Memory *address_space, co
 // mmap, mremap and brk of the guest (HostMem, core/host.h), in the places of its address space
 // each kind of mapping goes; the other mapping calls are core/mm's on darwin_x86_memory_view.
 int64_t darwin_x86_map(DarwinX86Memory *address_space, const GuestFdTable *files, const uint64_t args[6]);
+int64_t darwin_x86_map_aligned(DarwinX86Memory *address_space, const uint64_t args[6], uint64_t alignment);
 int64_t darwin_x86_remap(DarwinX86Memory *address_space, const uint64_t args[6]);
 uint64_t darwin_x86_brk(DarwinX86Memory *address_space, uint64_t address);
 

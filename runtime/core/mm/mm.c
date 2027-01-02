@@ -820,7 +820,7 @@ static uint64_t shared_lib_hint(const MmSpace *space, MmInterval arena, uint64_t
 }
 
 static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint64_t offset, unsigned permissions,
-                       uint64_t flags, const MmSource *source, KernelObjectId object) {
+                       uint64_t flags, const MmSource *source, KernelObjectId object, uint64_t req_align) {
     unsigned access = mm_host_access(permissions);
     unsigned host_flags = permissions & GUEST_SHARED ? MM_SHARED : 0;
     if (flags & (MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) {
@@ -844,8 +844,10 @@ static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint
     int limited = (flags & MAP_32BIT) && space->map_32bit_limit;
     uint64_t hint = start;
     if (!hint && !limited) hint = shared_lib_hint(space, arena, size, offset, permissions, flags, source);
+    uint64_t align = alignment_of(space, permissions);
+    if (req_align > align && !(req_align & (req_align - 1))) align = req_align;
     MmPlacement request = {.arena = arena, .hint = hint, .size = size,
-                           .alignment = alignment_of(space, permissions), .lead = lead_of(permissions, offset)};
+                           .alignment = align, .lead = lead_of(permissions, offset)};
     if (limited) {
         request.arena.low = space->low;
         request.arena.high = space->high < space->map_32bit_limit ? space->high : space->map_32bit_limit;
@@ -880,7 +882,7 @@ int mm_mmap_noreplace_collision(const MmSpace *space, const uint64_t args[6]) {
 
 static int touches(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned flag);
 
-int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *source) {
+int64_t mm_map_aligned(const MmSpace *space, const uint64_t args[6], const MmSource *source, uint64_t alignment) {
     uint64_t start = args[0], length = args[1], protection = args[2], flags = args[3], offset = args[5];
     GuestMemory *memory = space->memory;
     uint64_t mask = page_mask(space);
@@ -938,9 +940,13 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
         int error = kernel_object_get(memory->objects, &key, &object);
         if (error) return error;
     }
-    int64_t result = map_new(space, start, size, offset, permissions, flags, source, object);
+    int64_t result = map_new(space, start, size, offset, permissions, flags, source, object, alignment);
     if (result < 0) kernel_objects_unlisted(memory, object);
     return result;
+}
+
+int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *source) {
+    return mm_map_aligned(space, args, source, 0);
 }
 
 // Unmaps the checked range [start, start + size).
@@ -984,6 +990,19 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     if (permissions) forbidden |= GUEST_NO_ACCESS;
     if (permissions & GUEST_EXEC) forbidden |= GUEST_NO_EXEC;
     if (forbidden && touches(memory, start, size, forbidden)) return -LINUX_EACCES;
+    const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
+    // Fast no-op path: if every overlapping region already has the exact requested
+    // permissions (and any overlapping stack guard matches), skip exec_invalidate,
+    // host mprotect, and VMA record splitting.
+    {
+        uint64_t end = start + size < start ? UINT64_MAX : start + size;
+        int unchanged = !stack || (memory->stack.permissions & access) == permissions;
+        for (const GuestRegion *p = unchanged ? guest_region_overlapping(memory, start, end, NULL) : NULL;
+             p && unchanged; p = guest_region_overlapping(memory, start, end, p)) {
+            if ((p->permissions & access) != permissions) unchanged = 0;
+        }
+        if (unchanged) return 0;
+    }
     if (stack < 0) {
         int error = split_stack(memory);
         if (error) return error;
@@ -992,7 +1011,6 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     exec_invalidate(space->memory, start, (size_t)size);
     int error = space->host->protect(space, start, size, mm_host_access(permissions));
     if (error) return error;
-    const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
     if (stack) memory->stack.permissions = (memory->stack.permissions & ~access) | permissions;
     error = mm_record_protect(memory, start, size, permissions);
     if (!error) guest_memory_lazy_rearm(memory, start, size);

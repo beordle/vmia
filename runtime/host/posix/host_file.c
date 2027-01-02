@@ -251,9 +251,17 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
     return result;
 }
 
+static int64_t file_pread_raw(HostFile *file, void *buffer, size_t length, int64_t offset) {
+    return result_of(pread(file->fd, buffer, length, (off_t)offset));
+}
+
 static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
     if (is_guarded(object)) return waiting_read(object, buffer, length, offset);
-    return result_of(pread(((HostFile *)object)->fd, buffer, length, (off_t)offset));
+    HostFile *file = object;
+    block_begin(file);
+    int64_t result = file_pread_raw(file, buffer, length, offset);
+    block_end(file);
+    return result;
 }
 
 // Around a change of another kind: begin_change's 0 goes with one end_change.
@@ -320,7 +328,7 @@ static int file_read_held(void *object, void *buffer, size_t length, int64_t off
         return *result != -LINUX_EAGAIN;
     }
     if (offset >= 0) {
-        *result = file_pread(object, buffer, length, offset);
+        *result = file_pread_raw(file, buffer, length, offset);
         return 1;
     }
     if (file_kind(file) != FILE_REGULAR) return 0;
@@ -348,15 +356,23 @@ static void file_unview(const unsigned char *view, size_t size) {
     munmap((void *)view, size);
 }
 
+static int64_t file_pwrite_raw(HostFile *file, const void *buffer, size_t length, int64_t offset) {
+    return result_of(pwrite(file->fd, buffer, length, (off_t)offset));
+}
+
 static int64_t file_pwrite(void *object, const void *buffer, size_t length, int64_t offset) {
     if (is_guarded(object)) return guarded_write(object, buffer, length, offset);
-    return result_of(pwrite(((HostFile *)object)->fd, buffer, length, (off_t)offset));
+    HostFile *file = object;
+    block_begin(file);
+    int64_t result = file_pwrite_raw(file, buffer, length, offset);
+    block_end(file);
+    return result;
 }
 
 static int file_write_held(void *object, const void *buffer, size_t length, int64_t offset, int64_t *result) {
     HostFile *file = object;
     if (offset >= 0) {
-        *result = file_pwrite(object, buffer, length, offset);
+        *result = file_pwrite_raw(file, buffer, length, offset);
         return 1;
     }
     if (file_kind(file) != FILE_REGULAR) return 0;
@@ -851,7 +867,7 @@ static ssize_t probe_attribute(int dir, const char *name, int nofollow) {
     return 0;
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && !defined(__ANDROID__) && (defined(__x86_64__) || defined(__aarch64__))
 // getxattrat(2) (Linux 6.13): the attribute of `name` in `dir` in one call, where the path through
 // /proc/self/fd costs a walk of procfs as well. Returns the attribute's size, or -1 with errno;
 // ENOSYS once, on an older host, and the caller takes the other way from then on.
@@ -878,7 +894,7 @@ static ssize_t getxattr_at(int dir, const char *name, int nofollow, void *value,
 }
 #endif
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && !defined(__ANDROID__) && (defined(__x86_64__) || defined(__aarch64__))
 // setxattrat(2) (Linux 6.13): the attribute of `name` in `dir` in one call, as getxattr_at reads it.
 // -1 with errno; ENOSYS once, on an older host, and the caller takes the other way from then on.
 enum { SYS_SETXATTRAT = 463 };
@@ -913,12 +929,16 @@ ssize_t host_owner_attribute(int dir, const char *name, int nofollow, HostOwnerO
         int failed = itself ? fstat(dir, value) : fstatat(dir, name, value, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
         return failed ? -1 : (ssize_t)sizeof(struct stat);
     }
-    if (itself) {
+    if (itself
+#ifdef __linux__
+        && !nofollow // O_PATH directory fds (nofollow=1) always fail fgetxattr with EBADF
+#endif
+    ) {
         // An O_PATH descriptor (EBADF) and a lent permission take the path way below.
         ssize_t result = fd_attribute(dir, op, value, size);
         if (result >= 0 || (errno != EBADF && errno != EACCES)) return result;
     }
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && !defined(__ANDROID__) && (defined(__x86_64__) || defined(__aarch64__))
     // One call where the host has it; a lent permission and an older host take the path way below.
     else if (op == HOST_OWNER_GET) {
         ssize_t got = getxattr_at(dir, name, nofollow, value, size);
@@ -999,7 +1019,11 @@ ssize_t host_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperat
         ssize_t result = fd_xattr(dir, op, attribute, value, size, host_flags);
         return op == KXATTR_SET || op == KXATTR_REMOVE ? (result ? -1 : 0) : result;
     }
-    if (!strcmp(name, ".")) {
+    if (!strcmp(name, ".")
+#ifdef __linux__
+        && !nofollow // O_PATH descriptors (nofollow=1) always fail fgetxattr with EBADF
+#endif
+    ) {
         // An O_PATH descriptor (EBADF) takes the path way below.
         ssize_t result = fd_xattr(dir, op, attribute, value, size, host_flags);
         if (result >= 0 || errno != EBADF) return op == KXATTR_SET || op == KXATTR_REMOVE ? (result ? -1 : 0) : result;
@@ -1027,6 +1051,18 @@ ssize_t host_file_internal_xattr(int fd, KernelXattrOperation op, const char *at
         return internal_xattr_broker(fd, op, attribute, value, size);
     }
     return host_xattr_at(fd, ".", 0, op, attribute, value, size, 0);
+}
+
+ssize_t host_file_internal_xattr_opath(int fd, KernelXattrOperation op, const char *attribute, void *value,
+                                       size_t size) {
+    if (host_file_caged) {
+        if (!internal_xattr_broker) {
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+        return internal_xattr_broker(fd, op, attribute, value, size);
+    }
+    return host_xattr_at(fd, ".", 1, op, attribute, value, size, 0);
 }
 
 // The owner calls, made where this process may: by itself, or by the broker for a caged worker,

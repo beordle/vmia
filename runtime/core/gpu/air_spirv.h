@@ -233,7 +233,7 @@ typedef struct {
     size_t const_count;
     AirInst *insts;
     size_t inst_count;
-    AirBindingDesc bindings[64];
+    AirBindingDesc bindings[128];
     uint32_t binding_count;
     AirArgBufField argbuf_fields[64];
     uint32_t argbuf_field_count;
@@ -255,8 +255,8 @@ typedef struct {
     uint32_t *const_arr_data[16];     // owned IEEE754 f32 or u32 bits (len * comps words)
     uint32_t const_arr_count;
     uint32_t global_val_base; // number of global values (globals + funcs) before module constants
-    uint32_t func_arg_count;  // parameter count of entry function
-    uint32_t param_types[32]; // AirType indices for entry function parameters
+    uint32_t func_arg_count;   // parameter count of entry function
+    uint32_t param_types[128]; // AirType indices for entry function parameters
     uint32_t ret_type_idx;    // AirType index for entry function return type
     uint32_t num_bbs;
     uint32_t entry_func_idx; // index into funcs[] of the defined entry function (UINT32_MAX if none)
@@ -276,9 +276,9 @@ int air_bc_parse(AirBcModule *out, const void *bc_data, size_t bc_size);
 void air_bc_destroy(AirBcModule *mod);
 
 // Unified 3-Set Metal -> Vulkan ABI Contract (shared by Pure-C Backend A, Host LLVM Backend B, and gpu_vk.c).
-//   Set 0 (VERTEX_BIT):   0..15 STORAGE_BUFFER, 16..31 SAMPLED_IMAGE, 32..39 SAMPLER
-//   Set 1 (FRAGMENT_BIT): 0..15 STORAGE_BUFFER, 16..31 SAMPLED_IMAGE, 32..39 SAMPLER
-//   Set 2 (COMPUTE_BIT):  0..15 STORAGE_BUFFER, 16..31 SAMPLED_IMAGE, 32..39 STORAGE_IMAGE, 40..47 SAMPLER
+//   Set 0 (VERTEX_BIT):   0..31 STORAGE_BUFFER, 32..47 SAMPLED_IMAGE, 48..63 SAMPLER
+//   Set 1 (FRAGMENT_BIT): 0..31 STORAGE_BUFFER, 32..47 SAMPLED_IMAGE, 48..63 SAMPLER, 64..67 INPUT_ATT, 68..75 STORAGE_IMAGE
+//   Set 2 (COMPUTE_BIT):  0..31 STORAGE_BUFFER, 32..47 SAMPLED_IMAGE, 48..55 STORAGE_IMAGE, 56..71 SAMPLER
 //   Push Constants (128B, ALL stages): VmiaVkPushConst (sub-alignment buffer word offsets + unnormalized sampler mask)
 enum {
     VMIA_VK_SET_VERTEX = 0,
@@ -286,17 +286,20 @@ enum {
     VMIA_VK_SET_COMPUTE = 2,
     VMIA_VK_SET_COUNT = 3,
 
-    VMIA_VK_MAX_BUFFERS = 16,
+    VMIA_VK_MAX_BUFFERS = 32,
+    VMIA_VK_MAX_VB_SLOTS = 16,
     VMIA_VK_MAX_TEXTURES = 16,
     VMIA_VK_MAX_STORAGE_IMAGES = 8,
-    VMIA_VK_MAX_SAMPLERS = 8,
+    VMIA_VK_MAX_SAMPLERS = 16,
+    VMIA_VK_INLINE_SMP_BASE = 12,
 
     VMIA_VK_BIND_BUF_BASE = 0,
-    VMIA_VK_BIND_TEX_BASE = 16,
-    VMIA_VK_BIND_SMP_BASE = 32,
-    VMIA_VK_BIND_COMP_IMG_BASE = 32,
-    VMIA_VK_BIND_COMP_SMP_BASE = 40,
-    VMIA_VK_BIND_FRAG_IMG_BASE = 48,
+    VMIA_VK_BIND_TEX_BASE = 32,
+    VMIA_VK_BIND_SMP_BASE = 48,
+    VMIA_VK_BIND_COMP_IMG_BASE = 48,
+    VMIA_VK_BIND_COMP_SMP_BASE = 56,
+    VMIA_VK_BIND_FRAG_IN_BASE = 64,
+    VMIA_VK_BIND_FRAG_IMG_BASE = 68,
 
     // Pitfall 7: SPIR-V SpecId convention for Metal [[function_constant(id)]]:
     //   SpecId = id                        -> constant value (uint32_t / float / bool)
@@ -305,13 +308,13 @@ enum {
 };
 
 // 128-byte Push Constant block (guaranteed minimum maxPushConstantsSize in Vulkan 1.1).
-// Each stage's 16 buffer sub-alignment word offsets ((off - aligned_off) >> 2) are packed 2 per uint32_t
-// (low 16 bits = even slot, high 16 bits = odd slot).
+// Each stage's 32 buffer sub-alignment word offsets ((off - aligned_off) >> 2, 0..255) are packed 4 per uint32_t
+// (8 bits per slot: bits [8*(slot&3) .. 8*(slot&3)+7]).
 // unnorm_sampler_mask: bits 0..7 = VS samplers 0..7, bits 8..15 = FS samplers 0..7, bits 16..23 = CS samplers 0..7.
 typedef struct {
-    uint32_t v_sub_words[8];       // 32B: VS buffer(0..15) sub-alignment word offsets
-    uint32_t f_sub_words[8];       // 32B: FS buffer(0..15) sub-alignment word offsets
-    uint32_t c_sub_words[8];       // 32B: CS buffer(0..15) sub-alignment word offsets
+    uint32_t v_sub_words[8];       // 32B: VS buffer(0..31) sub-alignment word offsets (8-bit packed)
+    uint32_t f_sub_words[8];       // 32B: FS buffer(0..31) sub-alignment word offsets (8-bit packed)
+    uint32_t c_sub_words[8];       // 32B: CS buffer(0..31) sub-alignment word offsets (8-bit packed)
     uint32_t unnorm_sampler_mask;  //  4B: 1 = coord::pixel (divide by textureSize), 0 = coord::normalized
     uint32_t flags;                //  4B: word 25 (active [[viewport_array_index]])
     uint32_t c_grid_size[3];       // 12B: CS [[threads_per_grid]] (words 26..28)
@@ -340,7 +343,7 @@ static inline uint32_t air_vk_tex_slot(uint32_t metal_index) {
 }
 
 static inline uint32_t air_vk_binding(AirFuncType stage, AirResourceKind kind, uint32_t metal_index) {
-    if (kind == AIR_RES_BUFFER) return VMIA_VK_BIND_BUF_BASE + (metal_index & 15u);
+    if (kind == AIR_RES_BUFFER) return VMIA_VK_BIND_BUF_BASE + (metal_index & 31u);
     if (kind == AIR_RES_TEXTURE_2D || kind == AIR_RES_TEXTURE_CUBE)
         return VMIA_VK_BIND_TEX_BASE + air_vk_tex_slot(metal_index);
     if (kind == AIR_RES_STORAGE_IMAGE_2D) {
@@ -349,10 +352,10 @@ static inline uint32_t air_vk_binding(AirFuncType stage, AirResourceKind kind, u
         return VMIA_VK_BIND_TEX_BASE + (metal_index & 15u);
     }
     if (kind == AIR_RES_SAMPLER) {
-        return (stage == AIR_FUNC_KERNEL) ? (VMIA_VK_BIND_COMP_SMP_BASE + (metal_index & 7u))
-                                          : (VMIA_VK_BIND_SMP_BASE + (metal_index & 7u));
+        return (stage == AIR_FUNC_KERNEL) ? (VMIA_VK_BIND_COMP_SMP_BASE + (metal_index & 15u))
+                                          : (VMIA_VK_BIND_SMP_BASE + (metal_index & 15u));
     }
-    return metal_index & 15u;
+    return metal_index & 31u;
 }
 
 typedef struct {
@@ -377,7 +380,7 @@ typedef struct {
     size_t word_count;
     AirFuncType stage;
     char entry_name[128];
-    AirSpirvBinding bindings[32];
+    AirSpirvBinding bindings[64];
     uint32_t binding_count;
     AirSpirvArgBufEntry argbuf_entries[32];
     uint32_t argbuf_entry_count;
@@ -387,11 +390,11 @@ typedef struct {
     uint32_t fallback_intrinsics;
     char fallback_names[4][48];        // deduplicated names of unrecognized air.* intrinsics
     uint8_t fallback_name_count;
-    uint32_t inline_sampler_states[4]; // @__air_sampler_state low-16-bit flags for sampler slots 4..7
-    uint8_t inline_sampler_mask;       // bit k (0..3) => slot (4 + k) is a constexpr inline sampler
+    uint32_t inline_sampler_states[4]; // @__air_sampler_state low-16-bit flags for sampler slots 12..15
+    uint8_t inline_sampler_mask;       // bit k (0..3) => slot (12 + k) is a constexpr inline sampler
     uint16_t cube_read_mask;           // bit s => texture slot s is a cube read via 2D_ARRAY view
     uint8_t frag_color_out_mask;       // bit c (0..3) => fragment shader declares color output Location c
-    uint8_t dref_sampler_mask;         // bit s (0..7) => sampler slot s is used with OpImage*Dref* depth compare
+    uint16_t dref_sampler_mask;        // bit s (0..15) => sampler slot s is used with OpImage*Dref* depth compare
     uint8_t has_vp_idx_out;            // 1 => vertex shader writes [[viewport_array_index]]
     uint8_t patch_type;                // 0 = none, 1 = triangle, 2 = quad
     uint8_t patch_cp_count;            // control points per patch

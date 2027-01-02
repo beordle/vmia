@@ -23,7 +23,11 @@ enum {
     MACH_RECEIVE_PORT_DIED = 0x10004009, MACH_RECEIVE_IN_SET = 0x1000400a,
     MACH_MOVE_RECEIVE = 16, MACH_MOVE_SEND = 17, MACH_MOVE_SEND_ONCE = 18,
     MACH_COPY_SEND = 19, MACH_MAKE_SEND = 20, MACH_MAKE_SEND_ONCE = 21,
-    MACH_MESSAGE_MAX = 64 * 1024, MACH_CHANNEL_DESCRIPTORS = KERNEL_CHANNEL_OBJECTS,
+    // Inline fast-path limit inside a KernelChannelSlot; larger Mach messages (up to
+    // MACH_MESSAGE_MAX, XNU-style dynamic kmsg) spill into a shared-memory object, and
+    // OOL descriptors coalesce into a single page-aligned shared-memory arena.
+    MACH_INLINE_MAX = 64 * 1024, MACH_MESSAGE_MAX = 16 * 1024 * 1024,
+    MACH_DESCRIPTORS_MAX = 4096, MACH_CHANNEL_DESCRIPTORS = KERNEL_CHANNEL_OBJECTS,
     MACH_CHANNEL_SERVICE_PROXY = 248, // private descriptor type for a cross-process host service/fence port right
     MACH_CHANNEL_BOOTSTRAP = 249, // private descriptor type for a sent bootstrap port right
     MACH_CHANNEL_TASK_SELF = 250, // distinguish direct self transfers from name-only rights
@@ -57,6 +61,10 @@ typedef struct DarwinMachPacket {
     uint32_t backup_name;
     uint64_t backup_guard;
     KernelChannelObjects objects;
+    KernelObjectId *ext_objects;
+    uint32_t ext_obj_count;
+    uint32_t ool_inline_offset;
+    uint32_t ool_inline_size;
     unsigned char body[];
 } DarwinMachPacket;
 
@@ -156,7 +164,11 @@ int darwin_bootstrap_error(KernelTask *task, const DarwinHost *darwin, uint64_t 
 int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t send_address, uint64_t receive_address, DarwinPort *reply, uint32_t sent, uint32_t capacity, uint32_t options);
 int darwin_cfprefsd_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server, uint64_t send_address, uint64_t receive_address, uint32_t sent, uint32_t capacity, uint32_t bits, uint32_t options, uint32_t id, uint32_t local, uint32_t timeout_arg);
 int darwin_clock_time_rpc(const GuestMemory *memory, uint64_t address, uint32_t clock, uint32_t local, uint32_t sent, uint32_t capacity);
+uint32_t darwin_configd_port(DarwinAbiState *state);
+uint32_t darwin_nwi_port(DarwinAbiState *state);
+uint32_t darwin_dnssd_port(DarwinAbiState *state);
 int darwin_configd_rpc(KernelTask *task, uint64_t send_address, uint64_t receive_address, uint32_t local, uint32_t id, uint32_t sent, uint32_t capacity);
+int darwin_nwi_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server, uint64_t send_address, uint64_t receive_address, uint32_t sent, uint32_t capacity, uint32_t bits, uint32_t options, uint32_t id, uint32_t local, uint32_t timeout_arg);
 int darwin_dnssd_send(KernelTask *task, const DarwinHost *darwin, DarwinPort *server, uint64_t send_address, uint32_t sent, uint32_t bits, uint32_t id, uint32_t local);
 int darwin_fsevents_rpc(KernelTask *task, uint64_t receive_address, uint32_t local, uint32_t id, uint32_t capacity);
 int darwin_dirhelper_rpc(KernelTask *task, uint64_t receive_address, uint32_t local, uint32_t id, uint32_t capacity);
@@ -165,7 +177,7 @@ int darwin_lsd_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *serve
 int64_t darwin_map_shareable(KernelTask *task, const DarwinHost *darwin, uint64_t size);
 int darwin_make_entry_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t request_address, uint64_t response_address, uint32_t local, uint32_t sent, uint32_t capacity);
 int darwin_memory_entry_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t request_address, uint64_t response_address, uint32_t local, uint32_t sent, uint32_t capacity);
-int64_t darwin_necp_client_action(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]);
+int64_t darwin_necp_client_action(KernelTask *task, const DarwinHost *darwin, const GuestMemory *memory, const uint64_t args[8]);
 int darwin_pasteboard_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server, uint64_t send_address, uint64_t receive_address, uint32_t sent, uint32_t capacity, uint32_t bits, uint32_t options, uint32_t id, uint32_t local, uint32_t timeout_arg);
 void darwin_process_remote_maps(KernelTask *task, const DarwinHost *darwin);
 int darwin_remap_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t address, uint32_t local, uint32_t sent, uint32_t capacity);
@@ -274,6 +286,16 @@ int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[6]);
 
 // mach.c: the message trap.
 int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]);
+int darwin_mach_rpc_try_fast(KernelTask *task, const uint64_t args[8], int *out_ret);
+int darwin_workqueue_ctl_try_fast(KernelTask *task, const uint64_t args[8], int64_t *out_ret);
+
+static inline void darwin_port_cache_evict(DarwinAbiState *state, uint32_t name) {
+    uint32_t idx = (name >> 2) & 31u;
+    if (__atomic_load_n(&state->sink_port_cache[idx], __ATOMIC_RELAXED) == name)
+        __atomic_store_n(&state->sink_port_cache[idx], 0, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&state->receive_port_cache[idx], __ATOMIC_RELAXED) == name)
+        __atomic_store_n(&state->receive_port_cache[idx], 0, __ATOMIC_RELEASE);
+}
 
 // ---- Spawn / Signals / Fileports (defined in darwin_spawn.c) ------------------------------------
 

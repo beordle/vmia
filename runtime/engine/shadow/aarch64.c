@@ -4,6 +4,7 @@
 // host provides is in AArch64ShadowHost; the engine holds no host system call of its own.
 #include "aarch64.h"
 #include "aarch64_aot.h"
+#include "code_bloom.h"
 #include "code_space.h"
 #include "gdb_rsp.h"
 #include "slab.h"
@@ -94,7 +95,7 @@ struct AArch64ShadowSpace {
     // guest page; how many threads read the list of banks without the lock (collect_banks).
     _Atomic(AArch64ShadowPage *) table[FN_TABLE_SIZE];
     AArch64ShadowPage *page_buckets[PAGE_BUCKETS];
-    uint64_t code_region_bits[64]; // 4096-bit 1 MiB bloom of translated code ranges
+    ShadowCodeBloom code_bloom;
     _Atomic(size_t) bank_readers;
     AArch64ShadowStats stats;
     _Atomic(CodeBank *) banks;
@@ -134,6 +135,7 @@ struct AArch64ShadowSpace {
     // The engine runs the threaded tier, not translated code ("The threaded tier").
     int threaded;
     ShadowSlab patch_pool;
+    ShadowSlab page_pool;
 };
 
 static _Thread_local size_t host_scopes, blocked_scopes;
@@ -308,10 +310,12 @@ static void free_bank(AArch64ShadowSpace *engine, CodeBank *bank) {
     AArch64ShadowPage *page = atomic_load_explicit(&bank->pages, memory_order_relaxed);
     while (page) {
         AArch64ShadowPage *next = page->next_in_bank;
-        aarch64_page_free_offsets(page);
-        free(page->stub_pcs);
+        if (!page->borrowed_meta) {
+            aarch64_page_free_offsets(page);
+            free(page->stub_pcs);
+        }
         free(page->snapshot);
-        free(page);
+        shadow_slab_free(&engine->page_pool, page);
         page = next;
     }
     shadow_code_bank_remove(&engine->spaces, bank->slot);
@@ -533,22 +537,12 @@ static void remove_cached_page(AArch64ShadowSpace *engine, AArch64ShadowPage **l
     consider_retiring(engine, bank);
 }
 
-enum { CODE_REGION_SHIFT = 20, CODE_REGION_BITS = 4096 };
-
 static inline void mark_code_region(AArch64ShadowSpace *engine, uint64_t guest_page) {
-    size_t bit = (size_t)((guest_page >> CODE_REGION_SHIFT) & (CODE_REGION_BITS - 1));
-    engine->code_region_bits[bit >> 6] |= UINT64_C(1) << (bit & 63);
+    shadow_code_bloom_mark_addr(&engine->code_bloom, guest_page);
 }
 
 static inline int range_may_have_code(const AArch64ShadowSpace *engine, uint64_t first, uint64_t last) {
-    uint64_t r0 = first >> CODE_REGION_SHIFT;
-    uint64_t r1 = last >> CODE_REGION_SHIFT;
-    if (r1 - r0 >= CODE_REGION_BITS) return 1;
-    for (uint64_t r = r0; r <= r1; ++r) {
-        size_t bit = (size_t)(r & (CODE_REGION_BITS - 1));
-        if (engine->code_region_bits[bit >> 6] & (UINT64_C(1) << (bit & 63))) return 1;
-    }
-    return 0;
+    return shadow_code_bloom_may_contain_inclusive(&engine->code_bloom, first, last);
 }
 
 static void remove_cached_range(AArch64ShadowSpace *engine, uint64_t start, size_t size) {
@@ -980,23 +974,31 @@ static void share_quit_locked(AArch64ShadowSpace *engine);
 // published it, or what it read may be old; *need is the room the next try needs); -1 when it
 // cannot be translated.
 static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t unit, size_t *need, AArch64ShadowPage **out) {
+    // Mark the 1 MiB region before arming watches or releasing the lock to translate, so
+    // lock-free aarch64_exec_invalidate cannot skip a range with watched or in-flight code.
+    mark_code_region(engine, unit);
     const GuestMemory *memory = engine->host->memory;
     int literal_data;
     int immutable = page_is_immutable(engine, memory, unit, &literal_data);
-    int writable = guest_memory_piece_prefix(memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_WRITE) == FN_CODE_SIZE;
-    if (writable && engine->host->watch) shadow_watch_arm(&engine->watch, unit & ~(uint64_t)(FN_PAGE_SIZE - 1));
-    if (engine->host->protect_shared && engine->host->watch &&
-        guest_memory_piece_prefix(memory, (GuestAddress){unit}, 1, GUEST_SHARED) == 1 &&
-        shadow_watch_arm_shared(&engine->watch, unit))
-        return -1;
+    // An immutable unit already proved !(permissions & GUEST_WRITE) and (with protect_shared)
+    // !(permissions & GUEST_SHARED) across the entire FN_CODE_SIZE range in page_is_immutable().
+    if (!immutable) {
+        int writable = guest_memory_piece_prefix(memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_WRITE) == FN_CODE_SIZE;
+        if (writable && engine->host->watch) shadow_watch_arm(&engine->watch, unit & ~(uint64_t)(FN_PAGE_SIZE - 1));
+        if (engine->host->protect_shared && engine->host->watch &&
+            guest_memory_piece_prefix(memory, (GuestAddress){unit}, 1, GUEST_SHARED) == 1 &&
+            shadow_watch_arm_shared(&engine->watch, unit))
+            return -1;
+    }
 
     // The unit as it was translated before, found again by its source.
     const uint32_t *source = guest_memory_data(memory, unit);
     unsigned char digest[SHA256_DIGEST_BYTES] = {0};
     AArch64ShadowPage *cached = *cached_unit(engine, unit);
-    int digested = cached && immutable;
+    int can_reuse = cached && !cached->no_digest;
+    int digested = can_reuse && immutable;
     if (digested) sha256(source, FN_CODE_SIZE, digest);
-    if (cached && aarch64_page_same_source(cached, source, immutable, digest)) {
+    if (can_reuse && aarch64_page_same_source(cached, source, immutable, digest)) {
         atomic_store_explicit(&engine->table[table_index(unit)], cached, memory_order_release);
         *out = cached;
         return 0;
@@ -1007,21 +1009,23 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     int shared = immutable && !gdb_rsp_active() && share_target_locked(engine, unit, &region);
     if (shared && (*out = share_adopt_locked(engine, unit, region, &head))) return 0;
 
-    // What the translation reads: a copy, as guest memory may change once the lock is let go; the
-    // snapshot of a unit the guest can write (AArch64ShadowPage.snapshot).
-    uint32_t *copy = malloc(FN_CODE_SIZE);
-    if (!copy) return -1;
+    // What the translation reads: a copy, as guest memory may change once the lock is let go.
+    // Immutable/shared pages never keep a snapshot, so copy onto the stack instead of malloc/free.
+    uint32_t stack_copy[FN_CODE_WORDS];
+    uint32_t *heap_copy = immutable ? NULL : malloc(FN_CODE_SIZE);
+    if (!immutable && !heap_copy) return -1;
+    uint32_t *copy = heap_copy ? heap_copy : stack_copy;
     memcpy(copy, source, FN_CODE_SIZE);
     ShadowCodeSpace *space = shared ? (state ? &state->shared_space : &engine->own_shared_space)
                                     : code_space_of(engine, state, immutable);
     if (shared && share_reserve_locked(engine, space, *need + SHARE_META_MAX)) {
         // The shared banks are full: the engine translates for itself from now on.
-        free(copy);
+        free(heap_copy);
         share_quit_locked(engine);
         return 1;
     }
     if (!shared && reserve_locked(engine, space, immutable, *need)) {
-        free(copy);
+        free(heap_copy);
         return -1;
     }
     CodeBank *bank = engine->spaces.banks[space->bank].owner;
@@ -1046,11 +1050,20 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     if (req.single_step) {
         req.immutable = 0;
         immutable = 0;
+        if (!heap_copy) {
+            heap_copy = malloc(FN_CODE_SIZE);
+            if (!heap_copy) return -1;
+            memcpy(heap_copy, stack_copy, FN_CODE_SIZE);
+            copy = heap_copy;
+            req.source = copy;
+        }
     }
     ShadowTranslation self;
     shadow_translation_begin(&engine->translations, &self, unit, unit, unit + FN_CODE_SIZE);
     unlock_engine(engine);
-    if (immutable && !digested) sha256(copy, FN_CODE_SIZE, digest);
+    // Shared immutable units are keyed by region identity and dropped wholesale on any region
+    // change (share_leave_locked), so per-page SHA-256 is only needed for private immutable units.
+    if (immutable && !shared && !digested) sha256(copy, FN_CODE_SIZE, digest);
     AArch64TranslateResult res;
     int made = engine->threaded ? aarch64_threaded_translate_page(&req, &res) : aarch64_translate_page(&req, &res);
     lock_engine(engine);
@@ -1058,18 +1071,18 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     if (shadow_translation_end(&engine->translations, &self, made <= 0 && shadow_code_space_good(&engine->spaces, space))) {
         if (!made) free_translation(&res);
         if (made > 0) *need = RESERVE_PAGE_BYTES;
-        free(copy);
+        free(heap_copy);
         return 1;
     }
     if (shared) {
-        free(copy);
+        free(heap_copy);
         if (made) return -1;
         return share_publish_locked(engine, space, unit, region, head, &res, digest, out);
     }
-    AArch64ShadowPage *page = made ? NULL : calloc(1, sizeof(*page));
+    AArch64ShadowPage *page = made ? NULL : shadow_slab_alloc(&engine->page_pool, sizeof(*page));
     if (!page) {
         if (!made) free_translation(&res);
-        free(copy);
+        free(heap_copy);
         return -1;
     }
 
@@ -1083,8 +1096,8 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     free(res.code);
     bank->filled += shadow_bytes;
     if (immutable) {
-        free(copy);
-        copy = NULL;
+        free(heap_copy);
+        heap_copy = NULL;
     }
 
     uint64_t gen = atomic_fetch_add_explicit(&engine->next_gen, 1, memory_order_acq_rel) + 1;
@@ -1092,7 +1105,7 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
         .guest_page = unit, .shadow_base = shadow_base,
         .shadow_bytes = shadow_bytes, .main_code_bytes = res.main_code_bytes,
         .stub_pcs = res.stub_pcs, .stub_pc_count = res.stub_pc_count,
-        .snapshot = copy, .immutable = immutable, .bank = bank,
+        .snapshot = heap_copy, .immutable = immutable, .bank = bank,
         .next_in_bank = atomic_load_explicit(&bank->pages, memory_order_relaxed),
     };
     memcpy(page->digest, digest, sizeof(page->digest));
@@ -1306,6 +1319,31 @@ retry:
     // walking the VMA tree on every syscall return.
     AArch64ShadowPage *page = published_page(engine, unit);
     if (page) goto found;
+    // Fast path for already-joined immutable shared regions (e.g. dyld_sim_shared_cache):
+    // shadow_share_changed drops records on any munmap/mprotect/write-watch, so a live
+    // record guarantees [unit, unit + FN_CODE_SIZE) is mapped, executable, and immutable —
+    // adopt directly in O(1) without walking the VMA tree (guest_memory_piece_prefix).
+    if (engine->share.count && !engine->share.out && !engine->threaded &&
+        engine->private_unit != unit + 1 &&
+        (window_of(engine) || engine->share.base == engine->share.banks->base)) {
+        const ShadowShareRecord *rec = shadow_share_record_at(&engine->share, unit);
+        if (rec && rec->region && unit + FN_CODE_SIZE <= rec->key.end) {
+            page = share_adopt_locked(engine, unit, rec->region, NULL);
+            if (page) {
+                // Amortize engine->lock + FN_BANK_MISS over spatially adjacent hot units:
+                // adopt up to 7 following already-translated units in the same shared record
+                // without evicting any existing table slot.
+                for (uint64_t step = 1; step <= 7; ++step) {
+                    uint64_t next = unit + step * FN_CODE_SIZE;
+                    if (next + FN_CODE_SIZE > rec->key.end) break;
+                    if (atomic_load_explicit(&engine->table[table_index(next)], memory_order_relaxed)) continue;
+                    if (*cached_unit(engine, next)) continue;
+                    (void)share_adopt_locked(engine, next, rec->region, NULL);
+                }
+                goto found;
+            }
+        }
+    }
     // Each time again: the lock may have been let go, and guest memory changed meanwhile.
     while (guest_memory_piece_prefix(engine->host->memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_EXEC) == FN_CODE_SIZE) {
         page = published_page(engine, unit);
@@ -1842,6 +1880,7 @@ void aarch64_shadow_reset(AArch64ShadowSpace *engine) {
     for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
         atomic_store_explicit(&engine->table[i], NULL, memory_order_release);
     memset(engine->page_buckets, 0, sizeof(engine->page_buckets));
+    shadow_code_bloom_clear(&engine->code_bloom);
     shadow_watch_reset(&engine->watch);
     // What other threads translate meanwhile is of the old program (their banks go below).
     invalidate_reads(engine, 0, SIZE_MAX);
@@ -1851,6 +1890,7 @@ void aarch64_shadow_reset(AArch64ShadowSpace *engine) {
         retire_bank(engine, bank);
     collect_banks(engine);
     shadow_slab_destroy(&engine->patch_pool);
+    if (!atomic_load(&engine->banks)) shadow_slab_destroy(&engine->page_pool);
     share_reset_locked(engine);
     drop_return_stacks(engine);
 }
@@ -1888,7 +1928,7 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
         atomic_store_explicit(&engine->table[i], NULL, memory_order_release);
     memset(engine->page_buckets, 0, sizeof(engine->page_buckets));
-    memset(engine->code_region_bits, 0, sizeof(engine->code_region_bits));
+    shadow_code_bloom_clear(&engine->code_bloom);
     atomic_store(&engine->banks, NULL);
     atomic_store(&engine->bank_readers, 0);
     engine->static_bank = engine->jit_bank = engine->detached = NULL;
@@ -1905,6 +1945,7 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     shadow_translations_forked(&engine->translations);
     shadow_code_spaces_reset(&engine->spaces);
     shadow_slab_destroy(&engine->patch_pool);
+    shadow_slab_destroy(&engine->page_pool);
     memset(engine->own_spaces, 0, sizeof(engine->own_spaces));
     // The banks went, shared ones' records with them: the child does not share.
     memset(engine->shared_banks, 0, sizeof(engine->shared_banks));
@@ -2177,27 +2218,29 @@ static AArch64ShadowPage *share_keep_locked(AArch64ShadowSpace *engine, uint64_t
     const AArch64UnitMeta *meta = aarch64_unit_meta(code, hit->entry->code_bytes);
     const unsigned char *tables = (const unsigned char *)(meta + 1);
     size_t offset_bytes = aarch64_unit_offset_bytes(meta->offsets);
-    size_t stub_bytes = meta->stub_pc_count * sizeof(AArch64LowStubPC);
-    AArch64ShadowPage *page = calloc(1, sizeof(*page));
-    void *map = malloc(offset_bytes);
-    AArch64LowStubPC *stubs = stub_bytes ? malloc(stub_bytes) : NULL;
-    if (!page || !map || (stub_bytes && !stubs)) {
-        free(page);
-        free(map);
-        free(stubs);
-        return NULL;
-    }
-    memcpy(map, tables, offset_bytes);
-    if (stub_bytes) memcpy(stubs, tables + offset_bytes, stub_bytes);
+    AArch64LowStubPC *stubs = meta->stub_pc_count
+                                  ? (AArch64LowStubPC *)(uintptr_t)(tables + offset_bytes)
+                                  : NULL;
+    AArch64ShadowPage *page = shadow_slab_alloc(&engine->page_pool, sizeof(*page));
+    if (!page) return NULL;
     uint64_t gen = atomic_fetch_add_explicit(&engine->next_gen, 1, memory_order_acq_rel) + 1;
-    *page = (AArch64ShadowPage){
-        .guest_page = unit, .shadow_base = code, .shadow_bytes = meta->total_bytes,
-        .main_code_bytes = meta->main_code_bytes, .stub_pcs = stubs, .stub_pc_count = meta->stub_pc_count,
-        .immutable = 1, .bank = bank, .next_in_bank = atomic_load_explicit(&bank->pages, memory_order_relaxed),
-        .share_region = hit->fixed ? 0 : region, // no link from shared code to the image ("Made ahead of time")
-    };
-    memcpy(page->digest, meta->digest, sizeof(page->digest));
-    aarch64_page_take_offsets(page, aarch64_unit_offsets(meta->offsets, map), gen);
+    // Skip zeroing the 288-byte `page->compact` prefix: aarch64_page_borrow_offsets overwrites it
+    // immediately for compact maps (and leaves lookup_gen = FN_LOOKUP_GEN_NEVER otherwise).
+    memset(&page->guest_page, 0, sizeof(*page) - offsetof(AArch64ShadowPage, guest_page));
+    page->guest_page = unit;
+    page->shadow_base = code;
+    page->shadow_bytes = meta->total_bytes;
+    page->main_code_bytes = meta->main_code_bytes;
+    page->stub_pcs = stubs;
+    page->stub_pc_count = meta->stub_pc_count;
+    page->immutable = 1;
+    page->bank = bank;
+    page->next_in_bank = atomic_load_explicit(&bank->pages, memory_order_relaxed);
+    page->share_region = hit->fixed ? 0 : region; // no link from shared code to the image ("Made ahead of time")
+    page->borrowed_meta = 1;
+    page->no_digest = hit->fixed ? 0 : 1;
+    if (hit->fixed) memcpy(page->digest, meta->digest, sizeof(page->digest));
+    aarch64_page_borrow_offsets(page, aarch64_unit_offsets(meta->offsets, (void *)(uintptr_t)tables), gen);
     bank->live_bytes += page->shadow_bytes;
     atomic_store_explicit(&bank->pages, page, memory_order_release);
     AArch64ShadowPage **link = cached_unit(engine, unit);
@@ -2273,9 +2316,21 @@ static int share_publish_locked(AArch64ShadowSpace *engine, ShadowCodeSpace *spa
                                 uint32_t head, AArch64TranslateResult *res, const unsigned char digest[32],
                                 AArch64ShadowPage **out) {
     size_t code_bytes = res->code_bytes, total = 0;
-    unsigned char *bytes = code_bytes <= UINT16_MAX ? aarch64_unit_bytes(res, digest, &total) : NULL;
+    unsigned char stack_buf[16384];
+    unsigned char *heap_buf = NULL;
+    const unsigned char *bytes = NULL;
+    if (code_bytes <= UINT16_MAX) {
+        total = aarch64_unit_bytes_into(res, digest, stack_buf, sizeof(stack_buf));
+        if (total) {
+            bytes = stack_buf;
+        } else {
+            heap_buf = aarch64_unit_bytes(res, digest, &total);
+            bytes = heap_buf;
+        }
+    }
     if (bytes && total > space->code_end - space->code) {
-        free(bytes);
+        free(heap_buf);
+        heap_buf = NULL;
         bytes = NULL;
     }
     free_translation(res);
@@ -2290,7 +2345,7 @@ static int share_publish_locked(AArch64ShadowSpace *engine, ShadowCodeSpace *spa
     };
     SharePlace place = {.engine = engine, .at = space->code, .bytes = bytes, .size = total};
     const ShadowShareEntry *found = shadow_share_publish_entry(&engine->share, unit, &entry, head, share_place, &place);
-    free(bytes);
+    free(heap_buf);
     if (!found) {
         share_quit_locked(engine);
         return 1;
@@ -2376,15 +2431,18 @@ static void share_changed_locked(AArch64ShadowSpace *engine, uint64_t start, uin
 
 void aarch64_shadow_mapped_file(AArch64ShadowSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
                                 const ShadowFileIdentity *file) {
+    shadow_code_bloom_mark_range(&engine->code_bloom, start, size);
     shadow_share_mapped_file(&engine->share, start, size, offset, file);
 }
 
 void aarch64_shadow_mapped_content(AArch64ShadowSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
                                    const ShadowContentIdentity *content) {
+    shadow_code_bloom_mark_range(&engine->code_bloom, start, size);
     shadow_share_mapped_content(&engine->share, start, size, offset, content);
 }
 
 void aarch64_shadow_mapped_images(AArch64ShadowSpace *engine, uint64_t start, uint64_t size) {
+    shadow_code_bloom_mark_range(&engine->code_bloom, start, size);
     shadow_share_mapped_images(&engine->share, engine->host->memory, start, size);
 }
 
@@ -2407,12 +2465,17 @@ void aarch64_shadow_fork_space(AArch64ShadowSpace *child, AArch64ShadowSpace *pa
     share_fingerprint_refresh(child);
     share_fingerprint_refresh(parent);
     shadow_share_fork(&child->share, &parent->share);
+    shadow_code_bloom_copy(&child->code_bloom, &parent->code_bloom);
 }
 
 static void aarch64_exec_no_op(void *backend) { (void)backend; }
 
 static void aarch64_exec_invalidate(void *backend, uint64_t start, size_t size) {
     AArch64ShadowSpace *space = backend;
+    if (!size) return;
+    if (!space->threaded && !shadow_watch_has_shared(&space->watch) &&
+        !shadow_code_bloom_may_contain(&space->code_bloom, start, size))
+        return;
     space->host->lock();
     aarch64_shadow_invalidate(space, start, size);
     space->host->unlock();

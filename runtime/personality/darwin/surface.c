@@ -31,6 +31,7 @@ typedef struct DarwinSurface {
 typedef struct {
     DarwinSurfaceLayout layout;
     uint32_t host_id;
+    uint32_t guest_id;
 } DarwinSurfaceMeta;
 
 static uint32_t surface_id(const DarwinSurface *surface) {
@@ -174,7 +175,7 @@ static void surface_info(const GuestMemory *memory, const DarwinSurface *surface
 
 static uint32_t map_surface(KernelTask *task, const DarwinHost *darwin, uint32_t connection,
                              int64_t handle, const KernelObjectKey *key, KernelObjectId object,
-                             const DarwinSurfaceLayout *layout, uint32_t host_id, void *host_ref,
+                             const DarwinSurfaceLayout *layout, uint32_t host_id, uint32_t guest_id, void *host_ref,
                              uint64_t host_base, uint64_t host_alloc_size, DarwinSurfaceInfo *info) {
     GuestMemory *memory = task->process->memory;
     DarwinSurface *surface = calloc(1, sizeof(*surface));
@@ -206,7 +207,7 @@ static uint32_t map_surface(KernelTask *task, const DarwinHost *darwin, uint32_t
     *surface = (DarwinSurface){
         .next = kernel_darwin_state(task->process)->surfaces, .object = object, .connection = connection,
         .mapping = (uint64_t)address, .length = length, .layout = *layout, .users = 1,
-        .host_id = host_id, .host_ref = host_ref,
+        .host_id = host_id, .guest_id = guest_id, .host_ref = host_ref,
         .copy_host_pixels = darwin->surface_copy_host_pixels,
         .release_host = darwin->surface_release_host,
     };
@@ -220,6 +221,7 @@ typedef struct {
     KernelObjectKey key;
     KernelObjectId object;
     int64_t handle;
+    uint32_t guest_id;
 } DarwinSurfaceBacking;
 
 static uint32_t create_surface_backing(Instance *instance, uint64_t page, const DarwinSurfaceLayout *layout,
@@ -229,10 +231,16 @@ static uint32_t create_surface_backing(Instance *instance, uint64_t page, const 
     uint64_t size = 2 * page + layout->size;
     int64_t handle;
     if (host_memory_create(size, &handle)) return DARWIN_IO_RETURN_NO_MEMORY;
+    uint32_t guest_id = 0;
+    KernelDarwinShared *dshared = kernel_darwin_shared(instance);
+    if (!host_id && dshared) {
+        guest_id = atomic_fetch_add(&dshared->next_surface_id, 1u) + 1u;
+        if (!guest_id) guest_id = atomic_fetch_add(&dshared->next_surface_id, 1u) + 1u;
+    }
     uint8_t *view = host_memory_map(handle, size);
     int error = view ? host_memory_grow(handle, view, 0, size) : -LINUX_ENOMEM;
     if (!error) {
-        *(DarwinSurfaceMeta *)view = (DarwinSurfaceMeta){.layout = *layout, .host_id = host_id};
+        *(DarwinSurfaceMeta *)view = (DarwinSurfaceMeta){.layout = *layout, .host_id = host_id, .guest_id = guest_id};
         view[page + SURFACE_CASTING_OFFSET] = layout->pixel_size_casting_allowed;
         if (pixels)
             for (uint32_t row = 0; row < layout->height; ++row)
@@ -242,6 +250,7 @@ static uint32_t create_surface_backing(Instance *instance, uint64_t page, const 
     host_memory_unmap(view, size);
     if (!error) {
         backing->handle = handle;
+        backing->guest_id = guest_id;
         error = kernel_instance_register_backing(instance, KERNEL_OBJECT_BACKED_SURFACE, handle, size,
                                                         &backing->key, &backing->object);
     }
@@ -279,7 +288,7 @@ uint32_t kernel_darwin_surface_create(KernelTask *task, const DarwinHost *darwin
         return status;
     }
     status = map_surface(task, darwin, connection, backing.handle, &backing.key, backing.object, layout,
-                         host_id, host_ref, host_base, host_alloc_size, info);
+                         host_id, backing.guest_id, host_ref, host_base, host_alloc_size, info);
     host_memory_close(backing.handle);
     if (status) {
         if (host_ref && darwin->surface_release_host) darwin->surface_release_host(host_ref);
@@ -380,8 +389,8 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, const DarwinHost *darwi
     // bypasses copy_frame_backing and all CPU pixel copies when active.
     if (darwin && darwin->scanout_present_gpu && !surface->host_ref && surface->mapping) {
         uint64_t page = task->process->memory->page_size;
-        if (surface->length >= 2 * page + display.size) {
-            const void *pixels_va = guest_memory_data(task->process->memory, surface->mapping + 2 * page);
+        if (surface->length >= page + display.size) {
+            const void *pixels_va = guest_memory_data(task->process->memory, surface->mapping + page);
             if (pixels_va && darwin->scanout_present_gpu(pixels_va, display.width, display.height)) {
                 return 0;
             }
@@ -512,7 +521,7 @@ uint32_t kernel_darwin_surface_lookup(KernelTask *task, const DarwinHost *darwin
                 }
             }
             status = map_surface(task, darwin, connection, handle, &key, object, &meta.layout,
-                                 host_id, host_ref, host_base, host_alloc_size, info);
+                                 host_id, meta.guest_id, host_ref, host_base, host_alloc_size, info);
             if (status && host_ref && darwin->surface_release_host)
                 darwin->surface_release_host(host_ref);
         }
@@ -766,6 +775,26 @@ int kernel_darwin_surfaces_snapshot_restore(SnapshotReader *in, KernelProcess *p
         if (!s) return -LINUX_ENOMEM;
         s->object = new_id;
         s->guest_id = saved_id;
+        if (saved_id && kernel_object_valid(new_id) && inst && inst->objects && inst->fetch_handle) {
+            KernelObjectKey key;
+            int64_t bh = -1;
+            if (!kernel_object_key(inst->objects, new_id, &key) &&
+                key.kind == KERNEL_OBJECT_BACKED_SURFACE &&
+                !inst->fetch_handle(inst, (int64_t)key.key[0], 0, &bh) && bh >= 0) {
+                uint64_t page = process->memory ? process->memory->page_size : 4096;
+                DarwinSurfaceMeta *meta = host_memory_map(bh, page);
+                if (meta) {
+                    meta->guest_id = saved_id;
+                    host_memory_unmap(meta, page);
+                }
+                host_memory_close(bh);
+            }
+        }
+        KernelDarwinShared *dshared = kernel_darwin_shared(inst);
+        if (dshared && saved_id) {
+            uint32_t cur = atomic_load(&dshared->next_surface_id);
+            while (cur < saved_id && !atomic_compare_exchange_weak(&dshared->next_surface_id, &cur, saved_id)) {}
+        }
         s->mapping = mapping;
         s->length = length;
         s->connection = connection;

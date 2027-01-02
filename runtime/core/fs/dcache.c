@@ -16,7 +16,7 @@ enum {
     BUCKETS = 4096,      // a power of two
     ENTRIES_MAX = 16384, // entries kept at most; the least recently used unreferenced go first
     // Directory nodes kept at most: each may be a host descriptor, and the guest needs its own.
-    NODES_MAX = 256,
+    NODES_MAX = 512,
     EVENT_NAME = 1,
     EVENT_INODE = 2,
     EVENT_FLUSH = 3,

@@ -43,7 +43,7 @@ enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
     DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT, DARWIN_PORT_SURFACE, DARWIN_PORT_DEAD,
     DARWIN_PORT_MEMORY_ENTRY, DARWIN_PORT_TASK_NAME, DARWIN_PORT_AUDIT_SESSION, DARWIN_PORT_FILEPORT,
-    DARWIN_PORT_TASK_ID_TOKEN, DARWIN_PORT_CONFIGD, DARWIN_PORT_DNSSD, DARWIN_PORT_CFPREFSD,
+    DARWIN_PORT_TASK_ID_TOKEN, DARWIN_PORT_CONFIGD, DARWIN_PORT_NWI, DARWIN_PORT_DNSSD, DARWIN_PORT_CFPREFSD,
     DARWIN_PORT_LIBINFO, DARWIN_PORT_LSD, DARWIN_PORT_XPC_STUB, DARWIN_PORT_PASTEBOARD, DARWIN_PORT_FSEVENTS,
     DARWIN_PORT_TRUSTD, DARWIN_PORT_RUNNINGBOARD, DARWIN_PORT_SECINITD, DARWIN_PORT_CONTAINERMANAGERD,
     DARWIN_PORT_DIRHELPER, DARWIN_PORT_WINDOWSERVER, DARWIN_PORT_CARENDERSERVER,
@@ -84,6 +84,8 @@ typedef struct {
     int64_t trace_syscall;
     int64_t trace_enter_ns;
     uint64_t trace_arg0, trace_arg1, trace_arg5, trace_pc, trace_fp;
+    // Last syscall-entry registers (updated atomically for cross-thread thread_get_state).
+    uint64_t last_pc, last_sp, last_fp, last_lr;
     unsigned trace_in_syscall;
     uint32_t trace_ring_pos;
     DarwinTraceEntry trace_ring[DARWIN_TRACE_RING];
@@ -163,7 +165,8 @@ typedef struct {
     uint64_t proc_watch_bits[DARWIN_WORKQ_BITSET_WORDS];
     uint64_t fd_watch_bits[DARWIN_WORKQ_BITSET_WORDS];
     uint64_t suppressed_bits[DARWIN_WORKQ_BITSET_WORDS];
-    uint32_t pending_count, timer_count, proc_watch_count, fd_watch_count, suppressed_count;
+    uint64_t sync_wait_bits[DARWIN_WORKQ_BITSET_WORDS];
+    uint32_t pending_count, timer_count, proc_watch_count, fd_watch_count, suppressed_count, sync_wait_count;
     int64_t earliest_timer_ns; // 0 = unknown/dirty, >0 = min active timer deadline, -1 = none
     uint16_t event_hash[DARWIN_WORKQ_HASH_SIZE]; // 0 = empty, idx + 1 = events[idx]
     uint16_t mach_hash[DARWIN_WORKQ_HASH_SIZE];  // 0 = empty, idx + 1 = EVFILT_MACHPORT events[idx]
@@ -350,10 +353,13 @@ typedef struct {
     uint16_t active_channel_pos; // 1-based index in state->active_channel_ports (0 = not tracked)
 } DarwinPort;
 
+enum { DARWIN_MUTEX_GRANTS_MAX = 16 };
+
 typedef struct {
     uint64_t address;
     struct DarwinMutexWait *waiters;
-    uint32_t grant, grants;
+    uint32_t grant_tickets[DARWIN_MUTEX_GRANTS_MAX];
+    uint32_t grant_count, extra_grants;
 } DarwinMutexQueue;
 
 typedef struct {
@@ -536,6 +542,12 @@ typedef struct {
     size_t active_channel_count, active_channel_cap;
     uint64_t ready_ports[DARWIN_PORT_WORDS];  // bit set iff port[slot].messages != NULL
     uint64_t armed_timers[DARWIN_PORT_WORDS]; // bit set iff port[slot].timer == DARWIN_TIMER_ARMED
+    // Lock-free cache of live DARWIN_PORT_THREAD names and per-bucket ulock waiter counts.
+    uint32_t live_thread_cache[64];
+    uint32_t ulock_waiters[512];
+    // Lock-free caches for hot Mach IPC fast paths (one-way sink sends, self task_info reply ports).
+    uint32_t sink_port_cache[32];
+    uint32_t receive_port_cache[32];
     uint32_t ready_port_count, armed_timer_count;
     uint32_t restartable_count, restartable_sync;
     uint32_t audit_graphics, audit_refs;
@@ -642,6 +654,10 @@ typedef struct {
         unsigned char reply[256];
     } neg_lookups[32];
     uint32_t neg_lookup_next;
+    // Cached own Darwin process version (valid for the current image; cleared on exec/fork/restore
+    // since execve advances pid_version in the process table).
+    int32_t cached_pid_version_pid;
+    uint32_t cached_pid_version;
     // From here on, what an exec and a fork leave as it is (darwin_restore_registered).
     struct KernelProcess *process; // whose state this is
     DarwinAuditInfo audit; // the guest audit session

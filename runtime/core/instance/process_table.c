@@ -151,11 +151,37 @@ static void leave_shared_lock(void) {
 
 static void index_rebuild(KernelPidTable *records);
 
+static inline void ptable_cpu_relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause");
+#elif defined(__aarch64__)
+    __asm__ volatile("yield");
+#endif
+}
+
 void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word) {
     (void)enter_shared_lock(table, 1);
     uint32_t token = holder_token(table);
+    uint32_t holder = 0;
+    if (atomic_compare_exchange_strong_explicit(word, &holder, token, memory_order_acquire, memory_order_relaxed))
+        return;
     for (unsigned spins = 0;; ++spins) {
-        uint32_t holder = 0;
+        // Test-and-test-and-set: spin read-only with CPU relax until the lock appears free so
+        // contending cores do not bounce the cache line in Exclusive state.
+        if (spins < SPINS_BEFORE_YIELD) {
+            ptable_cpu_relax();
+            holder = atomic_load_explicit(word, memory_order_relaxed);
+            if (holder) {
+                if (thread_locks_held == 1 && atomic_load_explicit(&local_exiting, memory_order_acquire)) {
+                    leave_shared_lock();
+                    for (;;) {
+                        if (table && table->host && table->host->yield) table->host->yield();
+                    }
+                }
+                continue;
+            }
+        }
+        holder = 0;
         if (atomic_compare_exchange_weak_explicit(word, &holder, token, memory_order_acquire, memory_order_relaxed))
             return;
         // If this host process started exiting while we were still waiting for our outermost lock,
@@ -223,7 +249,8 @@ void kernel_ptable_exit_begin(KernelProcessTable *table) {
     atomic_store_explicit(&local_exiting, 1, memory_order_seq_cst);
     for (unsigned spins = 0; spins < 1000000u; ++spins) {
         if (threads_inside() <= (thread_locks_held ? 1u : 0u)) break;
-        if (spins >= SPINS_BEFORE_YIELD && table && table->host && table->host->yield) table->host->yield();
+        if (spins < SPINS_BEFORE_YIELD) ptable_cpu_relax();
+        else if (table && table->host && table->host->yield) table->host->yield();
     }
 }
 

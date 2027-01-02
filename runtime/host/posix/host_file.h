@@ -216,6 +216,8 @@ typedef ssize_t (*HostInternalXattrBroker)(int fd, KernelXattrOperation op, cons
                                            size_t size);
 void host_file_set_internal_xattr_broker(HostInternalXattrBroker broker);
 ssize_t host_file_internal_xattr(int fd, KernelXattrOperation op, const char *attribute, void *value, size_t size);
+ssize_t host_file_internal_xattr_opath(int fd, KernelXattrOperation op, const char *attribute, void *value,
+                                       size_t size);
 // The locks a caged worker holds on an open file (a snapshot's list) come from the broker, which
 // reads the worker's /proc fdinfo: the cage opens no /proc path.
 void host_file_set_fd_locks_broker(ssize_t (*fn)(int fd, char *out, size_t cap));

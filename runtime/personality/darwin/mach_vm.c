@@ -11,12 +11,19 @@
 
 // The region that holds addr, or the next one above it. The mappings the kernel owns (the
 // commpage) are not in the task's map.
-static int darwin_vm_region_find(const GuestMemory *memory, uint64_t addr, GuestRegion *out) {
+static int darwin_vm_region_find(KernelTask *task, const GuestMemory *memory, uint64_t addr, GuestRegion *out) {
+    unsigned held = task->locks_held;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int found = 0;
     while (mm_region_at_or_after(memory, addr, out)) {
-        if (!(out->permissions & GUEST_PERMANENT)) return 1;
+        if (!(out->permissions & GUEST_PERMANENT)) {
+            found = 1;
+            break;
+        }
         addr = out->start.value + out->size;
     }
-    return 0;
+    kernel_lock_narrow(task, held);
+    return found;
 }
 
 int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
@@ -34,7 +41,7 @@ int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
         memcpy(&flavor, req + 40, 4);
         memcpy(&count, req + 44, 4);
         GuestRegion best;
-        if (!darwin_vm_region_find(memory, addr, &best)) {
+        if (!darwin_vm_region_find(task, memory, addr, &best)) {
             if (capacity < sizeof(DarwinMachStatusReply)) return MACH_RECEIVE_TOO_LARGE;
             DarwinMachStatusReply err = {
                 .header = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
@@ -105,7 +112,7 @@ int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
         memcpy(&depth, req + 40, 4);
         memcpy(&count, req + 44, 4);
         GuestRegion best;
-        if (!darwin_vm_region_find(memory, addr, &best)) {
+        if (!darwin_vm_region_find(task, memory, addr, &best)) {
             if (capacity < sizeof(DarwinMachStatusReply)) return MACH_RECEIVE_TOO_LARGE;
             DarwinMachStatusReply err = {
                 .header = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
@@ -148,7 +155,9 @@ int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
         uint64_t addr = 0, sz = 0;
         memcpy(&addr, req + 32, 8);
         memcpy(&sz, req + 40, 8);
-        uint32_t rc = darwin_mach_unmap(task, addr, sz) < 0 ? DARWIN_KERN_INVALID_ARGUMENT : 0;
+        uint64_t prefix = addr & (memory->page_size - 1);
+        uint32_t rc = (sz > UINT64_MAX - prefix || darwin_mach_unmap(task, addr - prefix, sz + prefix) < 0)
+                          ? DARWIN_KERN_INVALID_ARGUMENT : 0;
         if (capacity < sizeof(DarwinMachStatusReply)) return MACH_RECEIVE_TOO_LARGE;
         DarwinMachStatusReply r = {.header = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
                                               .local_port = local, .id = 4901}, .ndr = {[4] = 1}, .result = rc, .trailer_size = 8};
@@ -374,19 +383,23 @@ int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[6]) {
         uint32_t flags = (uint32_t)args[number == -10 ? 3 : 4] & ~(uint32_t)DARWIN_VM_ALIAS_MASK;
         uint64_t protection = number == -10 ? DARWIN_PROT_DEFAULT : args[5];
         uint64_t alignment_mask = number == -10 || args[3] < mask ? mask : args[3];
-        uint64_t address;
+        uint64_t address = 0;
         if ((protection & ~(uint64_t)DARWIN_PROT_ALL) || !args[2] || args[2] > INT64_MAX - mask ||
             alignment_mask > INT64_MAX || ((alignment_mask + 1) & alignment_mask))
             return DARWIN_KERN_INVALID_ARGUMENT;
-        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
-        int addr_bad = guest_copy_in(memory, args[1], &address, sizeof(address)) ||
-                       guest_memory_prefix(memory, (GuestAddress){args[1]}, sizeof(address), GUEST_WRITE) != sizeof(address);
-        kernel_lock_release(task);
-        if (addr_bad)
-            return DARWIN_KERN_INVALID_ADDRESS;
         const uint64_t length = (args[2] + mask) & ~mask;
         const uint32_t allowed_flags = DARWIN_VM_FLAGS_RANDOM_ADDR | DARWIN_VM_FLAGS_PURGABLE |
                                        DARWIN_VM_FLAGS_MTE | 0x10u | 0x20u | 0x40u | 0x80u;
+        const int skip_pre_read = (flags & ~allowed_flags) == DARWIN_VM_FLAGS_ANYWHERE &&
+                                  (flags & DARWIN_VM_FLAGS_RANDOM_ADDR);
+        if (!skip_pre_read) {
+            kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+            int addr_bad = guest_copy_in(memory, args[1], &address, sizeof(address)) ||
+                           guest_memory_prefix(memory, (GuestAddress){args[1]}, sizeof(address), GUEST_WRITE) != sizeof(address);
+            kernel_lock_release(task);
+            if (addr_bad)
+                return DARWIN_KERN_INVALID_ADDRESS;
+        }
         if (number == -15 && (flags & ~allowed_flags) == DARWIN_VM_FLAGS_OVERWRITE) {
             // A fixed request can replace an existing anonymous guest mapping. Never pass a
             // fixed host address through for a range the guest has not already mapped.
@@ -414,8 +427,22 @@ int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[6]) {
             return DARWIN_KERN_NOT_SUPPORTED;
         const uint64_t padding = alignment_mask - mask;
         if (length > INT64_MAX - padding) return DARWIN_KERN_NO_SPACE;
-        const uint64_t reservation = length + padding;
         uint64_t hint = flags & DARWIN_VM_FLAGS_RANDOM_ADDR ? 0 : address & ~alignment_mask;
+        if (padding) {
+            const uint64_t map_args[6] = {hint, length, protection, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0};
+            int64_t direct = kernel_mem_map_aligned(task, map_args, alignment_mask + 1u);
+            if (direct >= 0) {
+                address = (uint64_t)direct;
+                kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+                int out_bad = guest_copy_out(memory, args[1], &address, sizeof(address));
+                kernel_lock_release(task);
+                if (!out_bad) return DARWIN_KERN_SUCCESS;
+                darwin_mach_unmap(task, address, length);
+                return DARWIN_KERN_INVALID_ADDRESS;
+            }
+            if (direct != -LINUX_ENOSYS) return DARWIN_KERN_NO_SPACE;
+        }
+        const uint64_t reservation = length + padding;
         call = (GuestSyscall){.number = 222,
                               .args = {hint, reservation, protection, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
         int64_t mapped = kernel_darwin_linux_syscall(task, &call).value;

@@ -15,16 +15,13 @@
 
 int darwin_receive_port_create(const GuestMemory *memory, DarwinAbiState *state, uint64_t address,
                                        uint32_t options, uint32_t limit, uint64_t guard, int kind) {
-    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_WRITE) != sizeof(uint32_t))
-        return DARWIN_KERN_INVALID_ADDRESS;
     uint32_t name = darwin_receive_port(state, options, limit, guard);
     if (!name) return DARWIN_KERN_NO_SPACE;
-    DarwinPort *port = darwin_port(state, name);
     if (guest_copy_out(memory, address, &name, sizeof(name))) {
-        darwin_port_clear(state, port);
+        darwin_port_clear(state, darwin_port(state, name));
         return DARWIN_KERN_INVALID_ADDRESS;
     }
-    darwin_port_set_kind(state, port, kind);
+    if (kind != DARWIN_PORT_RECEIVE) darwin_port_set_kind(state, darwin_port(state, name), kind);
     return DARWIN_KERN_SUCCESS;
 }
 
@@ -160,11 +157,37 @@ int darwin_port_get_refs(KernelTask *task, uint64_t address, uint32_t local,
     if (sent != sizeof(request) || capacity < sizeof(reply)) return DARWIN_KERN_INVALID_ARGUMENT;
     if (guest_copy_in(memory, address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
     DarwinAbiState *state = kernel_darwin_state(task->process);
-    DarwinPort *port = darwin_port(state, request.name);
     reply.header = (DarwinMachHeader){.bits = 18u << 8, .size = sizeof(reply) - 8, .local_port = local, .id = 3307};
     reply.ndr[4] = 1;
     reply.trailer_size = 8;
+    // XNU mach_port_get_refs: !MACH_PORT_VALID(name) (MACH_PORT_NULL or MACH_PORT_DEAD)
+    // returns KERN_SUCCESS with *refs = 0 for any valid right.
+    if (request.name == 0 || request.name == UINT32_MAX) {
+        if (request.right > 4) {
+            DarwinMachStatusReply error = {.header = reply.header, .ndr = {[4] = 1}, .trailer_size = 8};
+            error.header.size = offsetof(DarwinMachStatusReply, trailer_type);
+            error.result = DARWIN_KERN_INVALID_ARGUMENT;
+            return guest_copy_out(memory, address, &error, sizeof(error)) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+        }
+        reply.refs = 0;
+        return guest_copy_out(memory, address, &reply, sizeof(reply)) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+    }
+    DarwinPort *port = darwin_port(state, request.name);
     if (!port) {
+        const uint32_t *sys_refs = darwin_system_send_refs(state, request.name);
+        if ((sys_refs && *sys_refs) || request.name == DARWIN_TASK_SELF || request.name == DARWIN_THREAD_SELF) {
+            if (request.right == 0) {
+                reply.refs = sys_refs ? *sys_refs : 1u;
+            } else if (request.right <= 4) {
+                reply.refs = 0;
+            } else {
+                DarwinMachStatusReply error = {.header = reply.header, .ndr = {[4] = 1}, .trailer_size = 8};
+                error.header.size = offsetof(DarwinMachStatusReply, trailer_type);
+                error.result = DARWIN_KERN_INVALID_ARGUMENT;
+                return guest_copy_out(memory, address, &error, sizeof(error)) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+            }
+            return guest_copy_out(memory, address, &reply, sizeof(reply)) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+        }
         DarwinMachStatusReply error = {.header = reply.header, .ndr = {[4] = 1}, .trailer_size = 8};
         error.header.size = offsetof(DarwinMachStatusReply, trailer_type);
         error.result = DARWIN_KERN_INVALID_NAME;

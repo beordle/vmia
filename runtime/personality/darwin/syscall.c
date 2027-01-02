@@ -591,16 +591,26 @@ uint32_t darwin_process_version(KernelProcessTable *table, int32_t pid) {
 }
 
 void darwin_audit_token(KernelTask *task, uint32_t token[8]) {
+    DarwinAbiState *state = kernel_darwin_state(task->process);
     DarwinAuditInfo info = darwin_audit_info(task);
-    KernelProcessTable *table = kernel_cred_table(task->process);
+    const KernelCredentials *cred = kernel_task_cred(task);
+    int32_t pid = task->process->pid;
+    uint32_t version;
+    if (__atomic_load_n(&state->cached_pid_version_pid, __ATOMIC_ACQUIRE) == pid) {
+        version = __atomic_load_n(&state->cached_pid_version, __ATOMIC_RELAXED);
+    } else {
+        version = darwin_process_version(kernel_cred_table(task->process), pid);
+        __atomic_store_n(&state->cached_pid_version, version, __ATOMIC_RELAXED);
+        __atomic_store_n(&state->cached_pid_version_pid, pid, __ATOMIC_RELEASE);
+    }
     token[0] = info.uid;
-    token[1] = (uint32_t)kernel_sys_getid(task, KERNEL_GETEUID);
-    token[2] = (uint32_t)kernel_sys_getid(task, KERNEL_GETEGID);
-    token[3] = (uint32_t)kernel_sys_getid(task, KERNEL_GETUID);
-    token[4] = (uint32_t)kernel_sys_getid(task, KERNEL_GETGID);
+    token[1] = kernel_cred_guest_id(task, KERNEL_UID_MAP, cred->euid);
+    token[2] = kernel_cred_guest_id(task, KERNEL_GID_MAP, cred->egid);
+    token[3] = kernel_cred_guest_id(task, KERNEL_UID_MAP, cred->uid);
+    token[4] = kernel_cred_guest_id(task, KERNEL_GID_MAP, cred->gid);
     token[5] = (uint32_t)kernel_getpid(task);
     token[6] = (uint32_t)info.session;
-    token[7] = darwin_process_version(table, task->process->pid);
+    token[7] = version;
 }
 
 static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
@@ -1222,7 +1232,7 @@ static int darwin_validate_guest_library(KernelTask *task, const DarwinHost *hos
 static void darwin_syscall_stats_note(KernelTask *task, int64_t number, int64_t dur_ns) {
     int64_t period = linux_syscall_stats_period();
     if (!period || dur_ns < 0) return;
-    enum { DSTATS_SLOTS = 32 };
+    enum { DSTATS_SLOTS = 64 };
     typedef struct {
         int32_t pid, tid;
         int64_t since;
@@ -1342,6 +1352,23 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     if (number >= 301 && number <= 305) { // psynch mutex and condition variable
         result.value = darwin_psynch_validate(task, darwin, number, args);
         if (result.value) return result;
+    }
+    if (number == -47) {
+        int fast_ret = 0;
+        if (darwin_mach_rpc_try_fast(task, args, &fast_ret)) {
+            result.value = fast_ret;
+            if (stats_began >= 0)
+                darwin_syscall_stats_note(task, number, kernel_clock_monotonic_ns() - stats_began);
+            return result;
+        }
+    } else if (number == 478) {
+        int64_t fast_ret = 0;
+        if (darwin_workqueue_ctl_try_fast(task, args, &fast_ret)) {
+            result.value = fast_ret;
+            if (stats_began >= 0)
+                darwin_syscall_stats_note(task, number, kernel_clock_monotonic_ns() - stats_began);
+            return result;
+        }
     }
     int locked = darwin_syscall_needs_abi_lock(number);
     int psynch_locked = darwin_syscall_needs_psynch_lock(number);
@@ -1807,9 +1834,9 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.args[4] = (args[4] & (DARWIN_AT_SYMLINK_NOFOLLOW | DARWIN_AT_SYMLINK_NOFOLLOW_ANY)) ? KERNEL_AT_SYMLINK_NOFOLLOW : 0;
         call.number = 54;
         break;
-    case 20: call.number = 172; break;         // getpid
-    case 24: call.number = 174; break;         // getuid
-    case 25: call.number = 175; break;         // geteuid
+    case 20: result.value = kernel_getpid(task); break;                     // getpid
+    case 24: result.value = kernel_sys_getid(task, KERNEL_GETUID); break;   // getuid
+    case 25: result.value = kernel_sys_getid(task, KERNEL_GETEUID); break;  // geteuid
     case 33: { // access
         uint64_t mode = 0;
         int mode_err = darwin_translate_access_mode(task, args[1], 0, &mode);
@@ -1857,7 +1884,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     case 39: call.number = 173; break;         // getppid
     case 41: call.number = 23; break;          // dup
-    case 43: call.number = 177; break;         // getegid
+    case 43: result.value = kernel_sys_getid(task, KERNEL_GETEGID); break;  // getegid
     case 46:
         kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
         result.value = darwin_sigaction(task, args);
@@ -1906,7 +1933,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         result.value = kernel_tkill(task, kernel_gettid(task), (uint64_t)lsig);
         break;
     }
-    case 47: call.number = 176; break;         // getgid
+    case 47: result.value = kernel_sys_getid(task, KERNEL_GETGID); break;   // getgid
     case 49: case 50: { // getlogin, setlogin
         char login[KERNEL_DARWIN_LOGIN_BYTES] = {0};
         int set = number == 50;
@@ -2123,15 +2150,21 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         }
         break;
     case 116: { // gettimeofday(tp, tzp, mach_absolute_time)
-        uint64_t ticks = darwin && darwin->absolute_ticks ? darwin->absolute_ticks() : (uint64_t)kernel_clock_monotonic_ns();
-        int64_t ns = kernel_clock_realtime_ns();
-        struct { int64_t sec; int32_t usec; int32_t pad; } tv = {ns / 1000000000LL, (int32_t)((ns % 1000000000LL) / 1000LL), 0};
-        if (args[0] && guest_copy_out(memory, args[0], &tv, sizeof(tv))) { result.value = -LINUX_EFAULT; break; }
+        if (args[0]) {
+            int64_t ns = kernel_clock_realtime_ns();
+            struct { int64_t sec; int32_t usec; int32_t pad; } tv = {
+                ns / 1000000000LL, (int32_t)((ns % 1000000000LL) / 1000LL), 0,
+            };
+            if (guest_copy_out(memory, args[0], &tv, sizeof(tv))) { result.value = -LINUX_EFAULT; break; }
+        }
         if (args[1]) {
             int32_t tz[2] = {0, 0};
             if (guest_copy_out(memory, args[1], tz, sizeof(tz))) { result.value = -LINUX_EFAULT; break; }
         }
-        if (args[2] && guest_copy_out(memory, args[2], &ticks, sizeof(ticks))) { result.value = -LINUX_EFAULT; break; }
+        if (args[2]) {
+            uint64_t ticks = darwin && darwin->absolute_ticks ? darwin->absolute_ticks() : (uint64_t)kernel_clock_monotonic_ns();
+            if (guest_copy_out(memory, args[2], &ticks, sizeof(ticks))) { result.value = -LINUX_EFAULT; break; }
+        }
         result.value = 0;
         break;
     }
@@ -2344,7 +2377,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         result.value = darwin_necp_open(task->process->files, 1);
         break;
     case 502: // necp_client_action
-        result.value = darwin_necp_client_action(task, memory, args);
+        result.value = darwin_necp_client_action(task, darwin, memory, args);
         break;
     case 524: { // setattrlistat
         if (!args[1]) {
@@ -2355,7 +2388,25 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         result.value = darwin_setattrlist(task, memory, fd, args[1], args + 2);
         break;
     }
-    case 244: result.value = darwin_spawn(task, darwin, args); break;
+    case 244: {
+#ifdef __ANDROID__
+        // Before spawning a new process on Android, proactively reap stale background/suspended
+        // RunningBoard-managed processes so burst spawns (e.g. respring / WebKit) stay below
+        // Android's max_phantom_processes=32 cliff.
+        KernelProcessTable *spawn_ptable = kernel_cred_table(task->process);
+        if (spawn_ptable) {
+            uint64_t spawn_now_ns = (uint64_t)kernel_clock_monotonic_ns();
+            for (int i = 0; i < 8; ++i) {
+                int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(
+                    spawn_ptable, task->process->pid, 0, 32u, spawn_now_ns);
+                if (victim <= 0) break;
+                (void)kernel_kill(task, victim, 9);
+            }
+        }
+#endif
+        result.value = darwin_spawn(task, darwin, args);
+        break;
+    }
     case 251: case 254: case 255: case 256: // System V semaphores
         result.value = darwin_sysv_ipc(task, KERNEL_DARWIN_SYSV_SEM);
         break;
@@ -2527,9 +2578,60 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         }
         break;
     }
+    case 433: case 434: { // pid_suspend / pid_resume
+        int32_t target = (int32_t)args[0];
+        KernelProcessTable *ptable = kernel_cred_table(task->process);
+        if (target <= 0) {
+            result.value = -LINUX_EINVAL;
+        } else {
+            int suspending = (number == 433);
+            uint64_t now_ns = (uint64_t)kernel_clock_monotonic_ns();
+            result.value = kernel_ptable_darwin_set_suspended(ptable, task->process->pid, target, suspending, now_ns);
+#ifdef __ANDROID__
+            // Android 12+ enforces max_phantom_processes=32 on unrooted devices.
+            // Reap oldest RunningBoard-managed suspended processes (XNU jetsam semantics)
+            // when live guest process count exceeds 20 so core daemons & foreground apps
+            // stay well below Android's phantom process killer threshold.
+            if (suspending && result.value == 0 && ptable) {
+                for (int i = 0; i < 8; ++i) {
+                    int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(ptable, task->process->pid, 0, 32u, now_ns);
+                    if (victim <= 0) break;
+                    (void)kernel_kill(task, victim, 9);
+                }
+            }
+#endif
+        }
+        break;
+    }
     case 440: { // memorystatus_control
         uint32_t cmd = (uint32_t)args[0];
-        if ((cmd == 8 || cmd == 11 || cmd == 15) && args[3] && args[4] && args[4] <= 256) {
+        int32_t target = (int32_t)args[1];
+        KernelProcessTable *ptable = kernel_cred_table(task->process);
+        if (cmd == 2 && target > 0 && ptable && args[3] && args[4] >= sizeof(int32_t)) { // MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES
+            int32_t prio = 0;
+            if (guest_copy_in(memory, args[3], &prio, sizeof(prio))) {
+                result.value = -LINUX_EFAULT;
+            } else {
+                uint64_t now_ns = (uint64_t)kernel_clock_monotonic_ns();
+                result.value = kernel_ptable_darwin_set_jetsam_priority(ptable, task->process->pid, target, prio, now_ns);
+#ifdef __ANDROID__
+                if (result.value == 0) {
+                    for (int i = 0; i < 8; ++i) {
+                        int32_t victim = kernel_ptable_darwin_pick_jetsam_victim(ptable, task->process->pid, target, 32u, now_ns);
+                        if (victim <= 0) break;
+                        (void)kernel_kill(task, victim, 9);
+                    }
+                }
+#endif
+            }
+        } else if (cmd == 16 && target > 0 && ptable) { // MEMORYSTATUS_CMD_SET_PROCESS_IS_MANAGED
+            int managed = args[2] != 0;
+            result.value = kernel_ptable_darwin_memorystatus_managed(ptable, task->process->pid, target, 1, &managed);
+        } else if (cmd == 17 && target > 0 && ptable) { // MEMORYSTATUS_CMD_GET_PROCESS_IS_MANAGED
+            int managed = 0;
+            int err = kernel_ptable_darwin_memorystatus_managed(ptable, task->process->pid, target, 0, &managed);
+            result.value = err ? err : managed;
+        } else if ((cmd == 8 || cmd == 11 || cmd == 15) && args[3] && args[4] && args[4] <= 256) {
             uint8_t zero[256] = {0};
             result.value = guest_copy_out(memory, args[3], zero, (size_t)args[4]) ? -LINUX_EFAULT : 0;
         } else {
@@ -2591,11 +2693,24 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     }
     case 520: // terminate_with_payload
+        if (linux_trace_mask() & TRACE_CAT_SIG) {
+            char reason[256] = {0};
+            if (args[5]) (void)guest_copy_string(memory, args[5], reason, sizeof(reason) - 1);
+            fprintf(stderr, "[trace:sig %d] terminate_with_payload target=%llu ns=%llu code=%#llx reason=\"%s\" comm=%s\n",
+                    task->tid, (unsigned long long)args[0], (unsigned long long)args[1],
+                    (unsigned long long)args[2], reason, task->comm);
+        }
         call.args[0] = args[0];
         call.args[1] = 9; // SIGKILL
         call.number = 129; // kill
         break;
     case 521: // abort_with_payload
+        if (linux_trace_mask() & TRACE_CAT_SIG) {
+            char reason[256] = {0};
+            if (args[4]) (void)guest_copy_string(memory, args[4], reason, sizeof(reason) - 1);
+            fprintf(stderr, "[trace:sig %d] abort_with_payload ns=%llu code=%#llx reason=\"%s\" comm=%s\n",
+                    task->tid, (unsigned long long)args[0], (unsigned long long)args[1], reason, task->comm);
+        }
         call.args[0] = (uint64_t)kernel_getpid(task);
         call.args[1] = 6; // SIGABRT
         call.number = 129; // kill

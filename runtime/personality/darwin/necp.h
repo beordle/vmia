@@ -58,4 +58,10 @@ size_t darwin_necp_build_interface(uint32_t if_index, void *out, size_t cap);
 // does not match the built-in DNS netagent or `cap` is too small.
 size_t darwin_necp_build_dns_agent(const uint8_t agent_uuid[16], void *out, size_t cap);
 
+// Open a new Darwin PF_ROUTE (AF_ROUTE=17) routing socket in `files` that
+// answers RTM_GET lookups with the virtual en0 (10.0.2.15 via 10.0.2.2) and
+// lo0 (127.0.0.1) routes so SCNetworkReachability and Network.framework see a
+// valid IPv4 default route on non-Darwin hosts.
+int darwin_pf_route_open(KernelFiles *files, int cloexec, uint32_t pid);
+
 #endif

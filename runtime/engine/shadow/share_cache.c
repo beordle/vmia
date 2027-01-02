@@ -109,6 +109,8 @@ long shadow_cache_load(const ShadowCacheBanks *banks, ShadowCacheRead read, void
         memset(area, 0, sizeof(*area));
         return -1;
     }
+    area->loaded_entries = (uint32_t)entries;
+    area->adopted_loaded = 0;
     fill_cells(banks, area);
     return entries;
 }
@@ -151,12 +153,8 @@ ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, uint64_t limit
         code += cb;
         padded_code += page_up(cb);
     }
-    // A file the next instance loads takes that much of its banks before it runs: more than half of
-    // them would leave it less room for what it translates anew than the file takes (code of a region
-    // at other addresses next time, refactor/30-persistent-translations.md section 4.5), and a full
-    // area sends every process back to translating for itself.
     uint64_t capacity = (uint64_t)area->bank_count * bank_code_bytes(banks->layout.code_end);
-    if (code > limit || code > capacity / 2) {
+    if (code > limit || code > (capacity * 3) / 4) {
         result = SHADOW_CACHE_TOO_LARGE;
         goto done;
     }

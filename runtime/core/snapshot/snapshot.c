@@ -3529,11 +3529,19 @@ static int retake_file_locks(KernelSnapshotRestore *restore, const RestoredFile 
         const KernelHeldLock *lock = &restored->locks[i];
         int error = kernel_files_lock_retake(restore->files, restore->process, restored->file, lock);
         if (error) {
+            int loose = restore->personality && restore->personality->loose_instance(restore->process);
+            if (loose && error == -LINUX_EBADF) continue;
             static const char *const kinds[] = {"POSIX", "OFD", "flock"};
+            char name[256] = "?";
+            const GuestFdResource *res = guest_file_resource(restored->file);
+            if (res && res->ops && res->ops->describe) res->ops->describe(res->metadata, name, sizeof(name));
+            int oflags = (res && res->ops && res->ops->get_flags) ? res->ops->get_flags(res->metadata) : -1;
             return FAIL(restore, error,
-                        error == -LINUX_EAGAIN ? "descriptor %d's %s lock is held by another process now"
-                                               : "cannot take descriptor %d's %s lock again",
-                        fd, kinds[lock->kind < 3 ? lock->kind : 0]);
+                        error == -LINUX_EAGAIN
+                            ? "descriptor %d's %s lock is held by another process now"
+                            : "cannot take descriptor %d's %s lock again (path=%s flags=0x%x write=%d range=%lld..%lld)",
+                        fd, kinds[lock->kind < 3 ? lock->kind : 0], name, (unsigned)oflags, (int)lock->write,
+                        (long long)lock->start, (long long)lock->end);
         }
     }
     return 0;

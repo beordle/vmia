@@ -43,11 +43,11 @@
     BOTH(dup, 32, 23, FD, 0)                                                       \
     X86(dup2, 33, FD, 0)                                                           \
     BOTH(fcntl, 72, 25, PATH, BLOCK)                                               \
-    BOTH(flock, 73, 32, FD, BLOCK)                                                 \
-    BOTH(fsync, 74, 82, FD, BLOCK)                                                     \
-    BOTH(fdatasync, 75, 83, FD, BLOCK)                                                 \
+    BOTH(flock, 73, 32, FILE, BLOCK)                                               \
+    BOTH(fsync, 74, 82, FILE, BLOCK)                                                   \
+    BOTH(fdatasync, 75, 83, FILE, BLOCK)                                               \
     BOTH(truncate, 76, 45, FD, BLOCK)                                                  \
-    BOTH(ftruncate, 77, 46, FD, BLOCK)                                                 \
+    BOTH(ftruncate, 77, 46, FILE, BLOCK)                                               \
     X86(getdents, 78, PATH, BLOCK)                                                   \
     BOTH(getcwd, 79, 17, PATH, 0)                                                    \
     BOTH(chdir, 80, 49, FD, BLOCK)                                                     \
@@ -76,12 +76,12 @@
     BOTH(setxattr, 188, 5, FD, BLOCK)                                                \
     BOTH(lsetxattr, 189, 6, FD, BLOCK)                                               \
     BOTH(fsetxattr, 190, 7, FD, BLOCK)                                               \
-    BOTH(getxattr, 191, 8, FD, BLOCK)                                                \
-    BOTH(lgetxattr, 192, 9, FD, BLOCK)                                               \
-    BOTH(fgetxattr, 193, 10, FD, BLOCK)                                              \
-    BOTH(listxattr, 194, 11, FD, BLOCK)                                              \
-    BOTH(llistxattr, 195, 12, FD, BLOCK)                                             \
-    BOTH(flistxattr, 196, 13, FD, BLOCK)                                             \
+    BOTH(getxattr, 191, 8, PATH, BLOCK)                                              \
+    BOTH(lgetxattr, 192, 9, PATH, BLOCK)                                             \
+    BOTH(fgetxattr, 193, 10, PATH, BLOCK)                                            \
+    BOTH(listxattr, 194, 11, PATH, BLOCK)                                            \
+    BOTH(llistxattr, 195, 12, PATH, BLOCK)                                           \
+    BOTH(flistxattr, 196, 13, PATH, BLOCK)                                           \
     BOTH(removexattr, 197, 14, FD, BLOCK)                                            \
     BOTH(lremovexattr, 198, 15, FD, BLOCK)                                           \
     BOTH(fremovexattr, 199, 16, FD, BLOCK)                                           \
@@ -113,7 +113,7 @@
     X86(signalfd, 282, FD, 0)                                                      \
     BOTH(timerfd_create, 283, 85, FD, 0)                                           \
     X86(eventfd, 284, FD, 0)                                                       \
-    BOTH(fallocate, 285, 47, FD, BLOCK)                                                \
+    BOTH(fallocate, 285, 47, FILE, BLOCK)                                              \
     BOTH(timerfd_settime, 286, 86, FD, 0)                                          \
     BOTH(timerfd_gettime, 287, 87, FD, 0)                                          \
     BOTH(signalfd4, 289, 74, FD, 0)                                                \

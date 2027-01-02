@@ -31,6 +31,11 @@ GuestSyscallResult kernel_darwin_call(KernelTask *task, const DarwinHost *darwin
     const int64_t number = (int64_t)call->number;
     DarwinCallEnd end = {.number = number, .second = regs->x[1]};
     task->regs = regs;
+    DarwinAbiThread *dt = kernel_darwin_thread(task);
+    __atomic_store_n(&dt->last_pc, regs->pc, __ATOMIC_RELAXED);
+    __atomic_store_n(&dt->last_sp, regs->sp, __ATOMIC_RELAXED);
+    __atomic_store_n(&dt->last_fp, regs->x[29], __ATOMIC_RELAXED);
+    __atomic_store_n(&dt->last_lr, regs->x[30], __ATOMIC_RELAXED);
     GuestSyscallResult result = kernel_darwin_syscall(task, darwin, number, regs->x, tls, &end.second, &end.start);
     if (number == DARWIN_FORK && result.value >= 0) end.second = result.value == 0; // the child's x1 is 1
     kernel_darwin_thread(task)->call_end = end; // now: an execve gave the thread a new state

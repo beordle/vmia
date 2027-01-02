@@ -292,6 +292,13 @@ typedef struct LinuxSnapshotMapping {
     char path[];
 } LinuxSnapshotMapping;
 
+typedef struct {
+    uint64_t start;
+    uint64_t size;
+    uint64_t offset;
+    ShadowFileIdentity file;
+} LinuxRestoredCodeFile;
+
 // One guest process the worker runs, and what is its own: its kernel process, its memory, its
 // descriptors and file state, its threads, its part in the host's signals. Everything else of the
 // worker (`worker`, below) is the instance's, which all of its guest processes share. A worker
@@ -350,6 +357,11 @@ typedef struct WorkerProcess {
     int ended;
     int exit_code;
     LinuxSnapshotMapping *snapshot_mappings; // shared mappings of host files by object id
+    struct {
+        LinuxRestoredCodeFile *items;
+        size_t count;
+        size_t cap;
+    } restored_code_files;
 } WorkerProcess;
 
 // The guest process whose memory `process` runs in: its own, or a vfork child's parent's, which the
@@ -524,15 +536,22 @@ static ShadowFileIdentity file_identity(const KernelStat *status) {
 // as mmap made the change. The identity is the file's now: a write(2) into the file later changes the
 // mapping's bytes but not its identity, and processes that adopt translations of it then may run
 // what another process translated from the bytes before (x86_64.h, X86FileIdentity).
-static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64_t address, const uint64_t args[6]) {
-    if ((args[2] & (PROT_EXEC | PROT_WRITE)) != PROT_EXEC || !host->ops->stat) return;
-    if (!worker.engine || !worker.engine->mapped_file) return;
+static int mapped_code_identity(const GuestFdResource *host, ShadowFileIdentity *out) {
+    if (!host || !host->ops || !host->ops->stat) return 0;
     struct timespec now;
     KernelStat status;
-    if (clock_gettime(CLOCK_REALTIME, &now) || host->ops->stat(host->metadata, &status)) return;
+    if (clock_gettime(CLOCK_REALTIME, &now) || host->ops->stat(host->metadata, &status)) return 0;
     int64_t tick = host->ops->time_granularity ? host->ops->time_granularity(host->metadata) : -1;
-    if (!kernel_file_settled(&status, (int64_t)now.tv_sec * 1000000000 + now.tv_nsec, tick)) return;
-    ShadowFileIdentity file = file_identity(&status);
+    if (!kernel_file_settled(&status, (int64_t)now.tv_sec * 1000000000 + now.tv_nsec, tick)) return 0;
+    *out = file_identity(&status);
+    return 1;
+}
+
+static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64_t address, const uint64_t args[6]) {
+    if ((args[2] & (PROT_EXEC | PROT_WRITE)) != PROT_EXEC) return;
+    if (!worker.engine || !worker.engine->mapped_file) return;
+    ShadowFileIdentity file;
+    if (!mapped_code_identity(host, &file)) return;
     uint64_t mask = self->space.memory.page_size - 1;
     worker.engine->mapped_file(self->engine, address, (args[1] + mask) & ~mask, args[5], &file);
 }
@@ -719,10 +738,16 @@ static int64_t start_thread(WorkerThread *child);
 // engine state is then made after one of the process's threads.
 static int linux_darwin_thread_start_locked(KernelTask *parent, const DarwinThreadStart *start,
                                             const DarwinAbiThread *darwin_thread) {
-    KernelTask *from = parent->process->tasks;
-    while (from && from != parent) from = from->next_task;
-    if (!from) from = parent->process->tasks;
-    if (!from) return -LINUX_ESRCH;
+    KernelTask *from = NULL;
+    for (KernelTask *t = parent->process->tasks; t; t = t->next_task) {
+        if (!task_thread(t)->guest.engine_state) continue;
+        if (t == parent) {
+            from = t;
+            break;
+        }
+        if (!from) from = t;
+    }
+    if (!from) return -LINUX_EAGAIN;
     WorkerThread *child = calloc(1, sizeof(*child));
     if (!child) return -LINUX_ENOMEM;
     child->guest.guest_fs = start->tls;
@@ -1351,6 +1376,18 @@ static int64_t futex_wait_until(KernelTask *task, uint64_t address, uint32_t exp
     return host_futex_wait(task, task->process->memory, address, expected, deadline, FUTEX_PRIVATE_FLAG);
 }
 
+static int64_t futex_wake_private(KernelTask *task, uint64_t address, int count) {
+    if (address & 3) return -LINUX_EINVAL;
+    const GuestMemory *memory = task->process->memory;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int ok = guest_memory_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_READ) == sizeof(uint32_t);
+    long woken = ok ? syscall(SYS_futex, guest_memory_data(memory, address), FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0)
+                    : -1;
+    int err = ok ? (woken < 0 ? -errno : 0) : -LINUX_EFAULT;
+    kernel_lock_release(task);
+    return err ? err : woken;
+}
+
 // The words of PI futexes and robust lists (core/event/futex.h, KernelFutexWords) are host futexes:
 // core/ reads and writes them as guest tids, and its waiters sleep in the host kernel on the
 // shared key, which every process that maps the word reaches (a process-shared mutex). A wait
@@ -1559,8 +1596,14 @@ static void open_instance(WorkerProcess *self) {
     if (kernel_local_instance_init(&worker.instance, shared, worker.multi, &linux_process_table_host,
                                    kernel_wake_host(), &worker.process_host))
         fail("cannot open the process table");
-    if (worker.multi) kernel_darwin_instance_add(&worker.instance);
-    else kernel_darwin_instance_attach(&worker.instance);
+    if (worker.multi) {
+        kernel_darwin_instance_add(&worker.instance);
+        const char *jb = debug_option("darwin-jetsam-budget");
+        if (jb) {
+            int val = atoi(jb);
+            kernel_ptable_darwin_set_jetsam_budget(&worker.instance.processes, val > 0 ? (uint32_t)val : 0u);
+        }
+    } else kernel_darwin_instance_attach(&worker.instance);
     // Allow Darwin guests to register HOST_NOTIFY_CALENDAR_{CHANGE,SET} watches on Linux
     // instead of failing with KERN_NOT_SUPPORTED + immediate MACH_NOTIFY_SEND_ONCE spin-loops.
     if (kernel_darwin_shared(&worker.instance.instance))
@@ -2382,6 +2425,13 @@ static LinuxAddressSpace *space_of(KernelTask *task) { return &worker_process(ta
 static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
     return map(worker_process(task->process), files_of(task), args);
 }
+static int64_t mem_map_aligned(KernelTask *task, const uint64_t args[6], uint64_t alignment) {
+    WorkerProcess *self = worker_process(task->process);
+    if (!(args[3] & MAP_ANONYMOUS)) return -LINUX_ENOSYS;
+    int64_t result = linux_memory_map_aligned(&self->space, args, NULL, alignment);
+    if (result >= 0 && (args[3] & MAP_TYPE) != MAP_PRIVATE) keep_shared_memory(self);
+    return result;
+}
 static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
     return linux_memory_unmap(space_of(task), address, size);
 }
@@ -2430,12 +2480,13 @@ static void task_thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
 }
 
 static const HostMem host_mem = {
-    .map = mem_map, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap, .advise = mem_advise,
+    .map = mem_map, .map_aligned = mem_map_aligned, .unmap = mem_unmap, .protect = mem_protect,
+    .remap = mem_remap, .advise = mem_advise,
     .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk, .map_file = map_file,
 };
 static const HostTask host_task = {
     .clone_thread = task_clone_thread, .fork = fork_process, .execve = exec_program, .futex = futex,
-    .futex_wait_until = futex_wait_until,
+    .futex_wait_until = futex_wait_until, .futex_wake_private = futex_wake_private,
     .set_tid_address = task_set_tid_address, .arch_prctl = task_arch_prctl, .thread_bases = task_thread_bases,
 #if !defined(__aarch64__)
     .tls_area = task_tls_area,
@@ -3606,6 +3657,24 @@ static int64_t linux_mapped_file_handle(const GuestFdResource *file, KernelObjec
     return fd;
 }
 
+static void linux_restore_mapped_code(const GuestFdResource *file, uint64_t start, uint64_t size, uint64_t offset,
+                                      unsigned permissions) {
+    WorkerProcess *self = worker.restoring_process;
+    if (!self || !size || (permissions & (GUEST_EXEC | GUEST_WRITE)) != GUEST_EXEC) return;
+    const GuestFdResource *host = guest_resource_host_file(file);
+    ShadowFileIdentity identity;
+    if (!mapped_code_identity(host, &identity)) return;
+    if (self->restored_code_files.count == self->restored_code_files.cap) {
+        size_t cap = self->restored_code_files.cap ? self->restored_code_files.cap * 2 : 16;
+        void *next = realloc(self->restored_code_files.items, cap * sizeof(*self->restored_code_files.items));
+        if (!next) return;
+        self->restored_code_files.items = next;
+        self->restored_code_files.cap = cap;
+    }
+    self->restored_code_files.items[self->restored_code_files.count++] =
+        (LinuxRestoredCodeFile){.start = start, .size = size, .offset = offset, .file = identity};
+}
+
 static int linux_capture_process(LinuxSessionSaveCtx *ctx, unsigned index, SnapshotMemberRole role,
                                  int (*emit)(void *, const void *, size_t), void *context,
                                  char *err_msg, size_t err_cap) {
@@ -4223,6 +4292,7 @@ static int restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineCo
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
         .remap = remap, .thread = restore_thread, .host = self,
         .mapped_file_handle = linux_mapped_file_handle,
+        .mapped_code = linux_restore_mapped_code,
         .extra_section = linux_extra_section_cb,
         .personality = &kernel_darwin_snapshot,
         .open_base_source = snapshot_http_open_base_source};
@@ -4417,12 +4487,18 @@ static void start_restored_threads(WorkerProcess *self) {
     if (kernel_ptable_needs_child_receiver(processes(), self->process.pid) &&
         linux_signals_watch_children(&self->process))
         fail("cannot watch the restored worker's children");
+    // Hold KSYS_LOCK_SIGNAL (mm read + signals mutex) until every restored thread is attached,
+    // linked into process->tasks, and registered in ptable. mm-read lets shadow_restore()
+    // take lock_engine() without deadlocking, while the signals mutex holds every restored
+    // thread at run_on_dispatch_stack's KSYS_LOCK_SIGNAL barrier until all siblings are linked.
+    kernel_lock_acquire(&self->main_thread.task, KSYS_LOCK_SIGNAL);
     for (size_t i = 1; i < self->restoring.count; ++i) {
         int32_t tid = self->restoring.threads[i]->task.tid;
         int64_t host = start_thread(self->restoring.threads[i]);
         if (host < 0) fail("cannot start a thread of the snapshot");
         kernel_ptable_set_host(processes(), tid, getpid(), host);
     }
+    kernel_lock_release(&self->main_thread.task);
     free(self->restoring.threads);
     self->restoring.threads = NULL;
     receive_signals(&self->process);
@@ -4637,6 +4713,7 @@ const DebugOptionInfo linux_worker_debug_options[] = {
     {"darwin-gpu", "auto|vulkan|soft", "select Darwin guest GPU backend (vulkan probes host Vulkan/Lavapipe, soft uses core software)"},
     {"darwin-air", "auto|c|llvm", "select AIR->SPIR-V translator backend (auto prefers host libLLVM, c forces pure-C Route A, llvm forces Route B)"},
     {"darwin-gpu-trace", "0|1|2|3", "trace Vulkan render passes, pipelines, draw calls (3 enables shadow cache check)"},
+    {"darwin-jetsam-budget", "N", "dynamic live process budget for Android managed jetsam (0=unlimited, default 32 on Android)"},
     {"darwin-service-trace", NULL, "trace Darwin Mach/XPC service lookups and RPCs to stderr"},
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
     {"syscall-stats", "SECONDS",
@@ -5062,13 +5139,16 @@ int instance_run(const RunSpec *spec) {
     // give it), which the zygote's workers close: the zygote is forked, and a worker it starts goes
     // on from here.
     if (!restore) install_standard_streams(self);
-    // The banks the instance's processes share translations in, before anything forks (not for a
-    // restored process, whose memory may need their addresses).
+    // The banks the instance's processes share translations in, before anything forks. When a guest
+    // lives in a host-side window (windowed mode, e.g. Android ARM64), the shared banks sit outside
+    // the guest window and never collide with restored guest mappings, so snapshot restores can
+    // share and persist translations across all restored and post-restore processes too.
     char cache[KERNEL_PATH_MAX];
     const LinuxShadowShare share = {.cache_directory = translation_cache(spec, cache, sizeof(cache)),
                                     .root = spec->root.host};
-    if (!restore && chosen_engine() == &linux_shadow_engine)
-        linux_shadow_share_reserve(spec->argv.items[0], &share, &worker.instance.shared->code_share_area);
+    if ((!restore || worker.window.kind != WINDOW_SETTING_NONE) && chosen_engine() == &linux_shadow_engine)
+        linux_shadow_share_reserve(restore ? spec->restore : spec->argv.items[0], &share,
+                                   &worker.instance.shared->code_share_area);
     if (!restore) linux_cross_engine_name(spec, share.cache_directory);
 #if !defined(__aarch64__)
     isa_start(spec);
@@ -5137,6 +5217,17 @@ int instance_run(const RunSpec *spec) {
             kernel_wake_ring_self(&worker.instance.wake);
         }
         worker.engine = start_engine(self, self->process.abi->machine, &config);
+        if (worker.engine && worker.engine->mapped_file) {
+            for (size_t i = 0; i < self->restored_code_files.count; ++i) {
+                worker.engine->mapped_file(self->engine, self->restored_code_files.items[i].start,
+                                           self->restored_code_files.items[i].size,
+                                           self->restored_code_files.items[i].offset,
+                                           &self->restored_code_files.items[i].file);
+            }
+        }
+        free(self->restored_code_files.items);
+        self->restored_code_files.items = NULL;
+        self->restored_code_files.count = self->restored_code_files.cap = 0;
         if (shares) share_restored_code(self, &snapshot);
         start_restored_threads(self);
         if (restored_pty_notify) {

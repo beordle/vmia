@@ -176,7 +176,6 @@ static void wake_slot_waiters(Wakeups *wakeups, KernelChannelArea *area) {
     atomic_fetch_add_explicit(&area->change_event, 1, memory_order_release);
     atomic_fetch_add_explicit(&area->activity_seq, 1, memory_order_release);
     atomic_fetch_add_explicit(&area->notify_seq, 1, memory_order_release);
-    atomic_fetch_add_explicit(&area->dead_seq, 1, memory_order_release);
     for (unsigned i = 0; i < KERNEL_CHANNEL_SLOT_WAITERS; ++i)
         if (area->slot_waiters[i].count && wakeups->count < sizeof(wakeups->notices) / sizeof(wakeups->notices[0]))
             wakeups->notices[wakeups->count++] =
@@ -387,13 +386,19 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
     }
     channel->backup = 0;
     channel->state = KERNEL_CHANNEL_ABORTED;
-    wakeups->aborted = 1;
-    atomic_fetch_add_explicit(&area->notify_seq, 1, memory_order_release);
-    if (atomic_load_explicit(&channel->has_dead_watcher, memory_order_acquire))
+    int dead_watched = atomic_load_explicit(&channel->has_dead_watcher, memory_order_acquire) != 0;
+    if (dead_watched) {
+        wakeups->aborted = 1;
+        wakeups->space_changed = 1;
         atomic_fetch_add_explicit(&area->dead_seq, 1, memory_order_release);
+    }
+    atomic_fetch_add_explicit(&area->notify_seq, 1, memory_order_release);
     atomic_fetch_add_explicit(&area->activity_seq, 1, memory_order_release);
     if (!channel->shut_error) channel->shut_error = shut_error;
-    if (atomic_load_explicit(&area->used_slots, memory_order_relaxed)) {
+    size_t cidx = (size_t)(channel - area->channels);
+    int freed = 0;
+    if (atomic_load_explicit(&area->used_slots, memory_order_relaxed) &&
+        (cidx < KERNEL_CHANNEL_USER_SLOTS || atomic_load_explicit(&channel->queued_count, memory_order_relaxed))) {
         const size_t slot_words = (KERNEL_CHANNEL_SLOTS + 63u) / 64u;
         for (size_t w = 0; w < slot_words; ++w) {
             uint64_t bits = area->used_bitmap[w];
@@ -414,6 +419,7 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
                             slot->reply_channel = 0;
                         }
                         set_slot_state(channels, slot, KERNEL_SLOT_FREE);
+                        freed = 1;
                     } else {
                         set_slot_state(channels, slot, KERNEL_SLOT_REPLIED);
                         slot->error = -LINUX_ENOTCONN;
@@ -445,8 +451,9 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
         }
     }
     channel->pending_backups = 0;
-    wake_slot_waiters(wakeups, area); // freed slots, and waits on the user's record
-    wake_receivers(wakeups, channel, handle);
+    if (freed || cidx < KERNEL_CHANNEL_USER_SLOTS)
+        wake_slot_waiters(wakeups, area); // freed slots, and waits on the user's record
+    if (holders_of(channel)) wake_receivers(wakeups, channel, handle);
 }
 
 // Frees a channel nothing holds or references any more, under the lock.
@@ -676,12 +683,15 @@ static KernelChannelSlot *take_free_slot(KernelChannels *channels, uint32_t hand
 // message has a reply that nobody waits for (it frees the slot).
 enum { MESSAGE_CALL, MESSAGE_ONE_WAY, MESSAGE_POSTED };
 
+// Messages up to this size are copied directly under the channel lock instead of
+// dropping and re-acquiring the cross-process lock around a small memcpy.
+enum { CHANNEL_INLINE_COPY_MAX = 4096 };
+
 // Fills a slot with a message and queues it. Under the lock on entry; unlocked on return.
 static int queue_message(KernelChannels *channels, uint32_t handle, KernelChannelSlot *slot, uint64_t id,
                          uint32_t priority, int kind, const KernelChannelPart *parts, size_t count, size_t length,
                          uint32_t reply_channel) {
     KernelChannelArea *area = channels->area;
-    set_slot_state(channels, slot, KERNEL_SLOT_FILLING);
     slot->channel = handle;
     slot->id = id;
     slot->priority = priority;
@@ -691,19 +701,29 @@ static int queue_message(KernelChannels *channels, uint32_t handle, KernelChanne
     slot->error = 0;
     slot->reply_channel = reply_channel;
     slot->length = (uint32_t)length;
-    kernel_channel_unlock(channels);
-    gather(payload_of(channels, slot), parts, count);
-    int64_t host = kind == MESSAGE_CALL ? self_host(channels) : 0;
+    int unlocked = 0;
+    if (length <= CHANNEL_INLINE_COPY_MAX && kind != MESSAGE_CALL) {
+        gather(payload_of(channels, slot), parts, count);
+        slot->sender_host = 0;
+    } else {
+        set_slot_state(channels, slot, KERNEL_SLOT_FILLING);
+        kernel_channel_unlock(channels);
+        gather(payload_of(channels, slot), parts, count);
+        int64_t host = kind == MESSAGE_CALL ? self_host(channels) : 0;
+        kernel_channel_lock(channels);
+        slot->sender_host = host;
+        unlocked = 1;
+    }
     Wakeups wakeups;
     wakeups_init(&wakeups);
-    kernel_channel_lock(channels);
-    slot->sender_host = host;
     KernelChannel *channel = channel_of(channels, handle);
     int error = 0;
     if (!channel || channel->state == KERNEL_CHANNEL_ABORTED) {
         slot->reply_channel = 0;
-        set_slot_state(channels, slot, KERNEL_SLOT_FREE);
-        wake_slot_waiters(&wakeups, area);
+        if (unlocked) {
+            set_slot_state(channels, slot, KERNEL_SLOT_FREE);
+            wake_slot_waiters(&wakeups, area);
+        }
         error = channel ? -LINUX_ENOTCONN : -LINUX_EBADF;
     } else {
         if (channel->send_once_holder && channel->send_once_holder == self_pid(channels))
@@ -1110,6 +1130,8 @@ static int64_t receive_message(KernelChannels *channels, uint32_t handle, void *
                 }
                 // Attached messages are one-way. Consume their slot without leaving
                 // queued references owned by a worker that might exit during the copy.
+                memcpy(buffer, payload_of(channels, slot), length);
+            } else if (length <= CHANNEL_INLINE_COPY_MAX) {
                 memcpy(buffer, payload_of(channels, slot), length);
             } else {
                 set_slot_state(channels, slot, KERNEL_SLOT_TAKING);

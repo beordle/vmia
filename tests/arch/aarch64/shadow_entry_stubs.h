@@ -7,7 +7,7 @@
 #include <stdlib.h>
 
 const unsigned char aarch64_shadow_bank_indirect[1], aarch64_shadow_bank_direct[1], aarch64_shadow_bank_hit[1],
-    aarch64_shadow_bank_miss[1], aarch64_shadow_bank_indirect_end[1];
+    aarch64_shadow_bank_miss[1], aarch64_shadow_bank_fast_ret[1], aarch64_shadow_bank_indirect_end[1];
 void aarch64_shadow_dispatch_indirect(void) { abort(); }
 void aarch64_shadow_direct_trampoline(void) { abort(); }
 void aarch64_shadow_learn_trampoline(void) { abort(); }

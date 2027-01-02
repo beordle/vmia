@@ -1334,6 +1334,13 @@ static int64_t checkpoint_mapping_handle(const GuestFdResource *file, KernelObje
     return fd;
 }
 
+static void checkpoint_mapped_code(const GuestFdResource *file, uint64_t start, uint64_t size, uint64_t offset,
+                                   unsigned permissions) {
+    if ((permissions & (GUEST_EXEC | GUEST_WRITE)) != GUEST_EXEC) return;
+    int fd = darwin_file_mappable(file);
+    if (fd >= 0) darwin_guest_notify_mapped_file(root.memory, start, size, offset, fd);
+}
+
 void darwin_guest_checkpoint_save_process(KernelProcess *process, KernelSnapshotSave *save) {
     save->personality = &kernel_darwin_snapshot;
     DarwinGuestProcess *self = owner_of(process);
@@ -1357,6 +1364,7 @@ void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
     restore->block = darwin_io_hooks;
     restore->host_kinds = darwin_snapshot_files(&restore->host_kind_count);
     restore->mapped_file_handle = checkpoint_mapping_handle;
+    restore->mapped_code = checkpoint_mapped_code;
     restore->epolls = host_events_registry();
     restore->required_pid = root.process.pid;
     restore->process_host = getpid();
@@ -2831,6 +2839,13 @@ static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
     return result;
 }
 
+static int64_t mem_map_aligned(KernelTask *task, const uint64_t args[6], uint64_t alignment) {
+    (void)task;
+    if (!(args[3] & LINUX_MAP_ANONYMOUS) || !memory_managed()) return -LINUX_ENOSYS;
+    MmSpace space = memory_space();
+    return mm_map_aligned(&space, args, NULL, alignment);
+}
+
 static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
     (void)task;
     if (!memory_managed()) return change_guest_memory(address, size, 0, MEMORY_UNMAP, NULL);
@@ -2953,6 +2968,11 @@ static int64_t task_futex_wait_until(KernelTask *task, uint64_t address, uint32_
                                      deadline, &kernel_block_hooks, (uint32_t)task->tid);
 }
 
+static int64_t task_futex_wake_private(KernelTask *task, uint64_t address, int count) {
+    if (address & 3) return -LINUX_EINVAL;
+    return kernel_futex_wake(darwin_guest_futex_table(task->process), address, count, UINT32_MAX);
+}
+
 // HostMem.map_file: shmat's mapping of a System V segment's file, a tmpfs file of the instance
 // (core/ipc/sysvipc.h), which is mapped as a memfd is.
 int64_t darwin_guest_map_file(KernelTask *caller, const GuestFdResource *file, const uint64_t args[6]) {
@@ -2964,14 +2984,14 @@ int64_t darwin_guest_map_file(KernelTask *caller, const GuestFdResource *file, c
 }
 
 const HostMem darwin_guest_mem = {
-    .map = mem_map, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap, .advise = mem_advise,
-    .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk, .map_file = darwin_guest_map_file,
-    .memfd_create = darwin_guest_memfd_create,
+    .map = mem_map, .map_aligned = mem_map_aligned, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap,
+    .advise = mem_advise, .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk,
+    .map_file = darwin_guest_map_file, .memfd_create = darwin_guest_memfd_create,
 };
 const HostTask darwin_guest_task = {
     .fork = darwin_guest_fork, .execve = darwin_guest_execve, .futex = task_futex,
-    .futex_wait_until = task_futex_wait_until, .prlimit = darwin_guest_prlimit,
-    .usage = darwin_guest_usage,
+    .futex_wait_until = task_futex_wait_until, .futex_wake_private = task_futex_wake_private,
+    .prlimit = darwin_guest_prlimit, .usage = darwin_guest_usage,
 };
 
 // ---- Guest processes in this host process (refactor/22-single-process.md, section 15) ------------

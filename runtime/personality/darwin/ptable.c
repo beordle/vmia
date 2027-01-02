@@ -589,6 +589,169 @@ int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int3
     return result;
 }
 
+int kernel_ptable_darwin_memorystatus_managed(KernelProcessTable *table, int32_t observer, int32_t target,
+                                              int set, int *managed) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    lock(table);
+    KernelPidTable *records = table->records;
+    int32_t pid = pidns_resolve(records, pidns_for(records, observer), target);
+    KernelPidRecord *process = live_process(records, pid);
+    int result = -LINUX_ESRCH;
+    if (process) {
+        if (set) slot(records, process)->memorystatus_managed = (uint8_t)(*managed != 0);
+        else if (managed) *managed = (int)kernel_ptable_darwin_peek(records, process)->memorystatus_managed;
+        result = 0;
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_darwin_set_suspended(KernelProcessTable *table, int32_t observer, int32_t target,
+                                       int suspended, uint64_t now_ns) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    lock(table);
+    KernelPidTable *records = table->records;
+    int32_t pid = pidns_resolve(records, pidns_for(records, observer), target);
+    KernelPidRecord *process = live_process(records, pid);
+    int result = -LINUX_ESRCH;
+    if (process) {
+        KernelDarwinRecord *dr = slot(records, process);
+        dr->pid_suspended = (uint8_t)(suspended != 0);
+        dr->suspended_at_ns = suspended ? now_ns : 0;
+        result = 0;
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_darwin_set_jetsam_priority(KernelProcessTable *table, int32_t observer, int32_t target,
+                                             int32_t priority, uint64_t now_ns) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    lock(table);
+    KernelPidTable *records = table->records;
+    int32_t pid = pidns_resolve(records, pidns_for(records, observer), target);
+    KernelPidRecord *process = live_process(records, pid);
+    int result = -LINUX_ESRCH;
+    if (process) {
+        KernelDarwinRecord *dr = slot(records, process);
+        dr->jetsam_priority_set = 1;
+        dr->jetsam_priority = priority;
+        if (priority < 10) { // below JETSAM_PRIORITY_FOREGROUND (10)
+            if (!dr->suspended_at_ns) dr->suspended_at_ns = now_ns;
+        } else if (!dr->pid_suspended) {
+            dr->suspended_at_ns = 0;
+        }
+        result = 0;
+    }
+    unlock(table);
+    return result;
+}
+
+void kernel_ptable_darwin_set_jetsam_budget(KernelProcessTable *table, uint32_t budget) {
+    if (!table) return;
+    lock(table);
+    area(table->records)->jetsam_budget = budget;
+    area(table->records)->jetsam_budget_set = 1;
+    unlock(table);
+}
+
+int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32_t observer,
+                                                int32_t exclude_pid, uint32_t default_budget,
+                                                uint64_t now_ns) {
+    if (!table) return 0;
+    lock(table);
+    KernelPidTable *records = table->records;
+    uint32_t budget = area(records)->jetsam_budget_set ? area(records)->jetsam_budget : default_budget;
+    if (!budget) {
+        unlock(table);
+        return 0;
+    }
+    const KernelPidNamespace *ns = pidns_for(records, observer);
+    // Require un-suspended background processes to remain idle at priority <= 3 for a grace
+    // period before eviction so active ExtensionKit/RunningBoard transitions are never killed
+    // mid-flight (2s normally; 500ms when within 2 processes of the hard budget cliff).
+    const uint64_t normal_grace_ns = UINT64_C(2000000000);
+    const uint64_t urgent_grace_ns = UINT64_C(500000000);
+    uint32_t live_count = 0;
+    uint32_t unmanaged_count = 0;
+    FOR_EACH_PROCESS(records, process) {
+        if (process->state == KERNEL_PID_ZOMBIE || process->exiting || !pidns_visible(records, ns, process->id))
+            continue;
+        live_count++;
+        const KernelDarwinRecord *dr = kernel_ptable_darwin_peek(records, process);
+        if (process->id <= 1 || !dr->memorystatus_managed) unmanaged_count++;
+    }
+    const uint64_t bg_grace_ns = (budget > 2u && live_count >= budget - 2u) ? urgent_grace_ns : normal_grace_ns;
+    KernelPidRecord *oldest_susp = NULL;
+    uint64_t oldest_susp_ns = UINT64_MAX;
+    KernelPidRecord *oldest_bg = NULL;
+    int32_t lowest_bg_prio = INT32_MAX;
+    uint64_t oldest_bg_ns = UINT64_MAX;
+    KernelPidRecord *oldest_nonfg = NULL;
+    int32_t lowest_nonfg_prio = INT32_MAX;
+    uint64_t oldest_nonfg_ns = UINT64_MAX;
+    FOR_EACH_PROCESS(records, process) {
+        if (process->state == KERNEL_PID_ZOMBIE || process->exiting || !pidns_visible(records, ns, process->id))
+            continue;
+        const KernelDarwinRecord *dr = kernel_ptable_darwin_peek(records, process);
+        if (process->id <= 1 || !dr->memorystatus_managed) continue;
+        if (process->id == observer || process->id == exclude_pid) continue;
+        if (dr->pid_suspended && dr->suspended_at_ns < oldest_susp_ns) {
+            oldest_susp_ns = dr->suspended_at_ns;
+            oldest_susp = process;
+        } else if (dr->jetsam_priority_set && dr->jetsam_priority <= 3 &&
+                   dr->suspended_at_ns > 0 && now_ns >= dr->suspended_at_ns + bg_grace_ns &&
+                   (dr->jetsam_priority < lowest_bg_prio ||
+                    (dr->jetsam_priority == lowest_bg_prio && dr->suspended_at_ns < oldest_bg_ns))) {
+            lowest_bg_prio = dr->jetsam_priority;
+            oldest_bg_ns = dr->suspended_at_ns;
+            oldest_bg = process;
+        } else if (dr->jetsam_priority_set && dr->jetsam_priority > 3 && dr->jetsam_priority < 10 &&
+                   dr->suspended_at_ns > 0 && now_ns >= dr->suspended_at_ns + bg_grace_ns &&
+                   (dr->jetsam_priority < lowest_nonfg_prio ||
+                    (dr->jetsam_priority == lowest_nonfg_prio && dr->suspended_at_ns < oldest_nonfg_ns))) {
+            lowest_nonfg_prio = dr->jetsam_priority;
+            oldest_nonfg_ns = dr->suspended_at_ns;
+            oldest_nonfg = process;
+        }
+    }
+    // Dynamic thresholds derived from the device's process budget and live core-daemon baseline.
+    // XNU simulator jetsam bands: IDLE=0, BACKGROUND=3, MAIL=4, UI_SUPPORT=8, FOREGROUND_SUPPORT=9, FOREGROUND=10.
+    // Reserve headroom for the host wrapper processes plus transient xpcproxy/WebContent spawns
+    // so total Android child processes never reach the device's phantom process cap:
+    // - Tier 1 (suspended): evict above budget - 8 (floored at unmanaged_count + 1, capped at budget - 4).
+    // - Tier 2 (un-suspended idle bg, prio <= 3): evict above budget - 5 (floored at unmanaged_count + 2, capped at budget - 3).
+    // - Tier 3 (non-foreground cached bg, 4 <= prio < 10): evict at/above budget - 3 so backgrounded apps
+    //   with assertions never push the session over Android's hard max_phantom_processes cliff.
+    uint32_t susp_cap = budget > 4u ? budget - 4u : budget;
+    uint32_t susp_thresh = budget > 8u ? budget - 8u : budget;
+    if (susp_thresh < unmanaged_count + 1u) susp_thresh = unmanaged_count + 1u;
+    if (susp_thresh > susp_cap) susp_thresh = susp_cap;
+
+    uint32_t bg_cap = budget > 3u ? budget - 3u : budget;
+    uint32_t bg_thresh = budget > 5u ? budget - 5u : budget;
+    if (bg_thresh < unmanaged_count + 2u) bg_thresh = unmanaged_count + 2u;
+    if (bg_thresh > bg_cap) bg_thresh = bg_cap;
+
+    int32_t victim = 0;
+    KernelPidRecord *pick = NULL;
+    if (oldest_susp && live_count > susp_thresh) {
+        pick = oldest_susp;
+    } else if (oldest_bg && live_count > bg_thresh) {
+        pick = oldest_bg;
+    } else if (oldest_nonfg && live_count >= bg_cap) {
+        pick = oldest_nonfg;
+    }
+    if (pick) {
+        KernelDarwinRecord *dr = slot(records, pick);
+        dr->pid_suspended = 0;
+        dr->jetsam_priority_set = 0;
+        victim = pick->id;
+    }
+    unlock(table);
+    return victim;
+}
+
 static int darwin_set_priority(KernelPidTable *records, const KernelPidRecord *actor, KernelPidRecord *target,
                                const KernelCredentials *caller, int nice) {
     int error = sandbox_process_target(records, actor, DARWIN_SANDBOX_SYSTEM_SCHED, process_relation(records, actor, target));

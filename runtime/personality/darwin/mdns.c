@@ -18,7 +18,7 @@ enum {
     MDNS_HDR_LEN = 28,
     MDNS_OP_CONNECTION = 1,
     MDNS_OP_QUERY = 8,
-    MDNS_OP_ADDRINFO = 16,
+    MDNS_OP_ADDRINFO = 15,
     MDNS_OP_CANCEL = 63,
     MDNS_REPLY_QUERY = 68,
     MDNS_REPLY_ADDRINFO = 72,
@@ -32,6 +32,7 @@ typedef struct {
     KernelProcess *process;
     unsigned open_flags;
     uint16_t dns_id;
+    int is_shared;
     uint8_t in_buf[MDNS_BUF_CAP];
     size_t in_len;
     uint8_t out_buf[MDNS_BUF_CAP];
@@ -121,8 +122,12 @@ static size_t read_nameservers(KernelProcess *process, uint8_t servers[][4], siz
     }
     free(text);
     if (!count && max_servers >= 1) {
-        servers[0][0] = 1; servers[0][1] = 1; servers[0][2] = 1; servers[0][3] = 1;
+        servers[0][0] = 8; servers[0][1] = 8; servers[0][2] = 8; servers[0][3] = 8;
         count = 1;
+        if (max_servers >= 2) {
+            servers[1][0] = 1; servers[1][1] = 1; servers[1][2] = 1; servers[1][3] = 1;
+            count = 2;
+        }
     }
     return count;
 }
@@ -313,12 +318,17 @@ static void handle_message(DarwinMdnsConn *conn, const uint8_t *hdr, const uint8
     uint32_t op = get_be32(hdr + 12);
     const uint8_t *ctx_reg = hdr + 16;
     if (op == MDNS_OP_CONNECTION) {
+        conn->is_shared = 1;
         uint8_t ok[4] = {0, 0, 0, 0};
         out_append(conn, ok, 4);
         return;
     }
     if (op == MDNS_OP_CANCEL) return;
     if (op == MDNS_OP_QUERY && dlen >= 13) {
+        if (!conn->is_shared) {
+            uint8_t ok[4] = {0, 0, 0, 0};
+            out_append(conn, ok, 4);
+        }
         size_t off = 8; // skip flags(4) + interfaceIndex(4)
         if (off + 1 < dlen && payload[off] == 0 && payload[off + 1] != 0) ++off;
         const char *name = (const char *)(payload + off);
@@ -346,9 +356,17 @@ static void handle_message(DarwinMdnsConn *conn, const uint8_t *hdr, const uint8
         return;
     }
     if (op == MDNS_OP_ADDRINFO && dlen >= 13) {
-        uint32_t proto = get_be32(payload + 8);
-        const char *name = (const char *)(payload + 12);
-        const uint8_t *nul = memchr(name, 0, dlen - 12);
+        if (!conn->is_shared) {
+            uint8_t ok[4] = {0, 0, 0, 0};
+            out_append(conn, ok, 4);
+        }
+        // On shared connections (kDNSServiceFlagsShareConnection), dnssd_clientstub prefixes
+        // the payload with a NUL-terminated error-socket name (empty "" = 1 zero byte) before
+        // flags(4) + interfaceIndex(4) + protocol(4) + hostname.
+        size_t base = (conn->is_shared && dlen >= 14 && payload[0] == 0 && payload[12] < 0x20) ? 1 : 0;
+        uint32_t proto = get_be32(payload + base + 8);
+        const char *name = (const char *)(payload + base + 12);
+        const uint8_t *nul = memchr(name, 0, dlen - (base + 12));
         if (!nul) return;
         MdnsRecord recs[12];
         size_t total = 0;
@@ -480,7 +498,8 @@ static int64_t mdns_socket_call(void *obj, const GuestSockets *sockets, unsigned
     case KSOCK_SENDMSG: {
         GuestSocketMessage msg;
         if (guest_copy_in(sockets->memory, args[1], &msg, sizeof(msg))) return -LINUX_EFAULT;
-        if (msg.control && msg.control_length) ack_errsd_rights(sockets, msg.control, msg.control_length);
+        int has_ctrl = (msg.control && msg.control_length);
+        if (has_ctrl) ack_errsd_rights(sockets, msg.control, msg.control_length);
         size_t total = 0;
         uint64_t vcount = msg.vector_count > 16 ? 16 : msg.vector_count;
         for (uint64_t i = 0; i < vcount; ++i) {

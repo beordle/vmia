@@ -126,7 +126,7 @@ static io_connect_t vmia_open_hid_client(const char *service_name, uint64_t *ent
     uint8_t _prevButtons;
     uint16_t _prevX;
     uint16_t _prevY;
-    uint8_t _prevKeys[6];
+    uint16_t _prevKeys[6];
 }
 @end
 
@@ -243,31 +243,37 @@ static io_connect_t vmia_open_hid_client(const char *service_name, uint64_t *ent
         size_t out_sz = sizeof(report);
         if (IOConnectCallMethod(_kbdConn, DARWIN_HID_GET_REPORT, get_args, 3,
                                 NULL, 0, NULL, NULL, report, &out_sz) == KERN_SUCCESS && out_sz >= 8) {
-            const uint8_t *cur = report + 2;
-            uint64_t ts = mach_absolute_time();
-            // Key releases (present in _prevKeys, absent in cur)
+            // Byte 1 (USB HID reserved) carries an optional explicit HID usage page
+            // (e.g. 0x0C = Consumer Page for hardware Home/Menu usage 0x40); 0 defaults to 0x07 (Keyboard).
+            uint16_t page = report[1] ? (uint16_t)report[1] : 0x07u;
+            uint16_t curKeys[6] = {0};
             for (int i = 0; i < 6; ++i) {
-                uint8_t k = _prevKeys[i];
+                if (report[2 + i]) curKeys[i] = (uint16_t)((page << 8) | report[2 + i]);
+            }
+            uint64_t ts = mach_absolute_time();
+            // Key releases (present in _prevKeys, absent in curKeys)
+            for (int i = 0; i < 6; ++i) {
+                uint16_t k = _prevKeys[i];
                 if (!k) continue;
                 int still = 0;
-                for (int j = 0; j < 6; ++j) if (cur[j] == k) { still = 1; break; }
+                for (int j = 0; j < 6; ++j) if (curKeys[j] == k) { still = 1; break; }
                 if (!still) {
-                    IOHIDEventRef ev = _createKey(kCFAllocatorDefault, ts, 0x07, k, false, 0);
+                    IOHIDEventRef ev = _createKey(kCFAllocatorDefault, ts, (uint32_t)(k >> 8), (uint32_t)(k & 0xFFu), false, 0);
                     if (ev) { _dispatchEvent(_hidService, ev); CFRelease(ev); }
                 }
             }
-            // Key presses (present in cur, absent in _prevKeys)
+            // Key presses (present in curKeys, absent in _prevKeys)
             for (int i = 0; i < 6; ++i) {
-                uint8_t k = cur[i];
+                uint16_t k = curKeys[i];
                 if (!k) continue;
                 int had = 0;
                 for (int j = 0; j < 6; ++j) if (_prevKeys[j] == k) { had = 1; break; }
                 if (!had) {
-                    IOHIDEventRef ev = _createKey(kCFAllocatorDefault, ts, 0x07, k, true, 0);
+                    IOHIDEventRef ev = _createKey(kCFAllocatorDefault, ts, (uint32_t)(k >> 8), (uint32_t)(k & 0xFFu), true, 0);
                     if (ev) { _dispatchEvent(_hidService, ev); CFRelease(ev); }
                 }
             }
-            memcpy(_prevKeys, cur, 6);
+            memcpy(_prevKeys, curKeys, sizeof(_prevKeys));
         }
     }
 }

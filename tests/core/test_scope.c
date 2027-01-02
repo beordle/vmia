@@ -55,6 +55,8 @@ static const char *const exemptions[][2] = {
                                                 "request/response ring buffer; it is opened CLOEXEC and not shared"},
     {"personality/darwin/necp.c:darwin_necp_ops", "a Darwin NECP client fd is opened guarded/CLOEXEC and holds only "
                                                 "process-local client UUID sequence state"},
+    {"personality/darwin/necp.c:darwin_pf_route_ops", "a Darwin PF_ROUTE routing socket holds only its per-socket "
+                                                    "synthetic routing reply buffer"},
 };
 
 enum { EXEMPTIONS = sizeof(exemptions) / sizeof(exemptions[0]) };

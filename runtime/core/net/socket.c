@@ -5628,11 +5628,13 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         }
         // The payload where it lies on the host in one piece, else gathered first.
         const void *payload = guest_memory_span(sockets->memory, args[1], len);
+        unsigned char stack_buf[4096];
         void *gathered = NULL;
         if (!payload) {
-            if (!(gathered = malloc(len))) return -LINUX_ENOMEM;
-            guest_memory_read(sockets->memory, args[1], gathered, len);
-            payload = gathered;
+            void *dst = len <= sizeof(stack_buf) ? (void *)stack_buf : (gathered = malloc(len));
+            if (!dst) return -LINUX_ENOMEM;
+            guest_memory_read(sockets->memory, args[1], dst, len);
+            payload = dst;
         }
         int64_t sent = ops->sendto(resource.metadata, payload, len, (uint32_t)args[3], args[4] ? addr : NULL, alen);
         free(gathered);
@@ -5653,11 +5655,14 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         unsigned char addr[128];
         uint32_t out_alen = cap;
         // Into guest memory where it lies on the host in one piece, else received apart and scattered.
-        void *into = guest_memory_span(sockets->memory, args[1], len), *apart = NULL;
-        if (!into && !(into = apart = malloc(len ? len : 1))) return -LINUX_ENOMEM;
+        unsigned char stack_buf[4096];
+        void *direct = guest_memory_span(sockets->memory, args[1], len);
+        void *apart = NULL;
+        void *into = direct ? direct : (len <= sizeof(stack_buf) ? (void *)stack_buf : (apart = malloc(len)));
+        if (!into) return -LINUX_ENOMEM;
         int64_t n = ops->recvfrom(resource.metadata, into, len, (uint32_t)args[3], args[4] ? addr : NULL,
                                   args[4] ? &out_alen : NULL);
-        if (apart && n > 0) guest_memory_write(sockets->memory, args[1], apart, (size_t)n);
+        if (!direct && n > 0) guest_memory_write(sockets->memory, args[1], into, (size_t)n);
         free(apart);
         if (n >= 0 && args[4]) {
             int err = write_output(sockets, args[4], args[5], cap, addr, out_alen);

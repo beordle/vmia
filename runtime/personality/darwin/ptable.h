@@ -102,6 +102,11 @@ typedef struct {
     uint8_t executable_uuid[16];
     uint32_t build_platform; // Mach-O deployment target, not a trust decision
     uint16_t dirty_flags; // activity tracking options and current dirty state
+    uint8_t memorystatus_managed; // MEMORYSTATUS_CMD_SET_PROCESS_IS_MANAGED
+    uint8_t pid_suspended; // pid_suspend / pid_resume state
+    uint8_t jetsam_priority_set; // MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES seen
+    int32_t jetsam_priority; // XNU jetsam priority band (<=3 background/idle, >=10 foreground)
+    uint64_t suspended_at_ns; // monotonic timestamp when suspended or lowered to background band
     uint16_t sandbox; // one-based immutable policy slot shared with fork descendants
     uint8_t sandbox_permissive; // --unsandboxed fallback: sandbox_check(pid, NULL, 0) reports 1
     uint8_t platform_binary;
@@ -121,6 +126,8 @@ typedef struct {
     _Atomic uint32_t used; // some record has a state: until then a new process has nothing to inherit
     uint64_t boot_salt[2]; // generated on the first Mach-O exec in the instance
     char mempath[KERNEL_DARWIN_MEMPATH_BYTES]; // the guest's Jetsam properties path
+    uint32_t jetsam_budget; // 0 = unlimited; >0 = dynamic live process budget (e.g. Android phantom cap)
+    uint8_t jetsam_budget_set;
     uint64_t last_coalition;
     KernelDarwinCoalition coalitions[KERNEL_DARWIN_COALITIONS];
     // Append-only during a boot. The count publishes immutable entries to path walkers.
@@ -162,6 +169,16 @@ enum KernelDarwinDirtyOperation {
 };
 int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int32_t target,
                               const KernelCredentials *caller, uint32_t operation, uint32_t flags);
+int kernel_ptable_darwin_memorystatus_managed(KernelProcessTable *table, int32_t observer, int32_t target,
+                                              int set, int *managed);
+int kernel_ptable_darwin_set_suspended(KernelProcessTable *table, int32_t observer, int32_t target,
+                                       int suspended, uint64_t now_ns);
+int kernel_ptable_darwin_set_jetsam_priority(KernelProcessTable *table, int32_t observer, int32_t target,
+                                             int32_t priority, uint64_t now_ns);
+void kernel_ptable_darwin_set_jetsam_budget(KernelProcessTable *table, uint32_t budget);
+int32_t kernel_ptable_darwin_pick_jetsam_victim(KernelProcessTable *table, int32_t observer,
+                                                int32_t exclude_pid, uint32_t default_budget,
+                                                uint64_t now_ns);
 enum KernelDarwinPriorityScope { DARWIN_PRIORITY_PROCESS, DARWIN_PRIORITY_GROUP, DARWIN_PRIORITY_USER };
 int kernel_ptable_darwin_priority(KernelProcessTable *table, int32_t observer, const KernelCredentials *caller,
                                  enum KernelDarwinPriorityScope scope, uint32_t who, int set, int *nice);

@@ -431,7 +431,7 @@ static ssize_t fd_getxattr(int fd, const char *attr, void *value, size_t size) {
 #ifdef __APPLE__
     return fgetxattr(fd, attr, value, size, 0, 0);
 #else
-    return host_file_internal_xattr(fd, KXATTR_GET, attr, value, size);
+    return host_file_internal_xattr_opath(fd, KXATTR_GET, attr, value, size);
 #endif
 }
 
@@ -439,7 +439,7 @@ static int fd_setxattr(int fd, const char *attr, const void *value, size_t size)
 #ifdef __APPLE__
     return fsetxattr(fd, attr, value, size, 0, 0);
 #else
-    return host_file_internal_xattr(fd, KXATTR_SET, attr, (void *)value, size) < 0 ? -1 : 0;
+    return host_file_internal_xattr_opath(fd, KXATTR_SET, attr, (void *)value, size) < 0 ? -1 : 0;
 #endif
 }
 
@@ -447,7 +447,7 @@ static int fd_removexattr(int fd, const char *attr) {
 #ifdef __APPLE__
     return fremovexattr(fd, attr, 0);
 #else
-    return host_file_internal_xattr(fd, KXATTR_REMOVE, attr, NULL, 0) < 0 ? -1 : 0;
+    return host_file_internal_xattr_opath(fd, KXATTR_REMOVE, attr, NULL, 0) < 0 ? -1 : 0;
 #endif
 }
 
@@ -491,6 +491,18 @@ static int read_dir_flags_fd_cb(void *context, uint32_t *out) {
 static int read_dir_flags_at_cb(void *context, uint32_t *out) {
     const DirFlagsReadCtx *c = context;
     *out = 0;
+#ifdef __linux__
+    if (!dir_fs_broker) {
+        uint32_t value = 0;
+        ssize_t got = host_xattr_at(c->parent, c->name, c->nofollow, KXATTR_GET,
+                                    "user.vmia.dirflags", &value, sizeof(value), 0);
+        if (got < 0) return is_noattr_or_unsupported_errno(errno) ? 0 : -LINUX_EIO;
+        if (got != (ssize_t)sizeof(value) || (value & ~(KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT)))
+            return -LINUX_EIO;
+        *out = value;
+        return 0;
+    }
+#endif
     int fd = sys_openat(c->parent, c->name, DIRECTORY_FLAGS | (c->nofollow ? O_NOFOLLOW : 0), 0);
     if (fd >= 0) {
         DirFlagsReadCtx fctx = {.parent = fd};
@@ -566,8 +578,8 @@ static int fs_lookup_identity(void *opaque, KernelFsNode dir, const char *name, 
 static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
     int error = fs_lookup_identity(opaque, dir, name, out, child);
 #if defined(__APPLE__) || defined(__linux__)
-    if (!error && ((DirFs *)opaque)->confined && (S_ISDIR(out->mode) || S_ISREG(out->mode))) {
-        if (child && S_ISDIR(out->mode)) apply_dir_flags_fd((int)child->handle, out);
+    if (!error && ((DirFs *)opaque)->confined && S_ISDIR(out->mode)) {
+        if (child) apply_dir_flags_fd((int)child->handle, out);
         else apply_dir_flags_at((int)dir.handle, name, 1, out->mode, out);
     }
 #endif
@@ -774,7 +786,7 @@ static int fs_stat_whole(void *opaque, KernelFsNode dir, const char *path, int n
             return KERNEL_FS_LINK;
         }
         host_stat_to_kernel(&status, out);
-        if (status.st_uid == getuid() && (S_ISREG(status.st_mode) || S_ISDIR(status.st_mode))) {
+        if (status.st_uid == cached_host_uid() && (S_ISREG(status.st_mode) || S_ISDIR(status.st_mode))) {
             KernelOwner owner;
             if (owner_len > 0 && !kernel_owner_decode(owner_buf, owner_len, &owner))
                 kernel_owner_apply(out, &owner);
@@ -880,7 +892,7 @@ static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollo
         host_stat_to_kernel(&status, out);
         if (status.st_uid == cached_host_uid()) host_owner_apply_at(walk_top(&walk), walk.name, walk.nofollow, out);
 #if defined(__APPLE__) || defined(__linux__)
-        if (fs->confined && (S_ISDIR(status.st_mode) || S_ISREG(status.st_mode)))
+        if (fs->confined && S_ISDIR(status.st_mode))
             apply_dir_flags_at(walk_top(&walk), walk.name, walk.nofollow, (uint32_t)status.st_mode, out);
 #endif
     }
@@ -998,6 +1010,61 @@ static int fs_rename(void *opaque, KernelFsNode from, const char *from_path, Ker
     return error;
 }
 
+#ifdef __ANDROID__
+// Android SELinux denies linkat() for untrusted_app on app_data_file (EACCES).
+// Fall back to copying a regular file (or duplicating a symlink when nofollow)
+// into the target path with O_CREAT|O_EXCL so EEXIST/EPERM-on-dir semantics hold.
+static int android_link_copy_fallback(int from_dir, const char *from_name, int to_dir, const char *to_name,
+                                      int nofollow) {
+    struct stat st;
+    if (sys_fstatat(from_dir, from_name, &st, nofollow ? AT_SYMLINK_NOFOLLOW : 0)) return failure();
+    if (S_ISDIR(st.st_mode)) return -LINUX_EPERM;
+    if (S_ISLNK(st.st_mode)) {
+        char target[PATH_MAX];
+        ssize_t n = sys_readlinkat(from_dir, from_name, target, sizeof(target) - 1);
+        if (n < 0) return failure();
+        target[n] = '\0';
+        return sys_symlinkat(target, to_dir, to_name) ? failure() : 0;
+    }
+    if (!S_ISREG(st.st_mode)) return -LINUX_EPERM;
+    int sfd = sys_openat(from_dir, from_name, O_RDONLY | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0), 0);
+    if (sfd < 0) return failure();
+    int dfd = sys_openat(to_dir, to_name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                         (mode_t)(st.st_mode & HOST_FILE_PERMISSIONS));
+    if (dfd < 0) {
+        int err = failure();
+        close(sfd);
+        return err;
+    }
+    uint8_t buf[65536];
+    int err = 0;
+    for (;;) {
+        ssize_t r = read(sfd, buf, sizeof(buf));
+        if (r == 0) break;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            err = failure();
+            break;
+        }
+        size_t off = 0;
+        while (off < (size_t)r) {
+            ssize_t w = write(dfd, buf + off, (size_t)r - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                err = failure();
+                break;
+            }
+            off += (size_t)w;
+        }
+        if (err) break;
+    }
+    close(sfd);
+    if (close(dfd) && !err) err = failure();
+    if (err) (void)sys_unlinkat(to_dir, to_name, 0);
+    return err;
+}
+#endif
+
 static int fs_link(void *opaque, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
                    int follow) {
     DirFs *fs = opaque;
@@ -1006,8 +1073,18 @@ static int fs_link(void *opaque, KernelFsNode from, const char *from_path, Kerne
     int target_error = walk_path(fs, to, to_path, 0, &target);
     if (!error) error = target_error;
     if (!error && sys_linkat(walk_top(&source), source.name, walk_top(&target), target.name,
-                             source.nofollow ? 0 : AT_SYMLINK_FOLLOW))
+                             source.nofollow ? 0 : AT_SYMLINK_FOLLOW)) {
+#ifdef __ANDROID__
+        if (errno == EACCES || errno == EPERM) {
+            error = android_link_copy_fallback(walk_top(&source), source.name, walk_top(&target), target.name,
+                                               source.nofollow);
+        } else {
+            error = failure();
+        }
+#else
         error = failure();
+#endif
+    }
     walk_close(&target);
     walk_close(&source);
     return error;
@@ -1449,7 +1526,7 @@ static int made_flags(uint64_t kflags) {
     return host_open_flags(kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL | KOPEN_TRUNC | KOPEN_DIRECTORY));
 }
 
-#if defined(__linux__) && defined(O_TMPFILE)
+#if defined(__linux__) && defined(O_TMPFILE) && !defined(__ANDROID__)
 // A regular file through O_TMPFILE: 0 with *fd open as the guest asked, KERNEL_HOSTFS_STAGES where the
 // host file system has no unnamed files, or a negative errno.
 static int create_unnamed(int parent, const char *name, uint32_t mode, uint64_t kflags, const KernelOwner *record,
@@ -1489,7 +1566,7 @@ static int record_create(void *opaque, KernelFsNode dir, const char *path, uint3
     int parent = error ? -1 : walk_top(&walk);
     if (!error && !strcmp(walk.name, ".")) error = -LINUX_EEXIST;
     int fd = -1;
-#if defined(__linux__) && defined(O_TMPFILE)
+#if defined(__linux__) && defined(O_TMPFILE) && !defined(__ANDROID__)
     if (!error && !directory) {
         error = create_unnamed(parent, walk.name, mode, kflags, record, &fd);
         if (!error || error != KERNEL_HOSTFS_STAGES) goto done;
@@ -1535,7 +1612,7 @@ static int record_create(void *opaque, KernelFsNode dir, const char *path, uint3
         }
         if (directory) fd = -1;
     }
-#if defined(__linux__) && defined(O_TMPFILE)
+#if defined(__linux__) && defined(O_TMPFILE) && !defined(__ANDROID__)
 done:
 #endif
     walk_close(&walk);

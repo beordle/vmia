@@ -66,11 +66,15 @@ int darwin_mach_send_local(KernelTask *task, const DarwinHost *darwin, DarwinPor
 
 // Channel messages have no host pointers or guest-local port names. The receiving
 // space assigns those names and supplies its own receive name and sequence number.
+// Messages whose body exceeds MACH_INLINE_MAX spill their body into a shared-memory
+// object referenced by 1-based ext_body_obj in the channel slot's objects[] table.
 typedef struct {
     DarwinMachHeader header;
     uint32_t audit[8], reply_channel;
     uint32_t backup_name;
     uint64_t backup_guard;
+    uint32_t ext_body_obj; // 0 = inline body follows envelope; >0 = 1-based objects[] index
+    uint32_t ext_objs_obj; // 0 = no overflow objects; >0 = 1-based objects[] index of KernelObjectId[]
 } DarwinMachEnvelope;
 
 // Private receive-right metadata in the shared Mach queue's descriptor padding.
@@ -81,7 +85,7 @@ static const uint32_t MACH_CHANNEL_SERVICE_RETURN = UINT32_C(0x20000000);
 void darwin_mach_release_objects(DarwinAbiState *state, const KernelChannelObjects *objects);
 void darwin_mach_send_once_notify_channel(KernelChannels *channels, uint32_t channel);
 void darwin_mach_discard_moves(DarwinAbiState *state, uint32_t carrier, const void *body, size_t length);
-void darwin_mach_drain_channel_send_once(DarwinAbiState *state, uint32_t channel);
+int darwin_mach_drain_channel_send_once(DarwinAbiState *state, uint32_t channel);
 int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwin, uint32_t carrier,
                                 DarwinMachPacket *packet, uint64_t address, uint32_t padded,
                                 const uint32_t *trailer);
@@ -105,6 +109,7 @@ int64_t darwin_mach_check_timers(KernelTask *task, const DarwinHost *darwin, Dar
 // ---- Semaphores (mach_semaphore.c) --------------------------------------------------------------
 
 void darwin_semaphore_finish(DarwinPort *port, int result);
+int darwin_semaphore_promote_shared(KernelTask *task, DarwinAbiState *state, DarwinPort *port);
 int darwin_semaphore_create(KernelTask *task, const GuestMemory *memory, DarwinAbiState *state,
                             uint64_t address, uint32_t local, uint32_t sent, uint32_t capacity);
 int darwin_semaphore_destroy(const GuestMemory *memory, DarwinAbiState *state, uint64_t address,
