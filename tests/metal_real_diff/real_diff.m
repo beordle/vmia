@@ -11848,6 +11848,1767 @@ static void run_2d_app_wave29_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue
     }
 }
 
+static void run_2d_app_wave30_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
+    fprintf(stderr, "[real_diff] === Suite 5ad: 2D D32S8, RGB10A2/RG11B10F, TexSwizzle, AtomicMinMaxXor, Flat/NoPersp, Lines, BC7, CA/MPS/CI Wave 30 (10 cases: app2d_393..402) ===\n");
+    const NSUInteger W = 64, H = 64;
+    id<MTLTexture> rt = make_rgba8_tex(dev, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+
+    // 393. Combined Depth32Float_Stencil8 attachment (depth test + stencil mask in 1 pass)
+    {
+        MTLTextureDescriptor *dsdTex = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:W height:H mipmapped:NO];
+        dsdTex.usage = MTLTextureUsageRenderTarget;
+        dsdTex.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> dsTex = [dev newTextureWithDescriptor:dsdTex];
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct Params { float4 rect; float4 col; float z; float p0, p1, p2; };\n"
+             "struct VOut { float4 pos [[position]]; float4 col; };\n"
+             "vertex VOut vs(constant Params &p [[buffer(0)]], uint vid [[vertex_id]]) {\n"
+             "  float2 c[6] = { {0,0},{1,0},{1,1}, {0,0},{1,1},{0,1} };\n"
+             "  VOut o; o.pos = float4(mix(p.rect.xy, p.rect.zw, c[vid]), p.z, 1.0); o.col = p.col; return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]]) { return in.col; }\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+
+        MTLDepthStencilDescriptor *d1 = [MTLDepthStencilDescriptor new];
+        d1.depthCompareFunction = MTLCompareFunctionLess;
+        d1.depthWriteEnabled = YES;
+        d1.frontFaceStencil = [MTLStencilDescriptor new];
+        d1.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionAlways;
+        d1.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+        d1.backFaceStencil = d1.frontFaceStencil;
+        id<MTLDepthStencilState> dssWrite = [dev newDepthStencilStateWithDescriptor:d1];
+
+        MTLDepthStencilDescriptor *d2 = [MTLDepthStencilDescriptor new];
+        d2.depthCompareFunction = MTLCompareFunctionLess;
+        d2.depthWriteEnabled = YES;
+        d2.frontFaceStencil = [MTLStencilDescriptor new];
+        d2.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionEqual;
+        d2.backFaceStencil = d2.frontFaceStencil;
+        id<MTLDepthStencilState> dssTest = [dev newDepthStencilStateWithDescriptor:d2];
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.08, 0.08, 0.14, 1.0);
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.depthAttachment.texture = dsTex;
+        rpd.depthAttachment.loadAction = MTLLoadActionClear;
+        rpd.depthAttachment.clearDepth = 1.0;
+        rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+        rpd.stencilAttachment.texture = dsTex;
+        rpd.stencilAttachment.loadAction = MTLLoadActionClear;
+        rpd.stencilAttachment.clearStencil = 0;
+        rpd.stencilAttachment.storeAction = MTLStoreActionDontCare;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        struct { float r[4]; float c[4]; float z, p0, p1, p2; } p;
+        // Draw 1: writes z=0.6 and stencil=1
+        [enc setDepthStencilState:dssWrite];
+        [enc setStencilReferenceValue:1];
+        p = (typeof(p)){ {-0.8f,-0.8f, 0.6f,0.6f}, {0.2f,0.5f,0.9f,1}, 0.6f, 0,0,0 };
+        [enc setVertexBytes:&p length:sizeof(p) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        // Draw 2: requires stencil==1 AND z<0.6 (z=0.3 passes inside Draw 1, clipped outside)
+        [enc setDepthStencilState:dssTest];
+        [enc setStencilReferenceValue:1];
+        p = (typeof(p)){ {-0.3f,-0.3f, 0.9f,0.9f}, {0.95f,0.65f,0.15f,1}, 0.3f, 0,0,0 };
+        [enc setVertexBytes:&p length:sizeof(p) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        // Draw 3: requires stencil==1 AND z<0.3 (z=0.5 fails over Draw 2, passes over Draw 1!)
+        p = (typeof(p)){ {-0.7f,-0.7f, 0.4f,0.4f}, {0.2f,0.9f,0.45f,1}, 0.5f, 0,0,0 };
+        [enc setVertexBytes:&p length:sizeof(p) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_393_metal_depth_stencil_combined_d32s8", rt, W, H);
+    }
+
+    // 394. Wide-color / HDR packed render targets: RGB10A2Unorm + RG11B10Float
+    {
+        MTLTextureUsage u = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        MTLTextureDescriptor *d10 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGB10A2Unorm width:W height:H mipmapped:NO]; d10.usage = u;
+        MTLTextureDescriptor *d11 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float width:W height:H mipmapped:NO]; d11.usage = u;
+        id<MTLTexture> t10 = [dev newTextureWithDescriptor:d10];
+        id<MTLTexture> t11 = [dev newTextureWithDescriptor:d11];
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+             "vertex VOut vs(uint vid [[vertex_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid] * 0.5 + 0.5; return o;\n"
+             "}\n"
+             "fragment float4 fs_10(VOut in [[stage_in]]) {\n"
+             "  return float4(in.uv.x, in.uv.y, 0.75 * (1.0 - in.uv.x), 0.6667);\n"
+             "}\n"
+             "fragment float4 fs_11(VOut in [[stage_in]]) {\n"
+             "  return float4(in.uv.x * 2.0, in.uv.y * 1.5, 0.5 + in.uv.x, 1.0);\n"
+             "}\n"
+             "fragment float4 fs_vis(VOut in [[stage_in]], texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]]) {\n"
+             "  constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
+             "  if (in.uv.x < 0.5) { float4 c = a.sample(s, in.uv); return float4(c.rgb * c.a, 1.0); }\n"
+             "  float4 h = b.sample(s, in.uv);\n"
+             "  return float4(h.rgb / (1.0 + h.rgb), 1.0);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *p1 = [MTLRenderPipelineDescriptor new];
+        p1.vertexFunction = [lib newFunctionWithName:@"vs"]; p1.fragmentFunction = [lib newFunctionWithName:@"fs_10"];
+        p1.colorAttachments[0].pixelFormat = MTLPixelFormatRGB10A2Unorm;
+        id<MTLRenderPipelineState> pso1 = [dev newRenderPipelineStateWithDescriptor:p1 error:&err];
+        MTLRenderPipelineDescriptor *p2 = [MTLRenderPipelineDescriptor new];
+        p2.vertexFunction = [lib newFunctionWithName:@"vs"]; p2.fragmentFunction = [lib newFunctionWithName:@"fs_11"];
+        p2.colorAttachments[0].pixelFormat = MTLPixelFormatRG11B10Float;
+        id<MTLRenderPipelineState> pso2 = [dev newRenderPipelineStateWithDescriptor:p2 error:&err];
+        MTLRenderPipelineDescriptor *p3 = [MTLRenderPipelineDescriptor new];
+        p3.vertexFunction = [lib newFunctionWithName:@"vs"]; p3.fragmentFunction = [lib newFunctionWithName:@"fs_vis"];
+        p3.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso3 = [dev newRenderPipelineStateWithDescriptor:p3 error:&err];
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        for (int pass = 0; pass < 2; ++pass) {
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = pass == 0 ? t10 : t11;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+            [enc setRenderPipelineState:pass == 0 ? pso1 : pso2];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+        }
+        {
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = rt;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+            [enc setRenderPipelineState:pso3];
+            [enc setFragmentTexture:t10 atIndex:0];
+            [enc setFragmentTexture:t11 atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+        }
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_394_metal_rgb10a2_and_rg11b10f_render", rt, W, H);
+    }
+
+    // 395. MTLTextureSwizzleChannels view (BGR1 + RRR1 swizzle views of RGBA8Unorm)
+    {
+        id<MTLTexture> src = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView);
+        fill_test_pattern(src, W, H);
+        id<MTLTexture> swzBGR = [src newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                       textureType:MTLTextureType2D
+                                                            levels:NSMakeRange(0, 1)
+                                                            slices:NSMakeRange(0, 1)
+                                                           swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue, MTLTextureSwizzleGreen, MTLTextureSwizzleRed, MTLTextureSwizzleOne)];
+        id<MTLTexture> swzZeroG = [src newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                         textureType:MTLTextureType2D
+                                                              levels:NSMakeRange(0, 1)
+                                                              slices:NSMakeRange(0, 1)
+                                                             swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleZero, MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleOne)];
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+             "vertex VOut vs(uint vid [[vertex_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid] * 0.5 + 0.5; return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]], texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]]) {\n"
+             "  constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
+             "  return (in.uv.x < 0.5) ? a.sample(s, in.uv) : b.sample(s, in.uv);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc setFragmentTexture:swzBGR atIndex:0];
+        [enc setFragmentTexture:swzZeroG atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_395_metal_texture_swizzle_channels", rt, W, H);
+    }
+
+    // 396. Compute device atomic_uint: min, max, xor, or, and per row
+    {
+        id<MTLBuffer> res = [dev newBufferWithLength:64 * 4 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        uint32_t *init = (uint32_t *)res.contents;
+        for (int y = 0; y < 64; ++y) {
+            init[y*4+0] = 0xFFFFFFFFu; // min
+            init[y*4+1] = 0u;          // max
+            init[y*4+2] = 0u;          // xor
+            init[y*4+3] = 0xFFu;       // and
+        }
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "kernel void atomic_row(device atomic_uint *out [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {\n"
+             "  uint v = ((gid.x * 7u + gid.y * 13u + 19u) & 0xFFu);\n"
+             "  uint base = gid.y * 4u;\n"
+             "  atomic_fetch_min_explicit(&out[base + 0], v, memory_order_relaxed);\n"
+             "  atomic_fetch_max_explicit(&out[base + 1], v, memory_order_relaxed);\n"
+             "  atomic_fetch_xor_explicit(&out[base + 2], v, memory_order_relaxed);\n"
+             "  atomic_fetch_and_explicit(&out[base + 3], (v | 0xA5u), memory_order_relaxed);\n"
+             "}\n"
+             "kernel void atomic_vis(device const uint *in [[buffer(0)]], texture2d<float, access::write> dst [[texture(0)]],\n"
+             "                       uint2 gid [[thread_position_in_grid]]) {\n"
+             "  uint base = gid.y * 4u;\n"
+             "  float r = float(in[base + 0]) / 255.0;\n"
+             "  float g = float(in[base + 1]) / 255.0;\n"
+             "  float b = float((gid.x < 32) ? in[base + 2] : in[base + 3]) / 255.0;\n"
+             "  dst.write(float4(r, g, b, 1.0), gid);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        id<MTLComputePipelineState> c1 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"atomic_row"] error:&err];
+        id<MTLComputePipelineState> c2 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"atomic_vis"] error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:c1];
+        [ce setBuffer:res offset:0 atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake(4, 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)]; // 32x64
+        [ce setComputePipelineState:c2];
+        [ce setBuffer:res offset:0 atIndex:0];
+        [ce setTexture:rt atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [ce endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_396_metal_compute_buffer_atomic_minmax_xor", rt, W, H);
+    }
+
+    // 397. Interpolation qualifiers: [[flat]] vs [[center_no_perspective]] vs default perspective
+    {
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut {\n"
+             "  float4 pos [[position]];\n"
+             "  float  flatVal [[flat]];\n"
+             "  float  nopersp [[center_no_perspective]];\n"
+             "  float  persp;\n"
+             "};\n"
+             "vertex VOut vs(uint vid [[vertex_id]]) {\n"
+             "  // Quad with strongly varying clip-space w (left w=1, right w=4)\n"
+             "  float4 p[6] = {\n"
+             "    float4(-0.9, -0.9, 0, 1.0), float4(3.6, -3.6, 0, 4.0), float4(3.6, 3.6, 0, 4.0),\n"
+             "    float4(-0.9, -0.9, 0, 1.0), float4(3.6,  3.6, 0, 4.0), float4(-0.9, 0.9, 0, 1.0)\n"
+             "  };\n"
+             "  float u[6] = { 0.0, 1.0, 1.0, 0.0, 1.0, 0.0 };\n"
+             "  float f[6] = { 0.25, 0.85, 0.85, 0.25, 0.85, 0.65 };\n"
+             "  VOut o; o.pos = p[vid]; o.flatVal = f[vid]; o.nopersp = u[vid]; o.persp = u[vid]; return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]]) {\n"
+             "  return float4(in.flatVal, in.nopersp, in.persp, 1.0);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.05, 0.05, 0.08, 1.0);
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_397_metal_interpolation_flat_and_nopersp", rt, W, H);
+    }
+
+    // 398. MTLPrimitiveTypeLine + MTLPrimitiveTypeLineStrip (2D axis-aligned grid + step polyline)
+    {
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; float4 col; };\n"
+             "vertex VOut vs(const device float2 *p [[buffer(0)]], constant float4 &col [[buffer(1)]], uint vid [[vertex_id]]) {\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); o.col = col; return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]]) { return in.col; }\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+
+        // Pixel-center-aligned horizontal & vertical lines (exact on both rasterizers!)
+        float lines[8][2] = {
+            {-0.875f, -0.5f + 1.0f/64.0f}, { 0.875f, -0.5f + 1.0f/64.0f},
+            {-0.875f,  0.5f + 1.0f/64.0f}, { 0.875f,  0.5f + 1.0f/64.0f},
+            {-0.5f + 1.0f/64.0f, -0.875f}, {-0.5f + 1.0f/64.0f,  0.875f},
+            { 0.5f + 1.0f/64.0f, -0.875f}, { 0.5f + 1.0f/64.0f,  0.875f},
+        };
+        // Closed axis-aligned loop offset 0.1px past diamond center so all 4 corners are unambiguous
+        float strip[5][2] = {
+            {-0.75f + 0.8f/64.0f, -0.75f + 0.8f/64.0f},
+            { 0.75f - 0.8f/64.0f, -0.75f + 0.8f/64.0f},
+            { 0.75f - 0.8f/64.0f,  0.75f - 0.8f/64.0f},
+            {-0.75f + 0.8f/64.0f,  0.75f - 0.8f/64.0f},
+            {-0.75f + 0.8f/64.0f, -0.75f + 0.8f/64.0f},
+        };
+        id<MTLBuffer> vbL = [dev newBufferWithBytes:lines length:sizeof(lines) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vbS = [dev newBufferWithBytes:strip length:sizeof(strip) options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.08, 0.09, 0.14, 1.0);
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        float c1[4] = {0.30f, 0.70f, 0.95f, 1.0f};
+        float c2[4] = {1.00f, 0.75f, 0.20f, 1.0f};
+        [enc setVertexBuffer:vbL offset:0 atIndex:0];
+        [enc setVertexBytes:c1 length:16 atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeLine vertexStart:0 vertexCount:8];
+        [enc setVertexBuffer:vbS offset:0 atIndex:0];
+        [enc setVertexBytes:c2 length:16 atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeLineStrip vertexStart:0 vertexCount:5];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_398_metal_line_strip_and_line_list", rt, W, H);
+    }
+
+    // 399. BC7_RGBAUnorm compressed texture (Mode 6: 7-bit RGBA endpoints + p-bits + 4-bit indices)
+    {
+        MTLTextureDescriptor *td7 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm width:16 height:16 mipmapped:NO];
+        td7.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> bc7 = [dev newTextureWithDescriptor:td7];
+        uint8_t d7[4 * 4 * 16];
+        memset(d7, 0, sizeof(d7));
+        for (int by = 0; by < 4; ++by) {
+            for (int bx = 0; bx < 4; ++bx) {
+                uint8_t *blk = d7 + (by * 4 + bx) * 16;
+                // BC7 Mode 6: bit 6 = 1 (0x40), then 7-bit R0,R1,G0,G1,B0,B1,A0,A1, P0, P1, 63 index bits
+                uint64_t lo = (1ULL << 6); // mode 6
+                uint64_t r0 = (uint64_t)(20 + bx * 30), r1 = 120;
+                uint64_t g0 = (uint64_t)(20 + by * 30), g1 = 110;
+                uint64_t b0 = 30, b1 = 125;
+                uint64_t a0 = 127, a1 = 127;
+                int bit = 7;
+                uint64_t hi = 0;
+                uint64_t vals[8] = {r0, r1, g0, g1, b0, b1, a0, a1};
+                for (int k = 0; k < 8; ++k) {
+                    if (bit < 64) {
+                        lo |= (vals[k] << bit);
+                        if (bit + 7 > 64) hi |= (vals[k] >> (64 - bit));
+                    } else {
+                        hi |= (vals[k] << (bit - 64));
+                    }
+                    bit += 7;
+                }
+                // P0=1, P1=0, plus deterministic index pattern in remaining upper bits
+                hi |= (1ULL << (63 - 64 + 1)); // p-bit
+                hi |= (0xFEDCBA9876543210ULL & ~0x7ULL);
+                memcpy(blk, &lo, 8);
+                memcpy(blk + 8, &hi, 8);
+            }
+        }
+        [bc7 replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:d7 bytesPerRow:4 * 16];
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+             "vertex VOut vs(uint vid [[vertex_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid] * 0.5 + 0.5; return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+             "  constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
+             "  return t.sample(s, in.uv);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc setFragmentTexture:bc7 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_399_metal_bc7_rgba_compressed", rt, W, H);
+    }
+
+    // 400. QuartzCore allowsGroupOpacity + nested translucent sublayers
+    {
+        id<MTLTexture> caRT = make_rgba8_tex(dev, 128, 128, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, 128, 128);
+        root.backgroundColor = [NSColor colorWithSRGBRed:0.12 green:0.16 blue:0.24 alpha:1.0].CGColor;
+        CALayer *grp = [CALayer layer];
+        grp.frame = CGRectMake(12, 12, 104, 104);
+        grp.opacity = 0.65f;
+        grp.allowsGroupOpacity = YES;
+        CALayer *a = [CALayer layer];
+        a.frame = CGRectMake(6, 6, 64, 64);
+        a.cornerRadius = 12.0;
+        a.backgroundColor = [NSColor colorWithSRGBRed:0.95 green:0.30 blue:0.20 alpha:1.0].CGColor;
+        CALayer *b = [CALayer layer];
+        b.frame = CGRectMake(34, 34, 64, 64);
+        b.cornerRadius = 12.0;
+        b.backgroundColor = [NSColor colorWithSRGBRed:0.20 green:0.85 blue:0.55 alpha:1.0].CGColor;
+        [grp addSublayer:a];
+        [grp addSublayer:b];
+        [root addSublayer:grp];
+
+        CARenderer *ren = [CARenderer rendererWithMTLTexture:caRT options:@{kCARendererMetalCommandQueue: queue}];
+        ren.layer = root;
+        ren.bounds = CGRectMake(0, 0, 128, 128);
+        [CATransaction flush];
+        [ren beginFrameAtTime:0.0 timeStamp:NULL];
+        [ren addUpdateRect:CGRectMake(0, 0, 128, 128)];
+        [ren render];
+        [ren endFrame];
+        id<MTLCommandBuffer> cb = [queue commandBuffer]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_400_ca_group_opacity_nested", caRT, 128, 128);
+    }
+
+    // 401. MPSImageBilinearScale (64->32) -> MPSImageLanczosScale (32->64)
+    {
+        id<MTLTexture> src = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+        id<MTLTexture> halfTex = make_rgba8_tex(dev, 32, 32, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        fill_test_pattern(src, W, H);
+        MPSImageBilinearScale *down = [[MPSImageBilinearScale alloc] initWithDevice:dev];
+        MPSImageLanczosScale *up = [[MPSImageLanczosScale alloc] initWithDevice:dev];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [down encodeToCommandBuffer:cb sourceTexture:src destinationTexture:halfTex];
+        [up encodeToCommandBuffer:cb sourceTexture:halfTex destinationTexture:rt];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_401_mps_bilinear_and_lanczos_scale", rt, W, H);
+    }
+
+    // 402. CoreImage CILinearGradient -> CIHueAdjust -> CIVibrance
+    {
+        CIContext *ciCtx = [CIContext contextWithMTLDevice:dev];
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CIFilter *lg = [CIFilter filterWithName:@"CILinearGradient"];
+        [lg setValue:[CIVector vectorWithX:0 Y:0] forKey:@"inputPoint0"];
+        [lg setValue:[CIVector vectorWithX:64 Y:64] forKey:@"inputPoint1"];
+        [lg setValue:[CIColor colorWithRed:0.95 green:0.25 blue:0.15] forKey:@"inputColor0"];
+        [lg setValue:[CIColor colorWithRed:0.15 green:0.55 blue:0.95] forKey:@"inputColor1"];
+        CIFilter *hue = [CIFilter filterWithName:@"CIHueAdjust"];
+        [hue setValue:[lg.outputImage imageByCroppingToRect:CGRectMake(0,0,64,64)] forKey:kCIInputImageKey];
+        [hue setValue:@1.1 forKey:kCIInputAngleKey];
+        CIFilter *vib = [CIFilter filterWithName:@"CIVibrance"];
+        [vib setValue:hue.outputImage forKey:kCIInputImageKey];
+        [vib setValue:@0.8 forKey:@"inputAmount"];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:vib.outputImage toMTLTexture:rt commandBuffer:cb bounds:CGRectMake(0,0,64,64) colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_402_ci_linear_gradient_hue_vibrance", rt, W, H);
+        CGColorSpaceRelease(srgb);
+    }
+}
+
+static void run_2d_app_wave31_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
+    fprintf(stderr, "[real_diff] === Suite 5ae: 2D TexBuf, ArgBuf Mixed, SNORM RT, 2-Pass Compute, VTF, Blit Subrect, DirtyRect, CA/MPS/CI Wave 31 (10 cases: app2d_403..412) ===\n");
+    const NSUInteger W = 64, H = 64;
+    id<MTLTexture> rt = make_rgba8_tex(dev, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+
+    // 403. Buffer-backed texture_buffer<float> (MTLTextureTypeTextureBuffer)
+    {
+        id<MTLBuffer> tbuf = [dev newBufferWithLength:64 * 4 options:MTLResourceStorageModeShared];
+        uint8_t *p = (uint8_t *)tbuf.contents;
+        for (int i = 0; i < 64; ++i) {
+            p[i*4+0] = (uint8_t)(i * 4);
+            p[i*4+1] = (uint8_t)(255 - i * 4);
+            p[i*4+2] = (uint8_t)((i < 32 ? i * 8 : (63 - i) * 8));
+            p[i*4+3] = 255;
+        }
+        MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead];
+        id<MTLTexture> tb = [tbuf newTextureWithDescriptor:td offset:0 bytesPerRow:64 * 4];
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; };\n"
+             "vertex VOut vs(uint vid [[vertex_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]], texture_buffer<float> tb [[texture(0)]]) {\n"
+             "  uint x = min(63u, uint(in.pos.x));\n"
+             "  uint y = min(63u, uint(in.pos.y));\n"
+             "  float4 a = tb.read(x);\n"
+             "  float4 b = tb.read((x + y) & 63u);\n"
+             "  return float4(mix(a.rgb, b.rgb, 0.5), 1.0);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc setFragmentTexture:tb atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_403_metal_texture_buffer_1d_lookup", rt, W, H);
+    }
+
+    // 404. Argument buffer containing mixed device buffer pointer + texture2d + runtime sampler
+    {
+        id<MTLTexture> src = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+        fill_test_pattern(src, W, H);
+        float tint[4] = {1.0f, 0.75f, 0.55f, 1.0f};
+        id<MTLBuffer> tintBuf = [dev newBufferWithBytes:tint length:sizeof(tint) options:MTLResourceStorageModeShared];
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+        sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeMirrorRepeat;
+        sd.supportArgumentBuffers = YES;
+        id<MTLSamplerState> samp = [dev newSamplerStateWithDescriptor:sd];
+
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct Args {\n"
+             "  const device float4 *tint [[id(0)]];\n"
+             "  texture2d<float> tex      [[id(1)]];\n"
+             "  sampler samp              [[id(2)]];\n"
+             "};\n"
+             "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+             "vertex VOut vs(uint vid [[vertex_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid] * 0.5 + 0.5; return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]], constant Args &args [[buffer(0)]]) {\n"
+             "  float4 c = args.tex.sample(args.samp, in.uv * 1.5 - 0.25);\n"
+             "  return float4(c.rgb * args.tint[0].rgb, 1.0);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        id<MTLFunction> ffn = [lib newFunctionWithName:@"fs"];
+        id<MTLArgumentEncoder> argEnc = [ffn newArgumentEncoderWithBufferIndex:0];
+        id<MTLBuffer> argBuf = [dev newBufferWithLength:argEnc.encodedLength options:MTLResourceStorageModeShared];
+        [argEnc setArgumentBuffer:argBuf offset:0];
+        [argEnc setBuffer:tintBuf offset:0 atIndex:0];
+        [argEnc setTexture:src atIndex:1];
+        [argEnc setSamplerState:samp atIndex:2];
+
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+        pd.fragmentFunction = ffn;
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc useResource:tintBuf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [enc useResource:src usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [enc setFragmentBuffer:argBuf offset:0 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_404_metal_argbuf_mixed_buf_tex_sampler", rt, W, H);
+    }
+
+    // 405. Signed normalized textures: R8Snorm + RG8Snorm upload & linear sampling -> decode [-1,1] to [0,1]
+    {
+        MTLTextureDescriptor *d1 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Snorm width:W height:H mipmapped:NO]; d1.usage = MTLTextureUsageShaderRead;
+        MTLTextureDescriptor *d2 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Snorm width:W height:H mipmapped:NO]; d2.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> tR = [dev newTextureWithDescriptor:d1];
+        id<MTLTexture> tRG = [dev newTextureWithDescriptor:d2];
+        int8_t rData[64 * 64], rgData[64 * 64 * 2];
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 64; ++x) {
+                rData[y * 64 + x] = (int8_t)((x * 4) - 127);
+                rgData[(y * 64 + x) * 2 + 0] = (int8_t)((y * 4) - 127);
+                rgData[(y * 64 + x) * 2 + 1] = (int8_t)(sinf(x * 0.1f) * 120.0f);
+            }
+        [tR  replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:rData  bytesPerRow:W];
+        [tRG replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:rgData bytesPerRow:W * 2];
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+             "vertex VOut vs(uint vid [[vertex_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid] * 0.5 + 0.5; return o;\n"
+             "}\n"
+             "fragment float4 fs_r(VOut in [[stage_in]], texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]]) {\n"
+             "  constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+             "  float r = a.sample(s, in.uv).r * 0.5 + 0.5;\n"
+             "  float2 rg = b.sample(s, in.uv).rg * 0.5 + 0.5;\n"
+             "  return float4(r, rg.x, rg.y, 1.0);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *p2 = [MTLRenderPipelineDescriptor new];
+        p2.vertexFunction = [lib newFunctionWithName:@"vs"]; p2.fragmentFunction = [lib newFunctionWithName:@"fs_r"];
+        p2.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso2 = [dev newRenderPipelineStateWithDescriptor:p2 error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso2];
+        [enc setFragmentTexture:tR atIndex:0];
+        [enc setFragmentTexture:tRG atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_405_metal_r8_rg8_snorm_sample", rt, W, H);
+    }
+
+    // 406. Two-pass separable 7-tap Gaussian blur in single ComputeCommandEncoder
+    {
+        id<MTLTexture> src = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+        id<MTLTexture> mid = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        fill_test_pattern(src, W, H);
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "constant float kW[7] = { 0.06, 0.12, 0.20, 0.24, 0.20, 0.12, 0.06 };\n"
+             "kernel void blur_h(texture2d<float, access::read> s [[texture(0)]],\n"
+             "                   texture2d<float, access::write> d [[texture(1)]],\n"
+             "                   uint2 gid [[thread_position_in_grid]]) {\n"
+             "  float4 acc = float4(0);\n"
+             "  for (int i = -3; i <= 3; ++i)\n"
+             "    acc += s.read(uint2(clamp(int(gid.x) + i, 0, 63), gid.y)) * kW[i + 3];\n"
+             "  d.write(float4(acc.rgb, 1.0), gid);\n"
+             "}\n"
+             "kernel void blur_v(texture2d<float, access::read> s [[texture(0)]],\n"
+             "                   texture2d<float, access::write> d [[texture(1)]],\n"
+             "                   uint2 gid [[thread_position_in_grid]]) {\n"
+             "  float4 acc = float4(0);\n"
+             "  for (int i = -3; i <= 3; ++i)\n"
+             "    acc += s.read(uint2(gid.x, clamp(int(gid.y) + i, 0, 63))) * kW[i + 3];\n"
+             "  d.write(float4(acc.rgb, 1.0), gid);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        id<MTLComputePipelineState> ch = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"blur_h"] error:&err];
+        id<MTLComputePipelineState> cv = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"blur_v"] error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:ch];
+        [ce setTexture:src atIndex:0]; [ce setTexture:mid atIndex:1];
+        [ce dispatchThreadgroups:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [ce setComputePipelineState:cv];
+        [ce setTexture:mid atIndex:0]; [ce setTexture:rt atIndex:1];
+        [ce dispatchThreadgroups:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [ce endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_406_metal_compute_2d_separable_gaussian", rt, W, H);
+    }
+
+    // 407. Vertex Texture Fetch (VTF) displacing a 2D quad mesh
+    {
+        id<MTLTexture> disp = make_rgba8_tex(dev, 16, 16, MTLTextureUsageShaderRead);
+        uint8_t px[16 * 16 * 4];
+        for (int y = 0; y < 16; ++y)
+            for (int x = 0; x < 16; ++x) {
+                int i = (y * 16 + x) * 4;
+                px[i+0] = (uint8_t)(128 + (int)(50.0f * sinf(x * 0.6f)));
+                px[i+1] = (uint8_t)(128 + (int)(50.0f * cosf(y * 0.6f)));
+                px[i+2] = (uint8_t)(x * 16);
+                px[i+3] = 255;
+            }
+        [disp replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:px bytesPerRow:16 * 4];
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; float3 col; };\n"
+             "vertex VOut vs(const device float2 *uvs [[buffer(0)]], texture2d<float> dtex [[texture(0)]], uint vid [[vertex_id]]) {\n"
+             "  constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+             "  float2 uv = uvs[vid];\n"
+             "  float4 d = dtex.sample(s, uv, level(0));\n"
+             "  float2 p = (uv * 1.4 - 0.7) + (d.rg - 0.5) * 0.35;\n"
+             "  VOut o; o.pos = float4(p, 0, 1); o.col = float3(uv.x, uv.y, d.b); return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]]) { return float4(in.col, 1.0); }\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+
+        // 4x4 grid of quads = 16 quads = 96 vertices
+        float uvs[96][2];
+        int n = 0;
+        for (int gy = 0; gy < 4; ++gy)
+            for (int gx = 0; gx < 4; ++gx) {
+                float u0 = gx / 4.0f, u1 = (gx + 1) / 4.0f, v0 = gy / 4.0f, v1 = (gy + 1) / 4.0f;
+                uvs[n][0]=u0; uvs[n][1]=v0; n++; uvs[n][0]=u1; uvs[n][1]=v0; n++; uvs[n][0]=u1; uvs[n][1]=v1; n++;
+                uvs[n][0]=u0; uvs[n][1]=v0; n++; uvs[n][0]=u1; uvs[n][1]=v1; n++; uvs[n][0]=u0; uvs[n][1]=v1; n++;
+            }
+        id<MTLBuffer> vb = [dev newBufferWithBytes:uvs length:sizeof(uvs) options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.08, 0.08, 0.14, 1.0);
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc setVertexBuffer:vb offset:0 atIndex:0];
+        [enc setVertexTexture:disp atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:96];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_407_metal_vertex_texture_fetch_displacement", rt, W, H);
+    }
+
+    // 408. Blit 2D sub-region atlas copies (4 tiles copied with non-zero source & dest origins)
+    {
+        id<MTLTexture> src = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+        fill_test_pattern(src, W, H);
+        uint8_t bg[64 * 64 * 4];
+        for (int i = 0; i < 64 * 64; ++i) { bg[i*4+0]=20; bg[i*4+1]=24; bg[i*4+2]=36; bg[i*4+3]=255; }
+        [rt replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:bg bytesPerRow:W * 4];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(4, 4, 0)   sourceSize:MTLSizeMake(24, 24, 1) toTexture:rt destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(36, 36, 0)];
+        [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(36, 4, 0)  sourceSize:MTLSizeMake(24, 24, 1) toTexture:rt destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(4, 36, 0)];
+        [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(4, 36, 0)  sourceSize:MTLSizeMake(24, 24, 1) toTexture:rt destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(36, 4, 0)];
+        [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(36, 36, 0) sourceSize:MTLSizeMake(24, 24, 1) toTexture:rt destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(4, 4, 0)];
+        [blit endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_408_metal_blit_subregion_copy_2d_atlas", rt, W, H);
+    }
+
+    // 409. Partial dirty-rect repaint (LoadActionLoad + setScissorRect over preserved frame)
+    {
+        fill_test_pattern(rt, W, H);
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+             "vertex VOut vs(uint vid [[vertex_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid] * 0.5 + 0.5; return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]]) {\n"
+             "  return float4(0.95, 0.35 + 0.5 * in.uv.x, 0.15, 0.75);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pd.colorAttachments[0].blendingEnabled = YES;
+        pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc setScissorRect:(MTLScissorRect){16, 16, 32, 32}];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_409_metal_dirty_rect_load_scissor", rt, W, H);
+    }
+
+    // 410. QuartzCore explicit CGPath shadowPath + CAShapeLayer mask on CAGradientLayer
+    {
+        id<MTLTexture> caRT = make_rgba8_tex(dev, 128, 128, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, 128, 128);
+        root.backgroundColor = [NSColor colorWithSRGBRed:0.92 green:0.94 blue:0.97 alpha:1.0].CGColor;
+
+        CALayer *shadowHost = [CALayer layer];
+        shadowHost.frame = CGRectMake(20, 24, 88, 80);
+        shadowHost.shadowColor = [NSColor colorWithSRGBRed:0.05 green:0.10 blue:0.25 alpha:1.0].CGColor;
+        shadowHost.shadowOpacity = 0.65f;
+        shadowHost.shadowRadius = 7.0;
+        shadowHost.shadowOffset = CGSizeMake(0, -6);
+        CGPathRef sp = CGPathCreateWithEllipseInRect(CGRectMake(6, 4, 76, 72), NULL);
+        shadowHost.shadowPath = sp;
+        CGPathRelease(sp);
+
+        CAGradientLayer *grad = [CAGradientLayer layer];
+        grad.frame = shadowHost.bounds;
+        grad.colors = @[
+            (__bridge id)[NSColor colorWithSRGBRed:0.15 green:0.50 blue:0.95 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.65 green:0.20 blue:0.90 alpha:1.0].CGColor,
+        ];
+        CAShapeLayer *mask = [CAShapeLayer layer];
+        mask.frame = grad.bounds;
+        CGPathRef mp = CGPathCreateWithEllipseInRect(CGRectMake(4, 4, 80, 72), NULL);
+        mask.path = mp;
+        CGPathRelease(mp);
+        grad.mask = mask;
+        [shadowHost addSublayer:grad];
+        [root addSublayer:shadowHost];
+
+        CARenderer *ren = [CARenderer rendererWithMTLTexture:caRT options:@{kCARendererMetalCommandQueue: queue}];
+        ren.layer = root;
+        ren.bounds = CGRectMake(0, 0, 128, 128);
+        [CATransaction flush];
+        [ren beginFrameAtTime:0.0 timeStamp:NULL];
+        [ren addUpdateRect:CGRectMake(0, 0, 128, 128)];
+        [ren render];
+        [ren endFrame];
+        id<MTLCommandBuffer> cb = [queue commandBuffer]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_410_ca_shadow_path_and_shape_mask", caRT, 128, 128);
+    }
+
+    // 411. MPSImageGaussianBlur(sigma=1.5) -> MPSImageSobel
+    {
+        id<MTLTexture> src = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+        id<MTLTexture> mid = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        fill_test_pattern(src, W, H);
+        MPSImageGaussianBlur *gb = [[MPSImageGaussianBlur alloc] initWithDevice:dev sigma:1.5f];
+        MPSImageSobel *sob = [[MPSImageSobel alloc] initWithDevice:dev];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [gb encodeToCommandBuffer:cb sourceTexture:src destinationTexture:mid];
+        [sob encodeToCommandBuffer:cb sourceTexture:mid destinationTexture:rt];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_411_mps_gaussian_blur_and_sobel", rt, W, H);
+    }
+
+    // 412. CoreImage CIRadialGradient + CIMultiplyBlendMode + CIColorControls
+    {
+        CIContext *ciCtx = [CIContext contextWithMTLDevice:dev];
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        id<MTLTexture> src = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+        fill_test_pattern(src, W, H);
+        CIImage *ciIn = [[CIImage alloc] initWithMTLTexture:src options:@{kCIImageColorSpace: (__bridge id)srgb}];
+        CIFilter *rg = [CIFilter filterWithName:@"CIRadialGradient"];
+        [rg setValue:[CIVector vectorWithX:32 Y:32] forKey:kCIInputCenterKey];
+        [rg setValue:@6.0 forKey:@"inputRadius0"];
+        [rg setValue:@38.0 forKey:@"inputRadius1"];
+        [rg setValue:[CIColor colorWithRed:1.0 green:0.95 blue:0.85] forKey:@"inputColor0"];
+        [rg setValue:[CIColor colorWithRed:0.25 green:0.35 blue:0.55] forKey:@"inputColor1"];
+        CIFilter *mul = [CIFilter filterWithName:@"CIMultiplyBlendMode"];
+        [mul setValue:[rg.outputImage imageByCroppingToRect:CGRectMake(0,0,64,64)] forKey:kCIInputImageKey];
+        [mul setValue:ciIn forKey:kCIInputBackgroundImageKey];
+        CIFilter *cc = [CIFilter filterWithName:@"CIColorControls"];
+        [cc setValue:mul.outputImage forKey:kCIInputImageKey];
+        [cc setValue:@1.25 forKey:kCIInputContrastKey];
+        [cc setValue:@1.35 forKey:kCIInputSaturationKey];
+        [cc setValue:@0.05 forKey:kCIInputBrightnessKey];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[cc.outputImage imageByCroppingToRect:CGRectMake(0,0,64,64)] toMTLTexture:rt commandBuffer:cb bounds:CGRectMake(0,0,64,64) colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_412_ci_radial_gradient_multiply_controls", rt, W, H);
+        CGColorSpaceRelease(srgb);
+    }
+}
+
+static void run_2d_app_wave32_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
+    fprintf(stderr, "[real_diff] === Suite 5af: 2D StepRate2, Bias/Grad2D, FragAtomics, 3DComputeVol, StencilMasks, RTArrayIdx, SpecialMath, CA 9-Slice, MPS HistEq, CI Wave 32 (10 cases: app2d_413..422) ===\n");
+    const NSUInteger W = 64, H = 64;
+    id<MTLTexture> rt = make_rgba8_tex(dev, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+
+    // 413. Per-instance vertex stepRate = 2 (paired shadow+card instances sharing color)
+    {
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VIn {\n"
+             "  float2 pos [[attribute(0)]];\n"
+             "  float4 col [[attribute(1)]];\n"
+             "};\n"
+             "struct VOut { float4 pos [[position]]; float4 col; };\n"
+             "vertex VOut vs(VIn in [[stage_in]], uint iid [[instance_id]]) {\n"
+             "  uint pair = iid / 2u;\n"
+             "  uint sub  = iid % 2u;\n"
+             "  float2 base = float2((pair % 2u) ? 0.4375 : -0.4375, (pair / 2u) ? 0.4375 : -0.4375);\n"
+             "  float2 off  = (sub == 0u) ? float2(0.0625, -0.0625) : float2(0.0, 0.0);\n"
+             "  VOut o;\n"
+             "  o.pos = float4(in.pos * 0.25 + base + off, 0, 1);\n"
+             "  o.col = (sub == 0u) ? float4(in.col.rgb * 0.3, 1.0) : in.col;\n"
+             "  return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]]) { return in.col; }\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+        vd.attributes[0].format = MTLVertexFormatFloat2; vd.attributes[0].offset = 0; vd.attributes[0].bufferIndex = 0;
+        vd.layouts[0].stride = 8; vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+        vd.attributes[1].format = MTLVertexFormatFloat4; vd.attributes[1].offset = 0; vd.attributes[1].bufferIndex = 1;
+        vd.layouts[1].stride = 16; vd.layouts[1].stepFunction = MTLVertexStepFunctionPerInstance;
+        vd.layouts[1].stepRate = 2;
+
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.vertexDescriptor = vd;
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+
+        float quad[6][2] = { {-1,-1},{1,-1},{1,1}, {-1,-1},{1,1},{-1,1} };
+        float cols[4][4] = {
+            {0.95f,0.30f,0.20f,1}, {0.20f,0.85f,0.40f,1},
+            {0.25f,0.55f,0.95f,1}, {0.95f,0.80f,0.15f,1},
+        };
+        id<MTLBuffer> vb0 = [dev newBufferWithBytes:quad length:sizeof(quad) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vb1 = [dev newBufferWithBytes:cols length:sizeof(cols) options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.08, 0.09, 0.14, 1.0);
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc setVertexBuffer:vb0 offset:0 atIndex:0];
+        [enc setVertexBuffer:vb1 offset:0 atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:8];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_413_metal_vertex_step_rate_2", rt, W, H);
+    }
+
+    // 414. Explicit bias(1.5) and gradient2d() mipmapped sampling
+    {
+        MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:YES];
+        md.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> mip = [dev newTextureWithDescriptor:md];
+        fill_test_pattern(mip, 64, 64);
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+             "vertex VOut vs(uint vid [[vertex_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid] * 0.5 + 0.5; return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+             "  constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);\n"
+             "  if (in.uv.x < 0.5) return t.sample(s, in.uv, bias(1.5));\n"
+             "  return t.sample(s, in.uv, gradient2d(float2(0.06, 0.0), float2(0.0, 0.06)));\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit generateMipmapsForTexture:mip];
+        [blit endEncoding];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc setFragmentTexture:mip atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_414_metal_texture_bias_and_gradient2d", rt, W, H);
+    }
+
+    // 415. Fragment buffer atomics (fragmentStoresAndAtomics) 8x8 tile overdraw heatmap
+    {
+        id<MTLBuffer> tiles = [dev newBufferWithLength:64 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        memset(tiles.contents, 0, 64 * sizeof(uint32_t));
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; };\n"
+             "vertex VOut vs_rect(constant float4 &r [[buffer(0)]], uint vid [[vertex_id]]) {\n"
+             "  float2 c[6] = { {0,0},{1,0},{1,1}, {0,0},{1,1},{0,1} };\n"
+             "  VOut o; o.pos = float4(mix(r.xy, r.zw, c[vid]), 0, 1); return o;\n"
+             "}\n"
+             "fragment float4 fs_count(VOut in [[stage_in]], device atomic_uint *tiles [[buffer(0)]]) {\n"
+             "  uint tx = min(7u, uint(in.pos.x) >> 3);\n"
+             "  uint ty = min(7u, uint(in.pos.y) >> 3);\n"
+             "  atomic_fetch_add_explicit(&tiles[ty * 8u + tx], 1u, memory_order_relaxed);\n"
+             "  return float4(0, 0, 0, 1);\n"
+             "}\n"
+             "vertex VOut vs_fs(uint vid [[vertex_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); return o;\n"
+             "}\n"
+             "fragment float4 fs_vis(VOut in [[stage_in]], device const uint *tiles [[buffer(0)]]) {\n"
+             "  uint tx = min(7u, uint(in.pos.x) >> 3);\n"
+             "  uint ty = min(7u, uint(in.pos.y) >> 3);\n"
+             "  float n = clamp(float(tiles[ty * 8u + tx]) / 192.0, 0.0, 1.0);\n"
+             "  return float4(n, 0.3 + 0.6 * n, 1.0 - n, 1.0);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *p1 = [MTLRenderPipelineDescriptor new];
+        p1.vertexFunction = [lib newFunctionWithName:@"vs_rect"]; p1.fragmentFunction = [lib newFunctionWithName:@"fs_count"];
+        p1.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso1 = [dev newRenderPipelineStateWithDescriptor:p1 error:&err];
+        MTLRenderPipelineDescriptor *p2 = [MTLRenderPipelineDescriptor new];
+        p2.vertexFunction = [lib newFunctionWithName:@"vs_fs"]; p2.fragmentFunction = [lib newFunctionWithName:@"fs_vis"];
+        p2.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso2 = [dev newRenderPipelineStateWithDescriptor:p2 error:&err];
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        {
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+            [enc setRenderPipelineState:pso1];
+            [enc setFragmentBuffer:tiles offset:0 atIndex:0];
+            float rects[3][4] = { {-0.75f,-0.75f, 0.5f,0.5f}, {-0.5f,-0.5f, 0.75f,0.75f}, {-0.25f,-0.75f, 0.25f,0.75f} };
+            for (int i = 0; i < 3; ++i) {
+                [enc setVertexBytes:rects[i] length:16 atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            }
+            [enc endEncoding];
+        }
+        {
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+            [enc setRenderPipelineState:pso2];
+            [enc setFragmentBuffer:tiles offset:0 atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+        }
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_415_metal_frag_buffer_store_atomics", rt, W, H);
+    }
+
+    // 416. 3D Compute dispatch writing 16x16x16 texture3d + fragment slice sampling
+    {
+        MTLTextureDescriptor *td3 = [MTLTextureDescriptor new];
+        td3.textureType = MTLTextureType3D;
+        td3.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        td3.width = 16; td3.height = 16; td3.depth = 16;
+        td3.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        id<MTLTexture> vol = [dev newTextureWithDescriptor:td3];
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "kernel void fill_vol(texture3d<float, access::write> vol [[texture(0)]], uint3 gid [[thread_position_in_grid]]) {\n"
+             "  float3 u = float3(gid) / 15.0;\n"
+             "  vol.write(float4(u.x, u.y, u.z, 1.0), gid);\n"
+             "}\n"
+             "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+             "vertex VOut vs(uint vid [[vertex_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid] * 0.5 + 0.5; return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]], texture3d<float> vol [[texture(0)]]) {\n"
+             "  constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+             "  float z = 0.25 + 0.5 * sin(in.uv.x * 3.14159) * cos(in.uv.y * 3.14159);\n"
+             "  return vol.sample(s, float3(in.uv.x, in.uv.y, z));\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        id<MTLComputePipelineState> cps = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill_vol"] error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:cps];
+        [ce setTexture:vol atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake(4, 4, 4) threadsPerThreadgroup:MTLSizeMake(4, 4, 4)];
+        [ce endEncoding];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc setFragmentTexture:vol atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_416_metal_compute_3d_dispatch_volume", rt, W, H);
+    }
+
+    // 417. Split 8-bit stencil readMask (0x0F / 0xF0) & writeMask (0x0F / 0xF0) bitplanes
+    {
+        MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatStencil8 width:W height:H mipmapped:NO];
+        sd.usage = MTLTextureUsageRenderTarget; sd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> sten = [dev newTextureWithDescriptor:sd];
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; };\n"
+             "vertex VOut vs(constant float4 &r [[buffer(0)]], uint vid [[vertex_id]]) {\n"
+             "  float2 c[6] = { {0,0},{1,0},{1,1}, {0,0},{1,1},{0,1} };\n"
+             "  VOut o; o.pos = float4(mix(r.xy, r.zw, c[vid]), 0, 1); return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]], constant float4 &col [[buffer(0)]]) { return col; }\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *pm = [MTLRenderPipelineDescriptor new];
+        pm.vertexFunction = [lib newFunctionWithName:@"vs"]; pm.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pm.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; pm.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+        pm.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+        id<MTLRenderPipelineState> psoMask = [dev newRenderPipelineStateWithDescriptor:pm error:&err];
+        MTLRenderPipelineDescriptor *pf = [MTLRenderPipelineDescriptor new];
+        pf.vertexFunction = [lib newFunctionWithName:@"vs"]; pf.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pf.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pf.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+        id<MTLRenderPipelineState> psoFill = [dev newRenderPipelineStateWithDescriptor:pf error:&err];
+
+        MTLDepthStencilDescriptor *dLo = [MTLDepthStencilDescriptor new];
+        dLo.frontFaceStencil = [MTLStencilDescriptor new];
+        dLo.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionAlways;
+        dLo.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+        dLo.frontFaceStencil.writeMask = 0x0F; dLo.backFaceStencil = dLo.frontFaceStencil;
+        id<MTLDepthStencilState> dssWLo = [dev newDepthStencilStateWithDescriptor:dLo];
+
+        MTLDepthStencilDescriptor *dHi = [MTLDepthStencilDescriptor new];
+        dHi.frontFaceStencil = [MTLStencilDescriptor new];
+        dHi.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionAlways;
+        dHi.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+        dHi.frontFaceStencil.writeMask = 0xF0; dHi.backFaceStencil = dHi.frontFaceStencil;
+        id<MTLDepthStencilState> dssWHi = [dev newDepthStencilStateWithDescriptor:dHi];
+
+        MTLDepthStencilDescriptor *dBoth = [MTLDepthStencilDescriptor new];
+        dBoth.frontFaceStencil = [MTLStencilDescriptor new];
+        dBoth.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionEqual;
+        dBoth.frontFaceStencil.readMask = 0xFF; dBoth.backFaceStencil = dBoth.frontFaceStencil;
+        id<MTLDepthStencilState> dssTestBoth = [dev newDepthStencilStateWithDescriptor:dBoth];
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.08, 0.10, 0.16, 1.0); rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.stencilAttachment.texture = sten; rpd.stencilAttachment.loadAction = MTLLoadActionClear; rpd.stencilAttachment.clearStencil = 0; rpd.stencilAttachment.storeAction = MTLStoreActionDontCare;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        float rA[4] = {-0.8f,-0.8f, 0.3f,0.3f}, rB[4] = {-0.3f,-0.3f, 0.8f,0.8f}, rFull[4] = {-1,-1, 1,1};
+        float dum[4] = {1,1,1,1}, cA[4] = {0.9f,0.3f,0.2f,1}, cB[4] = {0.2f,0.8f,0.4f,1}, cAB[4] = {0.95f,0.85f,0.2f,1};
+        // Write 0x05 to low nibble in rA
+        [enc setRenderPipelineState:psoMask]; [enc setDepthStencilState:dssWLo]; [enc setStencilReferenceValue:0x05];
+        [enc setVertexBytes:rA length:16 atIndex:0]; [enc setFragmentBytes:dum length:16 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        // Write 0xA0 to high nibble in rB (preserves 0x05 in overlap -> 0xA5!)
+        [enc setDepthStencilState:dssWHi]; [enc setStencilReferenceValue:0xA0];
+        [enc setVertexBytes:rB length:16 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        // Fill regions: 0x05 (red), 0xA0 (green), 0xA5 (gold overlap!)
+        [enc setRenderPipelineState:psoFill]; [enc setDepthStencilState:dssTestBoth];
+        [enc setVertexBytes:rFull length:16 atIndex:0];
+        [enc setStencilReferenceValue:0x05]; [enc setFragmentBytes:cA length:16 atIndex:0]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc setStencilReferenceValue:0xA0]; [enc setFragmentBytes:cB length:16 atIndex:0]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc setStencilReferenceValue:0xA5]; [enc setFragmentBytes:cAB length:16 atIndex:0]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_417_metal_stencil_read_write_mask", rt, W, H);
+    }
+
+    // 418. Single-pass layered rendering via [[render_target_array_index]] into 3 slices of 2DArray
+    {
+        MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+        ad.textureType = MTLTextureType2DArray; ad.arrayLength = 3;
+        ad.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> arr = [dev newTextureWithDescriptor:ad];
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; float2 uv; uint layer [[render_target_array_index]]; uint slice [[flat]]; };\n"
+             "struct FIn { float4 pos [[position]]; float2 uv; uint slice [[flat]]; };\n"
+             "vertex VOut vs_layer(uint vid [[vertex_id]], uint iid [[instance_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid] * 0.5 + 0.5; o.layer = iid; o.slice = iid; return o;\n"
+             "}\n"
+             "fragment float4 fs_layer(FIn in [[stage_in]]) {\n"
+             "  if (in.slice == 0u) return float4(in.uv.x, 0.0, 0.0, 1.0);\n"
+             "  if (in.slice == 1u) return float4(0.0, in.uv.y, 0.0, 1.0);\n"
+             "  return float4(0.0, 0.0, 1.0 - in.uv.x * in.uv.y, 1.0);\n"
+             "}\n"
+             "struct V2 { float4 pos [[position]]; float2 uv; };\n"
+             "vertex V2 vs_fs(uint vid [[vertex_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  V2 o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid] * 0.5 + 0.5; return o;\n"
+             "}\n"
+             "fragment float4 fs_comp(V2 in [[stage_in]], texture2d_array<float> a [[texture(0)]]) {\n"
+             "  constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
+             "  return float4(a.sample(s, in.uv, 0).r, a.sample(s, in.uv, 1).g, a.sample(s, in.uv, 2).b, 1.0);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *p1 = [MTLRenderPipelineDescriptor new];
+        p1.vertexFunction = [lib newFunctionWithName:@"vs_layer"]; p1.fragmentFunction = [lib newFunctionWithName:@"fs_layer"];
+        p1.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+        p1.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso1 = [dev newRenderPipelineStateWithDescriptor:p1 error:&err];
+        MTLRenderPipelineDescriptor *p2 = [MTLRenderPipelineDescriptor new];
+        p2.vertexFunction = [lib newFunctionWithName:@"vs_fs"]; p2.fragmentFunction = [lib newFunctionWithName:@"fs_comp"];
+        p2.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso2 = [dev newRenderPipelineStateWithDescriptor:p2 error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        {
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = arr; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rpd.renderTargetArrayLength = 3;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+            [enc setRenderPipelineState:pso1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:3];
+            [enc endEncoding];
+        }
+        {
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+            [enc setRenderPipelineState:pso2];
+            [enc setFragmentTexture:arr atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+        }
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_418_metal_layered_rt_array_index", rt, W, H);
+    }
+
+    // 419. Special math intrinsics: atan2, asin, acos, sinh, cosh, tanh, fract, sign, smoothstep, ldexp
+    {
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+             "vertex VOut vs(uint vid [[vertex_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid] * 0.5 + 0.5; return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]]) {\n"
+             "  float2 q = in.uv * 2.0 - 1.0;\n"
+             "  float a = atan2(q.y, q.x) / 6.2831853 + 0.5;\n"
+             "  float b = (asin(clamp(q.x * 0.9, -0.9, 0.9)) + acos(clamp(q.y * 0.9, -0.9, 0.9))) / 3.1415926;\n"
+             "  float h = tanh(sinh(q.x) / cosh(q.y)) * 0.5 + 0.5;\n"
+             "  float s = smoothstep(-0.5, 0.5, ldexp(q.x, -1) + 0.1 * sign(q.y));\n"
+             "  return float4(clamp(a, 0.0, 1.0), clamp(b * 0.5 + h * 0.5, 0.0, 1.0), clamp(s, 0.0, 1.0), 1.0);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_419_metal_special_math_intrinsics", rt, W, H);
+    }
+
+    // 420. QuartzCore CALayer contentsCenter 9-slice stretchable UI button
+    {
+        id<MTLTexture> caRT = make_rgba8_tex(dev, 128, 128, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        uint8_t imgPx[24 * 24 * 4];
+        for (int y = 0; y < 24; ++y)
+            for (int x = 0; x < 24; ++x) {
+                int i = (y * 24 + x) * 4;
+                bool border = (x < 4 || x >= 20 || y < 4 || y >= 20);
+                imgPx[i+0] = border ? 240 : 60;
+                imgPx[i+1] = border ? 180 : 140;
+                imgPx[i+2] = border ? 40  : 235;
+                imgPx[i+3] = 255;
+            }
+        CGContextRef cg = CGBitmapContextCreate(imgPx, 24, 24, 8, 24 * 4, srgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGImageRef btnImg = CGBitmapContextCreateImage(cg);
+        CGContextRelease(cg);
+        CGColorSpaceRelease(srgb);
+
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, 128, 128);
+        root.backgroundColor = [NSColor colorWithSRGBRed:0.10 green:0.12 blue:0.18 alpha:1.0].CGColor;
+        CALayer *btn = [CALayer layer];
+        btn.frame = CGRectMake(12, 36, 104, 56);
+        btn.contents = (__bridge id)btnImg;
+        btn.contentsCenter = CGRectMake(0.25, 0.25, 0.5, 0.5);
+        btn.contentsGravity = kCAGravityResize;
+        [root addSublayer:btn];
+
+        CARenderer *ren = [CARenderer rendererWithMTLTexture:caRT options:@{kCARendererMetalCommandQueue: queue}];
+        ren.layer = root;
+        ren.bounds = CGRectMake(0, 0, 128, 128);
+        [CATransaction flush];
+        [ren beginFrameAtTime:0.0 timeStamp:NULL];
+        [ren addUpdateRect:CGRectMake(0, 0, 128, 128)];
+        [ren render];
+        [ren endFrame];
+        id<MTLCommandBuffer> cb = [queue commandBuffer]; [cb commit]; [cb waitUntilCompleted];
+        CGImageRelease(btnImg);
+        dump_tex_rgba8(out_dir, "app2d_420_ca_contents_center_9slice", caRT, 128, 128);
+    }
+
+    // 421. MPSImageHistogram -> MPSImageHistogramEqualization (2-stage auto-contrast)
+    {
+        id<MTLTexture> src = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+        fill_test_pattern(src, W, H);
+        MPSImageHistogramInfo info = { .numberOfHistogramEntries = 256, .histogramForAlpha = NO, .minPixelValue = {0,0,0,0}, .maxPixelValue = {1,1,1,1} };
+        MPSImageHistogram *hist = [[MPSImageHistogram alloc] initWithDevice:dev histogramInfo:&info];
+        MPSImageHistogramEqualization *eq = [[MPSImageHistogramEqualization alloc] initWithDevice:dev histogramInfo:&info];
+        size_t hBytes = [hist histogramSizeForSourceFormat:MTLPixelFormatRGBA8Unorm];
+        id<MTLBuffer> hBuf = [dev newBufferWithLength:hBytes options:MTLResourceStorageModePrivate];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [hist encodeToCommandBuffer:cb sourceTexture:src histogram:hBuf histogramOffset:0];
+        [eq encodeTransformToCommandBuffer:cb sourceTexture:src histogram:hBuf histogramOffset:0];
+        [eq encodeToCommandBuffer:cb sourceTexture:src destinationTexture:rt];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_421_mps_histogram_equalization", rt, W, H);
+    }
+
+    // 422. CoreImage CIStripesGenerator -> CIAffineTransform -> CIGammaAdjust
+    {
+        CIContext *ciCtx = [CIContext contextWithMTLDevice:dev];
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CIFilter *st = [CIFilter filterWithName:@"CIStripesGenerator"];
+        [st setValue:[CIVector vectorWithX:32 Y:32] forKey:kCIInputCenterKey];
+        [st setValue:[CIColor colorWithRed:0.95 green:0.55 blue:0.15] forKey:@"inputColor0"];
+        [st setValue:[CIColor colorWithRed:0.15 green:0.35 blue:0.85] forKey:@"inputColor1"];
+        [st setValue:@10.0 forKey:@"inputWidth"];
+        [st setValue:@0.6 forKey:@"inputSharpness"];
+        NSAffineTransform *xf = [NSAffineTransform transform];
+        [xf translateXBy:32 yBy:32];
+        [xf rotateByDegrees:35.0];
+        [xf translateXBy:-32 yBy:-32];
+        CIFilter *af = [CIFilter filterWithName:@"CIAffineTransform"];
+        [af setValue:st.outputImage forKey:kCIInputImageKey];
+        [af setValue:xf forKey:kCIInputTransformKey];
+        CIFilter *gm = [CIFilter filterWithName:@"CIGammaAdjust"];
+        [gm setValue:[af.outputImage imageByCroppingToRect:CGRectMake(0,0,64,64)] forKey:kCIInputImageKey];
+        [gm setValue:@1.4 forKey:@"inputPower"];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:gm.outputImage toMTLTexture:rt commandBuffer:cb bounds:CGRectMake(0,0,64,64) colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_422_ci_stripes_affine_gamma", rt, W, H);
+        CGColorSpaceRelease(srgb);
+    }
+}
+
+static void run_2d_app_wave33_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
+    fprintf(stderr, "[real_diff] === Suite 5ag: 2D Reverse-Z, Tiled GEMM, ArrayMips, Packed1010102, Bitcast, StateThrash, CA Squircle, MPS GEMM, CI, SK Wave 33 (10 cases: app2d_423..431 + sk_15) ===\n");
+    const NSUInteger W = 64, H = 64;
+    id<MTLTexture> rt = make_rgba8_tex(dev, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+
+    // 423. Reverse-Z depth buffering (clearDepth = 0.0, MTLCompareFunctionGreaterEqual)
+    {
+        MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:H mipmapped:NO];
+        dd.usage = MTLTextureUsageRenderTarget; dd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> dtex = [dev newTextureWithDescriptor:dd];
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct P { float4 rect; float4 col; float z, p0, p1, p2; };\n"
+             "struct VOut { float4 pos [[position]]; float4 col; };\n"
+             "vertex VOut vs(constant P &p [[buffer(0)]], uint vid [[vertex_id]]) {\n"
+             "  float2 c[6] = { {0,0},{1,0},{1,1}, {0,0},{1,1},{0,1} };\n"
+             "  VOut o; o.pos = float4(mix(p.rect.xy, p.rect.zw, c[vid]), p.z, 1.0); o.col = p.col; return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]]) { return in.col; }\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+        dsd.depthCompareFunction = MTLCompareFunctionGreaterEqual;
+        dsd.depthWriteEnabled = YES;
+        id<MTLDepthStencilState> dss = [dev newDepthStencilStateWithDescriptor:dsd];
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.06, 0.08, 0.14, 1.0); rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.depthAttachment.texture = dtex; rpd.depthAttachment.loadAction = MTLLoadActionClear;
+        rpd.depthAttachment.clearDepth = 0.0; rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso]; [enc setDepthStencilState:dss];
+        struct { float r[4]; float c[4]; float z, p0, p1, p2; } layers[3] = {
+            {{-0.875f,-0.875f, 0.50f,0.50f}, {0.9f,0.25f,0.2f,1}, 0.50f, 0,0,0},
+            {{-0.500f,-0.500f, 0.875f,0.875f}, {0.2f,0.85f,0.4f,1}, 0.25f, 0,0,0}, // behind layer 0 in Reverse-Z!
+            {{-0.375f,-0.375f, 0.375f,0.375f}, {0.25f,0.6f,0.98f,1}, 0.80f, 0,0,0}, // in front of both!
+        };
+        for (int i = 0; i < 3; ++i) {
+            [enc setVertexBytes:&layers[i] length:sizeof(layers[i]) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        }
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_423_metal_depth_reverse_z_greater_equal", rt, W, H);
+    }
+
+    // 424. Shared-memory tiled 16x16 FP32 GEMM in Compute + visualization
+    {
+        float A[16*16], B[16*16];
+        for (int i = 0; i < 256; ++i) {
+            A[i] = 0.05f + 0.04f * (float)(i % 13);
+            B[i] = 0.04f + 0.03f * (float)((i * 5) % 11);
+        }
+        id<MTLBuffer> bA = [dev newBufferWithBytes:A length:sizeof(A) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bB = [dev newBufferWithBytes:B length:sizeof(B) options:MTLResourceStorageModeShared];
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "kernel void tiled_gemm(device const float *A [[buffer(0)]], device const float *B [[buffer(1)]],\n"
+             "                       texture2d<float, access::write> dst [[texture(0)]],\n"
+             "                       uint2 gid [[thread_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]]) {\n"
+             "  threadgroup float As[8][8], Bs[8][8];\n"
+             "  float acc = 0.0;\n"
+             "  for (uint t = 0; t < 2; ++t) {\n"
+             "    As[tid.y][tid.x] = A[gid.y * 16 + t * 8 + tid.x];\n"
+             "    Bs[tid.y][tid.x] = B[(t * 8 + tid.y) * 16 + gid.x];\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    for (uint k = 0; k < 8; ++k) acc += As[tid.y][k] * Bs[k][tid.x];\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "  }\n"
+             "  float v = clamp(acc / 3.0, 0.0, 1.0);\n"
+             "  for (uint dy = 0; dy < 4; ++dy)\n"
+             "    for (uint dx = 0; dx < 4; ++dx)\n"
+             "      dst.write(float4(v, 0.5 * v + 0.2, 1.0 - v, 1.0), gid * 4 + uint2(dx, dy));\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        id<MTLComputePipelineState> cps = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"tiled_gemm"] error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:cps];
+        [ce setBuffer:bA offset:0 atIndex:0]; [ce setBuffer:bB offset:0 atIndex:1];
+        [ce setTexture:rt atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake(2, 2, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [ce endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_424_metal_compute_tiled_gemm_fp32", rt, W, H);
+    }
+
+    // 425. Mipmapped 2DArray + generateMipmapsForTexture + explicit (slice, level) sampling
+    {
+        MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:YES];
+        ad.textureType = MTLTextureType2DArray; ad.arrayLength = 2; ad.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> arr = [dev newTextureWithDescriptor:ad];
+        uint8_t s0[64*64*4], s1[64*64*4];
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 64; ++x) {
+                int i = (y * 64 + x) * 4;
+                s0[i+0] = (uint8_t)(x * 4); s0[i+1] = (uint8_t)(y * 4); s0[i+2] = 60; s0[i+3] = 255;
+                s1[i+0] = 60; s1[i+1] = (uint8_t)(255 - x * 4); s1[i+2] = (uint8_t)(255 - y * 4); s1[i+3] = 255;
+            }
+        [arr replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 slice:0 withBytes:s0 bytesPerRow:64*4 bytesPerImage:64*64*4];
+        [arr replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 slice:1 withBytes:s1 bytesPerRow:64*4 bytesPerImage:64*64*4];
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+             "vertex VOut vs(uint vid [[vertex_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid] * 0.5 + 0.5; return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]], texture2d_array<float> a [[texture(0)]]) {\n"
+             "  constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::nearest);\n"
+             "  if (in.uv.x < 0.5) return a.sample(s, in.uv, 0, level(1.0));\n"
+             "  return a.sample(s, in.uv, 1, level(2.0));\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit generateMipmapsForTexture:arr];
+        [blit endEncoding];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso]; [enc setFragmentTexture:arr atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_425_metal_2darray_genmips_sample", rt, W, H);
+    }
+
+    // 426. Packed vertex attributes: UInt1010102Normalized + Int1010102Normalized
+    {
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VIn {\n"
+             "  float2 pos [[attribute(0)]];\n"
+             "  float4 u10 [[attribute(1)]];\n"
+             "  float4 s10 [[attribute(2)]];\n"
+             "};\n"
+             "struct VOut { float4 pos [[position]]; float4 col; };\n"
+             "vertex VOut vs(VIn in [[stage_in]]) {\n"
+             "  VOut o; o.pos = float4(in.pos, 0, 1);\n"
+             "  o.col = float4(in.u10.rgb * 0.6 + (in.s10.rgb * 0.5 + 0.5) * 0.4, 1.0);\n"
+             "  return o;\n"
+             "}\n"
+             "fragment float4 fs(VOut in [[stage_in]]) { return in.col; }\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+        vd.attributes[0].format = MTLVertexFormatFloat2;                vd.attributes[0].offset = 0;  vd.attributes[0].bufferIndex = 0;
+        vd.attributes[1].format = MTLVertexFormatUInt1010102Normalized; vd.attributes[1].offset = 8;  vd.attributes[1].bufferIndex = 0;
+        vd.attributes[2].format = MTLVertexFormatInt1010102Normalized;  vd.attributes[2].offset = 12; vd.attributes[2].bufferIndex = 0;
+        vd.layouts[0].stride = 16; vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.vertexDescriptor = vd; pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+
+        uint32_t (^pack_u10)(uint32_t, uint32_t, uint32_t, uint32_t) = ^(uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+            return (r & 0x3FFu) | ((g & 0x3FFu) << 10) | ((b & 0x3FFu) << 20) | ((a & 3u) << 30);
+        };
+        uint32_t (^pack_s10)(int32_t, int32_t, int32_t, int32_t) = ^(int32_t r, int32_t g, int32_t b, int32_t a) {
+            return ((uint32_t)r & 0x3FFu) | (((uint32_t)g & 0x3FFu) << 10) | (((uint32_t)b & 0x3FFu) << 20) | (((uint32_t)a & 3u) << 30);
+        };
+        struct { float x, y; uint32_t u10, s10; } verts[6] = {
+            {-0.875f,-0.875f, pack_u10(1023, 100, 200, 3), pack_s10( 500, -400,  200, 1)},
+            { 0.875f,-0.875f, pack_u10( 100,1023, 300, 3), pack_s10(-400,  500, -200, 1)},
+            { 0.875f, 0.875f, pack_u10( 200, 300,1023, 3), pack_s10( 200, -200,  500, 1)},
+            {-0.875f,-0.875f, pack_u10(1023, 100, 200, 3), pack_s10( 500, -400,  200, 1)},
+            { 0.875f, 0.875f, pack_u10( 200, 300,1023, 3), pack_s10( 200, -200,  500, 1)},
+            {-0.875f, 0.875f, pack_u10( 900, 900, 100, 3), pack_s10( 400,  400, -400, 1)},
+        };
+        id<MTLBuffer> vb = [dev newBufferWithBytes:verts length:sizeof(verts) options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:pso]; [enc setVertexBuffer:vb offset:0 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_426_metal_vertex_packed_1010102_norm", rt, W, H);
+    }
+
+    // 427. Compute as_type bitcasts + packed 8/16-bit struct loads/stores
+    {
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct Packed { uchar r; uchar g; ushort b16; };\n"
+             "kernel void bitcast_pack(device Packed *buf [[buffer(0)]], texture2d<float, access::write> dst [[texture(0)]],\n"
+             "                         uint2 gid [[thread_position_in_grid]]) {\n"
+             "  uint idx = gid.y * 64u + gid.x;\n"
+             "  float f = 1.0 + float(gid.x) / 64.0;\n"
+             "  uint bits = as_type<uint>(f);\n"
+             "  float f2 = as_type<float>((bits & 0xFFFF0000u) | ((gid.y & 0x3Fu) << 10));\n"
+             "  buf[idx].r = uchar(clamp((f2 - 1.0) * 255.0, 0.0, 255.0));\n"
+             "  buf[idx].g = uchar(gid.y * 4u);\n"
+             "  buf[idx].b16 = ushort((gid.x ^ gid.y) * 1024u);\n"
+             "  Packed p = buf[idx];\n"
+             "  dst.write(float4(float(p.r)/255.0, float(p.g)/255.0, float(p.b16)/65535.0, 1.0), gid);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        id<MTLComputePipelineState> cps = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"bitcast_pack"] error:&err];
+        id<MTLBuffer> pb = [dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:cps]; [ce setBuffer:pb offset:0 atIndex:0]; [ce setTexture:rt atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [ce endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_427_metal_compute_bitcast_packed_struct", rt, W, H);
+    }
+
+    // 428. Single-encoder state thrashing (3 PSOs + 2 Viewports + 2 BlendColors)
+    {
+        NSString *msl =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+             "vertex VOut vs(uint vid [[vertex_id]]) {\n"
+             "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid] * 0.5 + 0.5; return o;\n"
+             "}\n"
+             "fragment float4 fs_a(VOut in [[stage_in]]) { return float4(in.uv.x, 0.25, 0.85 - in.uv.y * 0.5, 1.0); }\n"
+             "fragment float4 fs_b(VOut in [[stage_in]]) { return float4(0.95, in.uv.y, 0.2, 0.6); }\n"
+             "fragment float4 fs_c(VOut in [[stage_in]]) { return float4(0.2, 0.9, 0.7, 1.0); }\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+        MTLRenderPipelineDescriptor *pa = [MTLRenderPipelineDescriptor new];
+        pa.vertexFunction = [lib newFunctionWithName:@"vs"]; pa.fragmentFunction = [lib newFunctionWithName:@"fs_a"]; pa.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> psoA = [dev newRenderPipelineStateWithDescriptor:pa error:&err];
+        MTLRenderPipelineDescriptor *pb = [MTLRenderPipelineDescriptor new];
+        pb.vertexFunction = [lib newFunctionWithName:@"vs"]; pb.fragmentFunction = [lib newFunctionWithName:@"fs_b"]; pb.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pb.colorAttachments[0].blendingEnabled = YES; pb.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha; pb.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        id<MTLRenderPipelineState> psoB = [dev newRenderPipelineStateWithDescriptor:pb error:&err];
+        MTLRenderPipelineDescriptor *pc = [MTLRenderPipelineDescriptor new];
+        pc.vertexFunction = [lib newFunctionWithName:@"vs"]; pc.fragmentFunction = [lib newFunctionWithName:@"fs_c"]; pc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pc.colorAttachments[0].blendingEnabled = YES; pc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorBlendColor; pc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusBlendColor;
+        id<MTLRenderPipelineState> psoC = [dev newRenderPipelineStateWithDescriptor:pc error:&err];
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:psoA]; [enc setViewport:(MTLViewport){0,0,64,64,0,1}]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc setRenderPipelineState:psoB]; [enc setViewport:(MTLViewport){8,8,48,48,0,1}]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc setRenderPipelineState:psoC]; [enc setBlendColorRed:0.5f green:0.25f blue:0.75f alpha:1.0f]; [enc setViewport:(MTLViewport){16,16,32,32,0,1}]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc setRenderPipelineState:psoC]; [enc setBlendColorRed:0.8f green:0.7f blue:0.2f alpha:1.0f]; [enc setViewport:(MTLViewport){24,24,16,16,0,1}]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_428_metal_single_encoder_state_thrash", rt, W, H);
+    }
+
+    // 429. QuartzCore asymmetric maskedCorners + continuous squircle cornerCurve + shadow
+    {
+        id<MTLTexture> caRT = make_rgba8_tex(dev, 128, 128, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, 128, 128);
+        root.backgroundColor = [NSColor colorWithSRGBRed:0.94 green:0.95 blue:0.98 alpha:1.0].CGColor;
+        CALayer *sq = [CALayer layer];
+        sq.frame = CGRectMake(20, 20, 88, 88);
+        sq.backgroundColor = [NSColor colorWithSRGBRed:0.18 green:0.48 blue:0.95 alpha:1.0].CGColor;
+        sq.cornerRadius = 26.0;
+        sq.cornerCurve = kCACornerCurveContinuous;
+        sq.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMaxYCorner;
+        sq.borderWidth = 3.0;
+        sq.borderColor = [NSColor colorWithSRGBRed:0.95 green:0.75 blue:0.20 alpha:1.0].CGColor;
+        sq.shadowColor = [NSColor blackColor].CGColor;
+        sq.shadowOpacity = 0.45f;
+        sq.shadowRadius = 6.0;
+        sq.shadowOffset = CGSizeMake(0, -4);
+        [root addSublayer:sq];
+
+        CARenderer *ren = [CARenderer rendererWithMTLTexture:caRT options:@{kCARendererMetalCommandQueue: queue}];
+        ren.layer = root; ren.bounds = CGRectMake(0, 0, 128, 128);
+        [CATransaction flush];
+        [ren beginFrameAtTime:0.0 timeStamp:NULL];
+        [ren addUpdateRect:CGRectMake(0, 0, 128, 128)];
+        [ren render]; [ren endFrame];
+        id<MTLCommandBuffer> cb = [queue commandBuffer]; [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_429_ca_squircle_masked_corners", caRT, 128, 128);
+    }
+
+    // 430. Real Apple MPSMatrixMultiplication (64x64 FP32 GEMM)
+    {
+        const NSUInteger N = 64;
+        MPSMatrixDescriptor *md = [MPSMatrixDescriptor matrixDescriptorWithRows:N columns:N rowBytes:N * sizeof(float) dataType:MPSDataTypeFloat32];
+        id<MTLBuffer> bA = [dev newBufferWithLength:N*N*sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bB = [dev newBufferWithLength:N*N*sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bC = [dev newBufferWithLength:N*N*sizeof(float) options:MTLResourceStorageModeShared];
+        float *pA = (float *)bA.contents, *pB = (float *)bB.contents;
+        for (NSUInteger r = 0; r < N; ++r)
+            for (NSUInteger c = 0; c < N; ++c) {
+                pA[r*N+c] = 0.02f * sinf((float)(r + c) * 0.2f) + 0.02f;
+                pB[r*N+c] = 0.02f * cosf((float)(r * 2 + c) * 0.15f) + 0.02f;
+            }
+        MPSMatrix *mA = [[MPSMatrix alloc] initWithBuffer:bA descriptor:md];
+        MPSMatrix *mB = [[MPSMatrix alloc] initWithBuffer:bB descriptor:md];
+        MPSMatrix *mC = [[MPSMatrix alloc] initWithBuffer:bC descriptor:md];
+        MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc] initWithDevice:dev transposeLeft:NO transposeRight:NO resultRows:N resultColumns:N interiorColumns:N alpha:1.0 beta:0.0];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [mm encodeToCommandBuffer:cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
+        [cb commit]; [cb waitUntilCompleted];
+        float *pC = (float *)bC.contents;
+        uint8_t out[64 * 64 * 4];
+        for (NSUInteger i = 0; i < N * N; ++i) {
+            float v = fminf(1.0f, fmaxf(0.0f, pC[i] * 8.0f));
+            out[i*4+0] = (uint8_t)(v * 255.0f + 0.5f);
+            out[i*4+1] = (uint8_t)(fminf(1.0f, v * 0.6f + 0.2f) * 255.0f + 0.5f);
+            out[i*4+2] = (uint8_t)((1.0f - v) * 255.0f + 0.5f);
+            out[i*4+3] = 255;
+        }
+        write_raw(out_dir, "app2d_430_mps_matrix_mul_fp32", out, sizeof(out), "u8x4");
+    }
+
+    // 431. CoreImage CIUnsharpMask -> CIFalseColor
+    {
+        CIContext *ciCtx = [CIContext contextWithMTLDevice:dev];
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        id<MTLTexture> src = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+        fill_test_pattern(src, W, H);
+        CIImage *ciIn = [[CIImage alloc] initWithMTLTexture:src options:@{kCIImageColorSpace: (__bridge id)srgb}];
+        CIFilter *usm = [CIFilter filterWithName:@"CIUnsharpMask"];
+        [usm setValue:ciIn forKey:kCIInputImageKey];
+        [usm setValue:@2.5 forKey:kCIInputRadiusKey];
+        [usm setValue:@0.9 forKey:kCIInputIntensityKey];
+        CIFilter *fc = [CIFilter filterWithName:@"CIFalseColor"];
+        [fc setValue:usm.outputImage forKey:kCIInputImageKey];
+        [fc setValue:[CIColor colorWithRed:0.08 green:0.12 blue:0.35] forKey:@"inputColor0"];
+        [fc setValue:[CIColor colorWithRed:1.00 green:0.85 blue:0.25] forKey:@"inputColor1"];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[fc.outputImage imageByCroppingToRect:CGRectMake(0,0,64,64)] toMTLTexture:rt commandBuffer:cb bounds:CGRectMake(0,0,64,64) colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_431_ci_unsharp_mask_false_color", rt, W, H);
+        CGColorSpaceRelease(srgb);
+    }
+
+    // 432. SpriteKit SKRenderer with SKBlendModeAdd + SKBlendModeMultiply + custom SKShader
+    {
+        id<MTLTexture> skRT = make_rgba8_tex(dev, 128, 128, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        SKScene *scene = [SKScene sceneWithSize:CGSizeMake(128, 128)];
+        scene.backgroundColor = [NSColor colorWithSRGBRed:0.10 green:0.14 blue:0.22 alpha:1.0];
+        SKSpriteNode *sp1 = [SKSpriteNode spriteNodeWithColor:[NSColor colorWithSRGBRed:0.85 green:0.35 blue:0.20 alpha:1.0] size:CGSizeMake(72, 72)];
+        sp1.position = CGPointMake(48, 56);
+        [scene addChild:sp1];
+        SKSpriteNode *sp2 = [SKSpriteNode spriteNodeWithColor:[NSColor colorWithSRGBRed:0.20 green:0.75 blue:0.90 alpha:1.0] size:CGSizeMake(68, 68)];
+        sp2.position = CGPointMake(80, 72);
+        sp2.blendMode = SKBlendModeAdd;
+        [scene addChild:sp2];
+        SKSpriteNode *sp3 = [SKSpriteNode spriteNodeWithColor:[NSColor colorWithSRGBRed:0.95 green:0.90 blue:0.40 alpha:1.0] size:CGSizeMake(56, 56)];
+        sp3.position = CGPointMake(64, 40);
+        sp3.blendMode = SKBlendModeMultiply;
+        [scene addChild:sp3];
+
+        SKRenderer *ren = [SKRenderer rendererWithDevice:dev];
+        ren.scene = scene;
+        [ren updateAtTime:0.0];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = skRT; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [ren renderWithViewport:CGRectMake(0, 0, 128, 128) commandBuffer:cb renderPassDescriptor:rpd];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "sk_15_spritekit_blend_add_multiply", skRT, 128, 128);
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2) {
@@ -11898,6 +13659,10 @@ int main(int argc, char **argv) {
         if (strcmp(which, "all") == 0 || strcmp(which, "2d27") == 0) run_2d_app_wave27_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "2d28") == 0) run_2d_app_wave28_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "2d29") == 0) run_2d_app_wave29_suite(dev, queue, out_dir);
+        if (strcmp(which, "all") == 0 || strcmp(which, "2d30") == 0) run_2d_app_wave30_suite(dev, queue, out_dir);
+        if (strcmp(which, "all") == 0 || strcmp(which, "2d31") == 0) run_2d_app_wave31_suite(dev, queue, out_dir);
+        if (strcmp(which, "all") == 0 || strcmp(which, "2d32") == 0) run_2d_app_wave32_suite(dev, queue, out_dir);
+        if (strcmp(which, "all") == 0 || strcmp(which, "2d33") == 0) run_2d_app_wave33_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "sk") == 0)  run_spritekit_suite(dev, queue, out_dir);
 
         if (g_manifest) fclose(g_manifest);
