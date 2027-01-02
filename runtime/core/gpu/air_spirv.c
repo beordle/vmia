@@ -5755,15 +5755,19 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         if (!bb0_pred) hoist_bb0 = 1;
     }
     // Detect workgroup barriers inside switch-loop CFG blocks so they execute in 100% uniform lockstep.
+    // Also detect subgroup/quad ops inside switch-loop CFG blocks so lanes reconverge at merge blocks
+    // via OpGroupNonUniformUMin(Subgroup, cur_bb) instead of desynchronizing across uneven branches.
     uint32_t cfg_bar_bbs[64];
     uint32_t cfg_bar_cnt = 0u;
+    int cfg_sg_lockstep = 0;
     uint32_t id_wg_bar_alive = 0u, id_wg_bar_busy = 0u;
-    if (use_cfg && !use_struct_dag && !use_dag && stage == AIR_FUNC_KERNEL) {
+    if (use_cfg && !use_struct_dag && !use_dag) {
         for (size_t i = 0; i < max_insts; ++i) {
             const AirInst *ins = &mod->insts[i];
             if (ins->op == AIR_OP_CALL && ins->callee_func_idx < mod->func_count) {
                 const char *cn = mod->funcs[ins->callee_func_idx].name;
-                if (cn && strncmp(cn, "air.wg.barrier", 14) == 0 &&
+                if (!cn) continue;
+                if (stage == AIR_FUNC_KERNEL && strncmp(cn, "air.wg.barrier", 14) == 0 &&
                     !(hoist_bb0 && ins->bb_idx == 0u)) {
                     int seen = 0;
                     for (uint32_t k = 0; k < cfg_bar_cnt; ++k) {
@@ -5771,7 +5775,14 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     }
                     if (!seen && cfg_bar_cnt < 64u) cfg_bar_bbs[cfg_bar_cnt++] = ins->bb_idx;
                 }
+                if (strncmp(cn, "air.simd_", 9) == 0 || strncmp(cn, "air.quad_", 9) == 0) {
+                    cfg_sg_lockstep = 1;
+                }
             }
+        }
+        if (cfg_sg_lockstep) {
+            cap_gn_base = 1;
+            cap_gn_arith = 1;
         }
         if (cfg_bar_cnt > 0u) {
             uint32_t tid_ptr_wg_u32 = next_id++;
@@ -5825,9 +5836,24 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
 
                 spv_op(&body, SPV_OP_LABEL, 2);
                 spv_push(&body, lbl_switch);
+                uint32_t sw_bb_nh = ld_cur_bb;
+                if (cfg_sg_lockstep) {
+                    uint32_t scope_sg = spv_emit_u32_const(&ctx, 3u);
+                    uint32_t min_bb = next_id++;
+                    uint32_t is_min_bb = next_id++;
+                    uint32_t run_bb = next_id++;
+                    spv_op(&body, SPV_OP_GROUP_NON_UNIFORM_UMIN, 6);
+                    spv_push(&body, id_u32); spv_push(&body, min_bb); spv_push(&body, scope_sg);
+                    spv_push(&body, 0u /* Reduce */); spv_push(&body, sw_bb_nh);
+                    spv_op(&body, SPV_OP_IEQUAL, 5);
+                    spv_push(&body, id_bool); spv_push(&body, is_min_bb); spv_push(&body, sw_bb_nh); spv_push(&body, min_bb);
+                    spv_op(&body, SPV_OP_SELECT, 6);
+                    spv_push(&body, id_u32); spv_push(&body, run_bb); spv_push(&body, is_min_bb); spv_push(&body, sw_bb_nh); spv_push(&body, id_c_exit_bb);
+                    sw_bb_nh = run_bb;
+                }
                 spv_op(&body, SPV_OP_SELECTION_MERGE, 3); spv_push(&body, lbl_sw_merge); spv_push(&body, 0u);
                 spv_op(&body, SPV_OP_SWITCH, (uint16_t)(3 + num_bbs_used * 2u));
-                spv_push(&body, ld_cur_bb);
+                spv_push(&body, sw_bb_nh);
                 spv_push(&body, lbl_default);
                 for (uint32_t b = 0; b < num_bbs_used; ++b) {
                     spv_push(&body, b);
@@ -17445,6 +17471,20 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
 
             spv_op(&body, SPV_OP_LABEL, 2);
             spv_push(&body, lbl_switch);
+            if (cfg_sg_lockstep) {
+                uint32_t scope_sg = spv_emit_u32_const(&ctx, 3u);
+                uint32_t min_bb = next_id++;
+                uint32_t is_min_bb = next_id++;
+                uint32_t run_bb = next_id++;
+                spv_op(&body, SPV_OP_GROUP_NON_UNIFORM_UMIN, 6);
+                spv_push(&body, id_u32); spv_push(&body, min_bb); spv_push(&body, scope_sg);
+                spv_push(&body, 0u /* Reduce */); spv_push(&body, sw_bb);
+                spv_op(&body, SPV_OP_IEQUAL, 5);
+                spv_push(&body, id_bool); spv_push(&body, is_min_bb); spv_push(&body, sw_bb); spv_push(&body, min_bb);
+                spv_op(&body, SPV_OP_SELECT, 6);
+                spv_push(&body, id_u32); spv_push(&body, run_bb); spv_push(&body, is_min_bb); spv_push(&body, sw_bb); spv_push(&body, id_c_exit_bb);
+                sw_bb = run_bb;
+            }
             spv_op(&body, SPV_OP_SELECTION_MERGE, 3); spv_push(&body, lbl_sw_merge); spv_push(&body, 0u);
             spv_op(&body, SPV_OP_SWITCH, (uint16_t)(3 + (num_bbs_used - 1u) * 2u));
             spv_push(&body, sw_bb);
@@ -17463,7 +17503,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     } else if (use_cfg && !use_dag) {
         spv_op(&body, SPV_OP_LABEL, 2);
         spv_push(&body, lbl_default);
-        if (cfg_bar_cnt == 0u) {
+        if (cfg_bar_cnt == 0u && !cfg_sg_lockstep) {
             spv_op(&body, SPV_OP_STORE, 3);
             spv_push(&body, var_cur_bb);
             spv_push(&body, id_c_exit_bb);
