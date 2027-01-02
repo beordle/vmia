@@ -7601,9 +7601,11 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             }
                             cur_rp = pass ? pass : c->default_rp;
                             cur_rp_has_resolve = resolve_mask ? 1u : 0u;
+                            uint32_t eff_w = (rp.render_target_width > 0u && rp.render_target_width < rt_w) ? rp.render_target_width : rt_w;
+                            uint32_t eff_h = (rp.render_target_height > 0u && rp.render_target_height < rt_h) ? rp.render_target_height : rt_h;
                             rp_resume_fb = fb;
-                            rp_resume_w = rt_w;
-                            rp_resume_h = rt_h;
+                            rp_resume_w = eff_w;
+                            rp_resume_h = eff_h;
                             rp_resume_tile_w = rp.tile_width ? rp.tile_width : 32u;
                             rp_resume_tile_h = rp.tile_height ? rp.tile_height : 32u;
                             rp_resume_natt = natt;
@@ -7616,7 +7618,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                                 .renderPass = cur_rp,
                                 .framebuffer = fb,
-                                .renderArea = {0, 0, rt_w, rt_h},
+                                .renderArea = {0, 0, eff_w, eff_h},
                                 .clearValueCount = total_att,
                                 .pClearValues = cvs,
                             };
@@ -7663,11 +7665,11 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             cur_stencil_back = 0u;
                             if (c->cmd_set_vp) {
                                 // Vulkan 1.1 negative viewport height matches Metal's +Y-up NDC.
-                                VkViewport vp = {0.0f, (float)rt_h, (float)rt_w, -(float)rt_h, 0.0f, 1.0f};
+                                VkViewport vp = {0.0f, (float)eff_h, (float)eff_w, -(float)eff_h, 0.0f, 1.0f};
                                 c->cmd_set_vp(cb, 0, 1, &vp);
                             }
                             if (c->cmd_set_scissor) {
-                                VkRect2D sc = {0, 0, rt_w, rt_h};
+                                VkRect2D sc = {0, 0, eff_w, eff_h};
                                 c->cmd_set_scissor(cb, 0, 1, &sc);
                             }
                             if (c->cmd_set_depth_bias) {
