@@ -954,11 +954,6 @@ typedef struct {
     VkInlinePage *inline_pages;
     uint32_t inline_page_count;
     uint32_t inline_page_cap;
-    VkBuffer upload_stage_buf;
-    VkDeviceMemory upload_stage_mem;
-    void *upload_stage_mapped;
-    uint32_t upload_stage_size;
-    uint32_t upload_stage_off;
 } VkFrameSlot;
 
 typedef struct {
@@ -1162,7 +1157,6 @@ typedef struct {
 #endif
     struct {
         void *tex;
-        VkBuffer stage_buf;
         VkBufferImageCopy bic;
     } *pending_uploads;
     uint32_t pending_upload_count;
@@ -1334,7 +1328,6 @@ typedef struct {
     VkMemSlab *readback_slab;
     void *readback_mapped;
     uint64_t readback_alloc_size;
-    uint32_t readback_row_stride;
     uint32_t width, height, depth, bytes_per_row, pixel_format;
     uint32_t mip_levels, array_layers, texture_type, sample_count;
     uint32_t vk_format;
@@ -2731,12 +2724,6 @@ static void vk_context_destroy(void *ctx) {
             free(fs->ds_pages[i].shadows);
         }
         free(fs->ds_pages);
-        if (fs->upload_stage_mapped && fs->upload_stage_mem && c->device && c->unmap_mem)
-            c->unmap_mem(c->device, fs->upload_stage_mem);
-        if (fs->upload_stage_buf && c->device && c->destroy_buf)
-            c->destroy_buf(c->device, fs->upload_stage_buf, NULL);
-        if (fs->upload_stage_mem && c->device && c->free_mem)
-            c->free_mem(c->device, fs->upload_stage_mem, NULL);
         if (fs->cmd_pool && c->device && c->destroy_cmd_pool)
             c->destroy_cmd_pool(c->device, fs->cmd_pool, NULL);
     }
@@ -4035,12 +4022,7 @@ static int vk_ensure_readback_buf(VkGpuCtx *c, VkGpuTexture *t) {
     uint32_t bbytes = t->block_bytes ? t->block_bytes : (t->bpp ? t->bpp : 4u);
     uint64_t bx = ((uint64_t)t->width + bw - 1u) / bw;
     uint64_t by = ((uint64_t)t->height + bh - 1u) / bh;
-    uint32_t row_bytes = (uint32_t)(bx * bbytes);
-    uint32_t stride_bytes = (bw == 1u && bh == 1u && img_depth == 1u &&
-                             t->bytes_per_row > row_bytes && (t->bytes_per_row % bbytes) == 0u &&
-                             (!t->host_pixels_size || (uint64_t)t->bytes_per_row * by <= t->host_pixels_size))
-                                ? t->bytes_per_row : row_bytes;
-    uint64_t rb_size = (uint64_t)stride_bytes * by * (uint64_t)img_depth;
+    uint64_t rb_size = bx * by * (uint64_t)img_depth * (uint64_t)bbytes;
     if (rb_size == 0 || rb_size > 64ull * 1024ull * 1024ull) return 0;
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -4070,7 +4052,6 @@ static int vk_ensure_readback_buf(VkGpuCtx *c, VkGpuTexture *t) {
         t->readback_slab = rsl;
         t->readback_mem = rsl->mem;
         t->readback_alloc_size = req.size;
-        t->readback_row_stride = stride_bytes;
         t->readback_mapped = rsl->mapped ? (uint8_t *)rsl->mapped + rsl_off : NULL;
         (void)c->bind_buf_mem(c->device, t->readback_buf, rsl->mem, rsl_off);
         return 1;
@@ -4087,7 +4068,6 @@ static int vk_ensure_readback_buf(VkGpuCtx *c, VkGpuTexture *t) {
         return 0;
     }
     t->readback_alloc_size = req.size;
-    t->readback_row_stride = stride_bytes;
     (void)c->bind_buf_mem(c->device, t->readback_buf, t->readback_mem, 0);
     return 1;
 }
@@ -6433,19 +6413,6 @@ static void *vk_tex_readback_ptr(const VkGpuCtx *c, VkGpuTexture *t) {
     return mapped;
 }
 
-static inline uint32_t vk_rt_rb_row_length(const VkGpuTexture *rbt) {
-    if (!rbt || rbt->block_w > 1u || rbt->block_h > 1u) return 0u;
-    uint32_t bbytes = rbt->block_bytes ? rbt->block_bytes : (rbt->bpp ? rbt->bpp : 4u);
-    uint32_t row_bytes = rbt->width * bbytes;
-    uint32_t dst_stride = rbt->bytes_per_row ? rbt->bytes_per_row : row_bytes;
-    if (dst_stride > row_bytes && rbt->readback_row_stride == dst_stride && (dst_stride % bbytes) == 0u &&
-        (!rbt->host_pixels_size || (uint64_t)dst_stride * rbt->height <= rbt->host_pixels_size) &&
-        (uint64_t)dst_stride * rbt->height <= rbt->readback_alloc_size) {
-        return dst_stride / bbytes;
-    }
-    return 0u;
-}
-
 static void vk_copy_rt_pixels_out(const VkGpuTexture *rbt, const uint8_t *src) {
     uint32_t bw = rbt->block_w ? rbt->block_w : 1u;
     uint32_t bh = rbt->block_h ? rbt->block_h : 1u;
@@ -6455,10 +6422,6 @@ static void vk_copy_rt_pixels_out(const VkGpuTexture *rbt, const uint8_t *src) {
     uint32_t row_bytes = bx * bbytes;
     uint32_t dst_stride = rbt->bytes_per_row ? rbt->bytes_per_row : row_bytes;
     uint32_t copy_bytes = dst_stride < row_bytes ? dst_stride : row_bytes;
-    if (vk_rt_rb_row_length(rbt) > 0u) {
-        memcpy(rbt->host_pixels, src, (size_t)((uint64_t)dst_stride * by));
-        return;
-    }
     uint64_t total_bytes = (uint64_t)row_bytes * (uint64_t)by;
     if (dst_stride == row_bytes && (!rbt->host_pixels_size || total_bytes <= rbt->host_pixels_size)) {
         memcpy(rbt->host_pixels, src, (size_t)total_bytes);
@@ -6681,63 +6644,11 @@ static void vk_clear_uninit_before_partial_copy(const VkGpuCtx *c, VkCommandBuff
                    0, 0, NULL, 0, NULL, 1, &bar);
 }
 
-static int vk_ensure_upload_stage(VkGpuCtx *c, VkFrameSlot *fs, uint32_t min_size) {
-    if (!c || !fs || !c->device || !c->create_buf || !c->get_buf_mem_req ||
-        !c->alloc_mem || !c->bind_buf_mem || !c->map_mem) return 0;
-    if (fs->upload_stage_buf && fs->upload_stage_mapped && fs->upload_stage_size >= min_size) return 1;
-    if (fs->upload_stage_buf) return 0;
-    uint32_t sz = min_size > (2u * 1024u * 1024u) ? min_size : (2u * 1024u * 1024u);
-    VkBufferCreateInfo bci = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = sz,
-        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-    };
-    if (c->create_buf(c->device, &bci, NULL, &fs->upload_stage_buf) != VK_SUCCESS || !fs->upload_stage_buf) {
-        fs->upload_stage_buf = 0;
-        return 0;
-    }
-    VkMemoryRequirements req;
-    memset(&req, 0, sizeof(req));
-    c->get_buf_mem_req(c->device, fs->upload_stage_buf, &req);
-    uint32_t mt = 0;
-    if (!vk_find_mem_type(c, req.memoryTypeBits,
-                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &mt)) {
-        if (c->destroy_buf) c->destroy_buf(c->device, fs->upload_stage_buf, NULL);
-        fs->upload_stage_buf = 0;
-        return 0;
-    }
-    VkMemoryAllocateInfo mai = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = req.size,
-        .memoryTypeIndex = mt,
-    };
-    if (c->alloc_mem(c->device, &mai, NULL, &fs->upload_stage_mem) != VK_SUCCESS || !fs->upload_stage_mem) {
-        if (c->destroy_buf) c->destroy_buf(c->device, fs->upload_stage_buf, NULL);
-        fs->upload_stage_buf = 0;
-        fs->upload_stage_mem = 0;
-        return 0;
-    }
-    (void)c->bind_buf_mem(c->device, fs->upload_stage_buf, fs->upload_stage_mem, 0);
-    if (c->map_mem(c->device, fs->upload_stage_mem, 0, sz, 0, &fs->upload_stage_mapped) != VK_SUCCESS ||
-        !fs->upload_stage_mapped) {
-        if (c->destroy_buf) c->destroy_buf(c->device, fs->upload_stage_buf, NULL);
-        if (c->free_mem) c->free_mem(c->device, fs->upload_stage_mem, NULL);
-        fs->upload_stage_buf = 0;
-        fs->upload_stage_mem = 0;
-        fs->upload_stage_mapped = NULL;
-        return 0;
-    }
-    fs->upload_stage_size = sz;
-    fs->upload_stage_off = 0;
-    return 1;
-}
-
 static void vk_record_pending_uploads(VkGpuCtx *c, VkCommandBuffer cb) {
     if (!c || !cb || !c->pending_upload_count || !c->cmd_barrier || !c->cmd_copy_buf_to_img) return;
     for (uint32_t i = 0; i < c->pending_upload_count; ++i) {
         VkGpuTexture *t = (VkGpuTexture *)c->pending_uploads[i].tex;
-        VkBuffer src_buf = c->pending_uploads[i].stage_buf ? c->pending_uploads[i].stage_buf : (t ? t->readback_buf : 0);
-        if (!t || !t->img || !src_buf) continue;
+        if (!t || !t->img || !t->readback_buf) continue;
         const VkBufferImageCopy *bic = &c->pending_uploads[i].bic;
         uint32_t tdepth = (t->texture_type == 7u && t->depth) ? t->depth : 1u;
         int full_cover = (t->mip_levels <= 1u && t->array_layers <= 1u &&
@@ -6746,7 +6657,7 @@ static void vk_record_pending_uploads(VkGpuCtx *c, VkCommandBuffer cb) {
                           bic->imageExtent.depth == tdepth);
         vk_clear_uninit_before_partial_copy(c, cb, t, full_cover);
         vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        c->cmd_copy_buf_to_img(cb, src_buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, bic);
+        c->cmd_copy_buf_to_img(cb, t->readback_buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, bic);
         vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         t->rt_initialized = 1;
         t->last_upload_seq = c->submit_seq;
@@ -6765,7 +6676,6 @@ static void vk_flush_pending_uploads(VkGpuCtx *c) {
             if (t) t->upload_pending = 0;
         }
         c->pending_upload_count = 0;
-        c->frame_slots[c->frame_slot].upload_stage_off = 0;
         return;
     }
     VkCommandBuffer cb = NULL;
@@ -6787,11 +6697,8 @@ static void vk_flush_pending_uploads(VkGpuCtx *c) {
             .commandBufferCount = 1,
             .pCommandBuffers = &cb,
         };
-        VkFence sf = (c->sync_submit_fence && c->reset_fences && c->wait_fences) ? c->sync_submit_fence : 0;
-        if (sf) (void)c->reset_fences(c->device, 1, &sf);
-        if (c->queue_submit(c->queue, 1, &si, sf) == VK_SUCCESS) {
-            if (sf) (void)c->wait_fences(c->device, 1, &sf, 1u, UINT64_MAX);
-            else (void)c->queue_wait_idle(c->queue);
+        if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
+            (void)c->queue_wait_idle(c->queue);
         }
         if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
     } else {
@@ -6801,7 +6708,6 @@ static void vk_flush_pending_uploads(VkGpuCtx *c) {
         }
         c->pending_upload_count = 0;
     }
-    c->frame_slots[c->frame_slot].upload_stage_off = 0;
 }
 
 static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
@@ -7464,7 +7370,6 @@ static int vk_upload_single_iosurface_tex(VkGpuCtx *c, VkCommandBuffer cb, VkGpu
     void *mapped = vk_tex_readback_ptr(c, tex);
     if (!mapped) return 0;
     VkBuffer stage_buf = tex->readback_buf;
-    uint32_t buf_row_len = 0u;
     if (vk_is_planar_mtl_format(tex->pixel_format) && tex->plane_count >= 2u) {
         vk_convert_planar_ycbcr_to_bgra8(tex, (uint8_t *)mapped);
     } else {
@@ -7473,12 +7378,6 @@ static int vk_upload_single_iosurface_tex(VkGpuCtx *c, VkCommandBuffer cb, VkGpu
         uint32_t copy_w = dst_stride < src_stride ? dst_stride : src_stride;
         if (src_stride == dst_stride && (!tex->host_pixels_size || up_bytes <= tex->host_pixels_size)) {
             memcpy(mapped, tex->host_pixels, (size_t)up_bytes);
-        } else if (bw == 1u && bh == 1u && src_stride > dst_stride &&
-                   src_stride == tex->readback_row_stride && (src_stride % bbytes) == 0u &&
-                   (!tex->host_pixels_size || (uint64_t)src_stride * by <= tex->host_pixels_size) &&
-                   (uint64_t)src_stride * by <= tex->readback_alloc_size) {
-            memcpy(mapped, tex->host_pixels, (size_t)((uint64_t)src_stride * by));
-            buf_row_len = src_stride / bbytes;
         } else {
             for (uint32_t y = 0; y < by; ++y) {
                 uint64_t src_off = (uint64_t)y * src_stride;
@@ -7490,7 +7389,6 @@ static int vk_upload_single_iosurface_tex(VkGpuCtx *c, VkCommandBuffer cb, VkGpu
     }
     vk_transition_image(c, cb, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy bic = {
-        .bufferRowLength = buf_row_len,
         .imageSubresource = {tex->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
         .imageExtent = {tex->width, tex->height, 1},
     };
@@ -10891,7 +10789,6 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 vk_ensure_readback_buf(c, rrt) && c->cmd_copy_img_to_buf) {
                                 vk_transition_image(c, cb, rrt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                                 VkBufferImageCopy rbic = {
-                                    .bufferRowLength = vk_rt_rb_row_length(rrt),
                                     .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                     .imageExtent = {rrt->width, rrt->height, 1},
                                 };
@@ -10929,7 +10826,6 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     }
                     if (need_rt_rb) {
                         VkBufferImageCopy bic = {
-                            .bufferRowLength = vk_rt_rb_row_length(cur_rt),
                             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                             .imageExtent = {cur_rt->width, cur_rt->height, 1},
                         };
@@ -10958,7 +10854,6 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 vk_ensure_readback_buf(c, cur_resolve_rt)) {
                                 vk_transition_image(c, cb, cur_resolve_rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                                 VkBufferImageCopy rbic = {
-                                    .bufferRowLength = vk_rt_rb_row_length(cur_resolve_rt),
                                     .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                     .imageExtent = {cur_resolve_rt->width, cur_resolve_rt->height, 1},
                                 };
@@ -11904,7 +11799,6 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     (void)pthread_cond_signal(&c->async_cv);
                     (void)pthread_mutex_unlock(&c->async_mu);
                     c->frame_slot = (c->frame_slot + 1u) % VMIA_VK_FRAME_SLOTS;
-                    c->frame_slots[c->frame_slot].upload_stage_off = 0;
                     vk_rendered = 1;
                     if (fence) *fence = fval;
                     cb = NULL;
@@ -11921,7 +11815,6 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
             if (cb && c->queue_submit(c->queue, 1, &si, sf) == VK_SUCCESS) {
                 if (sf) (void)c->wait_fences(c->device, 1, &sf, 1u, UINT64_MAX);
                 else (void)c->queue_wait_idle(c->queue);
-                c->frame_slots[c->frame_slot].upload_stage_off = 0;
                 int64_t t_wait = g_vk_trace >= 1 ? vk_now_ns() : 0;
                 if (g_vk_trace >= 2) {
                     fprintf(stderr, "[vk-submit] queue_wait_idle done\n");
@@ -12080,86 +11973,6 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
     VkGpuTexture *t = (VkGpuTexture *)tex;
     VkGpuTexture *ow = (t && t->is_view && t->parent_tex) ? (VkGpuTexture *)t->parent_tex : t;
     vk_ctx_lock(c);
-    // Fast path: stage small sub-region uploads (glyphs, label sprites, icons, tiles) into the
-    // current frame slot's bump-allocated upload staging ring so consecutive replaceRegion calls
-    // into the same atlas batch cleanly without flushing or draining the GPU queue.
-    if (c && t && ow && d && px && ow->img && g_vk_trace < 2 &&
-        c->device && c->cmd_barrier && c->cmd_copy_buf_to_img) {
-        uint32_t mips = t->mip_levels ? t->mip_levels : 1u;
-        uint32_t lays = t->array_layers ? t->array_layers : 1u;
-        uint32_t tdepth = (t->texture_type == 7u && t->depth) ? t->depth : 1u;
-        uint32_t mw = (d->level < mips && (t->width >> d->level) > 0u) ? (t->width >> d->level) : 1u;
-        uint32_t mh = (d->level < mips && (t->height >> d->level) > 0u) ? (t->height >> d->level) : 1u;
-        uint32_t md = (t->texture_type == 7u && d->level < mips && (tdepth >> d->level) > 0u) ? (tdepth >> d->level) : 1u;
-        uint32_t uw = d->width ? d->width : mw;
-        uint32_t uh = d->height ? d->height : mh;
-        uint32_t ud = (t->texture_type == 7u && d->depth) ? d->depth : 1u;
-        uint32_t bw = t->block_w ? t->block_w : 1u;
-        uint32_t bh = t->block_h ? t->block_h : 1u;
-        uint32_t bbytes = t->block_bytes ? t->block_bytes : (t->bpp ? t->bpp : 4u);
-        uint32_t bx = (uw + bw - 1u) / bw;
-        uint32_t by = (uh + bh - 1u) / bh;
-        uint64_t up_bytes = (uint64_t)bx * (uint64_t)by * (uint64_t)ud * (uint64_t)bbytes;
-        if (d->level < mips && d->slice < lays && d->z + ud <= md &&
-            d->x + uw <= mw && d->y + uh <= mh && uw > 0 && uh > 0 && ud > 0 &&
-            up_bytes > 0 && up_bytes <= (256ull * 1024ull)) {
-            uint32_t aligned_up = (uint32_t)((up_bytes + 15ull) & ~15ull);
-            VkFrameSlot *fs = &c->frame_slots[c->frame_slot];
-            if (vk_ensure_upload_stage(c, fs, aligned_up)) {
-                if (fs->upload_stage_off + aligned_up > fs->upload_stage_size) {
-                    vk_flush_pending_uploads(c);
-                    fs = &c->frame_slots[c->frame_slot];
-                }
-                if (fs->upload_stage_off + aligned_up <= fs->upload_stage_size) {
-                    uint32_t off = fs->upload_stage_off;
-                    uint8_t *dst = (uint8_t *)fs->upload_stage_mapped + off;
-                    uint32_t dst_stride = bx * bbytes;
-                    uint32_t src_stride = d->bytes_per_row ? d->bytes_per_row : dst_stride;
-                    uint32_t copy_w = dst_stride < src_stride ? dst_stride : src_stride;
-                    uint64_t dst_slice = (uint64_t)dst_stride * by;
-                    uint64_t src_slice = d->bytes_per_image ? d->bytes_per_image : ((uint64_t)src_stride * by);
-                    if (src_stride == dst_stride && (ud == 1u || src_slice == dst_slice)) {
-                        memcpy(dst, px, (size_t)up_bytes);
-                    } else {
-                        for (uint32_t z = 0; z < ud; ++z) {
-                            for (uint32_t y = 0; y < by; ++y) {
-                                memcpy(dst + (uint64_t)z * dst_slice + (uint64_t)y * dst_stride,
-                                       (const uint8_t *)px + (uint64_t)z * src_slice + (uint64_t)y * src_stride, copy_w);
-                            }
-                        }
-                    }
-                    uint32_t dst_lv = (t->is_view ? t->base_level : 0u) + d->level;
-                    uint32_t dst_sl = (t->is_view ? t->base_slice : 0u) + d->slice;
-                    VkBufferImageCopy bic = {
-                        .bufferOffset = off,
-                        .imageSubresource = {ow->is_depth ? 0x2u : VK_IMAGE_ASPECT_COLOR_BIT, dst_lv, dst_sl, 1},
-                        .imageOffset = {(int32_t)d->x, (int32_t)d->y, (int32_t)d->z},
-                        .imageExtent = {uw, uh, ud},
-                    };
-                    if (c->pending_upload_count == c->pending_upload_cap) {
-                        uint32_t ncap = c->pending_upload_cap ? c->pending_upload_cap * 2u : 64u;
-                        void *np = realloc(c->pending_uploads, (size_t)ncap * sizeof(*c->pending_uploads));
-                        if (np) {
-                            c->pending_uploads = np;
-                            c->pending_upload_cap = ncap;
-                        }
-                    }
-                    if (c->pending_upload_count < c->pending_upload_cap) {
-                        fs->upload_stage_off += aligned_up;
-                        c->pending_uploads[c->pending_upload_count].tex = ow;
-                        c->pending_uploads[c->pending_upload_count].stage_buf = fs->upload_stage_buf;
-                        c->pending_uploads[c->pending_upload_count].bic = bic;
-                        c->pending_upload_count++;
-                        ow->upload_pending = 1;
-                        vk_ctx_unlock(c);
-                        return t->soft_tex
-                                   ? kernel_gpu_soft_backend.texture_upload(c ? c->soft_ctx : NULL, t->soft_tex, d, px)
-                                   : 0;
-                    }
-                }
-            }
-        }
-    }
     if (ow && ow->upload_pending) {
         vk_flush_pending_uploads(c);
     }
@@ -12229,7 +12042,6 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
                     }
                     if (c->pending_upload_count < c->pending_upload_cap) {
                         c->pending_uploads[c->pending_upload_count].tex = ow;
-                        c->pending_uploads[c->pending_upload_count].stage_buf = ow->readback_buf;
                         c->pending_uploads[c->pending_upload_count].bic = bic;
                         c->pending_upload_count++;
                         ow->upload_pending = 1;
