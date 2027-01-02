@@ -1080,6 +1080,8 @@ typedef struct {
     int has_alpha_to_one;
     int has_fill_mode_non_solid;
     int has_independent_blend;
+    int has_dual_src_blend;
+    int has_depth_bias_clamp;
     PFN_vkCmdCopyImageToBuffer cmd_copy_img_to_buf;
     PFN_vkCmdCopyBufferToImage cmd_copy_buf_to_img;
     PFN_vkCmdCopyImage cmd_copy_img;
@@ -1900,9 +1902,11 @@ static void *vk_context_create(void) {
     enabled_features[32] = avail_features[32] ? 1u : 0u; /* VkPhysicalDeviceFeatures.shaderStorageImageWriteWithoutFormat */
     enabled_features[37] = avail_features[37] ? 1u : 0u; /* shaderClipDistance */
     int has_depth_clamp = enabled_features[11] ? 1 : 0;
+    int has_depth_bias_clamp = enabled_features[12] ? 1 : 0;
     int has_fill_mode_non_solid = enabled_features[13] ? 1 : 0;
     int has_alpha_to_one = enabled_features[17] ? 1 : 0;
     int has_independent_blend = enabled_features[3] ? 1 : 0;
+    int has_dual_src_blend = enabled_features[7] ? 1 : 0;
     int has_anisotropy = enabled_features[19] ? 1 : 0;
     int has_tex_etc2 = enabled_features[20] ? 1 : 0;
     int has_tex_astc_ldr = enabled_features[21] ? 1 : 0;
@@ -1989,9 +1993,11 @@ static void *vk_context_create(void) {
 #endif
     if (dev_rc != VK_SUCCESS || !dev) {
         has_depth_clamp = 0;
+        has_depth_bias_clamp = 0;
         has_fill_mode_non_solid = 0;
         has_alpha_to_one = 0;
         has_independent_blend = 0;
+        has_dual_src_blend = 0;
         has_anisotropy = 0;
         has_tex_etc2 = 0;
         has_tex_astc_ldr = 0;
@@ -2108,6 +2114,8 @@ static void *vk_context_create(void) {
     c->has_alpha_to_one = has_alpha_to_one;
     c->has_fill_mode_non_solid = has_fill_mode_non_solid;
     c->has_independent_blend = has_independent_blend;
+    c->has_dual_src_blend = has_dual_src_blend;
+    c->has_depth_bias_clamp = has_depth_bias_clamp;
     if (c->create_query_pool) {
         VkQueryPoolCreateInfo qpci = {
             .sType = 11u, // VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
@@ -4783,7 +4791,7 @@ static uint32_t vk_mtl_vertex_format(uint32_t mtl_fmt) {
     }
 }
 
-static uint32_t vk_mtl_blend_factor(uint32_t mf) {
+static uint32_t vk_mtl_blend_factor(uint32_t mf, int has_dual_src_blend) {
     switch (mf) {
     case 0: return 0;   // Zero
     case 1: return 1;   // One
@@ -4800,10 +4808,10 @@ static uint32_t vk_mtl_blend_factor(uint32_t mf) {
     case 12: return 11; // OneMinusBlendColor
     case 13: return 12; // BlendAlpha -> ConstantAlpha
     case 14: return 13; // OneMinusBlendAlpha
-    case 15: return 15; // Source1Color -> VK_BLEND_FACTOR_SRC1_COLOR
-    case 16: return 16; // OneMinusSource1Color -> VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR
-    case 17: return 17; // Source1Alpha -> VK_BLEND_FACTOR_SRC1_ALPHA
-    case 18: return 18; // OneMinusSource1Alpha -> VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA
+    case 15: return has_dual_src_blend ? 15u : 1u; // Source1Color -> VK_BLEND_FACTOR_SRC1_COLOR
+    case 16: return has_dual_src_blend ? 16u : 0u; // OneMinusSource1Color -> VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR
+    case 17: return has_dual_src_blend ? 17u : 1u; // Source1Alpha -> VK_BLEND_FACTOR_SRC1_ALPHA
+    case 18: return has_dual_src_blend ? 18u : 0u; // OneMinusSource1Alpha -> VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA
     default: return 1;
     }
 }
@@ -5426,11 +5434,11 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 if (fs_out_mask && !(fs_out_mask & (1u << ci))) wm = 0u;
                 cbas[natt] = (VkPipelineColorBlendAttachmentState){
                     .blendEnable = ca->blending_enabled ? 1u : 0u,
-                    .srcColorBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->src_rgb_factor) : 1u,
-                    .dstColorBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->dst_rgb_factor) : 0u,
+                    .srcColorBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->src_rgb_factor, c->has_dual_src_blend) : 1u,
+                    .dstColorBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->dst_rgb_factor, c->has_dual_src_blend) : 0u,
                     .colorBlendOp = ca->blending_enabled ? vk_mtl_blend_op(ca->rgb_blend_op) : 0u,
-                    .srcAlphaBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->src_alpha_factor) : 1u,
-                    .dstAlphaBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->dst_alpha_factor) : 0u,
+                    .srcAlphaBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->src_alpha_factor, c->has_dual_src_blend) : 1u,
+                    .dstAlphaBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->dst_alpha_factor, c->has_dual_src_blend) : 0u,
                     .alphaBlendOp = ca->blending_enabled ? vk_mtl_blend_op(ca->alpha_blend_op) : 0u,
                     .colorWriteMask = wm,
                 };
@@ -8808,7 +8816,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VmiaGpuCmdDepthBias db;
                 memcpy(&db, p, sizeof(db));
                 if (cb && in_rp && c->cmd_set_depth_bias) {
-                    c->cmd_set_depth_bias(cb, db.bias, db.clamp, db.slope_scale);
+                    c->cmd_set_depth_bias(cb, db.bias, c->has_depth_bias_clamp ? db.clamp : 0.0f, db.slope_scale);
                 }
             } else if ((hdr.op == VMIA_GPU_CMD_MEMORY_BARRIER || hdr.op == VMIA_GPU_CMD_COMPUTE_BARRIER) &&
                        cb && c->cmd_barrier) {
