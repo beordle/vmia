@@ -3406,6 +3406,656 @@ static void run_2d_app_wave3_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue,
     CGColorSpaceRelease(srgb);
 }
 
+static CVPixelBufferRef make_x420_10bit_pixel_buffer(int w, int h) {
+    NSDictionary *attrs = @{
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+    };
+    CVPixelBufferRef pb = NULL;
+    if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)w, (size_t)h,
+                            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                            (__bridge CFDictionaryRef)attrs, &pb) != kCVReturnSuccess || !pb)
+        return NULL;
+    CVPixelBufferLockBaseAddress(pb, 0);
+    uint8_t *yBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    size_t yBpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    uint8_t *uvBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t uvBpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    for (int y = 0; y < h; ++y) {
+        uint16_t *yr = (uint16_t *)(yBase + (size_t)y * yBpr);
+        for (int x = 0; x < w; ++x) {
+            int dx = x - w / 2, dy = y - h / 2;
+            int inCirc = (dx * dx + dy * dy < 16 * 16);
+            uint32_t y10 = (uint32_t)(inCirc ? 840 : (120 + (x * 720) / w));
+            yr[x] = (uint16_t)(y10 << 6); // 10-bit MSB-aligned in 16-bit
+        }
+    }
+    for (int y = 0; y < h / 2; ++y) {
+        uint16_t *uvr = (uint16_t *)(uvBase + (size_t)y * uvBpr);
+        for (int x = 0; x < w / 2; ++x) {
+            int dx = x * 2 - w / 2, dy = y * 2 - h / 2;
+            int inCirc = (dx * dx + dy * dy < 16 * 16);
+            uint32_t cb10 = (uint32_t)(inCirc ? 240 : (160 + (x * 720) / (w / 2)));
+            uint32_t cr10 = (uint32_t)(inCirc ? 860 : (840 - (y * 640) / (h / 2)));
+            uvr[x * 2 + 0] = (uint16_t)(cb10 << 6);
+            uvr[x * 2 + 1] = (uint16_t)(cr10 << 6);
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return pb;
+}
+
+static void run_2d_app_wave4_suite(id<MTLDevice> dev, id<MTLCommandQueue> queue, const char *out_dir) {
+    fprintf(stderr, "[real_diff] === Suite 5d: 2D App Wave 4 (32 cases: app2d_105..136) ===\n");
+    const NSUInteger W = 64, H = 64;
+    id<MTLTexture> rt = make_rgba8_tex(dev, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    CARenderer *car = [CARenderer rendererWithMTLTexture:rt options:@{kCARendererMetalCommandQueue: queue}];
+    car.bounds = CGRectMake(0, 0, W, H);
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CIContext *ciCtx = [CIContext contextWithMTLDevice:dev options:@{kCIContextWorkingColorSpace: (__bridge id)srgb}];
+    CGRect full = CGRectMake(0, 0, W, H);
+
+    uint8_t *srcPx = (uint8_t *)malloc((size_t)(W * H * 4));
+    for (NSUInteger y = 0; y < H; ++y) {
+        for (NSUInteger x = 0; x < W; ++x) {
+            uint8_t *p = srcPx + (y * W + x) * 4;
+            int dx = (int)x - 32, dy = (int)y - 32;
+            int inCirc = (dx * dx + dy * dy < 17 * 17);
+            int chk = (((int)x / 8) ^ ((int)y / 8)) & 1;
+            p[0] = (uint8_t)(inCirc ? 235 : (chk ? 45 : (x * 4)));
+            p[1] = (uint8_t)(inCirc ? 105 : (chk ? 210 : (y * 4)));
+            p[2] = (uint8_t)(inCirc ? 55  : (chk ? 235 : (255 - (x + y) * 2)));
+            p[3] = 255;
+        }
+    }
+    NSData *srcData = [NSData dataWithBytesNoCopy:srcPx length:(size_t)(W * H * 4) freeWhenDone:YES];
+    CIImage *srcA = [CIImage imageWithBitmapData:srcData bytesPerRow:(size_t)(W * 4) size:CGSizeMake(W, H) format:kCIFormatRGBA8 colorSpace:srgb];
+    CIImage *srcClamped = [srcA imageByClampingToExtent];
+
+    void (^renderCI)(CIImage *, const char *) = ^(CIImage *img, const char *name) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:[img imageByCroppingToRect:full] toMTLTexture:rt commandBuffer:cb bounds:full colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, name, rt, W, H);
+    };
+
+    CVPixelBufferRef x420 = make_x420_10bit_pixel_buffer((int)W, (int)H);
+
+    // 105. QuartzCore CALayer.contents = 10-bit x420 HDR YCbCr IOSurface
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        if (x420) root.contents = (__bridge id)CVPixelBufferGetIOSurface(x420);
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_105_ca_nv12_10bit_x420");
+    }
+    // 106. CoreImage CIImage from 10-bit x420 CVPixelBuffer
+    {
+        CIImage *vimg = x420 ? [CIImage imageWithCVPixelBuffer:x420] : srcA;
+        renderCI(vimg, "app2d_106_ci_nv12_10bit_x420");
+    }
+    // 107. CoreImage rendered to MTLPixelFormatRGB10A2Unorm (10-bit packed RGB!)
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGB10A2Unorm width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> rt10 = [dev newTextureWithDescriptor:td];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [ciCtx render:srcA toMTLTexture:rt10 commandBuffer:cb bounds:full colorSpace:srgb];
+        [cb commit]; [cb waitUntilCompleted];
+        uint32_t *raw10 = (uint32_t *)calloc(1, W * H * 4);
+        [rt10 getBytes:raw10 bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        uint8_t *out8 = (uint8_t *)calloc(1, W * H * 4);
+        for (NSUInteger i = 0; i < W * H; ++i) {
+            uint32_t v = raw10[i];
+            out8[i * 4 + 0] = (uint8_t)(((v >> 0)  & 0x3FFu) >> 2);
+            out8[i * 4 + 1] = (uint8_t)(((v >> 10) & 0x3FFu) >> 2);
+            out8[i * 4 + 2] = (uint8_t)(((v >> 20) & 0x3FFu) >> 2);
+            out8[i * 4 + 3] = (uint8_t)(((v >> 30) & 0x3u) * 85u);
+        }
+        write_raw(out_dir, "app2d_107_ci_rgb10a2_rt", out8, W * H * 4, "u8x4");
+        free(raw10); free(out8);
+    }
+    // 108. CARenderer rendered to MTLPixelFormatBGR10A2Unorm (10-bit macOS HDR display swapchain!)
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGR10A2Unorm width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> rt10 = [dev newTextureWithDescriptor:td];
+        CARenderer *car10 = [CARenderer rendererWithMTLTexture:rt10 options:@{kCARendererMetalCommandQueue: queue}];
+        car10.bounds = CGRectMake(0, 0, W, H);
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        CAGradientLayer *g = [CAGradientLayer layer];
+        g.frame = CGRectMake(0, 0, W, H);
+        g.colors = @[(__bridge id)[NSColor colorWithSRGBRed:0.9 green:0.25 blue:0.15 alpha:1].CGColor,
+                     (__bridge id)[NSColor colorWithSRGBRed:0.15 green:0.6 blue:0.95 alpha:1].CGColor];
+        [root addSublayer:g];
+        CALayer *box = [CALayer layer];
+        box.frame = CGRectMake(14, 14, 36, 36);
+        box.backgroundColor = [NSColor colorWithSRGBRed:0.95 green:0.85 blue:0.2 alpha:0.8].CGColor;
+        box.cornerRadius = 8.0;
+        [root addSublayer:box];
+        car10.layer = root;
+        [CATransaction flush];
+        [car10 beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL];
+        [car10 addUpdateRect:car10.bounds];
+        [car10 render];
+        [car10 endFrame];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [cb commit]; [cb waitUntilCompleted];
+        uint32_t *raw10 = (uint32_t *)calloc(1, W * H * 4);
+        [rt10 getBytes:raw10 bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        uint8_t *out8 = (uint8_t *)calloc(1, W * H * 4);
+        for (NSUInteger i = 0; i < W * H; ++i) {
+            uint32_t v = raw10[i];
+            out8[i * 4 + 0] = (uint8_t)(((v >> 20) & 0x3FFu) >> 2); // R
+            out8[i * 4 + 1] = (uint8_t)(((v >> 10) & 0x3FFu) >> 2); // G
+            out8[i * 4 + 2] = (uint8_t)(((v >> 0)  & 0x3FFu) >> 2); // B
+            out8[i * 4 + 3] = (uint8_t)(((v >> 30) & 0x3u) * 85u);  // A
+        }
+        write_raw(out_dir, "app2d_108_ca_bgr10a2_rt", out8, W * H * 4, "u8x4");
+        free(raw10); free(out8);
+    }
+    // 109. CoreImage 16-bit integer MTLPixelFormatRGBA16Unorm photo input (PNG16/TIFF/RAW!)
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Unorm width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> t16 = [dev newTextureWithDescriptor:td];
+        uint16_t *px16 = (uint16_t *)calloc(1, W * H * 4 * sizeof(uint16_t));
+        for (NSUInteger y = 0; y < H; ++y)
+            for (NSUInteger x = 0; x < W; ++x) {
+                uint16_t *p = px16 + (y * W + x) * 4;
+                p[0] = (uint16_t)(x * 1024u);
+                p[1] = (uint16_t)(y * 1024u);
+                p[2] = (uint16_t)(65535u - ((x + y) * 512u));
+                p[3] = 65535u;
+            }
+        [t16 replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px16 bytesPerRow:W * 8];
+        free(px16);
+        CIImage *im = [CIImage imageWithMTLTexture:t16 options:@{kCIImageColorSpace: (__bridge id)srgb}];
+        CIFilter *f = [CIFilter filterWithName:@"CIVibrance" withInputParameters:@{kCIInputImageKey: im, @"inputAmount": @0.8}];
+        renderCI(f.outputImage, "app2d_109_ci_rgba16_unorm_photo");
+    }
+    // 110. CoreImage single-channel MTLPixelFormatR8Unorm texture
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tr8 = [dev newTextureWithDescriptor:td];
+        uint8_t *px8 = (uint8_t *)calloc(1, W * H);
+        for (NSUInteger y = 0; y < H; ++y)
+            for (NSUInteger x = 0; x < W; ++x)
+                px8[y * W + x] = (uint8_t)(((x * 3 + y * 2) * 255) / 320);
+        [tr8 replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px8 bytesPerRow:W];
+        free(px8);
+        CIImage *im = [CIImage imageWithMTLTexture:tr8 options:@{kCIImageColorSpace: (__bridge id)srgb}];
+        renderCI(im, "app2d_110_ci_r8_unorm_tex");
+    }
+    // 111. CoreImage 2-channel MTLPixelFormatRG8Unorm texture
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> trg = [dev newTextureWithDescriptor:td];
+        uint8_t *px = (uint8_t *)calloc(1, W * H * 2);
+        for (NSUInteger y = 0; y < H; ++y)
+            for (NSUInteger x = 0; x < W; ++x) {
+                px[(y * W + x) * 2 + 0] = (uint8_t)(x * 4);
+                px[(y * W + x) * 2 + 1] = (uint8_t)(y * 4);
+            }
+        [trg replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px bytesPerRow:W * 2];
+        free(px);
+        CIImage *im = [CIImage imageWithMTLTexture:trg options:@{kCIImageColorSpace: (__bridge id)srgb}];
+        CIFilter *f = [CIFilter filterWithName:@"CIDisplacementDistortion" withInputParameters:@{
+            kCIInputImageKey: srcClamped, @"inputDisplacementImage": im, kCIInputScaleKey: @10.0}];
+        renderCI(f.outputImage, "app2d_111_ci_rg8_displacement");
+    }
+    // 112. CoreImage MTLPixelFormatR16Float depth/disparity map -> CIMaskedVariableBlur
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tr16f = [dev newTextureWithDescriptor:td];
+        uint16_t *px = (uint16_t *)calloc(1, W * H * sizeof(uint16_t));
+        for (NSUInteger y = 0; y < H; ++y)
+            for (NSUInteger x = 0; x < W; ++x) {
+                float d = (float)x / 63.0f;
+                px[y * W + x] = f32_to_f16_rd(d);
+            }
+        [tr16f replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px bytesPerRow:W * 2];
+        free(px);
+        CIImage *maskIm = [CIImage imageWithMTLTexture:tr16f options:@{kCIImageColorSpace: [NSNull null]}];
+        CIFilter *f = [CIFilter filterWithName:@"CIMaskedVariableBlur" withInputParameters:@{
+            kCIInputImageKey: srcClamped, @"inputMask": [maskIm imageByClampingToExtent], kCIInputRadiusKey: @5.0}];
+        renderCI(f.outputImage, "app2d_112_ci_r16f_variable_blur");
+    }
+    // 113. MTLTextureView format reinterpretation: RGBA8Unorm -> RGBA8Unorm_sRGB rendered by CARenderer!
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> baseTex = [dev newTextureWithDescriptor:td];
+        id<MTLTexture> srgbView = [baseTex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+        CARenderer *carV = [CARenderer rendererWithMTLTexture:srgbView options:@{kCARendererMetalCommandQueue: queue}];
+        carV.bounds = CGRectMake(0, 0, W, H);
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        CAGradientLayer *g = [CAGradientLayer layer];
+        g.frame = CGRectMake(0, 0, W, H);
+        g.colors = @[(__bridge id)[NSColor colorWithSRGBRed:0.85 green:0.3 blue:0.15 alpha:1].CGColor,
+                     (__bridge id)[NSColor colorWithSRGBRed:0.15 green:0.45 blue:0.9 alpha:1].CGColor];
+        [root addSublayer:g];
+        render_ca_case(carV, queue, baseTex, root, out_dir, "app2d_113_ca_texture_view_srgb");
+    }
+    // 114. 5-level deep nested masksToBounds + cornerRadius + rotation
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.backgroundColor = [NSColor colorWithSRGBRed:0.08 green:0.1 blue:0.14 alpha:1].CGColor;
+        CALayer *cur = root;
+        NSArray *cols = @[
+            [NSColor colorWithSRGBRed:0.9 green:0.25 blue:0.2 alpha:1],
+            [NSColor colorWithSRGBRed:0.95 green:0.65 blue:0.15 alpha:1],
+            [NSColor colorWithSRGBRed:0.2 green:0.8 blue:0.4 alpha:1],
+            [NSColor colorWithSRGBRed:0.15 green:0.55 blue:0.95 alpha:1],
+            [NSColor colorWithSRGBRed:0.75 green:0.25 blue:0.85 alpha:1],
+        ];
+        for (int i = 0; i < 5; ++i) {
+            CALayer *l = [CALayer layer];
+            CGFloat sz = 56.0 - i * 8.0;
+            l.frame = CGRectMake(4, 4, sz, sz);
+            l.backgroundColor = ((NSColor *)cols[i]).CGColor;
+            l.cornerRadius = 10.0 - i * 1.2;
+            l.masksToBounds = YES;
+            l.transform = CATransform3DMakeRotation((i & 1) ? 0.18 : -0.18, 0, 0, 1);
+            [cur addSublayer:l];
+            cur = l;
+        }
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_114_ca_deep_nested_5_clips");
+    }
+    // 115. allowsGroupOpacity YES vs NO side-by-side with overlapping children
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.backgroundColor = [NSColor colorWithSRGBRed:0.12 green:0.14 blue:0.18 alpha:1].CGColor;
+        for (int side = 0; side < 2; ++side) {
+            CALayer *grp = [CALayer layer];
+            grp.frame = CGRectMake(side * 32, 0, 32, 64);
+            grp.opacity = 0.55f;
+            grp.allowsGroupOpacity = (side == 0);
+            CALayer *a = [CALayer layer];
+            a.frame = CGRectMake(4, 10, 20, 28);
+            a.backgroundColor = [NSColor colorWithSRGBRed:0.95 green:0.2 blue:0.2 alpha:1].CGColor;
+            CALayer *b = [CALayer layer];
+            b.frame = CGRectMake(10, 24, 20, 28);
+            b.backgroundColor = [NSColor colorWithSRGBRed:0.2 green:0.7 blue:0.95 alpha:1].CGColor;
+            [grp addSublayer:a];
+            [grp addSublayer:b];
+            [root addSublayer:grp];
+        }
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_115_ca_group_opacity_compare");
+    }
+    // 116. shouldRasterize parent containing CATextLayer + CAShapeLayer + CAGradientLayer + shadow
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.backgroundColor = [NSColor colorWithSRGBRed:0.92 green:0.93 blue:0.96 alpha:1].CGColor;
+        CALayer *card = [CALayer layer];
+        card.frame = CGRectMake(8, 8, 48, 48);
+        card.shouldRasterize = YES;
+        card.rasterizationScale = 2.0;
+        card.shadowColor = [NSColor blackColor].CGColor;
+        card.shadowOpacity = 0.65f;
+        card.shadowRadius = 4.0;
+        card.shadowOffset = CGSizeMake(2, -2);
+        CAGradientLayer *bg = [CAGradientLayer layer];
+        bg.frame = CGRectMake(0, 0, 48, 48);
+        bg.cornerRadius = 10.0;
+        bg.colors = @[(__bridge id)[NSColor colorWithSRGBRed:0.2 green:0.5 blue:0.95 alpha:1].CGColor,
+                      (__bridge id)[NSColor colorWithSRGBRed:0.55 green:0.2 blue:0.85 alpha:1].CGColor];
+        [card addSublayer:bg];
+        CATextLayer *t = [CATextLayer layer];
+        t.frame = CGRectMake(4, 14, 40, 22);
+        t.string = @"UI";
+        t.fontSize = 18.0;
+        t.alignmentMode = kCAAlignmentCenter;
+        t.foregroundColor = [NSColor whiteColor].CGColor;
+        [card addSublayer:t];
+        [root addSublayer:card];
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_116_ca_rasterize_composite_shadow");
+    }
+    // 117. CIPDF417BarcodeGenerator + CICode128BarcodeGenerator
+    {
+        CIFilter *b1 = [CIFilter filterWithName:@"CIPDF417BarcodeGenerator" withInputParameters:@{
+            @"inputMessage": [@"VMIA-PDF417" dataUsingEncoding:NSUTF8StringEncoding]}];
+        CIFilter *b2 = [CIFilter filterWithName:@"CICode128BarcodeGenerator" withInputParameters:@{
+            @"inputMessage": [@"VMIA128" dataUsingEncoding:NSUTF8StringEncoding]}];
+        CIImage *top = [[b1.outputImage imageBySamplingNearest] imageByCroppingToRect:CGRectMake(0, 0, 64, 32)];
+        CIImage *bot = [[[b2.outputImage imageBySamplingNearest] imageByApplyingTransform:CGAffineTransformMakeTranslation(0, 32)] imageByCroppingToRect:CGRectMake(0, 32, 64, 32)];
+        renderCI([top imageByCompositingOverImage:bot], "app2d_117_ci_pdf417_code128");
+    }
+    // 118. Extended HDR (>1.0) exposure + blur + clamp
+    {
+        CIFilter *exp = [CIFilter filterWithName:@"CIExposureAdjust" withInputParameters:@{kCIInputImageKey: srcClamped, kCIInputEVKey: @1.5}];
+        CIFilter *bl = [CIFilter filterWithName:@"CIGaussianBlur" withInputParameters:@{kCIInputImageKey: exp.outputImage, kCIInputRadiusKey: @2.5}];
+        CIFilter *cl = [CIFilter filterWithName:@"CIColorClamp" withInputParameters:@{
+            kCIInputImageKey: bl.outputImage,
+            @"inputMinComponents": [CIVector vectorWithX:0.05 Y:0.05 Z:0.05 W:0],
+            @"inputMaxComponents": [CIVector vectorWithX:0.95 Y:0.95 Z:0.95 W:1]}];
+        renderCI(cl.outputImage, "app2d_118_ci_hdr_exposure_blur_clamp");
+    }
+    // 119. High-ratio 4x Lanczos downscale (256x256 -> 64x64) + CISharpenLuminance
+    {
+        uint8_t *bigPx = (uint8_t *)malloc(256 * 256 * 4);
+        for (int y = 0; y < 256; ++y)
+            for (int x = 0; x < 256; ++x) {
+                uint8_t *p = bigPx + (y * 256 + x) * 4;
+                int chk = ((x / 6) ^ (y / 6)) & 1;
+                p[0] = chk ? 240 : 25;
+                p[1] = (uint8_t)x;
+                p[2] = (uint8_t)y;
+                p[3] = 255;
+            }
+        NSData *bd = [NSData dataWithBytesNoCopy:bigPx length:256 * 256 * 4 freeWhenDone:YES];
+        CIImage *bigIm = [CIImage imageWithBitmapData:bd bytesPerRow:256 * 4 size:CGSizeMake(256, 256) format:kCIFormatRGBA8 colorSpace:srgb];
+        CIFilter *sc = [CIFilter filterWithName:@"CILanczosScaleTransform" withInputParameters:@{
+            kCIInputImageKey: [bigIm imageByClampingToExtent], kCIInputScaleKey: @0.25, kCIInputAspectRatioKey: @1.0}];
+        CIFilter *sh = [CIFilter filterWithName:@"CISharpenLuminance" withInputParameters:@{
+            kCIInputImageKey: sc.outputImage, kCIInputSharpnessKey: @0.8}];
+        renderCI(sh.outputImage, "app2d_119_ci_lanczos_4x_sharpen");
+    }
+    // 120. CIPerspectiveTransformWithExtent
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CIPerspectiveTransformWithExtent" withInputParameters:@{
+            kCIInputImageKey: srcA,
+            kCIInputExtentKey: [CIVector vectorWithCGRect:full],
+            @"inputTopLeft": [CIVector vectorWithX:8 Y:58],
+            @"inputTopRight": [CIVector vectorWithX:56 Y:62],
+            @"inputBottomRight": [CIVector vectorWithX:60 Y:6],
+            @"inputBottomLeft": [CIVector vectorWithX:4 Y:10]}];
+        renderCI(f.outputImage, "app2d_120_ci_perspective_extent");
+    }
+    // 121. CISpotLight (3D-lit 2D surface with height + spotlight cone!)
+    {
+        CIFilter *f = [CIFilter filterWithName:@"CISpotLight" withInputParameters:@{
+            kCIInputImageKey: srcClamped,
+            @"inputLightPosition": [CIVector vectorWithX:16 Y:48 Z:40],
+            @"inputLightPointsAt": [CIVector vectorWithX:36 Y:28 Z:0],
+            @"inputBrightness": @2.5, @"inputConcentration": @0.25,
+            kCIInputColorKey: [CIColor colorWithRed:1.0 green:0.92 blue:0.75]}];
+        renderCI(f.outputImage, "app2d_121_ci_spot_light");
+    }
+    // 122. CIMorphologyRectangleMinimum + CIMorphologyRectangleMaximum
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CIMorphologyRectangleMinimum" withInputParameters:@{
+            kCIInputImageKey: srcClamped, kCIInputWidthKey: @5.0, @"inputHeight": @3.0}];
+        CIFilter *f2 = [CIFilter filterWithName:@"CIMorphologyRectangleMaximum" withInputParameters:@{
+            kCIInputImageKey: f1.outputImage, kCIInputWidthKey: @3.0, @"inputHeight": @5.0}];
+        renderCI(f2.outputImage, "app2d_122_ci_morph_rect_min_max");
+    }
+    // 123. CIDither + CIColorPosterize
+    {
+        CIFilter *f1 = [CIFilter filterWithName:@"CIDither" withInputParameters:@{kCIInputImageKey: srcA, kCIInputIntensityKey: @0.25}];
+        CIFilter *f2 = [CIFilter filterWithName:@"CIColorPosterize" withInputParameters:@{kCIInputImageKey: f1.outputImage, @"inputLevels": @6.0}];
+        renderCI(f2.outputImage, "app2d_123_ci_dither_posterize");
+    }
+    // 124. CIKMeans perceptual CIELab + CIPalettize perceptual
+    {
+        CIFilter *km = [CIFilter filterWithName:@"CIKMeans" withInputParameters:@{
+            kCIInputImageKey: srcA, kCIInputExtentKey: [CIVector vectorWithCGRect:full],
+            @"inputCount": @5, @"inputPasses": @3, @"inputPerceptual": @YES}];
+        CIFilter *pal = [CIFilter filterWithName:@"CIPalettize" withInputParameters:@{
+            kCIInputImageKey: srcA, @"inputPaletteImage": km.outputImage, @"inputPerceptual": @YES}];
+        renderCI(pal.outputImage, "app2d_124_ci_kmeans_perceptual");
+    }
+    // 125. MPSImageLanczosScale (256x256 -> 64x64)
+    {
+        id<MTLTexture> bigTex = make_rgba8_tex(dev, 256, 256, MTLTextureUsageShaderRead);
+        fill_test_pattern(bigTex, 256, 256);
+        MPSImageLanczosScale *sc = [[MPSImageLanczosScale alloc] initWithDevice:dev];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [sc encodeToCommandBuffer:cb sourceTexture:bigTex destinationTexture:rt];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_125_mps_lanczos_scale", rt, W, H);
+    }
+    // 126. MPSImageGaussianPyramid (in-place mipmap level generation!)
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:128 height:128 mipmapped:YES];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> pyr = [dev newTextureWithDescriptor:td];
+        fill_test_pattern(pyr, 128, 128);
+        MPSImageGaussianPyramid *gp = [[MPSImageGaussianPyramid alloc] initWithDevice:dev];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [gp encodeToCommandBuffer:cb inPlaceTexture:&pyr fallbackCopyAllocator:nil];
+        [cb commit]; [cb waitUntilCompleted];
+        // Dump mip level 1 (64x64)!
+        uint8_t *mip1 = (uint8_t *)calloc(1, W * H * 4);
+        [pyr getBytes:mip1 bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:1];
+        write_raw(out_dir, "app2d_126_mps_gaussian_pyramid_mip1", mip1, W * H * 4, "u8x4");
+        free(mip1);
+    }
+    // 127. MPSImageTent + MPSImageLaplacian
+    {
+        id<MTLTexture> srcT = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        id<MTLTexture> midT = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        fill_test_pattern(srcT, W, H);
+        MPSImageTent *tent = [[MPSImageTent alloc] initWithDevice:dev kernelWidth:5 kernelHeight:5];
+        MPSImageLaplacian *lap = [[MPSImageLaplacian alloc] initWithDevice:dev];
+        lap.bias = 0.5f;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [tent encodeToCommandBuffer:cb sourceTexture:srcT destinationTexture:midT];
+        [lap encodeToCommandBuffer:cb sourceTexture:midT destinationTexture:rt];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_127_mps_tent_laplacian", rt, W, H);
+    }
+    // 128. MPSImageConversion (RGBA16Float -> BGRA8Unorm!)
+    {
+        MTLTextureDescriptor *td16 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
+        td16.usage = MTLTextureUsageShaderRead;
+        td16.storageMode = MTLStorageModeShared;
+        id<MTLTexture> src16 = [dev newTextureWithDescriptor:td16];
+        uint16_t *px16 = (uint16_t *)calloc(1, W * H * 4 * sizeof(uint16_t));
+        for (NSUInteger y = 0; y < H; ++y)
+            for (NSUInteger x = 0; x < W; ++x) {
+                uint16_t *p = px16 + (y * W + x) * 4;
+                p[0] = f32_to_f16_rd((float)x / 63.0f);
+                p[1] = f32_to_f16_rd((float)y / 63.0f);
+                p[2] = f32_to_f16_rd(1.0f - 0.5f * ((float)x + (float)y) / 63.0f);
+                p[3] = f32_to_f16_rd(1.0f);
+            }
+        [src16 replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px16 bytesPerRow:W * 8];
+        free(px16);
+        MTLTextureDescriptor *tdB = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+        tdB.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        tdB.storageMode = MTLStorageModeShared;
+        id<MTLTexture> dstB = [dev newTextureWithDescriptor:tdB];
+        MPSImageConversion *conv = [[MPSImageConversion alloc] initWithDevice:dev srcAlpha:MPSAlphaTypeAlphaIsOne destAlpha:MPSAlphaTypeAlphaIsOne backgroundColor:NULL conversionInfo:NULL];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [conv encodeToCommandBuffer:cb sourceTexture:src16 destinationTexture:dstB];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_128_mps_conv_rgba16f_bgra8", dstB, W, H);
+    }
+    // 129. Non-identity MTLTextureSwizzleChannels view (R->B, G->R, B->G, A->One) -> CoreImage!
+    {
+        id<MTLTexture> baseT = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView);
+        fill_test_pattern(baseT, W, H);
+        MTLTextureSwizzleChannels sw = MTLTextureSwizzleChannelsMake(
+            MTLTextureSwizzleBlue, MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleOne);
+        id<MTLTexture> swView = [baseT newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                         textureType:MTLTextureType2D
+                                                              levels:NSMakeRange(0, 1)
+                                                              slices:NSMakeRange(0, 1)
+                                                             swizzle:sw];
+        CIImage *im = [CIImage imageWithMTLTexture:swView options:@{kCIImageColorSpace: (__bridge id)srgb}];
+        renderCI(im, "app2d_129_ci_texture_swizzle_view");
+    }
+    // 130. MTLPixelFormatA8Unorm (8-bit alpha-only glyph atlas format!) -> CoreImage
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatA8Unorm width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> ta8 = [dev newTextureWithDescriptor:td];
+        uint8_t *px8 = (uint8_t *)calloc(1, W * H);
+        for (NSUInteger y = 0; y < H; ++y)
+            for (NSUInteger x = 0; x < W; ++x) {
+                int dx = (int)x - 32, dy = (int)y - 32;
+                float r = sqrtf((float)(dx * dx + dy * dy));
+                px8[y * W + x] = (r < 22.0f) ? (uint8_t)(255.0f * (1.0f - r / 22.0f)) : 0;
+            }
+        [ta8 replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px8 bytesPerRow:W];
+        free(px8);
+        CIImage *aIm = [CIImage imageWithMTLTexture:ta8 options:@{kCIImageColorSpace: [NSNull null]}];
+        CIFilter *bg = [CIFilter filterWithName:@"CIConstantColorGenerator" withInputParameters:@{
+            kCIInputColorKey: [CIColor colorWithRed:0.15 green:0.2 blue:0.35]}];
+        CIFilter *fg = [CIFilter filterWithName:@"CIConstantColorGenerator" withInputParameters:@{
+            kCIInputColorKey: [CIColor colorWithRed:0.95 green:0.8 blue:0.2]}];
+        CIFilter *bl = [CIFilter filterWithName:@"CIBlendWithAlphaMask" withInputParameters:@{
+            kCIInputImageKey: fg.outputImage, kCIInputBackgroundImageKey: bg.outputImage, kCIInputMaskImageKey: aIm}];
+        renderCI(bl.outputImage, "app2d_130_ci_a8_unorm_glyph_mask");
+    }
+    // 131. Packed YUV 4:2:2 'yuvs' (MTLPixelFormatGBGR422 = 240!) -> CoreImage
+    {
+        NSDictionary *attrs = @{
+            (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+            (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+        };
+        CVPixelBufferRef yuvs = NULL;
+        CVPixelBufferCreate(kCFAllocatorDefault, W, H, kCVPixelFormatType_422YpCbCr8_yuvs, (__bridge CFDictionaryRef)attrs, &yuvs);
+        if (yuvs) {
+            CVPixelBufferLockBaseAddress(yuvs, 0);
+            uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(yuvs);
+            size_t bpr = CVPixelBufferGetBytesPerRow(yuvs);
+            for (NSUInteger y = 0; y < H; ++y) {
+                for (NSUInteger x = 0; x < W; x += 2) {
+                    uint8_t *p = base + y * bpr + x * 2;
+                    p[0] = (uint8_t)(30 + (y * 190) / H);        // Y0
+                    p[1] = (uint8_t)(40 + (x * 180) / W);        // Cb
+                    p[2] = (uint8_t)(30 + ((y + 1) * 190) / H);  // Y1
+                    p[3] = (uint8_t)(220 - (y * 160) / H);       // Cr
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(yuvs, 0);
+        }
+        CIImage *vimg = yuvs ? [CIImage imageWithCVPixelBuffer:yuvs] : srcA;
+        renderCI(vimg, "app2d_131_ci_yuv422_yuvs");
+        if (yuvs) CVPixelBufferRelease(yuvs);
+    }
+    // 132. 4:4:4 bi-planar YCbCr ('444v') on CARenderer + CoreImage
+    {
+        NSDictionary *attrs = @{
+            (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+            (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+        };
+        CVPixelBufferRef y444 = NULL;
+        CVPixelBufferCreate(kCFAllocatorDefault, W, H, kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange, (__bridge CFDictionaryRef)attrs, &y444);
+        if (y444) {
+            CVPixelBufferLockBaseAddress(y444, 0);
+            uint8_t *yp = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(y444, 0);
+            size_t ybpr = CVPixelBufferGetBytesPerRowOfPlane(y444, 0);
+            uint8_t *uvp = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(y444, 1);
+            size_t uvbpr = CVPixelBufferGetBytesPerRowOfPlane(y444, 1);
+            for (NSUInteger y = 0; y < H; ++y)
+                for (NSUInteger x = 0; x < W; ++x) {
+                    yp[y * ybpr + x] = (uint8_t)(30 + (x * 190) / W);
+                    uvp[y * uvbpr + x * 2 + 0] = (uint8_t)(40 + (y * 180) / H);
+                    uvp[y * uvbpr + x * 2 + 1] = (uint8_t)(210 - (x * 160) / W);
+                }
+            CVPixelBufferUnlockBaseAddress(y444, 0);
+        }
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        if (y444) root.contents = (__bridge id)CVPixelBufferGetIOSurface(y444);
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_132_ca_ycbcr_444v");
+        if (y444) CVPixelBufferRelease(y444);
+    }
+    // 133. MTLBlitCommandEncoder generateMipmapsForTexture + mip level 2 readback!
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:256 height:256 mipmapped:YES];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> mipT = [dev newTextureWithDescriptor:td];
+        fill_test_pattern(mipT, 256, 256);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit generateMipmapsForTexture:mipT];
+        [blit endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        uint8_t *mip2 = (uint8_t *)calloc(1, W * H * 4);
+        [mipT getBytes:mip2 bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:2];
+        write_raw(out_dir, "app2d_133_blit_generate_mipmaps_lvl2", mip2, W * H * 4, "u8x4");
+        free(mip2);
+    }
+    // 134. CARenderer contentsGravity kCAGravityResizeAspectFill + nearest magnification
+    {
+        CALayer *root = [CALayer layer];
+        root.frame = CGRectMake(0, 0, W, H);
+        root.backgroundColor = [NSColor colorWithSRGBRed:0.1 green:0.1 blue:0.14 alpha:1].CGColor;
+        CALayer *box = [CALayer layer];
+        box.frame = CGRectMake(7, 12, 50, 40);
+        box.masksToBounds = YES;
+        box.cornerRadius = 6.0;
+        box.contentsGravity = kCAGravityResizeAspectFill;
+        box.magnificationFilter = kCAFilterNearest;
+        uint8_t smallPx[16 * 16 * 4];
+        for (int y = 0; y < 16; ++y)
+            for (int x = 0; x < 16; ++x) {
+                uint8_t *p = smallPx + (y * 16 + x) * 4;
+                p[0] = (uint8_t)(x * 16); p[1] = (uint8_t)(y * 16);
+                p[2] = (uint8_t)(((x ^ y) & 1) ? 230 : 40); p[3] = 255;
+            }
+        CGContextRef cg = CGBitmapContextCreate(smallPx, 16, 16, 8, 64, srgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGImageRef smallImg = CGBitmapContextCreateImage(cg);
+        CGContextRelease(cg);
+        box.contents = (__bridge id)smallImg;
+        [root addSublayer:box];
+        render_ca_case(car, queue, rt, root, out_dir, "app2d_134_ca_aspect_fill_nearest");
+        CGImageRelease(smallImg);
+    }
+    // 135. MPSImageHistogram + MPSImageHistogramEqualization (auto-contrast photo enhancement!)
+    {
+        id<MTLTexture> srcT = make_rgba8_tex(dev, W, H, MTLTextureUsageShaderRead);
+        fill_test_pattern(srcT, W, H);
+        MPSImageHistogramInfo hinfo = { .numberOfHistogramEntries = 256, .histogramForAlpha = NO,
+            .minPixelValue = {0, 0, 0, 0}, .maxPixelValue = {1, 1, 1, 1} };
+        MPSImageHistogram *hist = [[MPSImageHistogram alloc] initWithDevice:dev histogramInfo:&hinfo];
+        size_t hbytes = [hist histogramSizeForSourceFormat:MTLPixelFormatRGBA8Unorm];
+        id<MTLBuffer> hbuf = [dev newBufferWithLength:hbytes options:MTLResourceStorageModeShared];
+        MPSImageHistogramEqualization *eq = [[MPSImageHistogramEqualization alloc] initWithDevice:dev histogramInfo:&hinfo];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [hist encodeToCommandBuffer:cb sourceTexture:srcT histogram:hbuf histogramOffset:0];
+        [eq encodeTransformToCommandBuffer:cb sourceTexture:srcT histogram:hbuf histogramOffset:0];
+        [eq encodeToCommandBuffer:cb sourceTexture:srcT destinationTexture:rt];
+        [cb commit]; [cb waitUntilCompleted];
+        dump_tex_rgba8(out_dir, "app2d_135_mps_histogram_equalization", rt, W, H);
+    }
+    // 136. CoreImage 16x16x16 3D LUT (CIColorCube) + CIUnsharpMask
+    {
+        const int dim = 16;
+        float *cube = (float *)malloc((size_t)(dim * dim * dim * 4) * sizeof(float));
+        for (int b = 0; b < dim; ++b)
+            for (int g = 0; g < dim; ++g)
+                for (int r = 0; r < dim; ++r) {
+                    int idx = ((b * dim + g) * dim + r) * 4;
+                    float rf = (float)r / 15.0f, gf = (float)g / 15.0f, bf = (float)b / 15.0f;
+                    cube[idx + 0] = powf(rf, 0.85f);
+                    cube[idx + 1] = powf(gf, 1.1f);
+                    cube[idx + 2] = fminf(1.0f, powf(bf, 0.9f) + 0.08f * rf);
+                    cube[idx + 3] = 1.0f;
+                }
+        NSData *cd = [NSData dataWithBytesNoCopy:cube length:(size_t)(dim * dim * dim * 4) * sizeof(float) freeWhenDone:YES];
+        CIFilter *lut = [CIFilter filterWithName:@"CIColorCube" withInputParameters:@{
+            kCIInputImageKey: srcA, @"inputCubeDimension": @(dim), @"inputCubeData": cd}];
+        CIFilter *usm = [CIFilter filterWithName:@"CIUnsharpMask" withInputParameters:@{
+            kCIInputImageKey: [lut.outputImage imageByClampingToExtent], kCIInputRadiusKey: @2.0, kCIInputIntensityKey: @0.7}];
+        renderCI(usm.outputImage, "app2d_136_ci_16x16x16_lut_unsharp");
+    }
+
+    if (x420) CVPixelBufferRelease(x420);
+    CGColorSpaceRelease(srgb);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2) {
@@ -3430,6 +4080,7 @@ int main(int argc, char **argv) {
         if (strcmp(which, "all") == 0 || strcmp(which, "2d") == 0)  run_2d_app_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "2d2") == 0) run_2d_app_wave2_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "2d3") == 0) run_2d_app_wave3_suite(dev, queue, out_dir);
+        if (strcmp(which, "all") == 0 || strcmp(which, "2d4") == 0) run_2d_app_wave4_suite(dev, queue, out_dir);
         if (strcmp(which, "all") == 0 || strcmp(which, "sk") == 0)  run_spritekit_suite(dev, queue, out_dir);
 
         if (g_manifest) fclose(g_manifest);
